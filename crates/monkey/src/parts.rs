@@ -3,7 +3,7 @@
 //! A part is data; this is the only place that decides what it looks like. Everything sits in
 //! the transcript's column at the column's width — no card around a part, no nest of panels.
 
-use rune::{Align, El, GridTrack, LineCap, Shape, canvas_with, col, row, text};
+use rune::{Align, El, GridTrack, LineCap, Shape, canvas_with, col, el, row, text};
 use rune::tok::motion;
 
 use crate::markdown::{self, Block};
@@ -138,29 +138,45 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
         );
     }
 
-    let mut legend = row().key(format!("{key}-legend")).gap(12.0).center_y();
+    let mut legend = row().key(format!("{key}-legend")).gap(16.0).center_y();
     for (index, series) in series.iter().enumerate() {
         legend = legend.child(
-            text(series.label.clone())
-                .font(theme::SMALL)
-                .color(if index == 0 { theme::text() } else { theme::muted() }),
+            row()
+                .key(format!("{key}-legend-{index}"))
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el()
+                        .key(format!("{key}-legend-{index}-swatch"))
+                        .w(10.0)
+                        .h(2.0)
+                        .fill(series_colour(index)),
+                )
+                .child(
+                    text(series.label.clone())
+                        .key(format!("{key}-legend-{index}-label"))
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                ),
         );
     }
 
-    col()
+    let mut chart = col()
         .key(key)
         .w_full()
         .gap(6.0)
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
-                .font(theme::SMALL)
-                .color(theme::muted()),
+                .font(theme::BODY)
+                .color(theme::text()),
         )
         .child(row().w_full().child(labels).child(plot))
-        .child(spine)
-        .child(legend)
-        .motion(motion::SNAPPY)
+        .child(spine);
+    if series.len() > 1 {
+        chart = chart.child(legend);
+    }
+    chart.motion(motion::SNAPPY)
 }
 
 /// The range a graph draws in: zero or the smallest value under it, and a round top above the
@@ -219,9 +235,9 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
     let mut shape = Shape::new();
     for step in 0..3 {
         let y = 2.0 + (floor - 2.0) * step as f32 / 2.0;
-        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::line());
+        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::muted().alpha(0.16));
     }
-    shape = shape.rect([0.0, floor, width, 1.0], theme::line());
+    shape = shape.rect([0.0, floor, width, 1.0], theme::muted().alpha(0.4));
 
     if series.len() == 1 {
         let points = &series[0].points;
@@ -231,7 +247,7 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
         for (index, (_, value)) in points.iter().enumerate() {
             let x = index as f32 * slot + (slot - bar) * 0.5;
             let y = y_of(*value);
-            shape = shape.rect([x, y, bar, (floor - y).max(1.0)], theme::muted().alpha(0.45));
+            shape = shape.rect([x, y, bar, (floor - y).max(1.0)], theme::text().alpha(0.35));
         }
         return shape;
     }
@@ -371,7 +387,7 @@ fn diagram(key: &str, source: &str) -> El {
         surface = surface.child(
             text(placed.label.clone())
                 .key(format!("{key}-node-{index}"))
-                .font(theme::SMALL)
+                .font(theme::BODY)
                 .color(theme::text())
                 .absolute(placed.x, placed.y)
                 .size(placed.w, placed.h)
@@ -386,10 +402,12 @@ fn diagram(key: &str, source: &str) -> El {
 fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
     let mut shape = Shape::new();
     for placed in boxes {
-        shape = shape.rect(
-            [placed.x, placed.y, placed.w, placed.h],
-            theme::raised(),
-        );
+        shape = shape.rect([placed.x, placed.y, placed.w, placed.h], theme::panel());
+        let [x, y, w, h] = [placed.x, placed.y, placed.w, placed.h];
+        shape = shape.line([x, y], [x + w, y], 1.0, LineCap::Butt, theme::line());
+        shape = shape.line([x, y + h], [x + w, y + h], 1.0, LineCap::Butt, theme::line());
+        shape = shape.line([x, y], [x, y + h], 1.0, LineCap::Butt, theme::line());
+        shape = shape.line([x + w, y], [x + w, y + h], 1.0, LineCap::Butt, theme::line());
     }
     for (from, to) in lines {
         shape = shape.line(*from, *to, 1.2, LineCap::Round, theme::muted().alpha(0.5));

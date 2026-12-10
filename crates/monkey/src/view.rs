@@ -7,7 +7,7 @@
 use rune::tok::motion;
 use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text, text_input};
 
-use crate::state::{EntryView, IssueView, Page, PlanView, ProjectView, State, Status};
+use crate::state::{EntryView, IssueView, Page, PlanView, State, Status};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -45,14 +45,12 @@ fn rail(s: &State) -> El {
     let name = project
         .map(|project| project.name.clone())
         .unwrap_or_else(|| "Monkey".to_string());
-    let root = project.and_then(first_root).unwrap_or_default();
-
     let mut rail = col()
         .key("rail")
         .w(theme::RAIL_W)
         .h_full()
         .shrink()
-        .pt(10.0)
+        .pt(12.0)
         .px(8.0)
         .pb(10.0)
         .gap(1.0)
@@ -62,19 +60,10 @@ fn rail(s: &State) -> El {
             text(name)
                 .key("project")
                 .font(theme::LABEL)
-                .color(theme::muted())
+                .color(theme::text())
                 .px(8.0)
-                .py(6.0)
-                .w_full()
-                .truncate_middle(),
-        )
-        .child(
-            text(root)
-                .key("root")
-                .font(theme::SMALL)
-                .color(theme::muted().alpha(0.7))
-                .px(8.0)
-                .pb(12.0)
+                .pt(4.0)
+                .pb(10.0)
                 .w_full()
                 .truncate_middle(),
         );
@@ -92,19 +81,20 @@ fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
         .key(format!("nav-{key}"))
         .w_full()
         .h(28.0)
-        .px(4.0)
+        .px(8.0)
         .gap(8.0)
         .center_y()
+        .radius(theme::RADIUS_CONTROL)
         .motion(motion::SNAPPY)
-        .hover(theme::raised())
-        .fill(if active { theme::raised() } else { theme::ground() })
+        .hover(theme::hover())
+        .fill(if active { theme::selected() } else { theme::ground() })
         .on_press(move |s: &mut State| s.goto(page.clone()));
     item = item.child(
         el()
             .key(format!("nav-{key}-mark"))
             .w(2.0)
             .h(12.0)
-            .fill(if active { theme::raised() } else { theme::ground() }),
+            .fill(if active { theme::accent() } else { theme::clear() }),
     );
     item.child(
         text(label)
@@ -112,10 +102,6 @@ fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
             .font(theme::LABEL)
             .color(if active { theme::text() } else { theme::muted() }),
     )
-}
-
-fn first_root(project: &ProjectView) -> Option<String> {
-    project.roots.first().cloned()
 }
 
 /// One header, the same height on every view: the view's name on the left, its one action on
@@ -461,7 +447,7 @@ fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(16.0);
     if s.snapshot.entries.is_empty() {
         entries = entries.child(
-            text("The captain is here. Enter sends.")
+            text("Nothing said yet.")
                 .key("empty")
                 .font(theme::BODY)
                 .color(theme::muted()),
@@ -604,9 +590,9 @@ fn composer(s: &State) -> El {
 
     let send = row()
         .key("send")
-        .h(28.0)
+        .h(24.0)
         .shrink()
-        .px(12.0)
+        .px(10.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .fill(theme::accent())
@@ -615,7 +601,7 @@ fn composer(s: &State) -> El {
         .child(
             text("Send")
                 .key("send-label")
-                .font(theme::LABEL)
+                .font(theme::SMALL)
                 .color(theme::text()),
         );
 
@@ -625,16 +611,18 @@ fn composer(s: &State) -> El {
         .shrink()
         .px(theme::INSET)
         .pb(theme::INSET)
-        .pt(4.0)
         .child(
             row()
                 .key("composer-field")
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .padding(12.0)
+                .pl(12.0)
+                .pr(4.0)
+                .py(4.0)
                 .radius(theme::RADIUS_FIELD)
-                .fill(theme::raised())
+                .fill(theme::panel())
+                .border(0.5, theme::line())
                 .child(field)
                 .child(send),
         )
