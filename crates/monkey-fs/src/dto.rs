@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use monkey_app::StoreError;
 use monkey_domain::{
-    Annotation, AnnotationKind, Entry, Gate, Id, Project, Role, Thread, Timestamp,
+    Annotation, AnnotationKind, Entry, Gate, Id, Part, Point, Project, Role, Series, Thread,
+    Timestamp,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -23,7 +24,35 @@ pub struct EntryDto {
     pub id: String,
     pub at: String,
     pub role: String,
-    pub text: String,
+    pub parts: Vec<PartDto>,
+}
+
+/// One part of an entry on disk. The tag is the part's kind.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PartDto {
+    Text {
+        text: String,
+    },
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Graph {
+        title: String,
+        series: Vec<SeriesDto>,
+    },
+    Report {
+        title: String,
+        body: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SeriesDto {
+    pub label: String,
+    /// `[x, y]` pairs, in order.
+    pub points: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -124,7 +153,7 @@ impl EntryDto {
             id: entry.id().to_string(),
             at: stamp_to_string(entry.at()),
             role: role_to_str(entry.role()).to_string(),
-            text: entry.text().to_string(),
+            parts: entry.parts().iter().map(part_from_domain).collect(),
         }
     }
 
@@ -138,7 +167,12 @@ impl EntryDto {
             what: "transcript entry",
             why: format!("unknown time {:?}", self.at),
         })?;
-        Entry::new(id, at, role, self.text.clone()).map_err(invalid_entry)
+        let parts = self
+            .parts
+            .iter()
+            .map(part_to_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        Entry::from_parts(id, at, role, parts).map_err(invalid_entry)
     }
 }
 
@@ -183,6 +217,65 @@ pub fn annotation_from_domain(annotation: &Annotation) -> AnnotationDto {
         body: annotation.body().to_string(),
         replacement: annotation.replacement().map(str::to_string),
         addressed: annotation.addressed(),
+    }
+}
+
+fn part_from_domain(part: &Part) -> PartDto {
+    match part {
+        Part::Text { text } => PartDto::Text { text: text.clone() },
+        Part::Table { columns, rows } => PartDto::Table {
+            columns: columns.clone(),
+            rows: rows.clone(),
+        },
+        Part::Graph { title, series } => PartDto::Graph {
+            title: title.clone(),
+            series: series
+                .iter()
+                .map(|series| SeriesDto {
+                    label: series.label().to_string(),
+                    points: series
+                        .points()
+                        .iter()
+                        .map(|point| [point.x, point.y])
+                        .collect(),
+                })
+                .collect(),
+        },
+        Part::Report { title, body } => PartDto::Report {
+            title: title.clone(),
+            body: body.clone(),
+        },
+    }
+}
+
+fn part_to_domain(dto: &PartDto) -> Result<Part, StoreError> {
+    let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+        what: "transcript part",
+        why: error.to_string(),
+    };
+    match dto {
+        PartDto::Text { text } => Ok(Part::text(text.clone())),
+        PartDto::Table { columns, rows } => {
+            Part::table(columns.clone(), rows.clone()).map_err(invalid)
+        }
+        PartDto::Graph { title, series } => {
+            let series = series
+                .iter()
+                .map(|series| {
+                    let points = series
+                        .points
+                        .iter()
+                        .map(|[x, y]| Point::new(*x, *y))
+                        .collect();
+                    Series::new(series.label.clone(), points)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)?;
+            Part::graph(title.clone(), series).map_err(invalid)
+        }
+        PartDto::Report { title, body } => {
+            Part::report(title.clone(), body.clone()).map_err(invalid)
+        }
     }
 }
 

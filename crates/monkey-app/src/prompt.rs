@@ -3,7 +3,7 @@
 //! Read fresh on every turn: editing `captain.md`, `crew.md` or an `AGENTS.md`
 //! changes the very next request.
 
-use monkey_domain::{Role, Thread};
+use monkey_domain::{Entry, Role, Thread};
 
 use crate::ports::{ProjectRules, Prompt, PromptLine, Speaker};
 
@@ -32,6 +32,17 @@ fn section(out: &mut String, heading: &str, body: &str) {
     out.push_str(body);
 }
 
+/// What the model reads for one entry: its parts, each as text. A part the model
+/// cannot see (a table's cells, a graph's points) is named, not dropped.
+fn entry_text(entry: &Entry) -> String {
+    entry
+        .parts()
+        .iter()
+        .map(|part| part.summary())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The conversation. monkeyd's own entries stay out of the model's context; a
 /// routine's wake-up reads as the person handing it over.
 pub fn conversation(thread: &Thread) -> Vec<PromptLine> {
@@ -41,15 +52,15 @@ pub fn conversation(thread: &Thread) -> Vec<PromptLine> {
         .filter_map(|entry| match entry.role() {
             Role::Person => Some(PromptLine {
                 speaker: Speaker::Person,
-                text: entry.text().to_string(),
+                text: entry_text(entry),
             }),
             Role::Captain => Some(PromptLine {
                 speaker: Speaker::Captain,
-                text: entry.text().to_string(),
+                text: entry_text(entry),
             }),
             Role::Routine => Some(PromptLine {
                 speaker: Speaker::Person,
-                text: format!("[routine] {}", entry.text()),
+                text: format!("[routine] {}", entry_text(entry)),
             }),
             Role::System => None,
         })

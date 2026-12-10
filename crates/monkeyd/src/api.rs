@@ -264,8 +264,31 @@ fn entry_json(entry: &Entry) -> Value {
             monkey_domain::Role::Routine => "routine",
             monkey_domain::Role::System => "system",
         },
-        "text": entry.text(),
+        "parts": entry.parts().iter().map(part_json).collect::<Vec<_>>(),
     })
+}
+
+fn part_json(part: &monkey_domain::Part) -> Value {
+    match part {
+        monkey_domain::Part::Text { text } => json!({ "kind": "text", "text": text }),
+        monkey_domain::Part::Table { columns, rows } => {
+            json!({ "kind": "table", "columns": columns, "rows": rows })
+        }
+        monkey_domain::Part::Graph { title, series } => json!({
+            "kind": "graph",
+            "title": title,
+            "series": series
+                .iter()
+                .map(|series| json!({
+                    "label": series.label(),
+                    "points": series.points().iter().map(|point| [point.x, point.y]).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        monkey_domain::Part::Report { title, body } => {
+            json!({ "kind": "report", "title": title, "body": body })
+        }
+    }
 }
 
 fn plan_summary_json(plan: &Plan) -> Value {

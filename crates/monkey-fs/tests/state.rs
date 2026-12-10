@@ -6,7 +6,7 @@ use std::path::Path;
 
 use monkey_app::ports::{Clock, Model, ModelError, Prompt, ProjectStore};
 use monkey_app::use_cases;
-use monkey_domain::{AnnotationKind, Gate, Routine, Timestamp};
+use monkey_domain::{AnnotationKind, Entry, Gate, Part, Point, Role, Routine, Series, Timestamp};
 use monkey_fs::FsStore;
 use tempfile::TempDir;
 
@@ -92,6 +92,45 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
     assert_eq!(transcript[0].text(), "hello");
     assert_eq!(transcript[1].text(), "you said: hello");
     assert_eq!(transcript[1].role(), monkey_domain::Role::Captain);
+}
+
+#[test]
+fn a_multi_part_entry_round_trips_through_the_store() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "parts");
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let project =
+        use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+
+    let parts = vec![
+        Part::text("Numbers for the week."),
+        Part::table(
+            vec!["day".into(), "requests".into()],
+            vec![vec!["mon".into(), "3".into()]],
+        )
+        .unwrap(),
+        Part::graph(
+            "Requests",
+            vec![Series::new("requests", vec![Point::new(0.0, 3.0)]).unwrap()],
+        )
+        .unwrap(),
+        Part::report("Write-up", "Quiet Monday.").unwrap(),
+    ];
+    let entry = Entry::from_parts(
+        monkey_domain::Id::parse("e1").unwrap(),
+        FixedClock.now(),
+        Role::Captain,
+        parts.clone(),
+    )
+    .unwrap();
+    store.append_entry(project.id(), &entry).unwrap();
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.project(project.id()).unwrap();
+    let read = &stored.thread().entries()[0];
+    assert_eq!(read.parts(), parts.as_slice());
+    assert_eq!(read.role(), Role::Captain);
 }
 
 #[test]

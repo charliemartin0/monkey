@@ -186,7 +186,7 @@ pub fn plan(store: &dyn ProjectStore, project: &str, plan: &str) -> Result<Plan,
 
 /// A routine waking its captain: the transcript entry it left, and the routine
 /// as it is now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Fired {
     pub project: Id,
     pub routine: Routine,
