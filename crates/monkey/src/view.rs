@@ -1,20 +1,39 @@
-//! The window: a rail with the project, the issues and the thread, a dense page beside it.
+//! The window: chrome in an inverted L — a rail and one header — and the content beneath it.
 //!
-//! There is no account, no cloud and no upgrade here, and no half-screen left empty: every page
-//! fills the surface it is given.
+//! The rail lists the project's views, the header names the view and offers its one action, and
+//! the page is the content: a list of issues, one issue, or the captain's thread. Elevation is
+//! lightness; the only corners in the window are the composer's and the palette's.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, col, row, text, text_input};
+use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text, text_input};
 
 use crate::state::{EntryView, Page, PartView, PlanView, ProjectView, State};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
-    let mut screen = row().w_full().h_full().fill(theme::bg()).child(rail(s));
-    screen = screen.child(content(s));
+    let mut screen = row()
+        .w_full()
+        .h_full()
+        .fill(theme::ground())
+        .child(rail(s));
+    screen = screen
+        .child(
+            col()
+                .key("main")
+                .grow(1.0)
+                .shrink()
+                .h_full()
+                .min_h(0.0)
+                .min_w(0.0)
+                .fill(theme::ground())
+                .child(header(s))
+                .child(page(s)),
+        );
     screen
 }
 
+/// The rail: the project, then its two views. Dimmer than the page, no pills, no bars except
+/// the one mark beside the view that is open.
 fn rail(s: &State) -> El {
     let project = s.snapshot.project.as_ref();
     let name = project
@@ -27,18 +46,19 @@ fn rail(s: &State) -> El {
         .w(theme::RAIL_W)
         .h_full()
         .shrink()
-        .pt(12.0)
+        .pt(10.0)
         .px(8.0)
         .pb(10.0)
         .gap(1.0)
-        .fill(theme::rail())
+        .fill(theme::ground())
+        .border_sides([0.0, 0.5, 0.0, 0.0], theme::line())
         .child(
             text(name)
                 .key("project")
-                .font(theme::STRONG)
-                .color(theme::text())
+                .font(theme::LABEL)
+                .color(theme::muted())
                 .px(8.0)
-                .pb(1.0)
+                .py(6.0)
                 .w_full()
                 .truncate_middle(),
         )
@@ -46,131 +66,115 @@ fn rail(s: &State) -> El {
             text(root)
                 .key("root")
                 .font(theme::SMALL)
-                .color(theme::muted())
+                .color(theme::muted().alpha(0.7))
                 .px(8.0)
-                .pb(14.0)
+                .pb(12.0)
                 .w_full()
                 .truncate_middle(),
         );
 
-    rail = rail.child(
-        row()
-            .key("rail-rule")
-            .w_full()
-            .h(0.5)
-            .pb(6.0)
-            .border_sides([0.5, 0.0, 0.0, 0.0], theme::line()),
-    );
-    rail = rail.child(nav(s, "issues", "Issues", Page::Issues));
-    rail.child(nav(s, "thread", "Thread", Page::Thread))
+    rail = rail.child(view_item(s, "issues", "Issues", Page::Issues));
+    rail.child(view_item(s, "thread", "Thread", Page::Thread))
 }
 
-fn nav(s: &State, key: &str, label: &str, page: Page) -> El {
-    let active = s.page == page;
-    row()
+fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
+    let active = match page {
+        Page::Thread => s.page == Page::Thread,
+        _ => s.page.is_issues(),
+    };
+    let mut item = row()
         .key(format!("nav-{key}"))
         .w_full()
         .h(28.0)
-        .px(8.0)
+        .px(4.0)
         .gap(8.0)
         .center_y()
-        .radius(theme::RADIUS)
-        .fill(if active { theme::surface() } else { theme::rail() })
         .motion(motion::SNAPPY)
-        .on_press(move |s: &mut State| s.goto(page))
-        .child(
-            text(label)
-                .key(format!("nav-{key}-label"))
-                .font(if active { theme::STRONG } else { theme::LABEL })
-                .color(if active { theme::text() } else { theme::muted() }),
-        )
+        .hover(theme::raised())
+        .fill(if active { theme::raised() } else { theme::ground() })
+        .on_press(move |s: &mut State| s.goto(page));
+    item = item.child(
+        el()
+            .key(format!("nav-{key}-mark"))
+            .w(2.0)
+            .h(12.0)
+            .fill(if active { theme::raised() } else { theme::ground() }),
+    );
+    item.child(
+        text(label)
+            .key(format!("nav-{key}-label"))
+            .font(theme::LABEL)
+            .color(if active { theme::text() } else { theme::muted() }),
+    )
 }
 
 fn first_root(project: &ProjectView) -> Option<String> {
     project.roots.first().cloned()
 }
 
-fn content(s: &State) -> El {
-    let mut main = col()
-        .key("main")
-        .grow(1.0)
-        .shrink()
-        .h_full()
-        .min_h(0.0)
-        .min_w(0.0)
-        .fill(theme::bg());
-    if let Some(error) = &s.error {
-        main = main.child(error_bar(error));
-    }
-    main = main.child(match s.page {
-        Page::Issues => issues(s),
-        Page::Thread => thread(s),
-    });
-    main
-}
-
-fn error_bar(error: &str) -> El {
+/// One header, the same height on every view: the view's name on the left, its one action on
+/// the right.
+fn header(s: &State) -> El {
+    let title = match &s.page {
+        Page::Issues => "Issues",
+        Page::Thread => "Thread",
+    };
     row()
-        .key("error")
-        .w_full()
-        .px(16.0)
-        .py(9.0)
-        .gap(8.0)
-        .center_y()
-        .fill(theme::danger().alpha(0.12))
-        .border_sides([0.0, 0.0, 0.0, 2.0], theme::danger().alpha(0.6))
-        .child(
-            text(error.to_string())
-                .key("error-text")
-                .font(theme::LABEL)
-                .color(theme::danger())
-                .grow(1.0)
-                .wrap(),
-        )
-}
-
-fn page_header(title: &str, hint: Option<String>) -> El {
-    let mut header = row()
         .key("page-header")
         .w_full()
         .shrink()
-        .h(44.0)
-        .px(16.0)
-        .gap(10.0)
+        .h(theme::HEADER_H)
+        .px(theme::INSET)
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
         .child(
-            text(title.to_string())
+            text(title)
                 .key("page-title")
-                .font(theme::STRONG)
+                .font(theme::LABEL)
                 .color(theme::text()),
-        );
-    if let Some(hint) = hint {
-        header = header.child(
-            text(hint)
-                .key("page-hint")
-                .font(theme::SMALL)
-                .color(theme::muted()),
-        );
-    }
-    header
+        )
+        .child(spacer())
+        .child(header_action(s))
 }
 
-fn issues(s: &State) -> El {
-    let _ = s;
+fn header_action(s: &State) -> El {
+    match &s.error {
+        Some(error) => text(error.clone())
+            .key("header-error")
+            .font(theme::SMALL)
+            .color(theme::danger())
+            .truncate_middle(),
+        None => text("")
+            .key("header-quiet")
+            .font(theme::SMALL)
+            .color(theme::muted()),
+    }
+}
+
+/// The page: the content, on the panel.
+fn page(s: &State) -> El {
+    match &s.page {
+        Page::Thread => thread(s),
+        Page::Issues => issues(s),
+    }
+}
+
+/// The issue list. Until the issue store lands it says, truthfully, that there are none yet.
+fn issues(_: &State) -> El {
     col()
         .key("issues")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(page_header("Issues", None))
+        .fill(theme::panel())
         .child(
             col()
                 .key("issues-empty")
                 .w_full()
                 .grow(1.0)
-                .padding(16.0)
-                .gap(4.0)
+                .px(theme::INSET)
+                .pt(20.0)
+                .gap(6.0)
                 .child(
                     text("No issues yet.")
                         .key("issues-empty-title")
@@ -180,48 +184,45 @@ fn issues(s: &State) -> El {
                 .child(
                     text("An issue is this project's own: a title, a body and a status.")
                         .key("issues-empty-hint")
-                        .font(theme::LABEL)
+                        .font(theme::SMALL)
                         .color(theme::muted()),
                 ),
         )
 }
 
+/// The captain's thread: the content, a plan beside it when one is stored, the composer under it.
 fn thread(s: &State) -> El {
-    let mut page = col()
+    let content = col()
+        .key("thread-column")
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(theme::panel())
+        .child(transcript(s))
+        .child(composer(s));
+
+    let mut page = row()
         .key("thread")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(page_header("Thread", Some(thread_hint(s))));
-    page = page.child(
-        row()
-            .key("thread-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(transcript(s))
-            .children(s.snapshot.plan.as_ref().map(plan_panel)),
-    );
-    page.child(composer(s))
-}
-
-fn thread_hint(s: &State) -> String {
-    match s.snapshot.entries.len() {
-        0 => "nothing said yet".to_string(),
-        1 => "1 entry".to_string(),
-        n => format!("{n} entries"),
+        .fill(theme::panel())
+        .child(content);
+    if let Some(plan) = &s.snapshot.plan {
+        page = page.child(plan_panel(plan));
     }
+    page
 }
 
 fn transcript(s: &State) -> El {
-    let mut entries = col().key("entries").w_full().gap(2.0);
+    let mut entries = col().key("entries").w_full().gap(16.0);
     if s.snapshot.entries.is_empty() {
         entries = entries.child(
             text("The captain is here. Enter sends.")
                 .key("empty")
                 .font(theme::BODY)
-                .color(theme::muted())
-                .py(10.0),
+                .color(theme::muted()),
         );
     }
     for entry in &s.snapshot.entries {
@@ -235,239 +236,190 @@ fn transcript(s: &State) -> El {
         .min_w(0.0)
         .child(
             entries
-                .px(20.0)
-                .py(14.0)
+                .px(theme::INSET)
+                .pt(20.0)
+                .pb(8.0)
                 .scroll(ScrollSpec::stick_bottom())
                 .shrink()
                 .min_h(0.0),
         )
 }
 
+/// One entry: its text, and nothing around it. A routine is one muted line.
 fn entry_block(entry: &EntryView) -> El {
-    let (speaker, ink) = match entry.role.as_str() {
-        "person" => ("You", theme::text()),
-        "captain" => ("Captain", theme::muted()),
-        "routine" => ("Routine", theme::muted()),
-        _ => ("monkeyd", theme::muted()),
-    };
-    let mut block = col()
-        .key(format!("entry-{}", entry.id))
-        .w_full()
-        .gap(3.0)
-        .py(10.0)
-        .child(
-            text(speaker)
-                .key(format!("entry-{}-role", entry.id))
-                .font(theme::SMALL)
-                .color(ink),
-        );
-
+    let routine = entry.role == "routine";
+    let mut block = col().key(format!("entry-{}", entry.id)).w_full().gap(8.0);
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
-        match part {
-            PartView::Text(prose) => {
-                block = block.child(
-                    text(prose.clone())
-                        .key(key)
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap(),
-                );
+        block = block.child(if routine {
+            text(part.text().unwrap_or_default().to_string())
+                .key(key)
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .truncate_middle()
+        } else {
+            match part {
+                PartView::Text(prose) => text(prose.clone())
+                    .key(key)
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+                PartView::Report { .. } => col()
+                    .key(format!("{key}-block"))
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(part.label().unwrap_or_default())
+                            .key(format!("{key}-label"))
+                            .font(theme::SMALL)
+                            .color(theme::muted()),
+                    )
+                    .child(
+                        text(part.text().unwrap_or_default().to_string())
+                            .key(key)
+                            .font(theme::BODY)
+                            .color(theme::text())
+                            .w_full()
+                            .wrap(),
+                    ),
+                other => text(other.label().unwrap_or_default())
+                    .key(key)
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
             }
-            PartView::Report { .. } => {
-                block = block.child(
-                    text(part.label().unwrap_or_default())
-                        .key(format!("{key}-label"))
-                        .font(theme::SMALL.mono())
-                        .color(theme::muted()),
-                );
-                block = block.child(
-                    text(part.text().unwrap_or_default().to_string())
-                        .key(key)
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            PartView::Table { .. } | PartView::Graph { .. } => {
-                block = block.child(
-                    text(part.label().unwrap_or_default())
-                        .key(key)
-                        .font(theme::SMALL.mono())
-                        .color(theme::muted()),
-                );
-            }
-        }
+        });
     }
     block
 }
 
+/// A stored plan: the same panel an issue's properties use, on the same edge.
 fn plan_panel(plan: &PlanView) -> El {
-    let panel = col()
-        .key("plan")
-        .w(320.0)
-        .shrink()
-        .min_h(0.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(6.0)
-        .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
-        .child(
-            text(format!("Plan · {}", plan.gate))
-                .key("plan-gate")
-                .font(theme::SMALL)
-                .color(theme::muted()),
-        )
-        .child(
-            text(plan.title.clone())
-                .key("plan-title")
-                .font(theme::STRONG)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
-        );
-
-    let mut lines = col().key("plan-lines").w_full().gap(4.0);
-    let mut plan_lines = plan_lines(&plan.markdown);
-    if matches!(plan_lines.first(), Some((LineKind::Heading, heading)) if heading == &plan.title) {
+    let mut plan_lines = crate::markdown::lines(&plan.markdown);
+    if matches!(plan_lines.first(), Some((crate::markdown::LineKind::Heading, heading)) if heading == &plan.title) {
         plan_lines.remove(0);
     }
+    let mut lines = col().key("plan-lines").w_full().gap(6.0);
     for (index, (kind, line)) in plan_lines.into_iter().enumerate() {
         let key = format!("plan-line-{index}");
         lines = lines.child(match kind {
-            LineKind::Heading => text(line)
+            crate::markdown::LineKind::Heading => text(line)
                 .key(key)
-                .font(theme::STRONG)
+                .font(theme::HEADING)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
-            LineKind::Subheading => text(line)
+            crate::markdown::LineKind::Subheading => text(line)
                 .key(key)
                 .font(theme::LABEL)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
-            LineKind::Bullet => text(format!("• {line}"))
+            crate::markdown::LineKind::Bullet => text(format!("• {line}"))
                 .key(key)
                 .font(theme::BODY)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
-            LineKind::Code => text(line)
-                .key(key)
-                .font(theme::SMALL.mono())
                 .color(theme::muted())
                 .w_full()
                 .wrap(),
-            LineKind::Body => text(line)
+            crate::markdown::LineKind::Code => text(line)
+                .key(key)
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+            crate::markdown::LineKind::Body => text(line)
                 .key(key)
                 .font(theme::BODY)
-                .color(theme::text())
+                .color(theme::muted())
                 .w_full()
                 .wrap(),
         });
     }
-    panel.child(
-        lines
-            .scroll(ScrollSpec { stick_bottom: false })
-            .shrink()
-            .min_h(0.0),
-    )
+
+    col()
+        .key("plan")
+        .w(theme::SIDE_W)
+        .h_full()
+        .shrink()
+        .px(16.0)
+        .py(20.0)
+        .gap(12.0)
+        .fill(theme::panel())
+        .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
+        .child(
+            col()
+                .key("plan-title-block")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Plan")
+                        .key("plan-gate")
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                )
+                .child(
+                    text(plan.title.clone())
+                        .key("plan-title")
+                        .font(theme::HEADING)
+                        .color(theme::text())
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(
+            lines
+                .scroll(ScrollSpec { stick_bottom: false })
+                .shrink()
+                .min_h(0.0),
+        )
 }
 
+/// The composer: a field on the raised step, with the send control inside its right edge.
 fn composer(s: &State) -> El {
     let field = text_input(&s.draft, theme::BODY)
         .key("draft")
         .label_static("Message the captain")
         .single_line()
-        .w_full()
-        .padding(9.0)
-        .radius(theme::RADIUS)
-        .fill(theme::surface())
-        .border(1.0, theme::line())
+        .grow(1.0)
+        .min_w(0.0)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit());
 
-    let send = text("Send")
+    let send = row()
         .key("send")
-        .font(theme::LABEL)
-        .color(theme::accent())
-        .px(10.0)
-        .py(6.0)
-        .radius(theme::RADIUS)
+        .h(28.0)
+        .shrink()
+        .px(12.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(theme::accent())
         .motion(motion::SNAPPY)
-        .on_press(|s: &mut State| s.submit());
+        .on_press(|s: &mut State| s.submit())
+        .child(
+            text("Send")
+                .key("send-label")
+                .font(theme::LABEL)
+                .color(theme::text()),
+        );
 
     row()
         .key("composer")
         .w_full()
         .shrink()
-        .px(16.0)
-        .py(12.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
-        .child(field.grow(1.0))
-        .child(send)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    Heading,
-    Subheading,
-    Bullet,
-    Code,
-    Body,
-}
-
-/// Just enough markdown for a plan: headings, bullets and fenced code.
-pub fn plan_lines(markdown: &str) -> Vec<(LineKind, String)> {
-    let mut out = Vec::new();
-    let mut fenced = false;
-    for raw in markdown.lines() {
-        let line = raw.trim_end();
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            out.push((LineKind::Code, line.to_string()));
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            out.push((LineKind::Heading, heading.to_string()));
-        } else if let Some(heading) = trimmed.strip_prefix("## ") {
-            out.push((LineKind::Subheading, heading.to_string()));
-        } else if let Some(bullet) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            out.push((LineKind::Bullet, bullet.to_string()));
-        } else if trimmed.is_empty() {
-            continue;
-        } else {
-            out.push((LineKind::Body, trimmed.to_string()));
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_headings_bullets_and_code_become_lines() {
-        let lines = plan_lines("# Plan\n\nA sentence.\n- one\n```\ncode\n```\n## Later\n");
-        assert_eq!(
-            lines,
-            vec![
-                (LineKind::Heading, "Plan".to_string()),
-                (LineKind::Body, "A sentence.".to_string()),
-                (LineKind::Bullet, "one".to_string()),
-                (LineKind::Code, "code".to_string()),
-                (LineKind::Subheading, "Later".to_string()),
-            ]
-        );
-    }
+        .px(theme::INSET)
+        .pb(theme::INSET)
+        .pt(4.0)
+        .child(
+            row()
+                .key("composer-field")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .padding(12.0)
+                .radius(theme::RADIUS_FIELD)
+                .fill(theme::raised())
+                .child(field)
+                .child(send),
+        )
 }

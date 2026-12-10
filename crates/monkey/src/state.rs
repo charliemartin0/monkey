@@ -1,5 +1,5 @@
-//! The window's state: what the daemon last said, what the person is typing, and
-//! the worker thread that keeps both apart.
+//! The window's state: what the daemon last said, what the person is typing, where they are,
+//! and the worker thread that keeps the daemon off the frame.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,8 @@ pub struct ProjectView {
     pub roots: Vec<String>,
 }
 
-/// One part of an entry, as the daemon said it. The window draws text; a table,
-/// a graph and a report are named until the slice that draws them.
+/// One part of an entry, as the daemon said it. The window draws text; a table, a graph and a
+/// report are named until the slice that draws them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartView {
     Text(String),
@@ -34,9 +34,7 @@ impl PartView {
             PartView::Table { columns, rows } => {
                 Some(format!("[table: {} columns, {} rows]", columns.len(), rows.len()))
             }
-            PartView::Graph { title, series } => {
-                Some(format!("[graph: {title}, {series} series]"))
-            }
+            PartView::Graph { title, series } => Some(format!("[graph: {title}, {series} series]")),
             PartView::Report { title, .. } => Some(format!("[report: {title}]")),
         }
     }
@@ -74,12 +72,19 @@ pub struct Snapshot {
     pub plan: Option<PlanView>,
 }
 
-/// The page the window is on. The rail is the only way between them.
+/// The page the window is on. The rail is the only way between the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    Issues,
     #[default]
+    Issues,
     Thread,
+}
+
+impl Page {
+    /// Whether this page belongs under Issues in the rail.
+    pub fn is_issues(&self) -> bool {
+        matches!(self, Page::Issues)
+    }
 }
 
 /// Everything the window needs from the daemon.
@@ -151,18 +156,10 @@ impl Link {
                 let command = receiver.recv_timeout(Duration::from_secs(1));
                 let message = match command {
                     Ok(Command::Send(text)) => match backend.send(&text) {
-                        Ok(()) => match backend.snapshot() {
-                            Ok(snapshot) => Some(Message::Snapshot(snapshot)),
-                            Err(error) => Some(Message::Failed(error)),
-                        },
+                        Ok(()) => read(&*backend),
                         Err(error) => Some(Message::Failed(error)),
                     },
-                    Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
-                        match backend.snapshot() {
-                            Ok(snapshot) => Some(Message::Snapshot(snapshot)),
-                            Err(error) => Some(Message::Failed(error)),
-                        }
-                    }
+                    Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => read(&*backend),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 let Some(message) = message else { continue };
@@ -181,6 +178,13 @@ impl Link {
             }
         });
     }
+}
+
+fn read(backend: &dyn Backend) -> Option<Message> {
+    Some(match backend.snapshot() {
+        Ok(snapshot) => Message::Snapshot(snapshot),
+        Err(error) => Message::Failed(error),
+    })
 }
 
 /// The window state.
