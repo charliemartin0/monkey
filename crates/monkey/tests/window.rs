@@ -150,7 +150,10 @@ fn the_rail_lists_the_project_and_its_two_views() {
     let shown = shown(&runtime);
 
     assert!(shown.contains("demo"), "the project: {shown}");
-    assert!(shown.contains("/home/otter/demo"), "its folder: {shown}");
+    assert!(
+        !shown.contains("/home/otter/demo"),
+        "the rail names the project, never the folder on disk: {shown}"
+    );
     assert!(shown.contains("Issues"), "the front door: {shown}");
     assert!(shown.contains("Thread"), "the thread beside it: {shown}");
     assert_eq!(runtime.state.page, Page::Issues, "the list is the front door");
