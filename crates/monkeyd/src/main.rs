@@ -1,0 +1,227 @@
+//! The monkeyd command line: run the daemon, create and list projects, and store
+//! a plan.
+
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use monkey_fs::FsStore;
+use monkeyd::{Client, default_state_root};
+use serde_json::{Value, json};
+
+const USAGE: &str = "\
+monkeyd - the Monkey daemon
+
+Usage:
+  monkeyd [--state DIR] serve
+  monkeyd [--state DIR] project new <folder>
+  monkeyd [--state DIR] project list
+  monkeyd [--state DIR] plan new --title TITLE [--file FILE] [--project ID]
+  monkeyd [--state DIR] plan list [--project ID]
+
+The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
+~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
+The daemon listens on <state>/monkey.sock.
+";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("monkeyd: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut state: Option<PathBuf> = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--state" {
+            let dir = args.next().ok_or("--state needs a folder")?;
+            state = Some(PathBuf::from(dir));
+        } else if let Some(dir) = arg.strip_prefix("--state=") {
+            state = Some(PathBuf::from(dir));
+        } else {
+            words.push(arg);
+        }
+    }
+
+    let state = state.unwrap_or_else(default_state_root);
+    let store = FsStore::open(&state).map_err(|error| error.to_string())?;
+    let client = Client::new(store.socket_path());
+
+    match words.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Some("-V" | "--version") => {
+            println!("monkeyd {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("serve") => monkeyd::serve(&state).map_err(|error| error.to_string()),
+        Some("project") => project(&client, &words[1..]),
+        Some("plan") => plan(&client, &words[1..]),
+        Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
+        None => {
+            print!("{USAGE}");
+            Ok(())
+        }
+    }
+}
+
+fn project(client: &Client, words: &[String]) -> Result<(), String> {
+    match words {
+        [verb, folder] if verb == "new" => {
+            let project: Value = client
+                .post("/projects", &json!({ "folder": folder }))
+                .map_err(|error| error.to_string())?;
+            println!(
+                "created {} ({})",
+                project["name"].as_str().unwrap_or("project"),
+                project["id"].as_str().unwrap_or("?")
+            );
+            println!("thread {}", project["thread"].as_str().unwrap_or("?"));
+            for root in project["roots"].as_array().into_iter().flatten() {
+                println!("folder {}", root.as_str().unwrap_or("?"));
+            }
+            Ok(())
+        }
+        [verb] if verb == "list" => {
+            let projects = projects(client)?;
+            if projects.is_empty() {
+                println!("no projects yet");
+                return Ok(());
+            }
+            for project in projects {
+                println!(
+                    "{}  {}  {}",
+                    project["id"].as_str().unwrap_or("?"),
+                    project["name"].as_str().unwrap_or("?"),
+                    project["roots"]
+                        .as_array()
+                        .and_then(|roots| roots.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: monkeyd project new <folder> | monkeyd project list".into()),
+    }
+}
+
+fn plan(client: &Client, words: &[String]) -> Result<(), String> {
+    match words.first().map(String::as_str) {
+        Some("new") => {
+            let mut title = None;
+            let mut file = None;
+            let mut project_id = None;
+            let mut index = 1;
+            while index < words.len() {
+                let word = words[index].as_str();
+                let value = words
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--title" => title = Some(value),
+                    "--file" => file = Some(value),
+                    "--project" => project_id = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            let title = title.ok_or("--title is required")?;
+            let markdown = match file {
+                Some(path) => std::fs::read_to_string(&path)
+                    .map_err(|error| format!("cannot read {path}: {error}"))?,
+                None => read_markdown()?,
+            };
+            let project = choose_project(client, project_id.as_deref())?;
+            let id = project["id"].as_str().unwrap_or_default();
+            let plan: Value = client
+                .post(
+                    &format!("/projects/{id}/plans"),
+                    &json!({ "title": title, "markdown": markdown }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!(
+                "saved plan {} ({}), revision {}",
+                plan["title"].as_str().unwrap_or("?"),
+                plan["id"].as_str().unwrap_or("?"),
+                plan["versions"].as_array().map(Vec::len).unwrap_or(1)
+            );
+            Ok(())
+        }
+        Some("list") => {
+            let mut project_id = None;
+            let mut index = 1;
+            while index < words.len() {
+                match words[index].as_str() {
+                    "--project" => {
+                        project_id = words.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+            }
+            let project = choose_project(client, project_id.as_deref())?;
+            let id = project["id"].as_str().unwrap_or_default();
+            let plans: Value = client
+                .get(&format!("/projects/{id}/plans"))
+                .map_err(|error| error.to_string())?;
+            for plan in plans["plans"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}  {} revision(s)",
+                    plan["id"].as_str().unwrap_or("?"),
+                    plan["gate"].as_str().unwrap_or("?"),
+                    plan["title"].as_str().unwrap_or("?"),
+                    plan["versions"].as_u64().unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: monkeyd plan new --title TITLE [--file FILE] | plan list".into()),
+    }
+}
+
+fn projects(client: &Client) -> Result<Vec<Value>, String> {
+    let projects: Value = client.get("/projects").map_err(|error| error.to_string())?;
+    Ok(projects["projects"].as_array().cloned().unwrap_or_default())
+}
+
+fn choose_project(client: &Client, wanted: Option<&str>) -> Result<Value, String> {
+    let projects = projects(client)?;
+    match wanted {
+        Some(id) => projects
+            .into_iter()
+            .find(|project| project["id"].as_str() == Some(id))
+            .ok_or_else(|| format!("no project {id}")),
+        None => match projects.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err("no projects yet: monkeyd project new <folder>".into()),
+            _ => Err("more than one project: pass --project <id>".into()),
+        },
+    }
+}
+
+/// Reads markdown from stdin, or from the terminal until Ctrl-D.
+fn read_markdown() -> Result<String, String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("write the plan, then press Ctrl-D");
+    }
+    let mut text = String::new();
+    stdin
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|error| format!("could not read the plan: {error}"))?;
+    if text.trim().is_empty() {
+        return Err("the plan is empty".into());
+    }
+    Ok(text)
+}

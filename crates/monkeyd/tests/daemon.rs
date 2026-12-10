@@ -1,0 +1,154 @@
+//! The daemon as a process: it creates a project and its captain, keeps them
+//! across a restart, and refuses to run twice on one state root.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use monkeyd::Client;
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_monkeyd");
+
+struct Daemon {
+    child: Child,
+    state: PathBuf,
+}
+
+impl Daemon {
+    fn start(state: &Path) -> Daemon {
+        let child = Command::new(BIN)
+            .arg("--state")
+            .arg(state)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("monkeyd starts");
+        let daemon = Daemon {
+            child,
+            state: state.to_path_buf(),
+        };
+        daemon.wait_until_live();
+        daemon
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.state.join("monkey.sock"))
+    }
+
+    fn wait_until_live(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.client().get("/health").is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("monkeyd never answered on {}", self.state.display());
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn folder(root: &Path, name: &str) -> PathBuf {
+    let folder = root.join(name);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+#[test]
+fn the_daemon_creates_a_project_with_its_captain_and_the_state_survives_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "otter-notes");
+
+    let project = {
+        let daemon = Daemon::start(&state);
+        let project = daemon
+            .client()
+            .post("/projects", &serde_json::json!({ "folder": project_folder }))
+            .unwrap();
+        assert_eq!(project["name"], "otter-notes");
+
+        let id = project["id"].as_str().unwrap();
+        let dir = state.join("projects").join(id);
+        assert!(dir.join("project.toml").is_file());
+        assert!(dir.join("captain.md").is_file());
+        assert!(dir.join("notes.md").is_file());
+        assert!(dir.join("crew.md").is_file());
+        project
+    };
+
+    let daemon = Daemon::start(&state);
+    let listed = daemon.client().get("/projects").unwrap();
+    let listed = listed["projects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "the project survived the restart: {listed:?}");
+    assert_eq!(listed[0]["id"], project["id"]);
+    assert_eq!(listed[0]["thread"], project["thread"]);
+}
+
+#[test]
+fn a_second_daemon_on_the_same_state_refuses_and_leaves_the_first_alone() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "one");
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .unwrap();
+
+    let second = Command::new(BIN)
+        .arg("--state")
+        .arg(&state)
+        .arg("serve")
+        .output()
+        .expect("second monkeyd runs");
+    assert!(!second.status.success(), "a second daemon must fail");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("already"), "{stderr}");
+    assert!(stderr.contains("monkey.sock"), "{stderr}");
+
+    assert_eq!(daemon.client().get("/health").unwrap()["ok"], true);
+    let listed = daemon.client().get("/projects").unwrap();
+    assert_eq!(listed["projects"][0]["id"], project["id"]);
+}
+
+#[test]
+fn a_stale_socket_from_a_dead_daemon_is_replaced() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(state.join("projects")).unwrap();
+    fs::write(state.join("monkey.sock"), b"not a socket").unwrap();
+
+    let daemon = Daemon::start(&state);
+    assert_eq!(daemon.client().get("/health").unwrap()["ok"], true);
+}
+
+#[test]
+fn creating_a_project_over_the_cli_prints_it() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "cli-made");
+    let daemon = Daemon::start(&state);
+
+    let out = Command::new(BIN)
+        .args(["--state", state.to_str().unwrap(), "project", "new"])
+        .arg(&project_folder)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("created cli-made"), "{stdout}");
+    assert!(stdout.contains(project_folder.to_str().unwrap()), "{stdout}");
+
+    let listed = daemon.client().get("/projects").unwrap();
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+}

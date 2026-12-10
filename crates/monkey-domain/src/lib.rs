@@ -1,0 +1,22 @@
+//! Monkey's model and its invariants: projects, captains, threads, plans,
+//! annotations, gates and routines.
+//!
+//! Nothing outside the standard library and `thiserror` lives here: no serde, no
+//! files, no clock, no HTTP. Persistence maps into these types; it does not
+//! define them.
+
+mod error;
+mod id;
+mod plan;
+mod project;
+mod routine;
+mod thread;
+mod time;
+
+pub use error::DomainError;
+pub use id::Id;
+pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
+pub use project::{Captain, Project};
+pub use routine::Routine;
+pub use thread::{Entry, Role, Thread};
+pub use time::Timestamp;

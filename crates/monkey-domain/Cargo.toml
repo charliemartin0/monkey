@@ -1,0 +1,10 @@
+[package]
+name = "monkey-domain"
+description = "Monkey's model: projects, captains, threads, plans and the invariants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
