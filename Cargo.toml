@@ -5,6 +5,7 @@ members = [
     "crates/monkey-app",
     "crates/monkey-fs",
     "crates/monkeyd",
+    "crates/monkey",
 ]
 
 [workspace.package]
@@ -23,3 +24,20 @@ thiserror = "2"
 tempfile = "3"
 ureq = "2"
 rpassword = "7"
+# rune-pin.toml's `[dependencies]` line. A virtual manifest has no `[dependencies]`
+# block of its own, so the pin lives here and crates/monkey takes it with
+# `rune = { workspace = true }`. Same URL and revision as the distro pin.
+rune = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+
+# Copied verbatim from rune-pin.toml. Cargo does not inherit a dependency's
+# patches, so every consumer re-declares Rune's own list at the same revision.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
