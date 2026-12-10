@@ -14,12 +14,13 @@
 //!
 //! `AGENTS.md` is never written here: it stays in the folder it belongs to.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use monkey_app::{ProjectRules, ProjectStore, Root, StoreError};
-use monkey_domain::{Id, Plan, Project, Routine, Thread};
+use monkey_domain::{Entry, Id, Plan, Project, Routine, Thread};
 
 use crate::dto::{
     self, AnnotationDto, EntryDto, PlanDto, ProjectDto, RoutineDto,
@@ -27,6 +28,8 @@ use crate::dto::{
 
 pub struct FsStore {
     root: PathBuf,
+    /// Serialises appends, so two writers never interleave a line.
+    write_lock: Mutex<()>,
 }
 
 impl FsStore {
@@ -34,7 +37,10 @@ impl FsStore {
         let root = root.into();
         fs::create_dir_all(root.join("projects")).map_err(|e| failed(&root, e))?;
         set_mode(&root, 0o700);
-        Ok(FsStore { root })
+        Ok(FsStore {
+            root,
+            write_lock: Mutex::new(()),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -187,9 +193,39 @@ impl ProjectStore for FsStore {
         fs::create_dir_all(dir.join("plans")).map_err(|e| failed(&dir, e))?;
         fs::create_dir_all(dir.join("routines")).map_err(|e| failed(&dir, e))?;
         self.ensure_kit_files(project)?;
-        write_toml(&dir.join("project.toml"), &dto::project_from_domain(project))?;
-        self.save_thread(project)?;
-        Ok(())
+        let transcript = dir
+            .join("threads")
+            .join(project.thread().id().as_str())
+            .join("transcript.jsonl");
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+            .map_err(|error| failed(&transcript, error))?;
+        write_toml(&dir.join("project.toml"), &dto::project_from_domain(project))
+    }
+
+    fn append_entry(&self, project: &Id, entry: &Entry) -> Result<(), StoreError> {
+        let thread = self.project(project)?.thread().id().clone();
+        let path = self
+            .project_dir(project)
+            .join("threads")
+            .join(thread.as_str())
+            .join("transcript.jsonl");
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
+            StoreError::Invalid {
+                what: "transcript",
+                why: error.to_string(),
+            }
+        })?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| failed(&path, error))?;
+        file.write_all(format!("{line}\n").as_bytes())
+            .map_err(|error| failed(&path, error))
     }
 
     fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError> {
@@ -343,27 +379,6 @@ impl FsStore {
             }
         }
         Ok(Thread::restore(id.clone(), entries))
-    }
-
-    fn save_thread(&self, project: &Project) -> Result<(), StoreError> {
-        let path = self
-            .project_dir(project.id())
-            .join("threads")
-            .join(project.thread().id().as_str())
-            .join("transcript.jsonl");
-        let mut text = String::new();
-        for entry in project.thread().entries() {
-            let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
-                StoreError::Invalid {
-                    what: "transcript",
-                    why: error.to_string(),
-                }
-            })?;
-            text.push_str(&line);
-            text.push('\n');
-        }
-        write_atomic(&path, &text)?;
-        Ok(())
     }
 }
 

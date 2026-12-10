@@ -61,27 +61,24 @@ fn a_transcript_reads_back_after_reopening() {
     let root = tmp.path().join("state");
     let project = {
         let store = FsStore::open(&root).unwrap();
-        let mut project =
+        let project =
             use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        project.record(
-            Entry::new(
-                monkey_domain::Id::parse("e1").unwrap(),
-                FixedClock.now(),
-                Role::Person,
-                "hello",
-            )
-            .unwrap(),
-        );
-        project.record(
-            Entry::new(
-                monkey_domain::Id::parse("e2").unwrap(),
-                FixedClock.now(),
-                Role::Captain,
-                "you said: hello",
-            )
-            .unwrap(),
-        );
-        store.save_project(&project).unwrap();
+        let hello = Entry::new(
+            monkey_domain::Id::parse("e1").unwrap(),
+            FixedClock.now(),
+            Role::Person,
+            "hello",
+        )
+        .unwrap();
+        let answer = Entry::new(
+            monkey_domain::Id::parse("e2").unwrap(),
+            FixedClock.now(),
+            Role::Captain,
+            "you said: hello",
+        )
+        .unwrap();
+        store.append_entry(project.id(), &hello).unwrap();
+        store.append_entry(project.id(), &answer).unwrap();
         project
     };
 

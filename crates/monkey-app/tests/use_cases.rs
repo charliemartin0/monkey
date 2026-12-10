@@ -50,6 +50,23 @@ impl ProjectStore for MemoryStore {
             })
     }
 
+    fn append_entry(
+        &self,
+        project: &Id,
+        entry: &monkey_domain::Entry,
+    ) -> Result<(), StoreError> {
+        let mut projects = self.projects.lock().unwrap();
+        let stored = projects
+            .iter_mut()
+            .find(|known| known.id() == project)
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "project",
+                id: project.to_string(),
+            })?;
+        stored.record(entry.clone());
+        Ok(())
+    }
+
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|known| known.id() != project.id());

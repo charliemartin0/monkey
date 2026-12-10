@@ -3,7 +3,7 @@
 //! Implementations live outside this crate: the filesystem under a state root,
 //! an OpenAI-compatible endpoint over HTTP, and the system clock.
 
-use monkey_domain::{Id, Plan, Project, Routine, Timestamp};
+use monkey_domain::{Entry, Id, Plan, Project, Routine, Timestamp};
 
 /// Millisecond time. Tests use a clock they control.
 pub trait Clock: Send + Sync {
@@ -39,6 +39,10 @@ pub trait ProjectStore: Send + Sync {
     fn projects(&self) -> Result<Vec<Project>, StoreError>;
     fn project(&self, id: &Id) -> Result<Project, StoreError>;
     fn save_project(&self, project: &Project) -> Result<(), StoreError>;
+    /// Appends one entry to the captain's thread. Appending is its own operation,
+    /// so a wake-up that lands while a turn is in flight is never overwritten by
+    /// the turn's write.
+    fn append_entry(&self, project: &Id, entry: &Entry) -> Result<(), StoreError>;
     /// The captain's rules, the crew's rules and every `AGENTS.md`.
     fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError>;
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;
