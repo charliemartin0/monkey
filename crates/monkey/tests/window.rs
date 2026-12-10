@@ -135,7 +135,10 @@ fn the_window_lists_the_project_the_transcript_and_the_plan() {
     assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
     assert!(shown.contains("Do the thing."), "the plan's markdown: {shown}");
     assert!(shown.contains("and this"), "a plan bullet: {shown}");
-    assert!(shown.contains("table"), "a part it does not draw yet: {shown}");
+    assert!(shown.contains("[table: 2 columns, 1 rows]"), "a part it does not draw: {shown}");
+    assert!(shown.contains("[graph: Requests, 1 series]"), "{shown}");
+    assert!(shown.contains("[report: Write-up]"), "{shown}");
+    assert!(shown.contains("Quiet Monday."), "a report's body: {shown}");
 }
 
 #[test]

@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn the_body_is_about_thirteen_points_and_no_surface_rounds_past_eight() {
+        const _: () = assert!(RADIUS <= RADIUS_LG && RADIUS_LG <= 8.0);
         assert_eq!(BODY.size, 13.0);
-        assert!(RADIUS <= RADIUS_LG && RADIUS_LG <= 8.0);
     }
 }

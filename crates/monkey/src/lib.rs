@@ -1,7 +1,7 @@
 //! The Monkey window: a Rune view of one project on a local monkeyd.
 //!
 //! `state` holds what the daemon last said and the worker that fetches it;
-//! `client` speaks the daemon's socket; `view` draws the window.
+//! `client` speaks the daemon's socket; `view` draws the window; `theme` is the paint.
 
 pub mod client;
 pub mod state;

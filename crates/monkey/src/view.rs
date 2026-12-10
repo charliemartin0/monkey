@@ -67,7 +67,7 @@ fn rail(s: &State) -> El {
 
 fn nav(s: &State, key: &str, label: &str, page: Page) -> El {
     let active = s.page == page;
-    let item = row()
+    row()
         .key(format!("nav-{key}"))
         .w_full()
         .h(28.0)
@@ -83,8 +83,7 @@ fn nav(s: &State, key: &str, label: &str, page: Page) -> El {
                 .key(format!("nav-{key}-label"))
                 .font(if active { theme::STRONG } else { theme::LABEL })
                 .color(if active { theme::text() } else { theme::muted() }),
-        );
-    item
+        )
 }
 
 fn first_root(project: &ProjectView) -> Option<String> {
@@ -201,7 +200,7 @@ fn thread(s: &State) -> El {
             .grow(1.0)
             .min_h(0.0)
             .child(transcript(s))
-            .children(s.snapshot.plan.as_ref().map(|plan| plan_panel(plan))),
+            .children(s.snapshot.plan.as_ref().map(plan_panel)),
     );
     page.child(composer(s))
 }
