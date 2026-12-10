@@ -16,39 +16,21 @@ pub struct ProjectView {
     pub roots: Vec<String>,
 }
 
-/// One part of an entry, as the daemon said it. The window draws text; a table,
-/// a graph and a report are named until the slice that draws them.
+/// One line on a graph: its name and the points it joins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesView {
+    pub label: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// One part of an entry, as the daemon said it. The data is the daemon's; drawing it is the
+/// window's.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartView {
     Text(String),
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
-    Graph { title: String, series: usize },
+    Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },
-}
-
-impl PartView {
-    /// How a part reads when the window does not draw it.
-    pub fn label(&self) -> Option<String> {
-        match self {
-            PartView::Text(_) => None,
-            PartView::Table { columns, rows } => {
-                Some(format!("[table: {} columns, {} rows]", columns.len(), rows.len()))
-            }
-            PartView::Graph { title, series } => {
-                Some(format!("[graph: {title}, {series} series]"))
-            }
-            PartView::Report { title, .. } => Some(format!("[report: {title}]")),
-        }
-    }
-
-    /// The prose this part shows as text, if any.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            PartView::Text(text) => Some(text),
-            PartView::Report { body, .. } => Some(body),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

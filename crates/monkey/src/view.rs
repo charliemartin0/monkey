@@ -6,7 +6,8 @@
 use rune::tok::motion;
 use rune::{Cx, El, ScrollSpec, col, row, text, text_input};
 
-use crate::state::{EntryView, Page, PartView, PlanView, ProjectView, State};
+use crate::markdown::LineKind;
+use crate::state::{EntryView, Page, PlanView, ProjectView, State};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -263,43 +264,7 @@ fn entry_block(entry: &EntryView) -> El {
         );
 
     for (index, part) in entry.parts.iter().enumerate() {
-        let key = format!("part-{}-{index}", entry.id);
-        match part {
-            PartView::Text(prose) => {
-                block = block.child(
-                    text(prose.clone())
-                        .key(key)
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            PartView::Report { .. } => {
-                block = block.child(
-                    text(part.label().unwrap_or_default())
-                        .key(format!("{key}-label"))
-                        .font(theme::SMALL.mono())
-                        .color(theme::muted()),
-                );
-                block = block.child(
-                    text(part.text().unwrap_or_default().to_string())
-                        .key(key)
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            PartView::Table { .. } | PartView::Graph { .. } => {
-                block = block.child(
-                    text(part.label().unwrap_or_default())
-                        .key(key)
-                        .font(theme::SMALL.mono())
-                        .color(theme::muted()),
-                );
-            }
-        }
+        block = block.child(crate::parts::draw(part, &format!("part-{}-{index}", entry.id)));
     }
     block
 }
@@ -330,7 +295,7 @@ fn plan_panel(plan: &PlanView) -> El {
         );
 
     let mut lines = col().key("plan-lines").w_full().gap(4.0);
-    let mut plan_lines = plan_lines(&plan.markdown);
+    let mut plan_lines = crate::markdown::lines(&plan.markdown);
     if matches!(plan_lines.first(), Some((LineKind::Heading, heading)) if heading == &plan.title) {
         plan_lines.remove(0);
     }
@@ -411,63 +376,4 @@ fn composer(s: &State) -> El {
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
         .child(field.grow(1.0))
         .child(send)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    Heading,
-    Subheading,
-    Bullet,
-    Code,
-    Body,
-}
-
-/// Just enough markdown for a plan: headings, bullets and fenced code.
-pub fn plan_lines(markdown: &str) -> Vec<(LineKind, String)> {
-    let mut out = Vec::new();
-    let mut fenced = false;
-    for raw in markdown.lines() {
-        let line = raw.trim_end();
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            out.push((LineKind::Code, line.to_string()));
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            out.push((LineKind::Heading, heading.to_string()));
-        } else if let Some(heading) = trimmed.strip_prefix("## ") {
-            out.push((LineKind::Subheading, heading.to_string()));
-        } else if let Some(bullet) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            out.push((LineKind::Bullet, bullet.to_string()));
-        } else if trimmed.is_empty() {
-            continue;
-        } else {
-            out.push((LineKind::Body, trimmed.to_string()));
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_headings_bullets_and_code_become_lines() {
-        let lines = plan_lines("# Plan\n\nA sentence.\n- one\n```\ncode\n```\n## Later\n");
-        assert_eq!(
-            lines,
-            vec![
-                (LineKind::Heading, "Plan".to_string()),
-                (LineKind::Body, "A sentence.".to_string()),
-                (LineKind::Bullet, "one".to_string()),
-                (LineKind::Code, "code".to_string()),
-                (LineKind::Subheading, "Later".to_string()),
-            ]
-        );
-    }
 }

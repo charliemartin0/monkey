@@ -1,0 +1,497 @@
+//! Drawing a transcript part: a table's columns, a graph's bars or lines, a report's prose.
+//!
+//! A part is data; this is the only place that decides what it looks like. Shapes are Rune
+//! canvas shapes — no webview, no chart crate — and every label is a real text element, so the
+//! headless tree can read what a person sees.
+
+use rune::{Align, El, GridTrack, LineCap, Shape, canvas_with, col, row, text};
+use rune::tok::motion;
+
+use crate::markdown::{self, Block};
+use crate::mermaid;
+use crate::state::{PartView, SeriesView};
+use crate::theme;
+
+/// One part of an entry, drawn.
+pub fn draw(part: &PartView, key: &str) -> El {
+    match part {
+        PartView::Text(prose) => text(prose.clone())
+            .key(key)
+            .font(theme::BODY)
+            .color(theme::text())
+            .w_full()
+            .wrap(),
+        PartView::Table { columns, rows } => table(key, columns, rows),
+        PartView::Graph { title, series } => graph(key, title, series),
+        PartView::Report { title, body } => report(key, title, body),
+    }
+}
+
+/// Columns and rows: a distinct header, a hairline between rows, one grid so the header lines
+/// up with the body.
+fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
+    let tracks: Vec<GridTrack> = columns
+        .iter()
+        .map(|column| {
+            let glyphs = column.chars().count() as f32;
+            GridTrack::new((glyphs * 7.0 + 28.0).max(96.0), 1.0)
+        })
+        .collect();
+
+    let header = row()
+        .key(format!("{key}-head"))
+        .w_full()
+        .grid_columns(&tracks)
+        .fill(theme::surface())
+        .children(columns.iter().enumerate().map(|(index, column)| {
+            text(column.clone())
+                .key(format!("{key}-head-{index}"))
+                .font(theme::LABEL)
+                .color(theme::muted())
+                .px(10.0)
+                .py(7.0)
+                .wrap()
+        }));
+
+    let mut body = col().key(format!("{key}-body")).w_full();
+    for (row_index, values) in rows.iter().enumerate() {
+        body = body.child(
+            row()
+                .key(format!("{key}-row-{row_index}"))
+                .w_full()
+                .grid_columns(&tracks)
+                .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+                .children(values.iter().enumerate().map(|(index, value)| {
+                    text(value.clone())
+                        .key(format!("{key}-cell-{row_index}-{index}"))
+                        .font(theme::BODY)
+                        .color(theme::text())
+                        .px(10.0)
+                        .py(6.0)
+                        .wrap()
+                })),
+        );
+    }
+
+    col()
+        .key(key)
+        .w_full()
+        .radius(theme::RADIUS)
+        .border(0.5, theme::line())
+        .clip_soft(0.0)
+        .child(header)
+        .child(body)
+}
+
+/// A graph: its title, tick labels down the left, and bars for one series or lines for several.
+fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
+    let values: Vec<f64> = series
+        .iter()
+        .flat_map(|series| series.points.iter().map(|(_, y)| *y))
+        .filter(|value| value.is_finite())
+        .collect();
+    let (low, high) = domain(&values);
+    let ticks = [high, (high + low) * 0.5, low];
+
+    let labels = col()
+        .key(format!("{key}-ticks"))
+        .w(44.0)
+        .h(132.0)
+        .shrink()
+        .justify_between()
+        .children(ticks.iter().map(|tick| {
+            text(tick_label(*tick))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .align(Align::End)
+        }));
+
+    let drawn = series.to_vec();
+    let plot = canvas_with(move |size, _scale| plot_shape(size, &drawn, low, high))
+        .key(format!("{key}-plot"))
+        .grow(1.0)
+        .h(132.0)
+        .min_w(0.0);
+
+    let xs: Vec<f64> = series
+        .iter()
+        .flat_map(|series| series.points.iter().map(|(x, _)| *x))
+        .filter(|value| value.is_finite())
+        .collect();
+    let (first, last) = (
+        xs.iter().copied().fold(f64::INFINITY, f64::min),
+        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    );
+    let mut spine = row()
+        .key(format!("{key}-axis"))
+        .w_full()
+        .pl(44.0)
+        .pr(2.0)
+        .justify_between()
+        .child(
+            text(x_label(first))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
+    if first != last {
+        spine = spine.child(
+            text(x_label((first + last) * 0.5))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
+        spine = spine.child(
+            text(x_label(last))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
+    }
+
+    let mut legend = row().key(format!("{key}-legend")).gap(12.0).center_y();
+    for (index, series) in series.iter().enumerate() {
+        legend = legend.child(
+            text(series.label.clone())
+                .font(theme::SMALL)
+                .color(series_colour(index)),
+        );
+    }
+
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(theme::RADIUS_LG)
+        .fill(theme::surface())
+        .border(0.5, theme::line())
+        .child(
+            text(title.to_string())
+                .key(format!("{key}-title"))
+                .font(theme::STRONG)
+                .color(theme::text()),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(0.0)
+                .child(labels)
+                .child(plot),
+        )
+        .child(spine)
+        .child(legend)
+}
+
+/// The range a graph draws in: zero or the smallest value under it, and a round top above the
+/// tallest one, so the ticks read as numbers a person would write.
+fn domain(values: &[f64]) -> (f64, f64) {
+    let finite: Vec<f64> = values.iter().copied().filter(|value| value.is_finite()).collect();
+    if finite.is_empty() {
+        return (0.0, 1.0);
+    }
+    let top = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let bottom = finite.iter().copied().fold(0.0_f64, f64::min).min(0.0);
+    if (top - bottom).abs() < 1e-9 {
+        return (bottom, bottom + 1.0);
+    }
+    let step = nice_step((top - bottom) / 3.0);
+    let mut high = (top / step).ceil() * step;
+    let low = (bottom / step).floor() * step;
+    if high - low < step {
+        high = low + step;
+    }
+    (low, high)
+}
+
+/// The nearest of 1, 2, 5 and 10 times a power of ten at or above `raw`.
+fn nice_step(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1.0;
+    }
+    let exponent = raw.log10().floor();
+    let base = 10_f64.powf(exponent);
+    let scaled = raw / base;
+    let step = if scaled <= 1.0 {
+        1.0
+    } else if scaled <= 2.0 {
+        2.0
+    } else if scaled <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    step * base
+}
+
+fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Shape {
+    let [width, height] = size;
+    if width < 2.0 || height < 2.0 {
+        return Shape::new();
+    }
+    let floor = height - 1.0;
+    let span = (high - low).max(f64::EPSILON);
+    let y_of = |value: f64| {
+        let clamped = value.clamp(low, high);
+        (floor as f64 - (clamped - low) / span * (floor as f64 - 2.0)) as f32
+    };
+
+    let mut shape = Shape::new();
+    for step in 0..3 {
+        let y = 2.0 + (floor - 2.0) * step as f32 / 2.0;
+        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::line());
+    }
+    shape = shape.rect([0.0, floor, width, 1.0], theme::line());
+
+    if series.len() == 1 {
+        let points = &series[0].points;
+        let count = points.len().max(1) as f32;
+        let slot = width / count;
+        let bar = (slot * 0.56).max(2.0);
+        for (index, (_, value)) in points.iter().enumerate() {
+            let x = index as f32 * slot + (slot - bar) * 0.5;
+            let y = y_of(*value);
+            shape = shape.rounded_rect(
+                [x, y, bar, (floor - y).max(1.0)],
+                (bar * 0.18).min(3.0),
+                theme::accent(),
+            );
+        }
+        return shape;
+    }
+
+    for (index, series) in series.iter().enumerate() {
+        let points = &series.points;
+        if points.len() < 2 {
+            continue;
+        }
+        let first = points.first().map(|(x, _)| *x).unwrap_or(0.0);
+        let last = points.last().map(|(x, _)| *x).unwrap_or(1.0);
+        let across = (last - first).abs().max(f64::EPSILON);
+        let path: Vec<[f32; 2]> = points
+            .iter()
+            .map(|(x, y)| [(((x - first) / across) as f32) * width, y_of(*y)])
+            .collect();
+        shape = shape.stroke(path, 2.0, series_colour(index));
+    }
+    shape
+}
+
+fn series_colour(index: usize) -> rune::Color {
+    match index {
+        0 => theme::accent(),
+        1 => theme::muted(),
+        _ => theme::accent().mix(theme::muted(), 0.5),
+    }
+}
+
+fn tick_label(value: f64) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+fn x_label(value: f64) -> String {
+    if !value.is_finite() {
+        String::new()
+    } else {
+        tick_label(value)
+    }
+}
+
+/// A report: its title, then headings, lists and prose — and any mermaid fence drawn.
+fn report(key: &str, title: &str, body: &str) -> El {
+    let mut panel = col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(theme::RADIUS_LG)
+        .fill(theme::surface())
+        .border(0.5, theme::line())
+        .child(
+            text(title.to_string())
+                .key(format!("{key}-title"))
+                .font(theme::STRONG)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+
+    for (index, block) in markdown::blocks(body).into_iter().enumerate() {
+        let block_key = format!("{key}-{index}");
+        panel = panel.child(match block {
+            Block::Heading(text_line) => text(text_line)
+                .key(block_key)
+                .font(theme::STRONG)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+            Block::Subheading(text_line) => text(text_line)
+                .key(block_key)
+                .font(theme::LABEL)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+            Block::Bullet(line) => text(format!("• {line}"))
+                .key(block_key)
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+            Block::Body(line) => text(line)
+                .key(block_key)
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+            Block::Code(lines) => col()
+                .key(block_key)
+                .w_full()
+                .gap(1.0)
+                .padding(8.0)
+                .radius(theme::RADIUS)
+                .fill(theme::bg())
+                .children(lines.into_iter().map(|line| {
+                    text(line)
+                        .font(theme::SMALL.mono())
+                        .color(theme::muted())
+                        .w_full()
+                        .wrap()
+                })),
+            Block::Mermaid(source) => diagram(&block_key, &source),
+        });
+    }
+    panel
+}
+
+/// A mermaid fence drawn, or the fence as code with the reason it could not be read.
+fn diagram(key: &str, source: &str) -> El {
+    let drawing = match mermaid::parse(source) {
+        Ok(diagram) => mermaid::draw(&diagram),
+        Err(reason) => return preformatted(key, source, &reason),
+    };
+    if drawing.boxes.is_empty() {
+        return preformatted(key, source, "the flowchart has no boxes to draw");
+    }
+    let lines = drawing.lines.clone();
+    let boxes = drawing.boxes.clone();
+    let mut surface = col()
+        .key(key)
+        .w_full()
+        .h(drawing.height)
+        .min_h(drawing.height)
+        .clip_soft(0.0)
+        .child(
+            canvas_with(move |_size, _scale| arrows(&lines, &boxes))
+                .key(format!("{key}-shape"))
+                .w_full()
+                .h(drawing.height),
+        );
+    for (index, placed) in drawing.boxes.iter().enumerate() {
+        surface = surface.child(
+            text(placed.label.clone())
+                .key(format!("{key}-node-{index}"))
+                .font(theme::SMALL)
+                .color(theme::text())
+                .absolute(placed.x, placed.y)
+                .size(placed.w, placed.h)
+                .align(Align::Center)
+                .align_y(Align::Center)
+                .truncate_middle(),
+        );
+    }
+    surface.motion(motion::SNAPPY)
+}
+
+fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
+    let mut shape = Shape::new();
+    for placed in boxes {
+        shape = shape.rounded_rect(
+            [placed.x, placed.y, placed.w, placed.h],
+            theme::RADIUS,
+            theme::raised(),
+        );
+    }
+    for (from, to) in lines {
+        let edge = theme::line().mix(theme::muted(), 0.65);
+        shape = shape.line(*from, *to, 1.2, LineCap::Round, edge);
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let length = (dx * dx + dy * dy).sqrt().max(0.01);
+        let (ux, uy) = (dx / length, dy / length);
+        let back = [to[0] - ux * 6.0, to[1] - uy * 6.0];
+        let left = [back[0] - uy * 3.0, back[1] + ux * 3.0];
+        let right = [back[0] + uy * 3.0, back[1] - ux * 3.0];
+        shape = shape.fill(vec![*to, left, right], edge);
+    }
+    shape
+}
+
+fn preformatted(key: &str, source: &str, reason: &str) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(3.0)
+        .padding(8.0)
+        .radius(theme::RADIUS)
+        .fill(theme::bg())
+        .children(source.lines().map(|line| {
+            text(line.to_string())
+                .font(theme::SMALL.mono())
+                .color(theme::muted())
+                .w_full()
+                .wrap()
+        }))
+        .child(
+            text(format!("Shown as code: {reason}."))
+                .key(format!("{key}-reason"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(points: &[(f64, f64)]) -> Vec<SeriesView> {
+        vec![SeriesView {
+            label: "requests".to_string(),
+            points: points.to_vec(),
+        }]
+    }
+
+    #[test]
+    fn a_domain_holds_zero_leaves_headroom_and_never_collapses() {
+        assert_eq!(domain(&[3.0, 9.0]), (0.0, 10.0));
+        assert_eq!(domain(&[0.0]), (0.0, 1.0));
+        assert_eq!(domain(&[6.0]), (0.0, 6.0));
+        assert_eq!(domain(&[-4.0, 2.0]), (-4.0, 2.0));
+        assert_eq!(domain(&[]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_single_series_draws_bars_and_several_draw_lines() {
+        let bars = plot_shape([200.0, 100.0], &series(&[(1.0, 1.0), (2.0, 4.0)]), 0.0, 4.0);
+        assert!(bars.ops.len() > 4, "gridlines, a floor and two bars: {}", bars.ops.len());
+
+        let lines = plot_shape(
+            [200.0, 100.0],
+            &[
+                SeriesView { label: "a".into(), points: vec![(1.0, 1.0), (2.0, 4.0)] },
+                SeriesView { label: "b".into(), points: vec![(1.0, 2.0), (2.0, 3.0)] },
+            ],
+            0.0,
+            4.0,
+        );
+        assert!(lines.ops.len() >= 6, "gridlines, a floor and two lines: {}", lines.ops.len());
+    }
+
+    #[test]
+    fn tick_labels_drop_a_pointless_decimal() {
+        assert_eq!(tick_label(4.0), "4");
+        assert_eq!(tick_label(2.5), "2.5");
+    }
+}
