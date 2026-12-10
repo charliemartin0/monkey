@@ -82,6 +82,31 @@ impl Api {
                 ))
             }
             ("GET", ["config"]) => Ok(Response::ok(&self.config_json())),
+            ("GET", ["projects", id, "routines"]) => {
+                let routines = use_cases::routines(self.store(), id)?;
+                Ok(Response::ok(&json!({
+                    "routines": routines.iter().map(routine_json).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "routines"]) => {
+                let body: Value = serde_json::from_str(&request.body)
+                    .map_err(|_| invalid("body must be a JSON routine"))?;
+                let name = body
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("body must include \"name\""))?;
+                let every_secs = body
+                    .get("every_secs")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid("body must include a numeric \"every_secs\""))?;
+                let prompt = body
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("body must include \"prompt\""))?;
+                let routine =
+                    use_cases::add_routine(self.store(), id, name, every_secs, prompt)?;
+                Ok(Response::json(201, &routine_json(&routine)))
+            }
             ("GET", ["projects", id, "plans"]) => {
                 let plans = use_cases::plans(self.store(), id)?;
                 Ok(Response::ok(&json!({
@@ -282,6 +307,16 @@ fn annotation_json(annotation: &Annotation) -> Value {
         "body": annotation.body(),
         "replacement": annotation.replacement(),
         "addressed": annotation.addressed(),
+    })
+}
+
+fn routine_json(routine: &monkey_domain::Routine) -> Value {
+    json!({
+        "name": routine.name(),
+        "prompt": routine.prompt(),
+        "every_secs": routine.every().as_secs(),
+        "last_run_ms": routine.last_run().map(|at| at.millis()),
+        "enabled": routine.enabled(),
     })
 }
 

@@ -7,6 +7,7 @@ pub mod clock;
 pub mod config;
 pub mod http;
 pub mod model;
+pub mod scheduler;
 pub mod server;
 
 pub use client::{Client, ClientError};

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use monkey_app::Clock;
+use monkey_app::{Clock, ProjectStore};
 use monkey_fs::FsStore;
 
 use crate::api::Api;
@@ -59,9 +59,11 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let store = Arc::new(FsStore::open(state_root)?);
     let socket = store.socket_path();
     let listener = bind(&socket)?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    crate::scheduler::spawn(Arc::clone(&store) as Arc<dyn ProjectStore>, Arc::clone(&clock), crate::scheduler::TICK);
     let api = Arc::new(Api {
         model: Arc::new(ChatCompletions::new(state_root)),
-        clock: Arc::new(SystemClock) as Arc<dyn Clock>,
+        clock,
         store,
     });
     eprintln!("monkeyd listening on {}", socket.display());

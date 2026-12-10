@@ -4,9 +4,11 @@
 //! a port.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Plan, Project, Role, Timestamp,
+    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Plan, Project, Role, Routine,
+    Timestamp,
 };
 
 use crate::ports::{Clock, Model, ProjectStore, StoreError, UseCaseError};
@@ -180,6 +182,70 @@ pub fn plans(store: &dyn ProjectStore, project: &str) -> Result<Vec<Plan>, UseCa
 
 pub fn plan(store: &dyn ProjectStore, project: &str, plan: &str) -> Result<Plan, UseCaseError> {
     Ok(store.plan(&Id::parse(project)?, &Id::parse(plan)?)?)
+}
+
+/// A routine waking its captain: the transcript entry it left, and the routine
+/// as it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fired {
+    pub project: Id,
+    pub routine: Routine,
+    pub entry: Entry,
+}
+
+/// Wakes every captain whose routine has come due, across every project.
+///
+/// A wake-up is a transcript entry, not a model call: the captain answers it on
+/// its next turn.
+pub fn fire_due_routines(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+) -> Result<Vec<Fired>, UseCaseError> {
+    let now = clock.now();
+    let mut fired = Vec::new();
+    for project in store.projects()? {
+        for routine in store.routines(project.id())? {
+            if !routine.is_due(now) {
+                continue;
+            }
+            let entry = Entry::new(
+                new_id(clock)?,
+                now,
+                Role::Routine,
+                routine.prompt(),
+            )?;
+            store.append_entry(project.id(), &entry)?;
+            let mut fired_routine = routine.clone();
+            fired_routine.fired(now);
+            store.save_routine(project.id(), &fired_routine)?;
+            fired.push(Fired {
+                project: project.id().clone(),
+                routine: fired_routine,
+                entry,
+            });
+        }
+    }
+    Ok(fired)
+}
+
+/// Adds a routine to a project. A routine is a file, so it can be read, edited
+/// and deleted without asking the model.
+pub fn add_routine(
+    store: &dyn ProjectStore,
+    project: &str,
+    name: &str,
+    every_secs: u64,
+    prompt: &str,
+) -> Result<Routine, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    store.project(&project_id)?;
+    let routine = Routine::new(name, prompt, Duration::from_secs(every_secs))?;
+    store.save_routine(&project_id, &routine)?;
+    Ok(routine)
+}
+
+pub fn routines(store: &dyn ProjectStore, project: &str) -> Result<Vec<Routine>, UseCaseError> {
+    Ok(store.routines(&Id::parse(project)?)?)
 }
 
 /// Whether a plan may be implemented: only an approved plan may.
