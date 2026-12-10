@@ -4,11 +4,15 @@
 pub mod api;
 pub mod client;
 pub mod clock;
+pub mod config;
 pub mod http;
+pub mod model;
 pub mod server;
 
 pub use client::{Client, ClientError};
 pub use clock::SystemClock;
+pub use config::{ConfigError, ModelConfig};
+pub use model::ChatCompletions;
 pub use server::{ServerError, serve};
 
 use std::path::{Path, PathBuf};

@@ -1,11 +1,12 @@
-//! The monkeyd command line: run the daemon, create and list projects, and store
-//! a plan.
+//! The monkeyd command line: run the daemon, create and list projects, send a
+//! message, store a plan, and keep the model configuration and its key.
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use monkey_fs::FsStore;
+use monkeyd::config::{self, ModelConfig};
 use monkeyd::{Client, default_state_root};
 use serde_json::{Value, json};
 
@@ -16,8 +17,12 @@ Usage:
   monkeyd [--state DIR] serve
   monkeyd [--state DIR] project new <folder>
   monkeyd [--state DIR] project list
+  monkeyd [--state DIR] say [--project ID] <text...>
   monkeyd [--state DIR] plan new --title TITLE [--file FILE] [--project ID]
   monkeyd [--state DIR] plan list [--project ID]
+  monkeyd [--state DIR] config show
+  monkeyd [--state DIR] config set --base-url URL --model NAME [--key-file FILE]
+  monkeyd [--state DIR] config key
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
@@ -64,7 +69,9 @@ fn run() -> Result<(), String> {
         }
         Some("serve") => monkeyd::serve(&state).map_err(|error| error.to_string()),
         Some("project") => project(&client, &words[1..]),
+        Some("say") => say(&client, &words[1..]),
         Some("plan") => plan(&client, &words[1..]),
+        Some("config") => config_command(&state, &words[1..]),
         Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
         None => {
             print!("{USAGE}");
@@ -112,6 +119,27 @@ fn project(client: &Client, words: &[String]) -> Result<(), String> {
         }
         _ => Err("usage: monkeyd project new <folder> | monkeyd project list".into()),
     }
+}
+
+fn say(client: &Client, words: &[String]) -> Result<(), String> {
+    let (project, text) = parse_project_and_words(client, words)?;
+    if text.trim().is_empty() {
+        return Err("say needs something to say".into());
+    }
+    let id = project["id"].as_str().unwrap_or_default();
+    let thread = project["thread"].as_str().unwrap_or_default();
+    let answer: Value = client
+        .post(
+            &format!("/projects/{id}/threads/{thread}/messages"),
+            &json!({ "text": text }),
+        )
+        .map_err(|error| error.to_string())?;
+    for entry in answer["entries"].as_array().into_iter().flatten() {
+        if entry["role"] == "captain" {
+            println!("{}", entry["text"].as_str().unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 fn plan(client: &Client, words: &[String]) -> Result<(), String> {
@@ -189,6 +217,59 @@ fn plan(client: &Client, words: &[String]) -> Result<(), String> {
     }
 }
 
+fn config_command(state: &Path, words: &[String]) -> Result<(), String> {
+    match words {
+        [verb] if verb == "show" => {
+            match ModelConfig::load(state) {
+                Ok(config) => {
+                    println!("base_url {}", config.base_url);
+                    println!("model {}", config.model);
+                    println!("key_file {}", config.key_file.display());
+                    match config.read_key() {
+                        Ok(_) => println!("key present"),
+                        Err(error) => println!("key unusable: {error}"),
+                    }
+                }
+                Err(error) => println!("{error}"),
+            }
+            Ok(())
+        }
+        [verb, rest @ ..] if verb == "set" => {
+            let mut base_url = None;
+            let mut model = None;
+            let mut key_file = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let word = rest[index].as_str();
+                let value = rest
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--base-url" => base_url = Some(value),
+                    "--model" => model = Some(value),
+                    "--key-file" => key_file = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            let base_url = base_url.ok_or("--base-url is required")?;
+            let model = model.ok_or("--model is required")?;
+            config::save_config(state, &base_url, &model, key_file.as_deref())
+                .map_err(|error| error.to_string())?;
+            println!("wrote {}", ModelConfig::path(state).display());
+            Ok(())
+        }
+        [verb] if verb == "key" => {
+            let key = read_secret()?;
+            let path = config::save_key(state, &key).map_err(|error| error.to_string())?;
+            println!("wrote {} (mode 0600)", path.display());
+            Ok(())
+        }
+        _ => Err("usage: monkeyd config show | config set ... | config key".into()),
+    }
+}
+
 fn projects(client: &Client) -> Result<Vec<Value>, String> {
     let projects: Value = client.get("/projects").map_err(|error| error.to_string())?;
     Ok(projects["projects"].as_array().cloned().unwrap_or_default())
@@ -209,6 +290,21 @@ fn choose_project(client: &Client, wanted: Option<&str>) -> Result<Value, String
     }
 }
 
+fn parse_project_and_words(client: &Client, words: &[String]) -> Result<(Value, String), String> {
+    let mut project_id = None;
+    let mut text: Vec<&str> = Vec::new();
+    let mut args = words.iter();
+    while let Some(word) = args.next() {
+        if word == "--project" {
+            project_id = Some(args.next().ok_or("--project needs an id")?.as_str());
+        } else {
+            text.push(word);
+        }
+    }
+    let project = choose_project(client, project_id)?;
+    Ok((project, text.join(" ")))
+}
+
 /// Reads markdown from stdin, or from the terminal until Ctrl-D.
 fn read_markdown() -> Result<String, String> {
     let stdin = std::io::stdin();
@@ -223,5 +319,20 @@ fn read_markdown() -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("the plan is empty".into());
     }
+    Ok(text)
+}
+
+/// Reads the key from stdin, without echoing it when a person is typing.
+fn read_secret() -> Result<String, String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("paste the model key, then press Enter (it is not echoed)");
+        return rpassword::read_password().map_err(|error| format!("could not read the key: {error}"));
+    }
+    let mut text = String::new();
+    stdin
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|error| format!("could not read the key: {error}"))?;
     Ok(text)
 }

@@ -5,9 +5,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use monkey_domain::{Annotation, AnnotationKind, DomainError, Gate, Id, Plan, Project, Timestamp};
+use monkey_domain::{
+    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Plan, Project, Role, Timestamp,
+};
 
-use crate::ports::{Clock, ProjectStore, StoreError, UseCaseError};
+use crate::ports::{Clock, Model, ProjectStore, StoreError, UseCaseError};
+use crate::prompt;
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -65,6 +68,42 @@ pub fn projects(store: &dyn ProjectStore) -> Result<Vec<Project>, UseCaseError> 
 
 pub fn project(store: &dyn ProjectStore, project: &str) -> Result<Project, UseCaseError> {
     Ok(store.project(&Id::parse(project)?)?)
+}
+
+/// One captain turn: the person's message, the rules as they are right now, and
+/// the captain's reply.
+///
+/// The person's message is written before the model is called, so a failed call
+/// leaves their words in the transcript and an error the window can show.
+pub fn take_turn(
+    store: &dyn ProjectStore,
+    model: &dyn Model,
+    clock: &dyn Clock,
+    project_id: &str,
+    thread_id: &str,
+    text: &str,
+) -> Result<(Entry, Entry), UseCaseError> {
+    let id = Id::parse(project_id)?;
+    let project = store.project(&id)?;
+    if project.thread().id() != &Id::parse(thread_id)? {
+        return Err(StoreError::NotFound {
+            kind: "thread",
+            id: thread_id.to_string(),
+        }
+        .into());
+    }
+
+    let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, text)?;
+    store.append_entry(&id, &message)?;
+
+    let project = store.project(&id)?;
+    let rules = store.rules(&project)?;
+    let prompt = prompt::prompt(&rules, project.thread());
+    let reply = model.reply(&prompt)?;
+
+    let answer = Entry::new(new_id(clock)?, clock.now(), Role::Captain, reply)?;
+    store.append_entry(&id, &answer)?;
+    Ok((message, answer))
 }
 
 /// Stores a plan document at revision 1.

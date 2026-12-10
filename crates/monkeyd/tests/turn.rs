@@ -1,0 +1,267 @@
+//! One captain turn over the daemon socket, against a mock model: what is sent,
+//! what is stored, and what survives a restart.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+
+use common::{BIN, Daemon, MockModel, folder};
+use monkeyd::config;
+use serde_json::json;
+use tempfile::TempDir;
+
+const KEY: &str = "sk-test-not-a-real-key-0123456789";
+
+fn state_ready(tmp: &TempDir, mock: &MockModel) -> std::path::PathBuf {
+    let state = tmp.path().join("state");
+    config::save_config(&state, &mock.base_url, "mock-model", None).unwrap();
+    config::save_key(&state, KEY).unwrap();
+    state
+}
+
+#[test]
+fn one_turn_reaches_the_model_and_the_reply_survives_a_restart() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("the captain answers");
+    let state = state_ready(&tmp, &mock);
+    let project_folder = folder(tmp.path(), "demo");
+
+    let project = {
+        let daemon = Daemon::start(&state);
+        let project = daemon
+            .client()
+            .post("/projects", &json!({ "folder": project_folder }))
+            .unwrap();
+        let id = project["id"].as_str().unwrap();
+        let thread = project["thread"].as_str().unwrap();
+        let answer = daemon
+            .client()
+            .post(
+                &format!("/projects/{id}/threads/{thread}/messages"),
+                &json!({ "text": "hello captain" }),
+            )
+            .unwrap();
+        assert_eq!(answer["entries"][0]["text"], "hello captain");
+        assert_eq!(answer["entries"][1]["text"], "the captain answers");
+        assert_eq!(answer["entries"][1]["role"], "captain");
+        daemon.stop();
+        project
+    };
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "mock-model");
+    assert_eq!(requests[0].body["messages"][1]["role"], "user");
+    assert_eq!(requests[0].body["messages"][1]["content"], "hello captain");
+
+    let daemon = Daemon::start(&state);
+    let id = project["id"].as_str().unwrap();
+    let thread = project["thread"].as_str().unwrap();
+    let transcript = daemon
+        .client()
+        .get(&format!("/projects/{id}/threads/{thread}"))
+        .unwrap();
+    let entries = transcript["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["text"], "hello captain");
+    assert_eq!(entries[1]["text"], "the captain answers");
+}
+
+#[test]
+fn editing_captain_md_or_agents_md_changes_the_next_request() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("noted");
+    let state = state_ready(&tmp, &mock);
+    let project_folder = folder(tmp.path(), "rules");
+    fs::write(project_folder.join("AGENTS.md"), "Use tabs.\n").unwrap();
+
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap().to_string();
+    let thread = project["thread"].as_str().unwrap().to_string();
+    let say = |text: &str| {
+        daemon
+            .client()
+            .post(
+                &format!("/projects/{id}/threads/{thread}/messages"),
+                &json!({ "text": text }),
+            )
+            .unwrap()
+    };
+
+    say("first");
+    let first = mock.system_prompt(0);
+    assert!(first.contains("Captain for rules"), "{first}");
+    assert!(first.contains("Use tabs."), "{first}");
+    assert!(!first.contains("Answer in haiku."), "{first}");
+
+    let captain = state.join("projects").join(&id).join("captain.md");
+    fs::write(&captain, "Answer in haiku.\n").unwrap();
+    fs::write(project_folder.join("AGENTS.md"), "Use spaces.\n").unwrap();
+
+    say("second");
+    let second = mock.system_prompt(1);
+    assert!(second.contains("Answer in haiku."), "{second}");
+    assert!(second.contains("Use spaces."), "{second}");
+    assert!(!second.contains("Use tabs."), "the old file is gone: {second}");
+    assert!(
+        second.contains("Project rules (AGENTS.md at"),
+        "the file is named where it came from: {second}"
+    );
+}
+
+#[test]
+fn the_key_goes_only_in_the_authorization_header_and_never_into_the_log() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("ok");
+    let state = state_ready(&tmp, &mock);
+    let project_folder = folder(tmp.path(), "secrets");
+
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let thread = project["thread"].as_str().unwrap();
+    daemon
+        .client()
+        .post(
+            &format!("/projects/{id}/threads/{thread}/messages"),
+            &json!({ "text": "hi" }),
+        )
+        .unwrap();
+
+    let request = &mock.requests()[0];
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert!(
+        !request.body.to_string().contains(KEY),
+        "the key is not part of the conversation"
+    );
+
+    let key_path = state.join("model.key");
+    let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the key file is owner-only");
+    let log = daemon.log();
+    assert!(!log.contains(KEY), "the key must never reach the log: {log}");
+
+    let config = daemon.client().get("/config").unwrap();
+    assert_eq!(config["key"], "present");
+    assert!(!config.to_string().contains(KEY), "{config}");
+}
+
+#[test]
+fn a_missing_key_is_an_error_the_window_can_show_and_the_message_stays() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("never called");
+    let state = tmp.path().join("state");
+    config::save_config(&state, &mock.base_url, "mock-model", None).unwrap();
+    let project_folder = folder(tmp.path(), "nokey");
+
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let thread = project["thread"].as_str().unwrap();
+
+    let error = daemon
+        .client()
+        .post(
+            &format!("/projects/{id}/threads/{thread}/messages"),
+            &json!({ "text": "anyone there?" }),
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("model key is missing"), "{message}");
+    assert!(message.contains("model.key"), "{message}");
+
+    let transcript = daemon
+        .client()
+        .get(&format!("/projects/{id}/threads/{thread}"))
+        .unwrap();
+    let entries = transcript["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "the person's message is kept: {entries:?}");
+    assert_eq!(entries[0]["text"], "anyone there?");
+    assert!(mock.requests().is_empty(), "no request without a key");
+
+    let config = daemon.client().get("/config").unwrap();
+    assert_eq!(config["key"], "missing");
+}
+
+#[test]
+fn the_cli_writes_the_key_from_stdin_with_mode_0600_and_never_prints_it() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    config::save_config(&state, "http://127.0.0.1:9/v1", "mock-model", None).unwrap();
+
+    let mut child = Command::new(BIN)
+        .args(["--state", state.to_str().unwrap(), "config", "key"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(KEY.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("mode 0600"), "{stdout}");
+    assert!(!stdout.contains(KEY), "the CLI must not echo the key: {stdout}");
+
+    let key_path = state.join("model.key");
+    assert_eq!(fs::read_to_string(&key_path).unwrap().trim(), KEY);
+    assert_eq!(
+        fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let show = Command::new(BIN)
+        .args(["--state", state.to_str().unwrap(), "config", "show"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&show.stdout);
+    assert!(shown.contains("key present"), "{shown}");
+    assert!(!shown.contains(KEY), "config show never prints the key: {shown}");
+}
+
+#[test]
+fn a_world_readable_key_is_refused_rather_than_used() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("nope");
+    let state = tmp.path().join("state");
+    config::save_config(&state, &mock.base_url, "mock-model", None).unwrap();
+    let key_path = state.join("model.key");
+    fs::write(&key_path, KEY).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let project_folder = folder(tmp.path(), "loose");
+
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let thread = project["thread"].as_str().unwrap();
+    let error = daemon
+        .client()
+        .post(
+            &format!("/projects/{id}/threads/{thread}/messages"),
+            &json!({ "text": "hi" }),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("readable by other users"), "{error}");
+    assert!(mock.requests().is_empty());
+}

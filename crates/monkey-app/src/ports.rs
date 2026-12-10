@@ -32,6 +32,32 @@ pub struct ProjectRules {
     pub agents: Vec<(String, String)>,
 }
 
+/// One message the model reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptLine {
+    pub speaker: Speaker,
+    pub text: String,
+}
+
+/// Who is talking, as the model should see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    Person,
+    Captain,
+}
+
+/// The whole request: the rules, then the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub system: String,
+    pub history: Vec<PromptLine>,
+}
+
+/// The model endpoint. Its wire shape is the adapter's business.
+pub trait Model: Send + Sync {
+    fn reply(&self, prompt: &Prompt) -> Result<String, ModelError>;
+}
+
 /// Persistence: projects with their captains, plans with their markup.
 pub trait ProjectStore: Send + Sync {
     /// Resolves a folder the person pointed at into a canonical root.
@@ -64,10 +90,24 @@ pub enum StoreError {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelError {
+    #[error("{0}")]
+    Unconfigured(String),
+    #[error("could not reach the model: {0}")]
+    Unreachable(String),
+    #[error("the model endpoint answered {status}: {message}")]
+    Refused { status: u16, message: String },
+    #[error("the model answered without a reply")]
+    Empty,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
     #[error(transparent)]
     Domain(#[from] monkey_domain::DomainError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Model(#[from] ModelError),
 }
