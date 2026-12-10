@@ -8,6 +8,7 @@ pub mod demo;
 pub mod markdown;
 pub mod mermaid;
 pub mod parts;
+pub mod shortcuts;
 pub mod state;
 pub mod theme;
 pub mod view;

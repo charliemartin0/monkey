@@ -7,7 +7,8 @@
 use std::sync::Mutex;
 
 use crate::state::{
-    Backend, EntryView, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State,
+    Backend, EntryView, IssueView, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot,
+    State, Status,
 };
 
 /// The project the scenes show.
@@ -102,6 +103,7 @@ graph TD
                 parts: vec![PartView::Text("read the notes".to_string())],
             },
         ],
+        issues: issues(),
         plan: Some(PlanView {
             id: "pl1".to_string(),
             title: "Draw the parts".to_string(),
@@ -126,9 +128,51 @@ Annotations on the plan, and the diff gate.
     }
 }
 
+/// The issues the scenes show, oldest first.
+pub fn issues() -> Vec<IssueView> {
+    vec![
+        IssueView {
+            id: "01m9scn0001".to_string(),
+            title: "Draw a table, a graph and a report in the window".to_string(),
+            status: Status::InProgress,
+            body: "A part is data the daemon stores. A label is not drawing it.
+
+- A table is a grid with a header that reads apart from its rows
+- A graph is bars for one series and lines for several
+- A report keeps its headings and its lists
+"
+            .to_string(),
+        },
+        IssueView {
+            id: "01m9scn0002".to_string(),
+            title: "A rail with the project, the issues and the thread".to_string(),
+            status: Status::Done,
+            body: "The window is the product surface: a narrow rail, a dense page, one accent."
+                .to_string(),
+        },
+        IssueView {
+            id: "01m9scn0003".to_string(),
+            title: "Open the diff gate on a crew thread's change".to_string(),
+            status: Status::Todo,
+            body: String::new(),
+        },
+    ]
+}
+
 /// The issue list, the front door.
 pub fn issues_scene(state: &mut State) {
     state.page = Page::Issues;
+}
+
+/// One issue, opened.
+pub fn issue_scene(state: &mut State) {
+    state.page = Page::Issue("01m9scn0001".to_string());
+}
+
+/// The command palette, open over the issue list.
+pub fn palette_scene(state: &mut State) {
+    state.page = Page::Issues;
+    state.open_palette();
 }
 
 /// The thread page: the transcript, the parts and the plan.
@@ -166,4 +210,26 @@ impl Backend for DemoBackend {
         Ok(())
     }
 
+    fn create_issue(&self, title: &str, body: &str) -> Result<(), String> {
+        let mut snapshot = self.snapshot.lock().expect("demo snapshot");
+        let number = snapshot.issues.len() + 1;
+        snapshot.issues.push(IssueView {
+            id: format!("01m9scn{number:04}"),
+            title: title.to_string(),
+            status: Status::Todo,
+            body: body.to_string(),
+        });
+        Ok(())
+    }
+
+    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
+        let mut snapshot = self.snapshot.lock().expect("demo snapshot");
+        let found = snapshot
+            .issues
+            .iter_mut()
+            .find(|known| known.id == issue)
+            .ok_or_else(|| format!("no issue {issue}"))?;
+        found.status = Status::parse(status);
+        Ok(())
+    }
 }

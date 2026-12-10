@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use monkey_app::StoreError;
 use monkey_domain::{
-    Annotation, AnnotationKind, Entry, Gate, Id, Part, Point, Project, Role, Series, Thread,
-    Timestamp,
+    Annotation, AnnotationKind, Entry, Gate, Id, Issue, IssueStatus, Part, Point, Project, Role,
+    Series, Thread, Timestamp,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +82,36 @@ pub struct RoutineDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_ms: Option<u64>,
     pub enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct IssueDto {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+impl IssueDto {
+    pub fn from_domain(issue: &Issue) -> IssueDto {
+        IssueDto {
+            id: issue.id().to_string(),
+            title: issue.title().to_string(),
+            status: issue.status().as_str().to_string(),
+            body: issue.body().to_string(),
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<Issue, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "issue",
+            why: error.to_string(),
+        };
+        let id = Id::parse(self.id.clone()).map_err(invalid)?;
+        let status = IssueStatus::parse(&self.status).map_err(invalid)?;
+        Issue::restore(id, self.title.clone(), status, self.body.clone()).map_err(invalid)
+    }
 }
 
 pub fn stamp_to_string(at: Timestamp) -> String {

@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use monkey_app::ports::{Clock, Model, ModelError, ProjectRules, ProjectStore, Prompt, Root};
 use monkey_app::{StoreError, use_cases};
 use monkey_domain::{
-    AnnotationKind, DomainError, Gate, Id, Plan, Project, Routine, Thread, Timestamp,
+    AnnotationKind, DomainError, Gate, Id, Issue, IssueStatus, Plan, Project, Routine, Thread,
+    Timestamp,
 };
 
 struct FixedClock;
@@ -22,6 +23,7 @@ struct MemoryStore {
     projects: Mutex<Vec<Project>>,
     plans: Mutex<Vec<(String, Plan)>>,
     routines: Mutex<Vec<(String, Routine)>>,
+    issues: Mutex<Vec<(String, Issue)>>,
     rules: Mutex<ProjectRules>,
 }
 
@@ -111,6 +113,37 @@ impl ProjectStore for MemoryStore {
         let mut plans = self.plans.lock().unwrap();
         plans.retain(|(owner, known)| !(owner == project.as_str() && known.id() == plan.id()));
         plans.push((project.to_string(), plan.clone()));
+        Ok(())
+    }
+
+    fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError> {
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(owner, _)| owner == project.as_str())
+            .map(|(_, issue)| issue.clone())
+            .collect())
+    }
+
+    fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError> {
+        self.issues
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, known)| owner == project.as_str() && known.id() == issue)
+            .map(|(_, issue)| issue.clone())
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "issue",
+                id: issue.to_string(),
+            })
+    }
+
+    fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError> {
+        let mut issues = self.issues.lock().unwrap();
+        issues.retain(|(owner, known)| !(owner == project.as_str() && known.id() == issue.id()));
+        issues.push((project.to_string(), issue.clone()));
         Ok(())
     }
 
@@ -434,4 +467,38 @@ fn a_restored_project_keeps_the_entries_of_its_thread() {
     )
     .unwrap();
     assert!(project.thread().entries().is_empty());
+}
+
+#[test]
+fn an_issue_is_created_in_todo_and_moves_to_done() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let id = project.id().to_string();
+
+    let issue = use_cases::create_issue(&store, &FixedClock, &id, "  Draw the parts  ", "").unwrap();
+    assert_eq!(issue.title(), "Draw the parts");
+    assert_eq!(issue.status(), IssueStatus::Todo);
+    assert_eq!(use_cases::issues(&store, &id).unwrap(), vec![issue.clone()]);
+
+    let moved = use_cases::set_issue_status(
+        &store,
+        &id,
+        issue.id().as_str(),
+        IssueStatus::Done,
+    )
+    .unwrap();
+    assert_eq!(moved.status(), IssueStatus::Done);
+    assert_eq!(
+        use_cases::issue(&store, &id, issue.id().as_str()).unwrap().status(),
+        IssueStatus::Done
+    );
+}
+
+#[test]
+fn an_issue_without_a_title_is_refused_and_nothing_is_stored() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let id = project.id().to_string();
+    assert!(use_cases::create_issue(&store, &FixedClock, &id, "   ", "body").is_err());
+    assert!(use_cases::issues(&store, &id).unwrap().is_empty());
 }

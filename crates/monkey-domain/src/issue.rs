@@ -1,0 +1,147 @@
+//! An issue: the unit of work a project carries. A title, a body, and where it stands.
+//!
+//! An issue is not a ticket and not a task. It belongs to a project, it has three states, and
+//! nothing here knows how it is stored or shown.
+
+use crate::{DomainError, Id};
+
+/// Where an issue stands. Three states, no lanes, no estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueStatus {
+    Todo,
+    InProgress,
+    Done,
+}
+
+impl IssueStatus {
+    /// The words the window shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            IssueStatus::Todo => "Todo",
+            IssueStatus::InProgress => "In progress",
+            IssueStatus::Done => "Done",
+        }
+    }
+
+    /// Reads a status. Only the three there are.
+    pub fn parse(value: &str) -> Result<IssueStatus, DomainError> {
+        match value {
+            "todo" => Ok(IssueStatus::Todo),
+            "in_progress" => Ok(IssueStatus::InProgress),
+            "done" => Ok(IssueStatus::Done),
+            other => Err(DomainError::invalid(format!(
+                "{other:?} is not an issue status: todo, in_progress or done"
+            ))),
+        }
+    }
+
+    /// The status as the wire and the store write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssueStatus::Todo => "todo",
+            IssueStatus::InProgress => "in_progress",
+            IssueStatus::Done => "done",
+        }
+    }
+}
+
+/// One issue: its identity, its title, where it stands, and its body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Issue {
+    id: Id,
+    title: String,
+    status: IssueStatus,
+    body: String,
+}
+
+impl Issue {
+    /// A new issue, in Todo, with a title someone can read.
+    pub fn new(id: Id, title: impl Into<String>, body: impl Into<String>) -> Result<Issue, DomainError> {
+        let title = checked(title.into())?;
+        Ok(Issue {
+            id,
+            title,
+            status: IssueStatus::Todo,
+            body: body.into(),
+        })
+    }
+
+    /// Rebuilds an issue read from storage, in whatever state it was left.
+    pub fn restore(
+        id: Id,
+        title: impl Into<String>,
+        status: IssueStatus,
+        body: impl Into<String>,
+    ) -> Result<Issue, DomainError> {
+        let title = checked(title.into())?;
+        Ok(Issue {
+            id,
+            title,
+            status,
+            body: body.into(),
+        })
+    }
+
+    pub fn id(&self) -> &Id {
+        &self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn status(&self) -> IssueStatus {
+        self.status
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// Moving an issue between the three states is always allowed; there is no gate on it.
+    pub fn set_status(&mut self, status: IssueStatus) {
+        self.status = status;
+    }
+}
+
+fn checked(title: String) -> Result<String, DomainError> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err(DomainError::invalid("an issue needs a title"));
+    }
+    Ok(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_issue_starts_in_todo_and_moves_between_three_states() {
+        let mut issue = Issue::new(Id::parse("i1").unwrap(), "  Draw the parts  ", "").unwrap();
+        assert_eq!(issue.title(), "Draw the parts");
+        assert_eq!(issue.status(), IssueStatus::Todo);
+        issue.set_status(IssueStatus::InProgress);
+        assert_eq!(issue.status(), IssueStatus::InProgress);
+        assert_eq!(issue.status().label(), "In progress");
+        issue.set_status(IssueStatus::Done);
+        assert_eq!(issue.status(), IssueStatus::Done);
+    }
+
+    #[test]
+    fn an_issue_without_a_title_is_refused() {
+        assert!(Issue::new(Id::parse("i1").unwrap(), "   ", "body").is_err());
+        assert!(
+            Issue::restore(Id::parse("i1").unwrap(), "", IssueStatus::Done, "").is_err()
+        );
+    }
+
+    #[test]
+    fn a_status_reads_back_as_the_word_it_was_written_as() {
+        for status in [IssueStatus::Todo, IssueStatus::InProgress, IssueStatus::Done] {
+            assert_eq!(IssueStatus::parse(status.as_str()).unwrap(), status);
+            assert!(!status.label().is_empty());
+        }
+        assert!(IssueStatus::parse("blocked").is_err());
+    }
+}

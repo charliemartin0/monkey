@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use monkey_app::ports::{ModelError, StoreError};
 use monkey_app::{Clock, Model, ProjectStore, UseCaseError, use_cases};
-use monkey_domain::{Annotation, AnnotationKind, Entry, Plan, Project};
+use monkey_domain::{Annotation, AnnotationKind, Entry, Issue, IssueStatus, Plan, Project};
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
 use serde_json::{Value, json};
@@ -80,6 +80,29 @@ impl Api {
                     201,
                     &json!({ "entries": [entry_json(&message), entry_json(&answer)] }),
                 ))
+            }
+            ("GET", ["projects", id, "issues"]) => {
+                let issues = use_cases::issues(self.store(), id)?;
+                Ok(Response::ok(&json!({
+                    "issues": issues.iter().map(issue_json).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "issues"]) => {
+                let title = field(&request.body, "title")?;
+                let body = field_or_empty(&request.body, "body")?;
+                let issue =
+                    use_cases::create_issue(self.store(), &*self.clock, id, &title, &body)?;
+                Ok(Response::json(201, &issue_json(&issue)))
+            }
+            ("GET", ["projects", id, "issues", issue]) => {
+                let issue = use_cases::issue(self.store(), id, issue)?;
+                Ok(Response::ok(&issue_json(&issue)))
+            }
+            ("POST", ["projects", id, "issues", issue, "status"]) => {
+                let status = field(&request.body, "status")?;
+                let status = IssueStatus::parse(&status)?;
+                let issue = use_cases::set_issue_status(self.store(), id, issue, status)?;
+                Ok(Response::ok(&issue_json(&issue)))
             }
             ("GET", ["config"]) => Ok(Response::ok(&self.config_json())),
             ("GET", ["projects", id, "routines"]) => {
@@ -233,6 +256,15 @@ fn field(body: &str, name: &str) -> Result<String, UseCaseError> {
         .ok_or_else(|| invalid(format!("body must include {name:?}")))
 }
 
+fn field_or_empty(body: &str, name: &str) -> Result<String, UseCaseError> {
+    let value: Value = serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))?;
+    Ok(value
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}
+
 fn kind_of(value: &str) -> Result<AnnotationKind, UseCaseError> {
     match value {
         "comment" => Ok(AnnotationKind::Comment),
@@ -289,6 +321,15 @@ fn part_json(part: &monkey_domain::Part) -> Value {
             json!({ "kind": "report", "title": title, "body": body })
         }
     }
+}
+
+fn issue_json(issue: &Issue) -> Value {
+    json!({
+        "id": issue.id().as_str(),
+        "title": issue.title(),
+        "status": issue.status().as_str(),
+        "body": issue.body(),
+    })
 }
 
 fn plan_summary_json(plan: &Plan) -> Value {

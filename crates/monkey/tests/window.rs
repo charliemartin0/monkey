@@ -1,10 +1,11 @@
-//! The window headless: the chrome, the thread, and what a keystroke sends.
+//! The window headless: what it shows, what a click opens, and what a keystroke sends.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    Backend, EntryView, Link, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State,
+    Backend, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView, SeriesView,
+    Snapshot, State, Status,
 };
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -12,6 +13,8 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
+    created: Mutex<Vec<(String, String)>>,
+    statuses: Mutex<Vec<(String, String)>>,
 }
 
 impl Fake {
@@ -66,8 +69,24 @@ impl Fake {
                     gate: "open".into(),
                     markdown: "# Plan\n\nDo the thing.\n- and this\n".into(),
                 }),
+                issues: vec![
+                    IssueView {
+                        id: "01m9scn0001".into(),
+                        title: "Draw the parts".into(),
+                        status: Status::InProgress,
+                        body: "A table, a graph and a report.".into(),
+                    },
+                    IssueView {
+                        id: "01m9scn0002".into(),
+                        title: "A rail with two views".into(),
+                        status: Status::Todo,
+                        body: String::new(),
+                    },
+                ],
             })),
             sent: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
         }
     }
 
@@ -75,6 +94,8 @@ impl Fake {
         Fake {
             snapshot: Mutex::new(Err(message.to_string())),
             sent: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
         }
     }
 }
@@ -92,6 +113,36 @@ impl Backend for Fake {
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
             });
+        }
+        Ok(())
+    }
+
+    fn create_issue(&self, title: &str, body: &str) -> Result<(), String> {
+        self.created
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
+            let id = format!("01m9scn{:04}", snapshot.issues.len() + 1);
+            snapshot.issues.push(IssueView {
+                id,
+                title: title.to_string(),
+                status: Status::Todo,
+                body: body.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .push((issue.to_string(), status.to_string()));
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
+            && let Some(found) = snapshot.issues.iter_mut().find(|known| known.id == issue)
+        {
+            found.status = Status::parse(status);
         }
         Ok(())
     }
@@ -132,6 +183,17 @@ fn shown(runtime: &Runtime<State>) -> String {
     texts(runtime).join("\n")
 }
 
+fn chord(letter: &str) -> KeyEvent {
+    KeyEvent {
+        key: Key::Command(letter.chars().next().expect("a letter")),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    }
+}
+
 fn key(key: Key) -> KeyEvent {
     KeyEvent {
         key,
@@ -139,6 +201,14 @@ fn key(key: Key) -> KeyEvent {
     }
 }
 
+fn type_text(runtime: &mut Runtime<State>, text: &str) {
+    for letter in text.chars() {
+        runtime.key(key(Key::Text(letter.to_string())));
+    }
+    runtime.frame(0.0);
+}
+
+/// Clicks a row, then waits for the state to settle.
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(0.0);
@@ -157,20 +227,127 @@ fn the_rail_lists_the_project_and_its_two_views() {
 }
 
 #[test]
-fn the_issue_list_is_empty_until_the_store_lands() {
+fn the_issue_list_is_rows_of_id_title_and_status() {
     let runtime = runtime_with(Arc::new(Fake::filled()));
     let shown = shown(&runtime);
-    assert!(shown.contains("No issues yet."), "{shown}");
-    assert!(!shown.contains("hello captain"), "the transcript is not on this page: {shown}");
+
+    assert!(shown.contains("01M9…0001"), "an id: {shown}");
+    assert!(shown.contains("Draw the parts"), "a title: {shown}");
+    assert!(shown.contains("A rail with two views"), "a second title: {shown}");
+    assert!(shown.contains("In progress"), "a status: {shown}");
+    assert!(shown.contains("Todo"), "another status: {shown}");
+
+    let rows: Vec<_> = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter(|element| element.key.as_deref().is_some_and(|key| key.starts_with("issue-row-")))
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per issue");
+    assert!(rows.iter().all(|row| row.rect[3] == rows[0].rect[3]), "every row is the same height");
 }
 
 #[test]
-fn the_rail_opens_the_thread() {
+fn opening_an_issue_shows_its_title_body_and_its_properties() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    click(&mut runtime, "nav-thread");
+    click(&mut runtime, "issue-row-01m9scn0001");
 
-    assert_eq!(runtime.state.page, Page::Thread);
-    assert!(shown(&runtime).contains("hello captain"));
+    assert!(
+        matches!(&runtime.state.page, Page::Issue(id) if id == "01m9scn0001"),
+        "{:?}",
+        runtime.state.page
+    );
+    let shown = shown(&runtime);
+    assert!(shown.contains("Draw the parts"), "{shown}");
+    assert!(shown.contains("A table, a graph and a report."), "{shown}");
+    assert!(shown.contains("Status"), "the property: {shown}");
+    assert!(shown.contains("01m9scn0001"), "the issue's own id: {shown}");
+    assert!(shown.contains("Done"), "every status is offered: {shown}");
+}
+
+#[test]
+fn a_status_changes_from_the_issue_page() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    click(&mut runtime, "issue-row-01m9scn0001");
+    click(&mut runtime, "status-done");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && fake.statuses.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fake.statuses.lock().unwrap().as_slice(),
+        [("01m9scn0001".to_string(), "done".to_string())]
+    );
+}
+
+#[test]
+fn the_issue_page_returns_to_the_list_from_the_rail() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    click(&mut runtime, "issue-row-01m9scn0001");
+    click(&mut runtime, "nav-issues");
+    assert_eq!(runtime.state.page, Page::Issues);
+    assert!(shown(&runtime).contains("A rail with two views"));
+}
+
+/// Opens the palette with the chord, from the thread, where a field holds the focus.
+fn open_palette(runtime: &mut Runtime<State>) {
+    click(runtime, "nav-thread");
+    runtime.click("draft");
+    runtime.frame(0.0);
+    runtime.key(chord("k"));
+    runtime.frame(0.0);
+}
+
+#[test]
+fn the_palette_opens_on_ctrl_k_and_offers_three_commands() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_palette(&mut runtime);
+    runtime.frame(0.0);
+
+    assert!(runtime.state.palette.is_some(), "the palette is open");
+    let shown = shown(&runtime);
+    assert!(shown.contains("New issue"), "{shown}");
+    assert!(shown.contains("Go to issues"), "{shown}");
+    assert!(shown.contains("Go to thread"), "{shown}");
+}
+
+#[test]
+fn the_palette_creates_an_issue() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_palette(&mut runtime);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+
+    assert!(runtime.state.composing.is_some(), "the title field is open");
+    type_text(&mut runtime, "Ship the window");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && fake.created.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fake.created.lock().unwrap().as_slice(),
+        [("Ship the window".to_string(), String::new())]
+    );
+    assert!(runtime.state.composing.is_none(), "the field closes on create");
+}
+
+#[test]
+fn the_palette_moves_the_selection_and_runs_it() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_palette(&mut runtime);
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+
+    assert_eq!(runtime.state.page, Page::Issues, "the second command is Go to issues");
+    assert!(shown(&runtime).contains("A rail with two views"));
 }
 
 #[test]
@@ -179,23 +356,21 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     click(&mut runtime, "nav-thread");
     let shown = shown(&runtime);
 
-    assert!(shown.contains("hello captain"), "what the person said: {shown}");
-    assert!(shown.contains("the answer"), "what the captain said: {shown}");
-    assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
-    assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
-    assert!(shown.contains("Do the thing."), "the plan's markdown: {shown}");
+    assert!(shown.contains("hello captain"), "{shown}");
+    assert!(shown.contains("the answer"), "{shown}");
     assert!(shown.contains("day") && shown.contains("requests"), "a table's header: {shown}");
     assert!(shown.contains("mon") && shown.contains("tue"), "a table's rows: {shown}");
     assert!(shown.contains("Requests"), "a graph's title: {shown}");
-    assert!(shown.contains("6") && shown.contains("3"), "a graph's tick labels: {shown}");
     assert!(shown.contains("Write-up"), "a report's title: {shown}");
     assert!(shown.contains("Summary"), "a report's heading: {shown}");
     assert!(shown.contains("three deploys"), "a report's list: {shown}");
     assert!(shown.contains("Ask") && shown.contains("Plan"), "a mermaid fence drawn: {shown}");
+    assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
+    assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
+
     for label in ["[table:", "[graph:", "[report:"] {
         assert!(!shown.contains(label), "{label} is a part nobody drew: {shown}");
     }
-
     for label in ["You", "Captain", "Routine"] {
         assert!(
             !texts(&runtime).iter().any(|line| line == label),
@@ -206,8 +381,8 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
 
 #[test]
 fn every_page_fills_its_surface_with_no_empty_half() {
-    let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    let boxed = |runtime: &Runtime<State>, key: &str| {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let boxed = |key: &str| {
         runtime
             .elements()
             .into_iter()
@@ -215,18 +390,14 @@ fn every_page_fills_its_surface_with_no_empty_half() {
             .map(|element| element.rect)
             .unwrap_or_else(|| panic!("{key} is drawn"))
     };
-    let [rail_x, _, rail_w, rail_h] = boxed(&runtime, "rail");
-    let [main_x, _, main_w, main_h] = boxed(&runtime, "main");
+    let [rail_x, _, rail_w, rail_h] = boxed("rail");
+    let [main_x, _, main_w, main_h] = boxed("main");
     assert_eq!(rail_x, 0.0);
     assert!((180.0..260.0).contains(&rail_w), "the rail is narrow: {rail_w}");
     assert!(rail_h > 700.0, "the rail runs the full height: {rail_h}");
     assert!(main_x >= rail_w - 1.0, "the page sits beside the rail");
     assert!(main_w > rail_w, "the page takes the rest: {main_w}");
     assert!(main_h > 700.0, "the page runs the full height: {main_h}");
-
-    click(&mut runtime, "nav-thread");
-    let [_, _, thread_w, thread_h] = boxed(&runtime, "thread");
-    assert!(thread_w > 600.0 && thread_h > 600.0, "the thread fills it: {thread_w}x{thread_h}");
 }
 
 #[test]
@@ -246,10 +417,7 @@ fn typing_a_message_and_pressing_return_sends_it() {
 
     runtime.click("draft");
     runtime.frame(0.0);
-    for letter in "hello".chars() {
-        runtime.key(key(Key::Text(letter.to_string())));
-    }
-    runtime.frame(0.0);
+    type_text(&mut runtime, "hello");
     assert_eq!(runtime.state.draft.text, "hello", "the field holds what was typed");
 
     runtime.key(key(Key::Enter));

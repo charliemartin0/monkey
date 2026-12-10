@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Plan, Project, Role, Routine,
-    Timestamp,
+    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Issue, IssueStatus, Plan, Project,
+    Role, Routine, Timestamp,
 };
 
 use crate::ports::{Clock, Model, ProjectStore, StoreError, UseCaseError};
@@ -246,6 +246,44 @@ pub fn add_routine(
 
 pub fn routines(store: &dyn ProjectStore, project: &str) -> Result<Vec<Routine>, UseCaseError> {
     Ok(store.routines(&Id::parse(project)?)?)
+}
+
+/// The issues a project carries, oldest first.
+pub fn issues(store: &dyn ProjectStore, project: &str) -> Result<Vec<Issue>, UseCaseError> {
+    Ok(store.issues(&Id::parse(project)?)?)
+}
+
+pub fn issue(store: &dyn ProjectStore, project: &str, issue: &str) -> Result<Issue, UseCaseError> {
+    Ok(store.issue(&Id::parse(project)?, &Id::parse(issue)?)?)
+}
+
+/// An issue starts in Todo. Its title is the only thing it needs.
+pub fn create_issue(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &str,
+    title: &str,
+    body: &str,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    store.project(&project_id)?;
+    let issue = Issue::new(new_id(clock)?, title, body)?;
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
+}
+
+/// Moves an issue between Todo, In progress and Done.
+pub fn set_issue_status(
+    store: &dyn ProjectStore,
+    project: &str,
+    issue: &str,
+    status: IssueStatus,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
+    issue.set_status(status);
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
 }
 
 /// Whether a plan may be implemented: only an approved plan may.

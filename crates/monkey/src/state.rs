@@ -16,6 +16,73 @@ pub struct ProjectView {
     pub roots: Vec<String>,
 }
 
+/// Where an issue stands, as the window draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Todo,
+    InProgress,
+    Done,
+}
+
+impl Status {
+    /// The three states, in the order a person moves through them.
+    pub const ALL: [Status; 3] = [Status::Todo, Status::InProgress, Status::Done];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Todo => "Todo",
+            Status::InProgress => "In progress",
+            Status::Done => "Done",
+        }
+    }
+
+    /// The wire's word for it, which is the domain's word too.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Todo => "todo",
+            Status::InProgress => "in_progress",
+            Status::Done => "done",
+        }
+    }
+
+    pub fn parse(value: &str) -> Status {
+        match value {
+            "in_progress" => Status::InProgress,
+            "done" => Status::Done,
+            _ => Status::Todo,
+        }
+    }
+}
+
+/// One issue, as the daemon said it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueView {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub body: String,
+}
+
+impl IssueView {
+    /// The id a row shows: its head and its tail, in capitals, short enough to scan and long
+    /// enough that two issues never look alike.
+    pub fn short_id(&self) -> String {
+        let id = self.id.to_uppercase();
+        if id.chars().count() <= 10 {
+            return id;
+        }
+        let head: String = id.chars().take(4).collect();
+        let tail: String = id.chars().skip(id.chars().count() - 4).collect();
+        format!("{head}…{tail}")
+    }
+
+    /// The body as prose, when there is one.
+    pub fn body(&self) -> Option<&str> {
+        let body = self.body.trim();
+        (!body.is_empty()).then_some(body)
+    }
+}
+
 /// One line on a graph: its name and the points it joins.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesView {
@@ -48,26 +115,80 @@ pub struct PlanView {
     pub markdown: String,
 }
 
-/// One reading of the project: who it is, what was said, and the plan on file.
+/// One reading of the project: who it is, what was said, the plan on file, its issues.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub project: Option<ProjectView>,
     pub entries: Vec<EntryView>,
     pub plan: Option<PlanView>,
+    pub issues: Vec<IssueView>,
 }
 
-/// The page the window is on. The rail is the only way between the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The page the window is on. The rail is the only way between the two sections, and an issue
+/// opens from the list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
     Issues,
+    Issue(String),
     Thread,
 }
 
 impl Page {
     /// Whether this page belongs under Issues in the rail.
     pub fn is_issues(&self) -> bool {
-        matches!(self, Page::Issues)
+        matches!(self, Page::Issues | Page::Issue(_))
+    }
+}
+
+/// What the command palette can do. There are three, and there will be three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    NewIssue,
+    GotoIssues,
+    GotoThread,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::NewIssue => "New issue",
+            Action::GotoIssues => "Go to issues",
+            Action::GotoThread => "Go to thread",
+        }
+    }
+}
+
+/// Every command, in the order the palette lists them.
+pub const ACTIONS: [Action; 3] = [Action::NewIssue, Action::GotoIssues, Action::GotoThread];
+
+/// The commands whose label holds what was typed, in palette order.
+pub fn matching(query: &str) -> Vec<Action> {
+    let query = query.trim().to_lowercase();
+    ACTIONS
+        .into_iter()
+        .filter(|action| query.is_empty() || action.label().to_lowercase().contains(&query))
+        .collect()
+}
+
+/// The palette: what was typed and which row is under the key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+    pub query: TextEdit,
+    pub selected: usize,
+}
+
+impl Palette {
+    fn open() -> Palette {
+        Palette {
+            query: TextEdit::default(),
+            selected: 0,
+        }
+    }
+
+    /// The rows to draw, and which of them is selected after the query changed.
+    pub fn items(&self) -> Vec<Action> {
+        matching(&self.query.text)
     }
 }
 
@@ -75,11 +196,15 @@ impl Page {
 pub trait Backend: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot, String>;
     fn send(&self, text: &str) -> Result<(), String>;
+    fn create_issue(&self, title: &str, body: &str) -> Result<(), String>;
+    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
 }
 
 enum Command {
     Send(String),
     Refresh,
+    CreateIssue(String, String),
+    SetStatus(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +249,14 @@ impl Link {
         let _ = self.commands.send(Command::Send(text));
     }
 
+    pub fn create_issue(&self, title: String, body: String) {
+        let _ = self.commands.send(Command::CreateIssue(title, body));
+    }
+
+    pub fn set_status(&self, issue: String, status: String) {
+        let _ = self.commands.send(Command::SetStatus(issue, status));
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").take()
@@ -140,6 +273,12 @@ impl Link {
                 let command = receiver.recv_timeout(Duration::from_secs(1));
                 let message = match command {
                     Ok(Command::Send(text)) => branch(&*backend, || backend.send(&text)),
+                    Ok(Command::CreateIssue(title, body)) => {
+                        branch(&*backend, || backend.create_issue(&title, &body))
+                    }
+                    Ok(Command::SetStatus(issue, status)) => {
+                        branch(&*backend, || backend.set_issue_status(&issue, &status))
+                    }
                     Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => read(&*backend),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
@@ -186,6 +325,10 @@ pub struct State {
     pub draft: TextEdit,
     pub error: Option<String>,
     pub page: Page,
+    /// The palette, when it is open over the page.
+    pub palette: Option<Palette>,
+    /// A new issue's title, while it is being typed.
+    pub composing: Option<TextEdit>,
 }
 
 impl State {
@@ -196,12 +339,33 @@ impl State {
             draft: TextEdit::default(),
             error: None,
             page: Page::default(),
+            palette: None,
+            composing: None,
         }
     }
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
         self.page = page;
+        self.composing = None;
+    }
+
+    /// Opens the issue list.
+    pub fn goto_issues(&mut self) {
+        self.goto(Page::Issues);
+    }
+
+    /// Opens one issue.
+    pub fn open_issue(&mut self, id: &str) {
+        self.goto(Page::Issue(id.to_string()));
+    }
+
+    /// The issue the page is on, if it is on one.
+    pub fn open(&self) -> Option<&IssueView> {
+        let Page::Issue(id) = &self.page else {
+            return None;
+        };
+        self.snapshot.issues.iter().find(|issue| &issue.id == id)
     }
 
     /// Applies whatever the daemon last said. True when anything changed.
@@ -231,6 +395,96 @@ impl State {
         self.draft = TextEdit::default();
         self.link.send(text);
     }
+
+    /// Opens the palette over whatever page is showing.
+    pub fn open_palette(&mut self) {
+        self.palette = Some(Palette::open());
+        self.composing = None;
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette = None;
+    }
+
+    /// Ctrl+K: open the palette, or close it if it is already open.
+    pub fn toggle_palette(&mut self) {
+        if self.palette.is_some() {
+            self.close_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    /// Starts a new issue: the list shows a title field, and Enter creates it.
+    pub fn start_issue(&mut self) {
+        self.page = Page::Issues;
+        self.palette = None;
+        self.composing = Some(TextEdit::default());
+    }
+
+    pub fn cancel_issue(&mut self) {
+        self.composing = None;
+    }
+
+    /// Creates the issue whose title is being typed. An empty title creates nothing.
+    pub fn create_issue(&mut self) {
+        let Some(title) = self.composing.take() else {
+            return;
+        };
+        let title = title.text.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        self.link.create_issue(title, String::new());
+    }
+
+    /// Moves an issue between Todo, In progress and Done.
+    pub fn set_status(&mut self, id: &str, status: Status) {
+        if let Some(issue) = self.snapshot.issues.iter_mut().find(|issue| issue.id == id) {
+            issue.status = status;
+        }
+        self.link.set_status(id.to_string(), status.as_str().to_string());
+    }
+
+    /// Moves the palette's selection by `step`, clamped to the rows there are.
+    pub fn move_palette(&mut self, step: isize) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        let count = palette.items().len();
+        if count == 0 {
+            palette.selected = 0;
+            return;
+        }
+        let last = count - 1;
+        let next = palette.selected as isize + step;
+        palette.selected = next.clamp(0, last as isize) as usize;
+    }
+
+    /// The action under the palette's selection, if the palette is open.
+    pub fn chosen(&self) -> Option<Action> {
+        let palette = self.palette.as_ref()?;
+        let items = palette.items();
+        items.get(palette.selected.min(items.len().saturating_sub(1))).copied()
+    }
+
+    /// Runs the action under the palette's selection and closes it.
+    pub fn run_palette(&mut self) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        let items = palette.items();
+        let Some(action) = items.get(palette.selected.min(items.len().saturating_sub(1))).copied()
+        else {
+            return;
+        };
+        self.palette = None;
+        match action {
+            Action::NewIssue => self.start_issue(),
+            Action::GotoIssues => self.goto_issues(),
+            Action::GotoThread => self.goto(Page::Thread),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,8 +492,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_page_knows_whether_it_belongs_under_issues() {
-        assert!(Page::Issues.is_issues());
-        assert!(!Page::Thread.is_issues());
+    fn the_palette_filters_to_the_three_commands() {
+        assert_eq!(matching(""), ACTIONS);
+        assert_eq!(matching("issue"), vec![Action::NewIssue, Action::GotoIssues]);
+        assert_eq!(matching("thread"), vec![Action::GotoThread]);
+        assert!(matching("nothing like this").is_empty());
+    }
+
+    #[test]
+    fn a_status_reads_its_wire_word_and_writes_it_back() {
+        for status in Status::ALL {
+            assert_eq!(Status::parse(status.as_str()), status);
+        }
+        assert_eq!(Status::parse("todo"), Status::Todo);
+        assert_eq!(Status::parse("in_progress").label(), "In progress");
+    }
+
+    #[test]
+    fn a_short_id_is_the_head_of_the_id_in_capitals() {
+        let issue = IssueView {
+            id: "01m9gbfrtk000".to_string(),
+            title: "Draw the parts".to_string(),
+            status: Status::Todo,
+            body: String::new(),
+        };
+        assert_eq!(issue.short_id(), "01M9…K000");
+        assert_eq!(issue.body(), None);
     }
 }
