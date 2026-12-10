@@ -111,11 +111,50 @@ pub struct PlanView {
     pub markdown: String,
 }
 
-/// One reading of the project: who it is, what was said, the plan on file, its issues.
+/// One thread a captain owns: its id, the line it is known by, and what was said on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadView {
+    pub id: String,
+    pub title: String,
+    pub entries: Vec<EntryView>,
+}
+
+impl ThreadView {
+    /// The line a thread is known by: the first thing said on it, one line long.
+    pub fn title_of(entries: &[EntryView]) -> String {
+        let first = entries
+            .iter()
+            .find_map(|entry| match entry.parts.first() {
+                Some(PartView::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let line = first.lines().next().unwrap_or_default().trim();
+        if line.is_empty() {
+            return "New thread".to_string();
+        }
+        let mut title: String = line.chars().take(48).collect();
+        if line.chars().count() > 48 {
+            title.push('…');
+        }
+        title
+    }
+}
+
+/// A persistent agent, as the window draws it: its name and its threads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptainView {
+    pub id: String,
+    pub name: String,
+    pub threads: Vec<ThreadView>,
+}
+
+/// One reading of the project: who it is, its captains and their threads, the plan on file,
+/// and its issues.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub project: Option<ProjectView>,
-    pub entries: Vec<EntryView>,
+    pub captains: Vec<CaptainView>,
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
 }
@@ -314,6 +353,9 @@ pub struct State {
     pub palette: Option<Palette>,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
+    /// The thread on screen, and the captains whose threads are showing in the rail.
+    pub thread: String,
+    pub expanded: Vec<String>,
 }
 
 impl State {
@@ -326,6 +368,51 @@ impl State {
             page: Page::default(),
             palette: None,
             status_menu: false,
+            thread: String::new(),
+            expanded: Vec::new(),
+        }
+    }
+
+    /// The thread on screen, once the daemon has named its captains.
+    pub fn shown_thread(&self) -> Option<&ThreadView> {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|thread| thread.id == self.thread)
+            .or_else(|| self.snapshot.captains.first()?.threads.first())
+    }
+
+    /// The captain a thread belongs to.
+    pub fn captain_of(&self, thread: &str) -> Option<&CaptainView> {
+        self.snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.threads.iter().any(|known| known.id == thread))
+    }
+
+    /// Opens one of a captain's threads, and shows the captain it belongs to.
+    pub fn open_thread(&mut self, id: &str) {
+        self.thread = id.to_string();
+        if let Some(captain) = self.captain_of(id) {
+            let captain = captain.id.clone();
+            self.expand(&captain);
+        }
+        self.goto(Page::Thread);
+    }
+
+    /// Shows or hides a captain's threads.
+    pub fn toggle_captain(&mut self, id: &str) {
+        if self.expanded.iter().any(|known| known == id) {
+            self.expanded.retain(|known| known != id);
+        } else {
+            self.expanded.push(id.to_string());
+        }
+    }
+
+    fn expand(&mut self, id: &str) {
+        if !self.expanded.iter().any(|known| known == id) {
+            self.expanded.push(id.to_string());
         }
     }
 
@@ -358,6 +445,19 @@ impl State {
         match self.link.take() {
             Some(Message::Snapshot(snapshot)) => {
                 let changed = snapshot != self.snapshot;
+                let known = snapshot
+                    .captains
+                    .iter()
+                    .flat_map(|captain| captain.threads.iter())
+                    .any(|thread| thread.id == self.thread);
+                if !known {
+                    self.thread = snapshot
+                        .captains
+                        .first()
+                        .and_then(|captain| captain.threads.first())
+                        .map(|thread| thread.id.clone())
+                        .unwrap_or_default();
+                }
                 self.snapshot = snapshot;
                 let had_error = self.error.take().is_some();
                 changed || had_error

@@ -18,6 +18,7 @@ fn project() -> Project {
         "monkey",
         vec!["/home/otter/Projects/monkey".into()],
         Timestamp::from_millis(1),
+        id("c1"),
         id("t1"),
     )
     .unwrap()
@@ -26,10 +27,42 @@ fn project() -> Project {
 #[test]
 fn a_project_starts_with_its_captain_and_that_captains_thread() {
     let project = project();
-    assert_eq!(project.captain().thread().id(), &id("t1"));
-    assert_eq!(project.thread().id(), &id("t1"));
-    assert!(project.thread().entries().is_empty());
+    let captain = project.captain(&id("c1")).expect("one captain");
+    assert_eq!(captain.name(), "monkey");
+    assert_eq!(captain.first_thread().id(), &id("t1"));
+    assert_eq!(project.first_thread().id(), &id("t1"));
+    assert!(project.thread(&id("t1")).unwrap().entries().is_empty());
+    assert!(project.thread(&id("nope")).is_none());
     assert_eq!(project.name(), "monkey");
+}
+
+#[test]
+fn a_captain_owns_its_threads_and_a_project_can_hold_more_than_one() {
+    let mut project = project();
+    project
+        .start_captain(id("c2"), "Reviewer", id("t2"))
+        .unwrap();
+    project.start_thread(&id("c1"), id("t3")).unwrap();
+
+    let captains: Vec<&str> = project.captains().iter().map(|c| c.name()).collect();
+    assert_eq!(captains, ["monkey", "Reviewer"], "in the order they arrived");
+
+    let first = project.captain(&id("c1")).unwrap();
+    let threads: Vec<&str> = first.threads().iter().map(|t| t.id().as_str()).collect();
+    assert_eq!(threads, ["t1", "t3"], "a captain's oldest thread first");
+    assert_eq!(project.thread(&id("t2")).unwrap().id(), &id("t2"));
+
+    assert!(project.start_captain(id("c2"), "again", id("t9")).is_err());
+    assert!(project.start_thread(&id("c1"), id("t1")).is_err(), "a thread id is used once");
+    assert!(project.start_thread(&id("nope"), id("t9")).is_err());
+
+    let entry = Entry::new(id("e1"), Timestamp::from_millis(2), Role::Person, "hi").unwrap();
+    project.record_on(id("t2"), entry.clone()).unwrap();
+    assert_eq!(
+        project.thread(&id("t2")).unwrap().entries(),
+        std::slice::from_ref(&entry)
+    );
+    assert!(project.record_on(id("nope"), entry).is_err());
 }
 
 #[test]
@@ -39,13 +72,14 @@ fn a_project_without_a_name_or_a_folder_is_refused() {
         "  ",
         vec!["/tmp".into()],
         Timestamp::from_millis(1),
+        id("c1"),
         id("t1"),
     )
     .unwrap_err();
     assert!(matches!(error, DomainError::Invalid(_)));
     assert!(error.to_string().contains("name"), "{error}");
 
-    let error = Project::start(id("p1"), "x", vec![], Timestamp::from_millis(1), id("t1"))
+    let error = Project::start(id("p1"), "x", vec![], Timestamp::from_millis(1), id("c1"), id("t1"))
         .unwrap_err();
     assert!(error.to_string().contains("folder"), "{error}");
 }
@@ -70,7 +104,7 @@ fn an_entry_cannot_be_empty_and_a_person_can_talk_to_the_captain() {
     )
     .unwrap();
     project.record(entry.clone());
-    assert_eq!(project.thread().entries(), [entry]);
+    assert_eq!(project.thread(&id("t1")).unwrap().entries(), [entry]);
 }
 
 #[test]

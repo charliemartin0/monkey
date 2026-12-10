@@ -148,3 +148,25 @@ fn issues_are_created_listed_and_moved_over_the_socket() {
     );
     assert!(refused.is_err(), "three statuses, no others");
 }
+
+#[test]
+fn a_project_lists_its_captains_with_their_threads() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "crew");
+    let daemon = Daemon::start(&state);
+    let client = daemon.client();
+    let project = client
+        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+
+    let read = client.get(&format!("/projects/{id}")).unwrap();
+    let captains = read["captains"].as_array().expect("captains are listed");
+    assert_eq!(captains.len(), 1, "{captains:?}");
+    assert_eq!(captains[0]["name"], "crew", "the project's own captain");
+    let threads = captains[0]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "with the thread it answers on");
+    assert_eq!(threads[0]["id"], project["thread"], "the project's first thread");
+    assert!(threads[0]["entries"].as_array().unwrap().is_empty());
+}

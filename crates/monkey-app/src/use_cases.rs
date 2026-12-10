@@ -59,6 +59,7 @@ pub fn create_project(
         vec![root.path],
         clock.now(),
         new_id(clock)?,
+        new_id(clock)?,
     )?;
     store.save_project(&project)?;
     Ok(project)
@@ -86,8 +87,9 @@ pub fn take_turn(
     text: &str,
 ) -> Result<(Entry, Entry), UseCaseError> {
     let id = Id::parse(project_id)?;
+    let thread = Id::parse(thread_id)?;
     let project = store.project(&id)?;
-    if project.thread().id() != &Id::parse(thread_id)? {
+    if project.thread(&thread).is_none() {
         return Err(StoreError::NotFound {
             kind: "thread",
             id: thread_id.to_string(),
@@ -96,15 +98,16 @@ pub fn take_turn(
     }
 
     let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, text)?;
-    store.append_entry(&id, &message)?;
+    store.append_entry(&id, &thread, &message)?;
 
     let project = store.project(&id)?;
     let rules = store.rules(&project)?;
-    let prompt = prompt::prompt(&rules, project.thread());
+    let transcript = project.thread(&thread).expect("the thread is there");
+    let prompt = prompt::prompt(&rules, transcript);
     let reply = model.reply(&prompt)?;
 
     let answer = Entry::new(new_id(clock)?, clock.now(), Role::Captain, reply)?;
-    store.append_entry(&id, &answer)?;
+    store.append_entry(&id, &thread, &answer)?;
     Ok((message, answer))
 }
 
@@ -214,7 +217,8 @@ pub fn fire_due_routines(
                 Role::Routine,
                 routine.prompt(),
             )?;
-            store.append_entry(project.id(), &entry)?;
+            let thread = project.first_thread().id().clone();
+            store.append_entry(project.id(), &thread, &entry)?;
             let mut fired_routine = routine.clone();
             fired_routine.fired(now);
             store.save_routine(project.id(), &fired_routine)?;

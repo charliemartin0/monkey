@@ -5,9 +5,9 @@
 //! lightness; the only corners in the window are the composer's and the palette's.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text, text_input};
+use rune::{Cx, El, ScrollSpec, Shape, canvas_with, col, el, row, spacer, text, text_input};
 
-use crate::state::{EntryView, IssueView, Page, PlanView, State, Status};
+use crate::state::{CaptainView, EntryView, IssueView, Page, PlanView, State, Status, ThreadView};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -38,8 +38,8 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     screen
 }
 
-/// The rail: the project, then its two views. Dimmer than the page, no pills, no bars except
-/// the one mark beside the view that is open.
+/// The rail: the project, then its captains. A captain is a row; its threads are hidden
+/// until it is expanded, and the thread on screen is the one marked.
 fn rail(s: &State) -> El {
     let project = s.snapshot.project.as_ref();
     let name = project
@@ -68,19 +68,89 @@ fn rail(s: &State) -> El {
                 .truncate_middle(),
         );
 
-    rail = rail.child(view_item(s, "issues", "Issues", Page::Issues));
-    rail.child(view_item(s, "thread", "Thread", Page::Thread))
+    for captain in &s.snapshot.captains {
+        rail = rail.child(captain_row(s, captain));
+        if s.expanded.iter().any(|known| known == &captain.id) {
+            for thread in &captain.threads {
+                rail = rail.child(thread_row(s, thread));
+            }
+        }
+    }
+    rail.child(issues_row(s))
 }
 
-fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
-    let active = match page {
-        Page::Thread => s.page == Page::Thread,
-        _ => s.page.is_issues(),
-    };
-    let mut item = row()
-        .key(format!("nav-{key}"))
+/// A captain: its name, and the caret that opens its threads.
+fn captain_row(s: &State, captain: &CaptainView) -> El {
+    let open = s.expanded.iter().any(|known| known == &captain.id);
+    let id = captain.id.clone();
+    row()
+        .key(format!("captain-{}", captain.id))
         .w_full()
         .h(28.0)
+        .shrink()
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .motion(motion::SNAPPY)
+        .hover(theme::hover())
+        .fill(theme::ground())
+        .on_press(move |s: &mut State| s.toggle_captain(&id))
+        .child(caret(open))
+        .child(
+            text(captain.name.clone())
+                .key(format!("captain-{}-name", captain.id))
+                .font(theme::LABEL)
+                .color(if open { theme::text() } else { theme::muted() })
+                .grow(1.0)
+                .truncate_middle(),
+        )
+}
+
+/// A thread under its captain: the first thing said on it, one line.
+fn thread_row(s: &State, thread: &ThreadView) -> El {
+    let active = s.page == Page::Thread && s.thread == thread.id;
+    let id = thread.id.clone();
+    let mut item = row()
+        .key(format!("thread-{}", thread.id))
+        .w_full()
+        .h(26.0)
+        .shrink()
+        .pl(22.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .motion(motion::SNAPPY)
+        .hover(theme::hover())
+        .fill(if active { theme::selected() } else { theme::ground() })
+        .on_press(move |s: &mut State| s.open_thread(&id));
+    item = item.child(
+        el()
+            .key(format!("thread-{}-mark", thread.id))
+            .w(2.0)
+            .h(11.0)
+            .fill(if active { theme::accent() } else { theme::clear() }),
+    );
+    item.child(
+        text(thread.title.clone())
+            .key(format!("thread-{}-label", thread.id))
+            .font(theme::SMALL)
+            .color(if active { theme::text() } else { theme::muted() })
+            .grow(1.0)
+            .truncate_middle(),
+    )
+}
+
+/// The issues, which are the project's own and no captain's.
+fn issues_row(s: &State) -> El {
+    let active = s.page.is_issues();
+    row()
+        .key("nav-issues")
+        .w_full()
+        .h(28.0)
+        .shrink()
+        .mt(10.0)
         .px(8.0)
         .gap(8.0)
         .center_y()
@@ -88,28 +158,50 @@ fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
         .motion(motion::SNAPPY)
         .hover(theme::hover())
         .fill(if active { theme::selected() } else { theme::ground() })
-        .on_press(move |s: &mut State| s.goto(page.clone()));
-    item = item.child(
-        el()
-            .key(format!("nav-{key}-mark"))
-            .w(2.0)
-            .h(12.0)
-            .fill(if active { theme::accent() } else { theme::clear() }),
-    );
-    item.child(
-        text(label)
-            .key(format!("nav-{key}-label"))
-            .font(theme::LABEL)
-            .color(if active { theme::text() } else { theme::muted() }),
-    )
+        .on_press(|s: &mut State| s.goto_issues())
+        .child(
+            el()
+                .key("nav-issues-mark")
+                .w(2.0)
+                .h(12.0)
+                .fill(if active { theme::accent() } else { theme::clear() }),
+        )
+        .child(
+            text("Issues")
+                .key("nav-issues-label")
+                .font(theme::LABEL)
+                .color(if active { theme::text() } else { theme::muted() }),
+        )
+}
+
+/// The caret beside a captain: closed points right, open points down.
+fn caret(open: bool) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let points = if open {
+            vec![[x - 3.0, y - 1.5], [x + 3.0, y - 1.5], [x, y + 2.0]]
+        } else {
+            vec![[x - 1.5, y - 3.0], [x + 2.0, y], [x - 1.5, y + 3.0]]
+        };
+        Shape::new().fill(points, theme::muted())
+    })
+    .key("caret")
+    .w(10.0)
+    .h(10.0)
+    .shrink()
 }
 
 /// One header, the same height on every view: the view's name on the left, its one action on
 /// the right.
 fn header(s: &State) -> El {
     let title = match &s.page {
-        Page::Issues | Page::Issue(_) => "Issues",
-        Page::Thread => "Thread",
+        Page::Issues | Page::Issue(_) => "Issues".to_string(),
+        Page::Thread => s
+            .shown_thread()
+            .and_then(|thread| s.captain_of(&thread.id))
+            .map(|captain| captain.name.clone())
+            .unwrap_or_else(|| "Thread".to_string()),
     };
     row()
         .key("page-header")
@@ -440,7 +532,11 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(16.0);
-    if s.snapshot.entries.is_empty() {
+    let said = s
+        .shown_thread()
+        .map(|thread| thread.entries.as_slice())
+        .unwrap_or_default();
+    if said.is_empty() {
         entries = entries.child(
             text("Nothing said yet.")
                 .key("empty")
@@ -448,7 +544,7 @@ fn transcript(s: &State) -> El {
                 .color(theme::muted()),
         );
     }
-    for entry in &s.snapshot.entries {
+    for entry in said {
         entries = entries.child(entry_block(entry));
     }
     col()

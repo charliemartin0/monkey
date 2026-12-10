@@ -82,23 +82,12 @@ impl UnixBackend {
 
 impl Backend for UnixBackend {
     fn snapshot(&self) -> Result<Snapshot, String> {
-        let (project, thread) = self.target()?;
+        let (project, _) = self.target()?;
         let detail = self.get(&format!("/projects/{project}"))?;
-        let transcript = self.get(&format!("/projects/{project}/threads/{thread}"))?;
-        let entries = transcript["entries"]
+        let captains = detail["captains"]
             .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|entry| crate::state::EntryView {
-                id: entry["id"].as_str().unwrap_or_default().to_string(),
-                role: entry["role"].as_str().unwrap_or("system").to_string(),
-                parts: entry["parts"]
-                    .as_array()
-                    .map(|parts| parts.iter().map(part_view).collect())
-                    .unwrap_or_default(),
-            })
-            .collect();
+            .map(|captains| captains.iter().map(captain_view).collect())
+            .unwrap_or_default();
 
         let plans = self.get(&format!("/projects/{project}/plans"))?;
         let plan = plans["plans"]
@@ -143,7 +132,7 @@ impl Backend for UnixBackend {
                     })
                     .unwrap_or_default(),
             }),
-            entries,
+            captains,
             plan,
             issues,
         })
@@ -174,6 +163,43 @@ fn issue_view(issue: &Value) -> crate::state::IssueView {
         title: issue["title"].as_str().unwrap_or_default().to_string(),
         status: crate::state::Status::parse(issue["status"].as_str().unwrap_or("todo")),
         body: issue["body"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+/// A captain and its threads, each thread carrying the entries it holds.
+fn captain_view(captain: &Value) -> crate::state::CaptainView {
+    let threads = captain["threads"]
+        .as_array()
+        .map(|threads| threads.iter().map(thread_view).collect())
+        .unwrap_or_default();
+    crate::state::CaptainView {
+        id: captain["id"].as_str().unwrap_or_default().to_string(),
+        name: captain["name"].as_str().unwrap_or("captain").to_string(),
+        threads,
+    }
+}
+
+fn thread_view(thread: &Value) -> crate::state::ThreadView {
+    let entries: Vec<crate::state::EntryView> = thread["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| crate::state::EntryView {
+                    id: entry["id"].as_str().unwrap_or_default().to_string(),
+                    role: entry["role"].as_str().unwrap_or("system").to_string(),
+                    parts: entry["parts"]
+                        .as_array()
+                        .map(|parts| parts.iter().map(part_view).collect())
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::state::ThreadView {
+        id: thread["id"].as_str().unwrap_or_default().to_string(),
+        title: crate::state::ThreadView::title_of(&entries),
+        entries,
     }
 }
 

@@ -162,12 +162,8 @@ impl ProjectStore for FsStore {
                 continue;
             }
             let dto: ProjectDto = read_toml(&manifest)?;
-            let thread_id = Id::parse(dto.thread.clone()).map_err(|error| StoreError::Invalid {
-                what: "project.toml",
-                why: error.to_string(),
-            })?;
-            let thread = self.load_thread(&path, &thread_id)?;
-            projects.push(dto::project_to_domain(dto, thread)?);
+            let captains = self.load_captains(&path, &dto)?;
+            projects.push(dto::project_to_domain(dto, captains)?);
         }
         projects.sort_by_key(|project| project.created());
         Ok(projects)
@@ -183,35 +179,36 @@ impl ProjectStore for FsStore {
             });
         }
         let dto: ProjectDto = read_toml(&manifest)?;
-        let thread_id = Id::parse(dto.thread.clone()).map_err(|error| StoreError::Invalid {
-            what: "project.toml",
-            why: error.to_string(),
-        })?;
-        let thread = self.load_thread(&dir, &thread_id)?;
-        dto::project_to_domain(dto, thread)
+        let captains = self.load_captains(&dir, &dto)?;
+        dto::project_to_domain(dto, captains)
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
         let dir = self.project_dir(project.id());
-        fs::create_dir_all(dir.join("threads").join(project.thread().id().as_str()))
-            .map_err(|e| failed(&dir, e))?;
+        for thread in project
+            .captains()
+            .iter()
+            .flat_map(|captain| captain.threads())
+        {
+            let transcript = dir
+                .join("threads")
+                .join(thread.id().as_str())
+                .join("transcript.jsonl");
+            fs::create_dir_all(transcript.parent().expect("a transcript has a folder"))
+                .map_err(|e| failed(&dir, e))?;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&transcript)
+                .map_err(|error| failed(&transcript, error))?;
+        }
         fs::create_dir_all(dir.join("plans")).map_err(|e| failed(&dir, e))?;
         fs::create_dir_all(dir.join("routines")).map_err(|e| failed(&dir, e))?;
         self.ensure_kit_files(project)?;
-        let transcript = dir
-            .join("threads")
-            .join(project.thread().id().as_str())
-            .join("transcript.jsonl");
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&transcript)
-            .map_err(|error| failed(&transcript, error))?;
         write_toml(&dir.join("project.toml"), &dto::project_from_domain(project))
     }
 
-    fn append_entry(&self, project: &Id, entry: &Entry) -> Result<(), StoreError> {
-        let thread = self.project(project)?.thread().id().clone();
+    fn append_entry(&self, project: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError> {
         let path = self
             .project_dir(project)
             .join("threads")
@@ -405,6 +402,29 @@ impl ProjectStore for FsStore {
 }
 
 impl FsStore {
+    fn load_captains(
+        &self,
+        project_dir: &Path,
+        dto: &ProjectDto,
+    ) -> Result<Vec<monkey_domain::Captain>, StoreError> {
+        let mut captains = Vec::new();
+        for captain in dto.captains() {
+            let id = captain_id(&captain.id)?;
+            let mut threads = Vec::new();
+            for thread in &captain.threads {
+                threads.push(self.load_thread(project_dir, &thread_id(thread)?)?);
+            }
+            captains.push(
+                monkey_domain::Captain::restore(id, captain.name, threads)
+                    .map_err(|error| StoreError::Invalid {
+                        what: "project.toml",
+                        why: error.to_string(),
+                    })?,
+            );
+        }
+        Ok(captains)
+    }
+
     fn load_thread(&self, project_dir: &Path, id: &Id) -> Result<Thread, StoreError> {
         let path = project_dir
             .join("threads")
@@ -508,6 +528,20 @@ fn write_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), StoreEr
 
 fn write(path: &Path, text: &str) -> Result<(), StoreError> {
     write_atomic(path, text)
+}
+
+fn captain_id(value: &str) -> Result<Id, StoreError> {
+    Id::parse(value).map_err(|error| StoreError::Invalid {
+        what: "project.toml",
+        why: error.to_string(),
+    })
+}
+
+fn thread_id(value: &str) -> Result<Id, StoreError> {
+    Id::parse(value).map_err(|error| StoreError::Invalid {
+        what: "project.toml",
+        why: error.to_string(),
+    })
 }
 
 /// Writes beside the file and renames, so a reader never sees half a transcript.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use monkey_app::ports::{ModelError, StoreError};
 use monkey_app::{Clock, Model, ProjectStore, UseCaseError, use_cases};
-use monkey_domain::{Annotation, AnnotationKind, Entry, Issue, IssueStatus, Plan, Project};
+use monkey_domain::{Annotation, AnnotationKind, Entry, Id, Issue, IssueStatus, Plan, Project};
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
 use serde_json::{Value, json};
@@ -55,15 +55,18 @@ impl Api {
             }
             ("GET", ["projects", id, "threads", thread]) => {
                 let project = use_cases::project(self.store(), id)?;
-                if project.thread().id().as_str() != *thread {
+                let found = Id::parse(*thread)
+                    .ok()
+                    .and_then(|thread| project.thread(&thread).cloned());
+                let Some(found) = found else {
                     return Err(StoreError::NotFound {
                         kind: "thread",
                         id: thread.to_string(),
                     }
                     .into());
-                }
+                };
                 Ok(Response::ok(&json!({
-                    "entries": project.thread().entries().iter().map(entry_json).collect::<Vec<_>>(),
+                    "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
                 })))
             }
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
@@ -282,7 +285,29 @@ fn project_json(project: &Project) -> Value {
         "name": project.name(),
         "roots": project.roots(),
         "created": stamp_to_string(project.created()),
-        "thread": project.thread().id().as_str(),
+        "thread": project.first_thread().id().as_str(),
+        "captains": project
+            .captains()
+            .iter()
+            .map(captain_json)
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// A captain with its threads, each thread carrying its own entries: the window draws
+/// whichever thread is chosen without a second call.
+fn captain_json(captain: &monkey_domain::Captain) -> Value {
+    json!({
+        "id": captain.id().as_str(),
+        "name": captain.name(),
+        "threads": captain
+            .threads()
+            .iter()
+            .map(|thread| json!({
+                "id": thread.id().as_str(),
+                "entries": thread.entries().iter().map(entry_json).collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
     })
 }
 

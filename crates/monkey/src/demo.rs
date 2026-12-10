@@ -7,8 +7,8 @@
 use std::sync::Mutex;
 
 use crate::state::{
-    Backend, EntryView, IssueView, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot,
-    State, Status,
+    Backend, CaptainView, EntryView, IssueView, Page, PartView, PlanView, ProjectView, SeriesView,
+    Snapshot, State, Status, ThreadView,
 };
 
 /// The project the scenes show.
@@ -19,7 +19,14 @@ pub fn snapshot() -> Snapshot {
             name: "monkey".to_string(),
             roots: vec!["/home/otter/Projects/monkey".to_string()],
         }),
-        entries: vec![
+        captains: vec![
+            CaptainView {
+                id: "c1".to_string(),
+                name: "monkey".to_string(),
+                threads: vec![ThreadView {
+                    id: "t1".to_string(),
+                    title: "Draw the table, the graph and the report. No labels.".to_string(),
+                    entries: vec![
             EntryView {
                 id: "e1".to_string(),
                 role: "person".to_string(),
@@ -102,6 +109,32 @@ graph TD
                 role: "routine".to_string(),
                 parts: vec![PartView::Text("read the notes".to_string())],
             },
+                    ],
+                }],
+            },
+            CaptainView {
+                id: "c2".to_string(),
+                name: "reviewer".to_string(),
+                threads: vec![
+                    ThreadView {
+                        id: "t2".to_string(),
+                        title: "Read the drawing pass".to_string(),
+                        entries: vec![EntryView {
+                            id: "r1".to_string(),
+                            role: "person".to_string(),
+                            parts: vec![PartView::Text(
+                                "Read the drawing pass and say what is wrong with it."
+                                    .to_string(),
+                            )],
+                        }],
+                    },
+                    ThreadView {
+                        id: "t3".to_string(),
+                        title: "Open the diff gate".to_string(),
+                        entries: vec![],
+                    },
+                ],
+            },
         ],
         issues: issues(),
         plan: Some(PlanView {
@@ -177,7 +210,13 @@ pub fn palette_scene(state: &mut State) {
 
 /// The thread page: the transcript, the parts and the plan.
 pub fn thread_scene(state: &mut State) {
-    state.page = Page::Thread;
+    state.open_thread("t1");
+}
+
+/// The rail with a second captain's threads showing: the list the sidebar is for.
+pub fn captains_scene(state: &mut State) {
+    state.open_thread("t2");
+    state.expanded = vec!["c1".to_string(), "c2".to_string()];
 }
 
 /// A daemon that is not a daemon: the scenes' data, and a send that only echoes.
@@ -201,8 +240,13 @@ impl Backend for DemoBackend {
 
     fn send(&self, text: &str) -> Result<(), String> {
         let mut snapshot = self.snapshot.lock().expect("demo snapshot");
-        let next = snapshot.entries.len();
-        snapshot.entries.push(EntryView {
+        let thread = snapshot
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .ok_or_else(|| "no thread to answer on".to_string())?;
+        let next = thread.entries.len();
+        thread.entries.push(EntryView {
             id: format!("sent-{next}"),
             role: "person".to_string(),
             parts: vec![PartView::Text(text.to_string())],

@@ -63,6 +63,7 @@ type Scene = (&'static str, fn(&mut State));
 /// The states `--scene` can name: the window with data, no daemon behind it.
 const SCENES: &[Scene] = &[
     ("thread", monkey::demo::thread_scene),
+    ("captains", monkey::demo::captains_scene),
     ("issues", monkey::demo::issues_scene),
     ("issue", monkey::demo::issue_scene),
     ("palette", monkey::demo::palette_scene),

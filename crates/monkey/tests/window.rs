@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    Backend, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView, SeriesView,
-    Snapshot, State, Status,
+    Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView,
+    SeriesView, Snapshot, State, Status, ThreadView,
 };
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -25,7 +25,14 @@ impl Fake {
                     name: "demo".into(),
                     roots: vec!["/home/otter/demo".into()],
                 }),
-                entries: vec![
+                captains: vec![
+                    CaptainView {
+                        id: "c1".into(),
+                        name: "monkey".into(),
+                        threads: vec![ThreadView {
+                            id: "t1".into(),
+                            title: "hello captain".into(),
+                            entries: vec![
                     EntryView {
                         id: "e1".into(),
                         role: "person".into(),
@@ -60,6 +67,18 @@ impl Fake {
                         id: "e3".into(),
                         role: "routine".into(),
                         parts: vec![PartView::Text("read the notes".into())],
+                    },
+                ],
+                        }],
+                    },
+                    CaptainView {
+                        id: "c2".into(),
+                        name: "reviewer".into(),
+                        threads: vec![ThreadView {
+                            id: "t2".into(),
+                            title: "a second thread".into(),
+                            entries: vec![],
+                        }],
                     },
                 ],
                 plan: Some(PlanView {
@@ -104,9 +123,15 @@ impl Backend for Fake {
 
     fn send(&self, text: &str) -> Result<(), String> {
         self.sent.lock().unwrap().push(text.to_string());
-        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
-            snapshot.entries.push(EntryView {
-                id: format!("sent-{}", snapshot.entries.len()),
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
+            && let Some(thread) = snapshot
+                .captains
+                .first_mut()
+                .and_then(|captain| captain.threads.first_mut())
+        {
+            let next = thread.entries.len();
+            thread.entries.push(EntryView {
+                id: format!("sent-{next}"),
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
             });
@@ -189,13 +214,19 @@ fn type_text(runtime: &mut Runtime<State>, text: &str) {
 }
 
 /// Clicks a row, then waits for the state to settle.
+/// Opens the first captain's first thread from the rail: expand the captain, then pick it.
+fn open_thread(runtime: &mut Runtime<State>) {
+    click(runtime, "captain-c1");
+    click(runtime, "thread-t1");
+}
+
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(0.0);
 }
 
 #[test]
-fn the_rail_lists_the_project_and_its_two_views() {
+fn the_rail_lists_the_captains_and_hides_their_threads() {
     let runtime = runtime_with(Arc::new(Fake::filled()));
     let shown = shown(&runtime);
 
@@ -204,9 +235,29 @@ fn the_rail_lists_the_project_and_its_two_views() {
         !shown.contains("/home/otter/demo"),
         "the rail names the project, never the folder on disk: {shown}"
     );
-    assert!(shown.contains("Issues"), "the front door: {shown}");
-    assert!(shown.contains("Thread"), "the thread beside it: {shown}");
+    assert!(shown.contains("monkey") && shown.contains("reviewer"), "both captains: {shown}");
+    assert!(!shown.contains("hello captain"), "a thread waits for its captain: {shown}");
+    assert!(!shown.contains("a second thread"), "a thread waits for its captain: {shown}");
+    assert!(shown.contains("Issues"), "the issues are the project's: {shown}");
     assert_eq!(runtime.state.page, Page::Issues, "the list is the front door");
+}
+
+#[test]
+fn a_captains_threads_open_under_it_and_a_thread_is_the_page() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    click(&mut runtime, "captain-c2");
+    let opened = shown(&runtime);
+    assert!(opened.contains("a second thread"), "the captain opens: {opened}");
+    assert!(!opened.contains("hello captain"), "the other captain stays closed: {opened}");
+
+    click(&mut runtime, "thread-t2");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t2", "the thread on screen is the one picked");
+    assert!(runtime.state.expanded.contains(&"c2".to_string()), "its captain stays open");
+
+    click(&mut runtime, "captain-c2");
+    let closed = shown(&runtime);
+    assert!(!closed.contains("a second thread"), "and closes again: {closed}");
 }
 
 #[test]
@@ -281,7 +332,7 @@ fn the_issue_page_returns_to_the_list_from_the_rail() {
 
 /// Opens the palette with the chord, from the thread, where a field holds the focus.
 fn open_palette(runtime: &mut Runtime<State>) {
-    click(runtime, "nav-thread");
+    open_thread(runtime);
     runtime.click("draft");
     runtime.frame(0.0);
     runtime.key(chord("k"));
@@ -328,7 +379,7 @@ fn the_palette_moves_the_selection_and_runs_it() {
 #[test]
 fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
     let shown = shown(&runtime);
 
     assert!(shown.contains("hello captain"), "{shown}");
@@ -388,7 +439,7 @@ fn a_missing_daemon_is_shown_not_crashed() {
 fn typing_a_message_and_pressing_return_sends_it() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
 
     runtime.click("draft");
     runtime.frame(0.0);
@@ -411,7 +462,7 @@ fn typing_a_message_and_pressing_return_sends_it() {
 fn the_send_control_sends_too() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
     runtime.update(|state, _| {
         state.draft = rune::TextEdit::new("from the button");
     });
