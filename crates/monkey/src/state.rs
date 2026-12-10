@@ -74,6 +74,14 @@ pub struct Snapshot {
     pub plan: Option<PlanView>,
 }
 
+/// The page the window is on. The rail is the only way between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    Issues,
+    #[default]
+    Thread,
+}
+
 /// Everything the window needs from the daemon.
 pub trait Backend: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot, String>;
@@ -181,6 +189,7 @@ pub struct State {
     pub snapshot: Snapshot,
     pub draft: TextEdit,
     pub error: Option<String>,
+    pub page: Page,
 }
 
 impl State {
@@ -190,7 +199,13 @@ impl State {
             snapshot: Snapshot::default(),
             draft: TextEdit::default(),
             error: None,
+            page: Page::default(),
         }
+    }
+
+    /// Moves to a page. The window keeps no history: the rail is always one click away.
+    pub fn goto(&mut self, page: Page) {
+        self.page = page;
     }
 
     /// Applies whatever the daemon last said. True when anything changed.

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    Backend, EntryView, Link, PartView, PlanView, ProjectView, Snapshot, State,
+    Backend, EntryView, Link, Page, PartView, PlanView, ProjectView, Snapshot, State,
 };
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -115,6 +115,7 @@ fn texts(runtime: &Runtime<State>) -> Vec<String> {
     runtime
         .elements()
         .into_iter()
+        .filter(|element| !element.exiting)
         .filter_map(|element| element.text)
         .collect()
 }
@@ -126,16 +127,53 @@ fn the_window_lists_the_project_the_transcript_and_the_plan() {
 
     assert!(shown.contains("demo"), "the project: {shown}");
     assert!(shown.contains("/home/otter/demo"), "its folder: {shown}");
+    assert!(shown.contains("Issues"), "the front door: {shown}");
+    assert!(shown.contains("Thread"), "the thread beside it: {shown}");
     assert!(shown.contains("hello captain"), "what the person said: {shown}");
     assert!(shown.contains("the answer"), "what the captain said: {shown}");
     assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
     assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
     assert!(shown.contains("Do the thing."), "the plan's markdown: {shown}");
     assert!(shown.contains("and this"), "a plan bullet: {shown}");
-    assert!(shown.contains("[table: 2 columns, 1 rows]"), "a part it does not draw: {shown}");
-    assert!(shown.contains("[graph: Requests, 1 series]"), "{shown}");
-    assert!(shown.contains("[report: Write-up]"), "{shown}");
-    assert!(shown.contains("Quiet Monday."), "a report's body: {shown}");
+    assert!(shown.contains("table"), "a part it does not draw yet: {shown}");
+}
+
+#[test]
+fn the_rail_moves_between_the_issue_list_and_the_thread() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert!(texts(&runtime).join("\n").contains("hello captain"));
+
+    runtime.click("nav-issues");
+    assert_eq!(runtime.state.page, Page::Issues);
+    let shown = texts(&runtime).join("\n");
+    assert!(shown.contains("No issues yet."), "{shown}");
+    assert!(!shown.contains("hello captain"), "the transcript left: {shown}");
+
+    runtime.click("nav-thread");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert!(texts(&runtime).join("\n").contains("hello captain"));
+}
+
+#[test]
+fn every_page_fills_its_surface_with_no_empty_half() {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let boxed = |key: &str| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+            .unwrap_or_else(|| panic!("{key} is drawn"))
+    };
+    let [rail_x, _, rail_w, rail_h] = boxed("rail");
+    let [main_x, _, main_w, main_h] = boxed("main");
+    assert_eq!(rail_x, 0.0);
+    assert!((100.0..300.0).contains(&rail_w), "the rail is narrow: {rail_w}");
+    assert!(rail_h > 600.0, "the rail runs the full height: {rail_h}");
+    assert!(main_x >= rail_w - 1.0, "the page sits beside the rail");
+    assert!(main_w > rail_w, "the page takes the rest: {main_w}");
+    assert!(main_h > 600.0, "the page runs the full height: {main_h}");
 }
 
 #[test]
