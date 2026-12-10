@@ -1,0 +1,40 @@
+# THE Rune pin for the distro - the single source of truth.
+#
+# Rune is pinned to one revision, and every crate in this repo that builds a
+# Rune application copies the block below *verbatim* into its own Cargo.toml
+# (`[dependencies]` and `[patch.crates-io]`). Nothing else may name a different
+# revision: `scripts/check-rune-pin.sh` fails the build if a second one appears,
+# and that is the whole point of this file. Two Rune revisions in one distro is
+# how a distro ends up with two different window toolkits and two different
+# bugs.
+#
+# The revision:
+#   2187e016578420bcee6db41774311ba6d845c461
+#   (anomalyco/rune, 2026-12-09; the tree the panel window was built and
+#   rendered against, see docs/panel-gui.md)
+#
+# When this is bumped, one commit changes this file and every Cargo.toml that
+# copied it, and `scripts/check-rune-pin.sh` proves they agree.
+#
+# Why the patch block: Rune's own `[patch.crates-io]` points at patched copies
+# in its `vendor/` directory (a wgpu-hal fix, a naga constant-folding fix, a
+# winit Wayland/Windows fix, and so on). Cargo does not inherit patches from a
+# git dependency, so every consumer must re-declare each one against the same
+# revision - the list below is exactly Rune's own patch list, in Rune's
+# documented form (crates/rune/README.md, "Depending on Rune").
+#
+# Copy from `[dependencies]` to the end of this file.
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }

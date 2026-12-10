@@ -1,0 +1,6 @@
+/target/
+Cargo.lock.bak
+*.key
+model.key
+*.png
+!.github/
