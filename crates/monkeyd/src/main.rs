@@ -20,6 +20,8 @@ Usage:
   monkeyd [--state DIR] say [--project ID] <text...>
   monkeyd [--state DIR] plan new --title TITLE [--file FILE] [--project ID]
   monkeyd [--state DIR] plan list [--project ID]
+  monkeyd [--state DIR] routine new --name NAME --every SECONDS --prompt TEXT [--project ID]
+  monkeyd [--state DIR] routine list [--project ID]
   monkeyd [--state DIR] config show
   monkeyd [--state DIR] config set --base-url URL --model NAME [--key-file FILE]
   monkeyd [--state DIR] config key
@@ -71,6 +73,7 @@ fn run() -> Result<(), String> {
         Some("project") => project(&client, &words[1..]),
         Some("say") => say(&client, &words[1..]),
         Some("plan") => plan(&client, &words[1..]),
+        Some("routine") => routine(&client, &words[1..]),
         Some("config") => config_command(&state, &words[1..]),
         Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
         None => {
@@ -214,6 +217,81 @@ fn plan(client: &Client, words: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err("usage: monkeyd plan new --title TITLE [--file FILE] | plan list".into()),
+    }
+}
+
+fn routine(client: &Client, words: &[String]) -> Result<(), String> {
+    match words.first().map(String::as_str) {
+        Some("new") => {
+            let mut name = None;
+            let mut every = None;
+            let mut prompt = None;
+            let mut project_id = None;
+            let mut index = 1;
+            while index < words.len() {
+                let word = words[index].as_str();
+                let value = words
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--name" => name = Some(value),
+                    "--every" => every = Some(value),
+                    "--prompt" => prompt = Some(value),
+                    "--project" => project_id = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            let name = name.ok_or("--name is required")?;
+            let every: u64 = every
+                .ok_or("--every is required")?
+                .parse()
+                .map_err(|_| "--every takes a number of seconds")?;
+            let prompt = prompt.ok_or("--prompt is required")?;
+            let project = choose_project(client, project_id.as_deref())?;
+            let id = project["id"].as_str().unwrap_or_default();
+            let routine: Value = client
+                .post(
+                    &format!("/projects/{id}/routines"),
+                    &json!({ "name": name, "every_secs": every, "prompt": prompt }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!(
+                "routine {} every {}s",
+                routine["name"].as_str().unwrap_or("?"),
+                routine["every_secs"].as_u64().unwrap_or(0)
+            );
+            Ok(())
+        }
+        Some("list") => {
+            let mut project_id = None;
+            let mut index = 1;
+            while index < words.len() {
+                match words[index].as_str() {
+                    "--project" => {
+                        project_id = words.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+            }
+            let project = choose_project(client, project_id.as_deref())?;
+            let id = project["id"].as_str().unwrap_or_default();
+            let routines: Value = client
+                .get(&format!("/projects/{id}/routines"))
+                .map_err(|error| error.to_string())?;
+            for routine in routines["routines"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  every {}s  {}",
+                    routine["name"].as_str().unwrap_or("?"),
+                    routine["every_secs"].as_u64().unwrap_or(0),
+                    if routine["last_run_ms"].is_null() { "never ran" } else { "has run" }
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: monkeyd routine new --name NAME --every SECONDS --prompt TEXT | routine list".into()),
     }
 }
 

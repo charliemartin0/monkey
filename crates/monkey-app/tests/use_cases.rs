@@ -126,10 +126,11 @@ impl ProjectStore for MemoryStore {
     }
 
     fn save_routine(&self, project: &Id, routine: &Routine) -> Result<(), StoreError> {
-        self.routines
-            .lock()
-            .unwrap()
-            .push((project.to_string(), routine.clone()));
+        let mut routines = self.routines.lock().unwrap();
+        routines.retain(|(owner, known)| {
+            !(owner == project.as_str() && known.name() == routine.name())
+        });
+        routines.push((project.to_string(), routine.clone()));
         Ok(())
     }
 }
@@ -329,6 +330,47 @@ fn a_domain_error_carries_no_status_of_its_own() {
         error,
         monkey_app::UseCaseError::Domain(DomainError::Invalid(_))
     ));
+}
+
+#[test]
+fn a_due_routine_wakes_the_captain_once_and_records_when_it_ran() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    use_cases::add_routine(
+        &store,
+        project.id().as_str(),
+        "morning",
+        60,
+        "read the notes and say what changed",
+    )
+    .unwrap();
+
+    let fired = use_cases::fire_due_routines(&store, &FixedClock).unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].entry.role(), monkey_domain::Role::Routine);
+    assert_eq!(fired[0].entry.text(), "read the notes and say what changed");
+
+    let stored = store.project(project.id()).unwrap();
+    assert_eq!(stored.thread().entries().len(), 1, "a wake-up is a transcript entry");
+    assert_eq!(stored.thread().entries()[0].role(), monkey_domain::Role::Routine);
+
+    let again = use_cases::fire_due_routines(&store, &FixedClock).unwrap();
+    assert!(again.is_empty(), "the interval has not passed");
+}
+
+#[test]
+fn a_routine_that_is_not_due_is_left_alone() {
+    struct Later;
+    impl Clock for Later {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(1_700_000_120_000)
+        }
+    }
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    use_cases::add_routine(&store, project.id().as_str(), "hourly", 3_600, "check").unwrap();
+    use_cases::fire_due_routines(&store, &FixedClock).unwrap();
+    assert!(use_cases::fire_due_routines(&store, &Later).unwrap().is_empty());
 }
 
 #[test]
