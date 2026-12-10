@@ -64,11 +64,11 @@ pub fn snapshot() -> Snapshot {
                         title: "Turns per day".to_string(),
                         series: vec![
                             SeriesView {
-                                label: "you".to_string(),
+                                label: "reads".to_string(),
                                 points: vec![(1.0, 4.0), (2.0, 7.0), (3.0, 3.0), (4.0, 9.0), (5.0, 6.0)],
                             },
                             SeriesView {
-                                label: "captain".to_string(),
+                                label: "writes".to_string(),
                                 points: vec![(1.0, 5.0), (2.0, 6.0), (3.0, 8.0), (4.0, 4.0), (5.0, 7.0)],
                             },
                         ],
