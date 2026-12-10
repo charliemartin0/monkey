@@ -13,7 +13,6 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
-    created: Mutex<Vec<(String, String)>>,
     statuses: Mutex<Vec<(String, String)>>,
 }
 
@@ -85,7 +84,6 @@ impl Fake {
                 ],
             })),
             sent: Mutex::new(Vec::new()),
-            created: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         }
     }
@@ -94,7 +92,6 @@ impl Fake {
         Fake {
             snapshot: Mutex::new(Err(message.to_string())),
             sent: Mutex::new(Vec::new()),
-            created: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         }
     }
@@ -112,23 +109,6 @@ impl Backend for Fake {
                 id: format!("sent-{}", snapshot.entries.len()),
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
-            });
-        }
-        Ok(())
-    }
-
-    fn create_issue(&self, title: &str, body: &str) -> Result<(), String> {
-        self.created
-            .lock()
-            .unwrap()
-            .push((title.to_string(), body.to_string()));
-        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
-            let id = format!("01m9scn{:04}", snapshot.issues.len() + 1);
-            snapshot.issues.push(IssueView {
-                id,
-                title: title.to_string(),
-                status: Status::Todo,
-                body: body.to_string(),
             });
         }
         Ok(())
@@ -234,7 +214,9 @@ fn the_issue_list_is_rows_of_id_title_and_status() {
     let runtime = runtime_with(Arc::new(Fake::filled()));
     let shown = shown(&runtime);
 
-    assert!(shown.contains("01M9…0001"), "an id: {shown}");
+    assert!(shown.contains("0001"), "a short id: {shown}");
+    assert!(shown.contains("ID") && shown.contains("Title") && shown.contains("Status"),
+        "the columns are named: {shown}");
     assert!(shown.contains("Draw the parts"), "a title: {shown}");
     assert!(shown.contains("A rail with two views"), "a second title: {shown}");
     assert!(shown.contains("In progress"), "a status: {shown}");
@@ -264,8 +246,9 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
     assert!(shown.contains("Draw the parts"), "{shown}");
     assert!(shown.contains("A table, a graph and a report."), "{shown}");
     assert!(shown.contains("Status"), "the property: {shown}");
-    assert!(shown.contains("01m9scn0001"), "the issue's own id: {shown}");
-    assert!(shown.contains("Done"), "every status is offered: {shown}");
+    assert!(shown.contains("In progress"), "its value: {shown}");
+    assert!(!shown.contains("01m9scn0001"), "an id is not a property: {shown}");
+    assert!(!shown.contains("Todo") && !shown.contains("Done"), "the rest is a menu: {shown}");
 }
 
 #[test]
@@ -273,6 +256,8 @@ fn a_status_changes_from_the_issue_page() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
     click(&mut runtime, "issue-row-01m9scn0001");
+    click(&mut runtime, "issue-status");
+    assert!(shown(&runtime).contains("Done"), "the menu offers the other statuses");
     click(&mut runtime, "status-done");
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -304,40 +289,27 @@ fn open_palette(runtime: &mut Runtime<State>) {
 }
 
 #[test]
-fn the_palette_opens_on_ctrl_k_and_offers_three_commands() {
+fn the_palette_opens_on_ctrl_k_and_offers_two_commands() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     open_palette(&mut runtime);
     runtime.frame(0.0);
 
     assert!(runtime.state.palette.is_some(), "the palette is open");
     let shown = shown(&runtime);
-    assert!(shown.contains("New issue"), "{shown}");
+    assert!(!shown.contains("New issue"), "a captain files the issues: {shown}");
     assert!(shown.contains("Go to issues"), "{shown}");
     assert!(shown.contains("Go to thread"), "{shown}");
 }
 
 #[test]
-fn the_palette_creates_an_issue() {
-    let fake = Arc::new(Fake::filled());
-    let mut runtime = runtime_with(Arc::clone(&fake));
+fn the_window_offers_no_way_to_file_an_issue() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    assert!(!shown(&runtime).contains("New issue"), "not on the list");
+
     open_palette(&mut runtime);
-    runtime.key(key(Key::Enter));
-    runtime.frame(0.0);
-
-    assert!(runtime.state.composing.is_some(), "the title field is open");
-    type_text(&mut runtime, "Ship the window");
-    runtime.key(key(Key::Enter));
-    runtime.frame(0.0);
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && fake.created.lock().unwrap().is_empty() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        fake.created.lock().unwrap().as_slice(),
-        [("Ship the window".to_string(), String::new())]
-    );
-    assert!(runtime.state.composing.is_none(), "the field closes on create");
+    let shown = shown(&runtime);
+    assert!(!shown.contains("New issue"), "not in the palette: {shown}");
+    assert_eq!(monkey::state::ACTIONS.len(), 2, "two ways to move, and nothing that writes");
 }
 
 #[test]
@@ -349,8 +321,8 @@ fn the_palette_moves_the_selection_and_runs_it() {
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
 
-    assert_eq!(runtime.state.page, Page::Issues, "the second command is Go to issues");
-    assert!(shown(&runtime).contains("A rail with two views"));
+    assert_eq!(runtime.state.page, Page::Thread, "the second command is Go to thread");
+    assert!(shown(&runtime).contains("hello captain"));
 }
 
 #[test]

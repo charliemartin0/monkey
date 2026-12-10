@@ -158,15 +158,6 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
-    fn create_issue(&self, title: &str, body: &str) -> Result<(), String> {
-        let (project, _) = self.target()?;
-        self.post(
-            &format!("/projects/{project}/issues"),
-            &json!({ "title": title, "body": body }),
-        )?;
-        Ok(())
-    }
-
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
         let (project, _) = self.target()?;
         self.post(

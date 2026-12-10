@@ -210,18 +210,6 @@ impl Backend for DemoBackend {
         Ok(())
     }
 
-    fn create_issue(&self, title: &str, body: &str) -> Result<(), String> {
-        let mut snapshot = self.snapshot.lock().expect("demo snapshot");
-        let number = snapshot.issues.len() + 1;
-        snapshot.issues.push(IssueView {
-            id: format!("01m9scn{number:04}"),
-            title: title.to_string(),
-            status: Status::Todo,
-            body: body.to_string(),
-        });
-        Ok(())
-    }
-
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
         let mut snapshot = self.snapshot.lock().expect("demo snapshot");
         let found = snapshot

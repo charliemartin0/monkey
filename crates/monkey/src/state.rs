@@ -64,16 +64,12 @@ pub struct IssueView {
 }
 
 impl IssueView {
-    /// The id a row shows: its head and its tail, in capitals, short enough to scan and long
-    /// enough that two issues never look alike.
+    /// The id a row shows: four characters, in capitals. An id is a time-ordered prefix followed
+    /// by what tells one issue from another, so the tail is the part worth showing.
     pub fn short_id(&self) -> String {
         let id = self.id.to_uppercase();
-        if id.chars().count() <= 10 {
-            return id;
-        }
-        let head: String = id.chars().take(4).collect();
-        let tail: String = id.chars().skip(id.chars().count() - 4).collect();
-        format!("{head}…{tail}")
+        let count = id.chars().count();
+        id.chars().skip(count.saturating_sub(4)).collect()
     }
 
     /// The body as prose, when there is one.
@@ -144,7 +140,6 @@ impl Page {
 /// What the command palette can do. There are three, and there will be three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    NewIssue,
     GotoIssues,
     GotoThread,
 }
@@ -152,7 +147,6 @@ pub enum Action {
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
-            Action::NewIssue => "New issue",
             Action::GotoIssues => "Go to issues",
             Action::GotoThread => "Go to thread",
         }
@@ -160,7 +154,7 @@ impl Action {
 }
 
 /// Every command, in the order the palette lists them.
-pub const ACTIONS: [Action; 3] = [Action::NewIssue, Action::GotoIssues, Action::GotoThread];
+pub const ACTIONS: [Action; 2] = [Action::GotoIssues, Action::GotoThread];
 
 /// The commands whose label holds what was typed, in palette order.
 pub fn matching(query: &str) -> Vec<Action> {
@@ -196,14 +190,12 @@ impl Palette {
 pub trait Backend: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot, String>;
     fn send(&self, text: &str) -> Result<(), String>;
-    fn create_issue(&self, title: &str, body: &str) -> Result<(), String>;
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
 }
 
 enum Command {
     Send(String),
     Refresh,
-    CreateIssue(String, String),
     SetStatus(String, String),
 }
 
@@ -249,10 +241,6 @@ impl Link {
         let _ = self.commands.send(Command::Send(text));
     }
 
-    pub fn create_issue(&self, title: String, body: String) {
-        let _ = self.commands.send(Command::CreateIssue(title, body));
-    }
-
     pub fn set_status(&self, issue: String, status: String) {
         let _ = self.commands.send(Command::SetStatus(issue, status));
     }
@@ -273,9 +261,6 @@ impl Link {
                 let command = receiver.recv_timeout(Duration::from_secs(1));
                 let message = match command {
                     Ok(Command::Send(text)) => branch(&*backend, || backend.send(&text)),
-                    Ok(Command::CreateIssue(title, body)) => {
-                        branch(&*backend, || backend.create_issue(&title, &body))
-                    }
                     Ok(Command::SetStatus(issue, status)) => {
                         branch(&*backend, || backend.set_issue_status(&issue, &status))
                     }
@@ -327,8 +312,8 @@ pub struct State {
     pub page: Page,
     /// The palette, when it is open over the page.
     pub palette: Option<Palette>,
-    /// A new issue's title, while it is being typed.
-    pub composing: Option<TextEdit>,
+    /// Whether an issue's status menu is open.
+    pub status_menu: bool,
 }
 
 impl State {
@@ -340,14 +325,14 @@ impl State {
             error: None,
             page: Page::default(),
             palette: None,
-            composing: None,
+            status_menu: false,
         }
     }
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
         self.page = page;
-        self.composing = None;
+        self.status_menu = false;
     }
 
     /// Opens the issue list.
@@ -399,7 +384,7 @@ impl State {
     /// Opens the palette over whatever page is showing.
     pub fn open_palette(&mut self) {
         self.palette = Some(Palette::open());
-        self.composing = None;
+        self.status_menu = false;
     }
 
     pub fn close_palette(&mut self) {
@@ -415,34 +400,17 @@ impl State {
         }
     }
 
-    /// Starts a new issue: the list shows a title field, and Enter creates it.
-    pub fn start_issue(&mut self) {
-        self.page = Page::Issues;
-        self.palette = None;
-        self.composing = Some(TextEdit::default());
+    /// Opens or closes the menu under an issue's status.
+    pub fn toggle_status_menu(&mut self) {
+        self.status_menu = !self.status_menu;
     }
 
-    pub fn cancel_issue(&mut self) {
-        self.composing = None;
-    }
-
-    /// Creates the issue whose title is being typed. An empty title creates nothing.
-    pub fn create_issue(&mut self) {
-        let Some(title) = self.composing.take() else {
-            return;
-        };
-        let title = title.text.trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        self.link.create_issue(title, String::new());
-    }
-
-    /// Moves an issue between Todo, In progress and Done.
+    /// Moves an issue between Todo, In progress and Done, and closes the menu it came from.
     pub fn set_status(&mut self, id: &str, status: Status) {
         if let Some(issue) = self.snapshot.issues.iter_mut().find(|issue| issue.id == id) {
             issue.status = status;
         }
+        self.status_menu = false;
         self.link.set_status(id.to_string(), status.as_str().to_string());
     }
 
@@ -480,7 +448,6 @@ impl State {
         };
         self.palette = None;
         match action {
-            Action::NewIssue => self.start_issue(),
             Action::GotoIssues => self.goto_issues(),
             Action::GotoThread => self.goto(Page::Thread),
         }
@@ -494,7 +461,7 @@ mod tests {
     #[test]
     fn the_palette_filters_to_the_three_commands() {
         assert_eq!(matching(""), ACTIONS);
-        assert_eq!(matching("issue"), vec![Action::NewIssue, Action::GotoIssues]);
+        assert_eq!(matching("issue"), vec![Action::GotoIssues]);
         assert_eq!(matching("thread"), vec![Action::GotoThread]);
         assert!(matching("nothing like this").is_empty());
     }
@@ -509,14 +476,14 @@ mod tests {
     }
 
     #[test]
-    fn a_short_id_is_the_head_of_the_id_in_capitals() {
+    fn a_short_id_is_the_tail_of_the_id_in_capitals() {
         let issue = IssueView {
             id: "01m9gbfrtk000".to_string(),
             title: "Draw the parts".to_string(),
             status: Status::Todo,
             body: String::new(),
         };
-        assert_eq!(issue.short_id(), "01M9…K000");
+        assert_eq!(issue.short_id(), "K000");
         assert_eq!(issue.body(), None);
     }
 }

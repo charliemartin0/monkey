@@ -130,21 +130,17 @@ fn header(s: &State) -> El {
 }
 
 fn header_action(s: &State) -> El {
-    if let Some(error) = &s.error {
-        return text(error.clone())
+    match &s.error {
+        Some(error) => text(error.clone())
             .key("header-error")
             .font(theme::SMALL)
             .color(theme::danger())
-            .truncate_middle();
+            .truncate_middle(),
+        None => text("")
+            .key("header-quiet")
+            .font(theme::SMALL)
+            .color(theme::muted()),
     }
-    text("New issue")
-        .key("new-issue")
-        .font(theme::LABEL)
-        .color(theme::muted())
-        .px(8.0)
-        .py(4.0)
-        .motion(motion::SNAPPY)
-        .on_press(|s: &mut State| s.start_issue())
 }
 
 /// The page: the content, on the panel.
@@ -156,7 +152,7 @@ fn page(s: &State) -> El {
     }
 }
 
-/// The issue list: rows on shared columns, the whole row hot.
+/// The issue list: rows on shared columns, the whole row hot, under one header.
 fn issues(s: &State) -> El {
     let mut body = col()
         .key("issues-body")
@@ -165,50 +161,35 @@ fn issues(s: &State) -> El {
         .min_h(0.0)
         .fill(theme::panel());
 
-    if s.composing.is_some() {
-        body = body.child(compose_row(s));
-    }
-
     if s.snapshot.issues.is_empty() {
-        let mut empty = col()
-            .key("issues-empty")
-            .w_full()
-            .grow(1.0)
-            .px(theme::INSET)
-            .pt(20.0)
-            .gap(6.0)
-            .child(
-                text("No issues yet.")
-                    .key("issues-empty-title")
-                    .font(theme::BODY)
-                    .color(theme::text()),
-            )
-            .child(
-                text("An issue is this project's own: a title, a body and a status.")
-                    .key("issues-empty-hint")
-                    .font(theme::SMALL)
-                    .color(theme::muted()),
-            );
-        if s.composing.is_none() {
-            empty = empty
-                .child(spacer().h(4.0).grow(0.0))
+        body = body.child(
+            col()
+                .key("issues-empty")
+                .w_full()
+                .grow(1.0)
+                .px(theme::INSET)
+                .pt(20.0)
+                .gap(6.0)
                 .child(
-                    text("New issue")
-                        .key("new-issue-empty")
-                        .font(theme::LABEL)
-                        .color(theme::muted())
-                        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
-                            s.start_issue();
-                            tx.focus_when_shown("issue-title", true);
-                        }),
-                );
-        }
-        body = body.child(empty);
+                    text("No issues yet.")
+                        .key("issues-empty-title")
+                        .font(theme::BODY)
+                        .color(theme::text()),
+                )
+                .child(
+                    text("A captain files an issue when the work needs one, and it lands here.")
+                        .key("issues-empty-hint")
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                ),
+        );
     } else {
-        let mut list = col().key("issues-list").w_full().pt(6.0).pb(8.0);
-        for issue in &s.snapshot.issues {
-            list = list.child(issue_row(issue));
-        }
+        let list = col()
+            .key("issues-list")
+            .w_full()
+            .pb(8.0)
+            .child(column_header())
+            .children(s.snapshot.issues.iter().map(issue_row));
         body = body.child(
             list.scroll(ScrollSpec { stick_bottom: false })
                 .shrink()
@@ -219,40 +200,40 @@ fn issues(s: &State) -> El {
     body
 }
 
-/// The title field a new issue is typed into, above the list.
-fn compose_row(s: &State) -> El {
-    let Some(title) = &s.composing else {
-        return col();
-    };
-    let field = text_input(title, theme::BODY)
-        .key("issue-title")
-        .label_static("New issue title")
-        .single_line()
-        .grow(1.0)
-        .px(10.0)
-        .py(8.0)
-        .fill(theme::raised())
-        .radius(theme::RADIUS_CONTROL)
-        .on_edit_opt(|s: &mut State| s.composing.as_mut())
-        .on_submit(|s: &mut State, _: &mut rune::Tx| s.create_issue());
+/// The header over the list: the same three columns, on the cells' own x.
+fn column_header() -> El {
     row()
-        .key("issue-compose")
+        .key("issues-columns")
         .w_full()
+        .h(28.0)
+        .shrink()
         .px(theme::INSET)
-        .py(10.0)
-        .gap(10.0)
+        .gap(theme::ID_GAP)
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-        .child(field)
         .child(
-            text("Enter to create, Escape to cancel")
-                .key("issue-compose-hint")
+            text("ID")
+                .key("issues-column-id")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w(theme::ID_W),
+        )
+        .child(
+            text("Title")
+                .key("issues-column-title")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .grow(1.0),
+        )
+        .child(
+            text("Status")
+                .key("issues-column-status")
                 .font(theme::SMALL)
                 .color(theme::muted()),
         )
 }
 
-/// One row: a muted id, the title, the status at the right edge. No radius, no border.
+/// One row: a short id, the title, the status at the right edge. No radius, no border.
 fn issue_row(issue: &IssueView) -> El {
     let id = issue.id.clone();
     let done = issue.status == Status::Done;
@@ -262,7 +243,7 @@ fn issue_row(issue: &IssueView) -> El {
         .h(theme::ROW_H)
         .shrink()
         .px(theme::INSET)
-        .gap(12.0)
+        .gap(theme::ID_GAP)
         .center_y()
         .motion(motion::SNAPPY)
         .hover(theme::raised())
@@ -272,8 +253,7 @@ fn issue_row(issue: &IssueView) -> El {
                 .key(format!("issue-id-{}", issue.id))
                 .font(theme::SMALL)
                 .color(theme::muted())
-                .w(72.0)
-                .truncate_middle(),
+                .w(theme::ID_W),
         )
         .child(
             text(issue.title.clone())
@@ -337,6 +317,68 @@ fn issue_page(s: &State, id: &str) -> El {
                 .color(theme::muted()),
         });
 
+    let mut status_property = col()
+        .key("property-status")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Status")
+                .key("property-status-name")
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        )
+        .child(
+            row()
+                .key("issue-status")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .radius(theme::RADIUS_CONTROL)
+                .border(0.5, theme::line())
+                .center_y()
+                .motion(motion::SNAPPY)
+                .hover(theme::hover())
+                .on_press(|s: &mut State| s.toggle_status_menu())
+                .child(
+                    text(issue.status.label())
+                        .key("issue-status-value")
+                        .font(theme::BODY)
+                        .color(theme::text()),
+                ),
+        );
+
+    if s.status_menu {
+        let id = issue.id.clone();
+        status_property = status_property.child(
+            col()
+                .key("status-menu")
+                .w_full()
+                .gap(1.0)
+                .children(
+                    Status::ALL
+                        .into_iter()
+                        .filter(|status| *status != issue.status)
+                        .map(move |status| {
+                            let id = id.clone();
+                            row()
+                                .key(format!("status-{}", status.as_str()))
+                                .w_full()
+                                .h(28.0)
+                                .radius(theme::RADIUS_CONTROL)
+                                .center_y()
+                                .motion(motion::SNAPPY)
+                                .hover(theme::hover())
+                                .on_press(move |s: &mut State| s.set_status(&id, status))
+                                .child(
+                                    text(status.label())
+                                        .font(theme::BODY)
+                                        .color(theme::muted()),
+                                )
+                        }),
+                ),
+        );
+    }
+
     let properties = col()
         .key("issue-properties")
         .w(theme::SIDE_W)
@@ -347,54 +389,7 @@ fn issue_page(s: &State, id: &str) -> El {
         .gap(18.0)
         .fill(theme::panel())
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
-        .child(
-            col()
-                .key("property-status")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Status")
-                        .key("property-status-name")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                )
-                .children(Status::ALL.into_iter().map(|status| {
-                    let id = issue.id.clone();
-                    let chosen = status == issue.status;
-                    row()
-                        .key(format!("status-{}", status.as_str()))
-                        .w_full()
-                        .h(28.0)
-                        .px(8.0)
-                        .center_y()
-                        .motion(motion::SNAPPY)
-                        .hover(theme::raised())
-                        .on_press(move |s: &mut State| s.set_status(&id, status))
-                        .child(
-                            text(status.label())
-                                .font(theme::BODY)
-                                .color(if chosen { theme::text() } else { theme::muted() }),
-                        )
-                })),
-        )
-        .child(
-            col()
-                .key("property-id")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Issue")
-                        .key("property-id-name")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                )
-                .child(
-                    text(issue.id.clone())
-                        .key("issue-full-id")
-                        .font(theme::SMALL)
-                        .color(theme::text()),
-                ),
-        );
+        .child(status_property);
 
     row()
         .key("issue")
