@@ -1,5 +1,5 @@
-//! The window's state: what the daemon last said, what the person is typing, and
-//! the worker thread that keeps both apart.
+//! The window's state: what the daemon last said, what the person is typing, where they are,
+//! and the worker thread that keeps the daemon off the frame.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -56,12 +56,19 @@ pub struct Snapshot {
     pub plan: Option<PlanView>,
 }
 
-/// The page the window is on. The rail is the only way between them.
+/// The page the window is on. The rail is the only way between the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    Issues,
     #[default]
+    Issues,
     Thread,
+}
+
+impl Page {
+    /// Whether this page belongs under Issues in the rail.
+    pub fn is_issues(&self) -> bool {
+        matches!(self, Page::Issues)
+    }
 }
 
 /// Everything the window needs from the daemon.
@@ -132,19 +139,8 @@ impl Link {
             loop {
                 let command = receiver.recv_timeout(Duration::from_secs(1));
                 let message = match command {
-                    Ok(Command::Send(text)) => match backend.send(&text) {
-                        Ok(()) => match backend.snapshot() {
-                            Ok(snapshot) => Some(Message::Snapshot(snapshot)),
-                            Err(error) => Some(Message::Failed(error)),
-                        },
-                        Err(error) => Some(Message::Failed(error)),
-                    },
-                    Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => {
-                        match backend.snapshot() {
-                            Ok(snapshot) => Some(Message::Snapshot(snapshot)),
-                            Err(error) => Some(Message::Failed(error)),
-                        }
-                    }
+                    Ok(Command::Send(text)) => branch(&*backend, || backend.send(&text)),
+                    Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => read(&*backend),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 let Some(message) = message else { continue };
@@ -163,6 +159,24 @@ impl Link {
             }
         });
     }
+}
+
+/// A command that changes something: run it, then read the project again.
+fn branch(
+    backend: &dyn Backend,
+    command: impl FnOnce() -> Result<(), String>,
+) -> Option<Message> {
+    match command() {
+        Ok(()) => read(backend),
+        Err(error) => Some(Message::Failed(error)),
+    }
+}
+
+fn read(backend: &dyn Backend) -> Option<Message> {
+    Some(match backend.snapshot() {
+        Ok(snapshot) => Message::Snapshot(snapshot),
+        Err(error) => Message::Failed(error),
+    })
 }
 
 /// The window state.
@@ -216,5 +230,16 @@ impl State {
         }
         self.draft = TextEdit::default();
         self.link.send(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_knows_whether_it_belongs_under_issues() {
+        assert!(Page::Issues.is_issues());
+        assert!(!Page::Thread.is_issues());
     }
 }

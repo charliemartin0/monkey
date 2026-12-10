@@ -150,6 +150,7 @@ impl Backend for UnixBackend {
         )?;
         Ok(())
     }
+
 }
 
 fn part_view(part: &Value) -> crate::state::PartView {
@@ -177,7 +178,6 @@ fn part_view(part: &Value) -> crate::state::PartView {
         ),
     }
 }
-
 fn series_view(series: &Value) -> crate::state::SeriesView {
     crate::state::SeriesView {
         label: series["label"].as_str().unwrap_or("series").to_string(),

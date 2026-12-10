@@ -50,7 +50,9 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         scenes: SCENES,
-        ..AppSpec::new("Monkey", (980.0, 680.0), init, monkey::view::view)
+        // Capy's face, which is on this machine.
+        families: ("Noto Sans", "Adwaita Mono"),
+        ..AppSpec::new("Monkey", (1080.0, 720.0), init, monkey::view::view)
     });
 }
 

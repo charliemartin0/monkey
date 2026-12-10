@@ -6,7 +6,9 @@
 
 use std::sync::Mutex;
 
-use crate::state::{Backend, EntryView, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State};
+use crate::state::{
+    Backend, EntryView, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State,
+};
 
 /// The project the scenes show.
 pub fn snapshot() -> Snapshot {
@@ -124,14 +126,14 @@ Annotations on the plan, and the diff gate.
     }
 }
 
-/// The thread page: the transcript, the parts and the plan.
-pub fn thread_scene(state: &mut State) {
-    state.page = Page::Thread;
-}
-
 /// The issue list, the front door.
 pub fn issues_scene(state: &mut State) {
     state.page = Page::Issues;
+}
+
+/// The thread page: the transcript, the parts and the plan.
+pub fn thread_scene(state: &mut State) {
+    state.page = Page::Thread;
 }
 
 /// A daemon that is not a daemon: the scenes' data, and a send that only echoes.
@@ -163,4 +165,5 @@ impl Backend for DemoBackend {
         });
         Ok(())
     }
+
 }

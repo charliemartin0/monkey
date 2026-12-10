@@ -1,8 +1,7 @@
 //! Drawing a transcript part: a table's columns, a graph's bars or lines, a report's prose.
 //!
-//! A part is data; this is the only place that decides what it looks like. Shapes are Rune
-//! canvas shapes — no webview, no chart crate — and every label is a real text element, so the
-//! headless tree can read what a person sees.
+//! A part is data; this is the only place that decides what it looks like. Everything sits in
+//! the transcript's column at the column's width — no card around a part, no nest of panels.
 
 use rune::{Align, El, GridTrack, LineCap, Shape, canvas_with, col, row, text};
 use rune::tok::motion;
@@ -27,8 +26,8 @@ pub fn draw(part: &PartView, key: &str) -> El {
     }
 }
 
-/// Columns and rows: a distinct header, a hairline between rows, one grid so the header lines
-/// up with the body.
+/// Columns and rows, with the issue list's rules: one row height, a hairline between rows, no
+/// radius and no box. The first column starts on the transcript's own left edge.
 fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
     let tracks: Vec<GridTrack> = columns
         .iter()
@@ -41,15 +40,15 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
     let header = row()
         .key(format!("{key}-head"))
         .w_full()
+        .h(28.0)
         .grid_columns(&tracks)
-        .fill(theme::surface())
+        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
         .children(columns.iter().enumerate().map(|(index, column)| {
             text(column.clone())
                 .key(format!("{key}-head-{index}"))
-                .font(theme::LABEL)
+                .font(theme::SMALL)
                 .color(theme::muted())
-                .px(10.0)
-                .py(7.0)
+                .px(if index == 0 { 0.0 } else { 12.0 })
                 .wrap()
         }));
 
@@ -59,6 +58,7 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
             row()
                 .key(format!("{key}-row-{row_index}"))
                 .w_full()
+                .h(theme::ROW_H)
                 .grid_columns(&tracks)
                 .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
                 .children(values.iter().enumerate().map(|(index, value)| {
@@ -66,24 +66,16 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
                         .key(format!("{key}-cell-{row_index}-{index}"))
                         .font(theme::BODY)
                         .color(theme::text())
-                        .px(10.0)
-                        .py(6.0)
-                        .wrap()
+                        .px(if index == 0 { 0.0 } else { 12.0 })
+                        .truncate_middle()
                 })),
         );
     }
 
-    col()
-        .key(key)
-        .w_full()
-        .radius(theme::RADIUS)
-        .border(0.5, theme::line())
-        .clip_soft(0.0)
-        .child(header)
-        .child(body)
+    col().key(key).w_full().child(header).child(body)
 }
 
-/// A graph: its title, tick labels down the left, and bars for one series or lines for several.
+/// A graph: its caption, tick labels down the left, and bars for one series or lines for several.
 fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     let values: Vec<f64> = series
         .iter()
@@ -95,7 +87,7 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
 
     let labels = col()
         .key(format!("{key}-ticks"))
-        .w(44.0)
+        .w(40.0)
         .h(132.0)
         .shrink()
         .justify_between()
@@ -126,8 +118,7 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     let mut spine = row()
         .key(format!("{key}-axis"))
         .w_full()
-        .pl(44.0)
-        .pr(2.0)
+        .pl(40.0)
         .justify_between()
         .child(
             text(x_label(first))
@@ -152,7 +143,7 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
         legend = legend.child(
             text(series.label.clone())
                 .font(theme::SMALL)
-                .color(series_colour(index)),
+                .color(if index == 0 { theme::text() } else { theme::muted() }),
         );
     }
 
@@ -160,25 +151,16 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
         .key(key)
         .w_full()
         .gap(6.0)
-        .padding(12.0)
-        .radius(theme::RADIUS_LG)
-        .fill(theme::surface())
-        .border(0.5, theme::line())
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
-                .font(theme::STRONG)
-                .color(theme::text()),
+                .font(theme::SMALL)
+                .color(theme::muted()),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(0.0)
-                .child(labels)
-                .child(plot),
-        )
+        .child(row().w_full().child(labels).child(plot))
         .child(spine)
         .child(legend)
+        .motion(motion::SNAPPY)
 }
 
 /// The range a graph draws in: zero or the smallest value under it, and a round top above the
@@ -249,11 +231,7 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
         for (index, (_, value)) in points.iter().enumerate() {
             let x = index as f32 * slot + (slot - bar) * 0.5;
             let y = y_of(*value);
-            shape = shape.rounded_rect(
-                [x, y, bar, (floor - y).max(1.0)],
-                (bar * 0.18).min(3.0),
-                theme::accent(),
-            );
+            shape = shape.rect([x, y, bar, (floor - y).max(1.0)], theme::muted().alpha(0.45));
         }
         return shape;
     }
@@ -277,9 +255,9 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
 
 fn series_colour(index: usize) -> rune::Color {
     match index {
-        0 => theme::accent(),
+        0 => theme::text(),
         1 => theme::muted(),
-        _ => theme::accent().mix(theme::muted(), 0.5),
+        _ => theme::text().alpha(0.5),
     }
 }
 
@@ -299,35 +277,37 @@ fn x_label(value: f64) -> String {
     }
 }
 
-/// A report: its title, then headings, lists and prose — and any mermaid fence drawn.
+/// A report: its heading, then prose in the column — no panel, no box.
 fn report(key: &str, title: &str, body: &str) -> El {
-    let mut panel = col()
+    col()
         .key(key)
         .w_full()
-        .gap(6.0)
-        .padding(12.0)
-        .radius(theme::RADIUS_LG)
-        .fill(theme::surface())
-        .border(0.5, theme::line())
+        .gap(8.0)
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
-                .font(theme::STRONG)
+                .font(theme::HEADING)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
-        );
+        )
+        .child(prose(key, body))
+}
 
+/// Markdown as the window reads it: headings a step above body, lists, paragraphs, code, and a
+/// mermaid fence drawn.
+pub fn prose(key: &str, body: &str) -> El {
+    let mut prose = col().key(key).w_full().gap(8.0);
     for (index, block) in markdown::blocks(body).into_iter().enumerate() {
         let block_key = format!("{key}-{index}");
-        panel = panel.child(match block {
-            Block::Heading(text_line) => text(text_line)
+        prose = prose.child(match block {
+            Block::Heading(line) => text(line)
                 .key(block_key)
-                .font(theme::STRONG)
+                .font(theme::HEADING)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
-            Block::Subheading(text_line) => text(text_line)
+            Block::Subheading(line) => text(line)
                 .key(block_key)
                 .font(theme::LABEL)
                 .color(theme::text())
@@ -348,13 +328,12 @@ fn report(key: &str, title: &str, body: &str) -> El {
             Block::Code(lines) => col()
                 .key(block_key)
                 .w_full()
-                .gap(1.0)
-                .padding(8.0)
-                .radius(theme::RADIUS)
-                .fill(theme::bg())
+                .gap(2.0)
+                .padding(10.0)
+                .fill(theme::raised())
                 .children(lines.into_iter().map(|line| {
                     text(line)
-                        .font(theme::SMALL.mono())
+                        .font(theme::SMALL)
                         .color(theme::muted())
                         .w_full()
                         .wrap()
@@ -362,7 +341,7 @@ fn report(key: &str, title: &str, body: &str) -> El {
             Block::Mermaid(source) => diagram(&block_key, &source),
         });
     }
-    panel
+    prose
 }
 
 /// A mermaid fence drawn, or the fence as code with the reason it could not be read.
@@ -407,22 +386,20 @@ fn diagram(key: &str, source: &str) -> El {
 fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
     let mut shape = Shape::new();
     for placed in boxes {
-        shape = shape.rounded_rect(
+        shape = shape.rect(
             [placed.x, placed.y, placed.w, placed.h],
-            theme::RADIUS,
             theme::raised(),
         );
     }
     for (from, to) in lines {
-        let edge = theme::line().mix(theme::muted(), 0.65);
-        shape = shape.line(*from, *to, 1.2, LineCap::Round, edge);
+        shape = shape.line(*from, *to, 1.2, LineCap::Round, theme::muted().alpha(0.5));
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
         let length = (dx * dx + dy * dy).sqrt().max(0.01);
         let (ux, uy) = (dx / length, dy / length);
         let back = [to[0] - ux * 6.0, to[1] - uy * 6.0];
         let left = [back[0] - uy * 3.0, back[1] + ux * 3.0];
         let right = [back[0] + uy * 3.0, back[1] - ux * 3.0];
-        shape = shape.fill(vec![*to, left, right], edge);
+        shape = shape.fill(vec![*to, left, right], theme::muted().alpha(0.5));
     }
     shape
 }
@@ -432,12 +409,11 @@ fn preformatted(key: &str, source: &str, reason: &str) -> El {
         .key(key)
         .w_full()
         .gap(3.0)
-        .padding(8.0)
-        .radius(theme::RADIUS)
-        .fill(theme::bg())
+        .padding(10.0)
+        .fill(theme::raised())
         .children(source.lines().map(|line| {
             text(line.to_string())
-                .font(theme::SMALL.mono())
+                .font(theme::SMALL)
                 .color(theme::muted())
                 .w_full()
                 .wrap()
