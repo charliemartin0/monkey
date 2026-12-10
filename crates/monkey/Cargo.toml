@@ -1,0 +1,19 @@
+[package]
+name = "monkey"
+description = "The Monkey window: a Rune view of one project on a local monkeyd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "monkey"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monkey"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true }
+serde_json = { workspace = true }
