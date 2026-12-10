@@ -13,6 +13,8 @@ use monkey_fs::FsStore;
 
 use crate::api::Api;
 use crate::http;
+use crate::clock::SystemClock;
+use crate::model::ChatCompletions;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -58,7 +60,8 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let socket = store.socket_path();
     let listener = bind(&socket)?;
     let api = Arc::new(Api {
-        clock: Arc::new(crate::clock::SystemClock) as Arc<dyn Clock>,
+        model: Arc::new(ChatCompletions::new(state_root)),
+        clock: Arc::new(SystemClock) as Arc<dyn Clock>,
         store,
     });
     eprintln!("monkeyd listening on {}", socket.display());

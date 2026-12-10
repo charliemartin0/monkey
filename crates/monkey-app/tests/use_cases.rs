@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use monkey_app::ports::{Clock, ProjectRules, ProjectStore, Root};
+use monkey_app::ports::{Clock, Model, ModelError, ProjectRules, ProjectStore, Prompt, Root};
 use monkey_app::{StoreError, use_cases};
 use monkey_domain::{
     AnnotationKind, DomainError, Gate, Id, Plan, Project, Routine, Thread, Timestamp,
@@ -23,6 +23,15 @@ struct MemoryStore {
     plans: Mutex<Vec<(String, Plan)>>,
     routines: Mutex<Vec<(String, Routine)>>,
     rules: Mutex<ProjectRules>,
+}
+
+impl MemoryStore {
+    fn with_rules(rules: ProjectRules) -> MemoryStore {
+        MemoryStore {
+            rules: Mutex::new(rules),
+            ..MemoryStore::default()
+        }
+    }
 }
 
 impl ProjectStore for MemoryStore {
@@ -50,11 +59,7 @@ impl ProjectStore for MemoryStore {
             })
     }
 
-    fn append_entry(
-        &self,
-        project: &Id,
-        entry: &monkey_domain::Entry,
-    ) -> Result<(), StoreError> {
+    fn append_entry(&self, project: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
         let mut projects = self.projects.lock().unwrap();
         let stored = projects
             .iter_mut()
@@ -129,6 +134,41 @@ impl ProjectStore for MemoryStore {
     }
 }
 
+/// Records the prompt it was handed and answers with a fixed line.
+struct RecordingModel {
+    seen: Mutex<Vec<Prompt>>,
+    answer: String,
+}
+
+impl RecordingModel {
+    fn new(answer: &str) -> RecordingModel {
+        RecordingModel {
+            seen: Mutex::new(Vec::new()),
+            answer: answer.to_string(),
+        }
+    }
+
+    fn prompts(&self) -> Vec<Prompt> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Model for RecordingModel {
+    fn reply(&self, prompt: &Prompt) -> Result<String, ModelError> {
+        self.seen.lock().unwrap().push(prompt.clone());
+        Ok(self.answer.clone())
+    }
+}
+
+fn rules() -> ProjectRules {
+    ProjectRules {
+        captain: "Answer in one line.".into(),
+        crew: "Stay inside the roots.".into(),
+        notes: "The person prefers short answers.".into(),
+        agents: vec![("/tmp/demo/AGENTS.md".into(), "Run the tests.".into())],
+    }
+}
+
 #[test]
 fn creating_a_project_makes_its_captain_with_it() {
     let store = MemoryStore::default();
@@ -145,6 +185,81 @@ fn a_second_project_for_the_same_folder_is_refused() {
     let first = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let error = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap_err();
     assert!(error.to_string().contains(first.id().as_str()), "{error}");
+}
+
+#[test]
+fn a_turn_sends_the_rules_and_stores_both_halves() {
+    let store = MemoryStore::with_rules(rules());
+    let model = RecordingModel::new("done");
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let (message, answer) = use_cases::take_turn(
+        &store,
+        &model,
+        &FixedClock,
+        project.id().as_str(),
+        project.thread().id().as_str(),
+        "hello",
+    )
+    .unwrap();
+
+    assert_eq!(message.text(), "hello");
+    assert_eq!(answer.text(), "done");
+
+    let prompt = &model.prompts()[0];
+    assert!(prompt.system.contains("Answer in one line."));
+    assert!(prompt.system.contains("Run the tests."));
+    assert!(prompt.system.contains("The person prefers short answers."));
+    assert_eq!(prompt.history.len(), 1);
+    assert_eq!(prompt.history[0].text, "hello");
+
+    let stored = store.project(project.id()).unwrap();
+    assert_eq!(stored.thread().entries().len(), 2);
+    assert_eq!(stored.thread().entries()[1].text(), "done");
+}
+
+#[test]
+fn a_failed_model_call_leaves_the_persons_message_stored() {
+    struct Broken;
+    impl Model for Broken {
+        fn reply(&self, _: &Prompt) -> Result<String, ModelError> {
+            Err(ModelError::Unconfigured("no key".into()))
+        }
+    }
+    let store = MemoryStore::with_rules(rules());
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+
+    let error = use_cases::take_turn(
+        &store,
+        &Broken,
+        &FixedClock,
+        project.id().as_str(),
+        project.thread().id().as_str(),
+        "are you there?",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no key"), "{error}");
+
+    let stored = store.project(project.id()).unwrap();
+    assert_eq!(stored.thread().entries().len(), 1, "the person's words survive");
+    assert_eq!(stored.thread().entries()[0].text(), "are you there?");
+}
+
+#[test]
+fn a_turn_on_a_thread_that_is_not_the_captains_is_refused() {
+    let store = MemoryStore::with_rules(rules());
+    let model = RecordingModel::new("hi");
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let error = use_cases::take_turn(
+        &store,
+        &model,
+        &FixedClock,
+        project.id().as_str(),
+        "someone-else",
+        "hello",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("thread"), "{error}");
+    assert!(model.prompts().is_empty(), "the model was never called");
 }
 
 #[test]

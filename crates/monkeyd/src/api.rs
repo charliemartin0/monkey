@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use monkey_app::ports::StoreError;
-use monkey_app::{Clock, ProjectStore, UseCaseError, use_cases};
+use monkey_app::ports::{ModelError, StoreError};
+use monkey_app::{Clock, Model, ProjectStore, UseCaseError, use_cases};
 use monkey_domain::{Annotation, AnnotationKind, Entry, Plan, Project};
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
@@ -14,6 +14,7 @@ use crate::http::{Request, Response};
 
 pub struct Api {
     pub store: Arc<FsStore>,
+    pub model: Arc<dyn Model>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -65,6 +66,22 @@ impl Api {
                     "entries": project.thread().entries().iter().map(entry_json).collect::<Vec<_>>(),
                 })))
             }
+            ("POST", ["projects", id, "threads", thread, "messages"]) => {
+                let text = field(&request.body, "text")?;
+                let (message, answer) = use_cases::take_turn(
+                    self.store(),
+                    &*self.model,
+                    &*self.clock,
+                    id,
+                    thread,
+                    &text,
+                )?;
+                Ok(Response::json(
+                    201,
+                    &json!({ "entries": [entry_json(&message), entry_json(&answer)] }),
+                ))
+            }
+            ("GET", ["config"]) => Ok(Response::ok(&self.config_json())),
             ("GET", ["projects", id, "plans"]) => {
                 let plans = use_cases::plans(self.store(), id)?;
                 Ok(Response::ok(&json!({
@@ -133,6 +150,31 @@ impl Api {
         }
     }
 
+    fn config_json(&self) -> Value {
+        match crate::config::ModelConfig::load(self.store.root()) {
+            Ok(config) => match config.read_key() {
+                Ok(_) => json!({
+                    "base_url": config.base_url,
+                    "model": config.model,
+                    "key_file": config.key_file,
+                    "key": "present",
+                }),
+                Err(error) => json!({
+                    "base_url": config.base_url,
+                    "model": config.model,
+                    "key_file": config.key_file,
+                    "key": "missing",
+                    "error": error.to_string(),
+                }),
+            },
+            Err(error) => json!({
+                "base_url": Value::Null,
+                "model": Value::Null,
+                "key": "missing",
+                "error": error.to_string(),
+            }),
+        }
+    }
 }
 
 fn failure(error: UseCaseError) -> Response {
@@ -143,6 +185,10 @@ fn failure(error: UseCaseError) -> Response {
             StoreError::AlreadyExists { .. } => 409,
             StoreError::Invalid { .. } => 500,
             StoreError::Failed(_) => 500,
+        },
+        UseCaseError::Model(model) => match model {
+            ModelError::Unconfigured(_) => 503,
+            _ => 502,
         },
     };
     Response::error(status, error.to_string())

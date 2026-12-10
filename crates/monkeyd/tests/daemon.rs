@@ -1,67 +1,13 @@
 //! The daemon as a process: it creates a project and its captain, keeps them
 //! across a restart, and refuses to run twice on one state root.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
-use monkeyd::Client;
+use common::{BIN, Daemon, folder};
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_monkeyd");
-
-struct Daemon {
-    child: Child,
-    state: PathBuf,
-}
-
-impl Daemon {
-    fn start(state: &Path) -> Daemon {
-        let child = Command::new(BIN)
-            .arg("--state")
-            .arg(state)
-            .arg("serve")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("monkeyd starts");
-        let daemon = Daemon {
-            child,
-            state: state.to_path_buf(),
-        };
-        daemon.wait_until_live();
-        daemon
-    }
-
-    fn client(&self) -> Client {
-        Client::new(self.state.join("monkey.sock"))
-    }
-
-    fn wait_until_live(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if self.client().get("/health").is_ok() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("monkeyd never answered on {}", self.state.display());
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn folder(root: &Path, name: &str) -> PathBuf {
-    let folder = root.join(name);
-    fs::create_dir_all(&folder).unwrap();
-    folder
-}
 
 #[test]
 fn the_daemon_creates_a_project_with_its_captain_and_the_state_survives_a_restart() {
@@ -83,6 +29,7 @@ fn the_daemon_creates_a_project_with_its_captain_and_the_state_survives_a_restar
         assert!(dir.join("captain.md").is_file());
         assert!(dir.join("notes.md").is_file());
         assert!(dir.join("crew.md").is_file());
+        daemon.stop();
         project
     };
 

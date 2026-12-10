@@ -19,6 +19,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+ureq = "2"
+rpassword = "7"
 
 [dev-dependencies]
 tempfile = { workspace = true }

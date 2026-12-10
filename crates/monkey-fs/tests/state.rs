@@ -4,9 +4,9 @@
 use std::fs;
 use std::path::Path;
 
-use monkey_app::ports::{Clock, ProjectStore};
+use monkey_app::ports::{Clock, Model, ModelError, Prompt, ProjectStore};
 use monkey_app::use_cases;
-use monkey_domain::{AnnotationKind, Entry, Gate, Role, Routine, Timestamp};
+use monkey_domain::{AnnotationKind, Gate, Routine, Timestamp};
 use monkey_fs::FsStore;
 use tempfile::TempDir;
 
@@ -15,6 +15,14 @@ struct FixedClock;
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
         Timestamp::from_millis(1_700_000_000_000)
+    }
+}
+
+struct Echo;
+
+impl Model for Echo {
+    fn reply(&self, prompt: &Prompt) -> Result<String, ModelError> {
+        Ok(format!("you said: {}", prompt.history.last().unwrap().text))
     }
 }
 
@@ -55,7 +63,7 @@ fn creating_a_project_writes_its_captain_and_keeps_agents_md_out_of_kit_state() 
 }
 
 #[test]
-fn a_transcript_reads_back_after_reopening() {
+fn a_project_and_its_conversation_read_back_after_reopening() {
     let tmp = TempDir::new().unwrap();
     let folder = folder(tmp.path(), "talk");
     let root = tmp.path().join("state");
@@ -63,22 +71,15 @@ fn a_transcript_reads_back_after_reopening() {
         let store = FsStore::open(&root).unwrap();
         let project =
             use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        let hello = Entry::new(
-            monkey_domain::Id::parse("e1").unwrap(),
-            FixedClock.now(),
-            Role::Person,
+        use_cases::take_turn(
+            &store,
+            &Echo,
+            &FixedClock,
+            project.id().as_str(),
+            project.thread().id().as_str(),
             "hello",
         )
         .unwrap();
-        let answer = Entry::new(
-            monkey_domain::Id::parse("e2").unwrap(),
-            FixedClock.now(),
-            Role::Captain,
-            "you said: hello",
-        )
-        .unwrap();
-        store.append_entry(project.id(), &hello).unwrap();
-        store.append_entry(project.id(), &answer).unwrap();
         project
     };
 
@@ -86,11 +87,11 @@ fn a_transcript_reads_back_after_reopening() {
     let listed = store.projects().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id(), project.id());
-    let transcript = listed[0].thread().entries();
+    let transcript = &listed[0].thread().entries();
     assert_eq!(transcript.len(), 2);
     assert_eq!(transcript[0].text(), "hello");
-    assert_eq!(transcript[1].role(), Role::Captain);
     assert_eq!(transcript[1].text(), "you said: hello");
+    assert_eq!(transcript[1].role(), monkey_domain::Role::Captain);
 }
 
 #[test]
