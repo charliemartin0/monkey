@@ -219,6 +219,56 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
 }
 
 #[test]
+fn the_model_reads_a_table_and_a_graph_as_named_parts() {
+    use monkey_domain::{Part, Point, Series};
+
+    struct TableBackend;
+    impl Model for TableBackend {
+        fn reply(&self, prompt: &Prompt) -> Result<String, ModelError> {
+            assert_eq!(
+                prompt.history[0].text,
+                "The week.\n[table: 2 columns, 1 rows]\n[graph: Requests, 1 series]"
+            );
+            Ok("read it".into())
+        }
+    }
+
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let parts = vec![
+        Part::text("The week."),
+        Part::table(
+            vec!["day".into(), "requests".into()],
+            vec![vec!["mon".into(), "3".into()]],
+        )
+        .unwrap(),
+        Part::graph(
+            "Requests",
+            vec![Series::new("requests", vec![Point::new(0.0, 3.0)]).unwrap()],
+        )
+        .unwrap(),
+    ];
+    let entry = monkey_domain::Entry::from_parts(
+        Id::parse("e1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Person,
+        parts,
+    )
+    .unwrap();
+    store.append_entry(project.id(), &entry).unwrap();
+
+    use_cases::take_turn(
+        &store,
+        &TableBackend,
+        &FixedClock,
+        project.id().as_str(),
+        project.thread().id().as_str(),
+        "and now?",
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_failed_model_call_leaves_the_persons_message_stored() {
     struct Broken;
     impl Model for Broken {

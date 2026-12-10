@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Plan, Project, Role, Routine,
-    Timestamp,
+    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Part, Plan, Point, Project, Role,
+    Routine, Series, Timestamp,
 };
 
 fn id(value: &str) -> Id {
@@ -71,6 +71,74 @@ fn an_entry_cannot_be_empty_and_a_person_can_talk_to_the_captain() {
     .unwrap();
     project.record(entry.clone());
     assert_eq!(project.thread().entries(), [entry]);
+}
+
+#[test]
+fn an_entry_can_carry_a_table_a_graph_and_a_report_beside_its_text() {
+    let series = Series::new(
+        "requests",
+        vec![Point::new(0.0, 3.0), Point::new(1.0, 9.0)],
+    )
+    .unwrap();
+    let parts = vec![
+        Part::text("The week in numbers."),
+        Part::table(
+            vec!["day".into(), "requests".into()],
+            vec![
+                vec!["mon".into(), "3".into()],
+                vec!["tue".into(), "9".into()],
+            ],
+        )
+        .unwrap(),
+        Part::graph("Requests", vec![series]).unwrap(),
+        Part::report("Write-up", "Three on Monday, nine on Tuesday.").unwrap(),
+    ];
+    let entry = Entry::from_parts(
+        id("e1"),
+        Timestamp::from_millis(2),
+        Role::Captain,
+        parts.clone(),
+    )
+    .unwrap();
+
+    assert_eq!(entry.parts(), parts.as_slice());
+    assert_eq!(entry.text(), "The week in numbers.");
+    assert_eq!(
+        entry.parts()[1].summary(),
+        "[table: 2 columns, 2 rows]",
+        "a part the reader cannot see is still named"
+    );
+    assert_eq!(entry.parts()[2].summary(), "[graph: Requests, 1 series]");
+    assert_eq!(entry.parts()[3].summary(), "[report: Write-up]");
+}
+
+#[test]
+fn a_table_row_that_does_not_fit_its_columns_is_refused() {
+    let error = Part::table(
+        vec!["a".into(), "b".into()],
+        vec![vec!["only one".into()]],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("2 values"), "{error}");
+    assert!(Part::table(vec![], vec![]).is_err());
+}
+
+#[test]
+fn a_graph_needs_a_title_a_series_and_a_point() {
+    assert!(Part::graph("", vec![Series::new("s", vec![Point::new(0.0, 1.0)]).unwrap()]).is_err());
+    assert!(Part::graph("throughput", vec![]).is_err());
+    assert!(Series::new("s", vec![]).is_err());
+    assert!(Series::new("", vec![Point::new(0.0, 1.0)]).is_err());
+}
+
+#[test]
+fn an_entry_needs_at_least_one_part_and_not_only_blank_ones() {
+    let at = Timestamp::from_millis(1);
+    assert!(Entry::from_parts(id("e1"), at, Role::Person, vec![]).is_err());
+    assert!(
+        Entry::from_parts(id("e1"), at, Role::Person, vec![Part::text("   ")]).is_err()
+    );
+    assert!(Part::report("", "body").is_err());
 }
 
 #[test]

@@ -18,5 +18,5 @@ pub use id::Id;
 pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
 pub use project::{Captain, Project};
 pub use routine::Routine;
-pub use thread::{Entry, Role, Thread};
+pub use thread::{Entry, Part, Point, Role, Series, Thread};
 pub use time::Timestamp;

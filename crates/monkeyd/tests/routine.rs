@@ -70,7 +70,8 @@ fn a_routine_wakes_the_captain_with_no_model_call() {
     assert_eq!(routine["every_secs"], 1);
 
     let entries = wait_for_routine_entry(&daemon, &project);
-    assert_eq!(entries[0]["text"], "read the notes");
+    assert_eq!(entries[0]["parts"][0]["kind"], "text");
+    assert_eq!(entries[0]["parts"][0]["text"], "read the notes");
     assert!(mock.requests().is_empty(), "a routine calls no model");
 
     let routines: Value = daemon

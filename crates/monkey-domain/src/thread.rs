@@ -1,4 +1,8 @@
 //! A captain's thread: everything said on the project, oldest first.
+//!
+//! An entry is a sequence of parts. Text is one kind; a table, a graph and a
+//! report are others. The data belongs to the entry; drawing it belongs to the
+//! window.
 
 use crate::{DomainError, Id, Timestamp};
 
@@ -15,31 +19,174 @@ pub enum Role {
     System,
 }
 
-/// One line of a transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One point in a graph series.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub fn new(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+}
+
+/// One series in a graph: a label and its points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Series {
+    label: String,
+    points: Vec<Point>,
+}
+
+impl Series {
+    pub fn new(label: impl Into<String>, points: Vec<Point>) -> Result<Series, DomainError> {
+        let label = label.into();
+        if label.trim().is_empty() {
+            return Err(DomainError::invalid("a graph series needs a label"));
+        }
+        if points.is_empty() {
+            return Err(DomainError::invalid(format!(
+                "graph series {label:?} needs at least one point"
+            )));
+        }
+        if points.iter().any(|point| !point.x.is_finite() || !point.y.is_finite()) {
+            return Err(DomainError::invalid(format!(
+                "graph series {label:?} has a point that is not a number"
+            )));
+        }
+        Ok(Series { label, points })
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+}
+
+/// One part of a transcript entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    /// Prose.
+    Text { text: String },
+    /// Columns and rows of values.
+    Table { columns: Vec<String>, rows: Vec<Vec<String>> },
+    /// Numbers to draw as a graph, and the series they belong to.
+    Graph { title: String, series: Vec<Series> },
+    /// A written report: a title and its body.
+    Report { title: String, body: String },
+}
+
+impl Part {
+    pub fn text(text: impl Into<String>) -> Part {
+        Part::Text { text: text.into() }
+    }
+
+    /// A table whose rows all have a value for every column.
+    pub fn table(
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    ) -> Result<Part, DomainError> {
+        if columns.is_empty() {
+            return Err(DomainError::invalid("a table needs at least one column"));
+        }
+        if rows.iter().any(|row| row.len() != columns.len()) {
+            return Err(DomainError::invalid(format!(
+                "every table row needs {} values",
+                columns.len()
+            )));
+        }
+        Ok(Part::Table { columns, rows })
+    }
+
+    /// A graph needs a title and at least one series with points.
+    pub fn graph(title: impl Into<String>, series: Vec<Series>) -> Result<Part, DomainError> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(DomainError::invalid("a graph needs a title"));
+        }
+        if series.is_empty() {
+            return Err(DomainError::invalid("a graph needs at least one series"));
+        }
+        Ok(Part::Graph { title, series })
+    }
+
+    pub fn report(title: impl Into<String>, body: impl Into<String>) -> Result<Part, DomainError> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(DomainError::invalid("a report needs a title"));
+        }
+        Ok(Part::Report {
+            title,
+            body: body.into(),
+        })
+    }
+
+    /// How the part reads to anything that only takes text: the model, a log, a
+    /// window that does not draw graphs yet.
+    pub fn summary(&self) -> String {
+        match self {
+            Part::Text { text } => text.clone(),
+            Part::Table { columns, rows } => {
+                format!("[table: {} columns, {} rows]", columns.len(), rows.len())
+            }
+            Part::Graph { title, series } => {
+                format!("[graph: {title}, {} series]", series.len())
+            }
+            Part::Report { title, .. } => format!("[report: {title}]"),
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        match self {
+            Part::Text { text } => text.trim().is_empty(),
+            Part::Table { rows, .. } => rows.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// One line of a transcript: identity, time, who wrote it, and its parts.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     id: Id,
     at: Timestamp,
     role: Role,
-    text: String,
+    parts: Vec<Part>,
 }
 
 impl Entry {
+    /// An entry of one text part.
     pub fn new(
         id: Id,
         at: Timestamp,
         role: Role,
         text: impl Into<String>,
     ) -> Result<Entry, DomainError> {
-        let text = text.into();
-        if text.trim().is_empty() {
+        Entry::from_parts(id, at, role, vec![Part::text(text)])
+    }
+
+    /// An entry of several parts.
+    pub fn from_parts(
+        id: Id,
+        at: Timestamp,
+        role: Role,
+        parts: Vec<Part>,
+    ) -> Result<Entry, DomainError> {
+        if parts.is_empty() {
+            return Err(DomainError::invalid("an entry needs at least one part"));
+        }
+        if parts.iter().all(Part::is_blank) {
             return Err(DomainError::invalid("an entry cannot be empty"));
         }
         Ok(Entry {
             id,
             at,
             role,
-            text,
+            parts,
         })
     }
 
@@ -55,13 +202,25 @@ impl Entry {
         self.role
     }
 
-    pub fn text(&self) -> &str {
-        &self.text
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// Every text part, joined. Non-text parts are not invented into text.
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
 /// The captain's thread. Created with the project, never on its own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Thread {
     id: Id,
     entries: Vec<Entry>,

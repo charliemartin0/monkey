@@ -6,7 +6,7 @@ use crate::{DomainError, Entry, Id, Thread, Timestamp};
 ///
 /// There is no captain without a project and no project without a captain, so
 /// the only way to make a captain is to make a project.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Project {
     id: Id,
     name: String,
@@ -19,7 +19,7 @@ pub struct Project {
 ///
 /// Its fields are private and it has no constructor of its own: a captain comes
 /// into being inside [`Project::start`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Captain {
     thread: Thread,
 }

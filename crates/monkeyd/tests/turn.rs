@@ -43,8 +43,9 @@ fn one_turn_reaches_the_model_and_the_reply_survives_a_restart() {
                 &json!({ "text": "hello captain" }),
             )
             .unwrap();
-        assert_eq!(answer["entries"][0]["text"], "hello captain");
-        assert_eq!(answer["entries"][1]["text"], "the captain answers");
+        assert_eq!(answer["entries"][0]["parts"][0]["kind"], "text");
+        assert_eq!(answer["entries"][0]["parts"][0]["text"], "hello captain");
+        assert_eq!(answer["entries"][1]["parts"][0]["text"], "the captain answers");
         assert_eq!(answer["entries"][1]["role"], "captain");
         daemon.stop();
         project
@@ -65,8 +66,8 @@ fn one_turn_reaches_the_model_and_the_reply_survives_a_restart() {
         .unwrap();
     let entries = transcript["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
-    assert_eq!(entries[0]["text"], "hello captain");
-    assert_eq!(entries[1]["text"], "the captain answers");
+    assert_eq!(entries[0]["parts"][0]["text"], "hello captain");
+    assert_eq!(entries[1]["parts"][0]["text"], "the captain answers");
 }
 
 #[test]
@@ -191,7 +192,7 @@ fn a_missing_key_is_an_error_the_window_can_show_and_the_message_stays() {
         .unwrap();
     let entries = transcript["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "the person's message is kept: {entries:?}");
-    assert_eq!(entries[0]["text"], "anyone there?");
+    assert_eq!(entries[0]["parts"][0]["text"], "anyone there?");
     assert!(mock.requests().is_empty(), "no request without a key");
 
     let config = daemon.client().get("/config").unwrap();
