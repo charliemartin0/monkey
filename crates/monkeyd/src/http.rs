@@ -47,6 +47,8 @@ impl Response {
             404 => "Not Found",
             405 => "Method Not Allowed",
             409 => "Conflict",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
             _ => "Internal Server Error",
         }
     }
@@ -93,13 +95,13 @@ pub fn read_request(stream: &mut UnixStream) -> io::Result<Option<Request>> {
 
     let mut content_length = 0usize;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value
-                    .trim()
-                    .parse()
-                    .map_err(|_| invalid("bad Content-Length"))?;
-            }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid("bad Content-Length"))?;
         }
     }
     if content_length > MAX_BODY {

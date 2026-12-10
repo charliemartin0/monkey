@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/monkey-core", "crates/monkeyd"]
+members = [
+    "crates/monkey-domain",
+    "crates/monkey-app",
+    "crates/monkey-fs",
+    "crates/monkeyd",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,3 +21,5 @@ toml = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2"
 tempfile = "3"
+ureq = "2"
+rpassword = "7"

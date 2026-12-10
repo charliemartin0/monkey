@@ -11,7 +11,9 @@ name = "monkeyd"
 path = "src/main.rs"
 
 [dependencies]
-monkey-core = { path = "../monkey-core" }
+monkey-app = { path = "../monkey-app" }
+monkey-domain = { path = "../monkey-domain" }
+monkey-fs = { path = "../monkey-fs" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

@@ -208,10 +208,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "monkey-core"
+name = "monkey-app"
+version = "0.1.0"
+dependencies = [
+ "monkey-domain",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "monkey-domain"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "monkey-fs"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "monkey-app",
+ "monkey-domain",
  "serde",
  "serde_json",
  "tempfile",
@@ -224,7 +242,9 @@ name = "monkeyd"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "monkey-core",
+ "monkey-app",
+ "monkey-domain",
+ "monkey-fs",
  "serde",
  "serde_json",
  "tempfile",

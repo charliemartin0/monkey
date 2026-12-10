@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use monkey_core::Store;
+use monkey_app::Clock;
+use monkey_fs::FsStore;
 
 use crate::api::Api;
 use crate::http;
@@ -18,7 +19,7 @@ pub enum ServerError {
     #[error("another monkeyd is already listening on {0}")]
     AlreadyRunning(PathBuf),
     #[error("state error: {0}")]
-    Store(#[from] monkey_core::StoreError),
+    Store(#[from] monkey_app::StoreError),
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -53,10 +54,13 @@ pub fn bind(socket: &Path) -> Result<UnixListener, ServerError> {
 
 /// Serves until the process is stopped.
 pub fn serve(state_root: &Path) -> Result<(), ServerError> {
-    let store = Store::open(state_root)?;
+    let store = Arc::new(FsStore::open(state_root)?);
     let socket = store.socket_path();
     let listener = bind(&socket)?;
-    let api = Arc::new(Api { store });
+    let api = Arc::new(Api {
+        clock: Arc::new(crate::clock::SystemClock) as Arc<dyn Clock>,
+        store,
+    });
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {
         let stream = match connection {

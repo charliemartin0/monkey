@@ -1,0 +1,69 @@
+//! The ports the use cases need, and what crossing them can fail with.
+//!
+//! Implementations live outside this crate: the filesystem under a state root,
+//! an OpenAI-compatible endpoint over HTTP, and the system clock.
+
+use monkey_domain::{Id, Plan, Project, Routine, Timestamp};
+
+/// Millisecond time. Tests use a clock they control.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+/// A folder a project is created from, resolved and named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The canonical path.
+    pub path: String,
+    /// The folder's own name, used for the project.
+    pub name: String,
+}
+
+/// The rules a turn is built from, read fresh for every turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectRules {
+    /// `captain.md` in kit state.
+    pub captain: String,
+    /// `crew.md` in kit state.
+    pub crew: String,
+    /// `notes.md` in kit state.
+    pub notes: String,
+    /// `AGENTS.md` from each project root, with the path it came from.
+    pub agents: Vec<(String, String)>,
+}
+
+/// Persistence: projects with their captains, plans with their markup.
+pub trait ProjectStore: Send + Sync {
+    /// Resolves a folder the person pointed at into a canonical root.
+    fn resolve_root(&self, folder: &str) -> Result<Root, StoreError>;
+    fn projects(&self) -> Result<Vec<Project>, StoreError>;
+    fn project(&self, id: &Id) -> Result<Project, StoreError>;
+    fn save_project(&self, project: &Project) -> Result<(), StoreError>;
+    /// The captain's rules, the crew's rules and every `AGENTS.md`.
+    fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError>;
+    fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;
+    fn plan(&self, project: &Id, plan: &Id) -> Result<Plan, StoreError>;
+    fn save_plan(&self, project: &Id, plan: &Plan) -> Result<(), StoreError>;
+    fn routines(&self, project: &Id) -> Result<Vec<Routine>, StoreError>;
+    fn save_routine(&self, project: &Id, routine: &Routine) -> Result<(), StoreError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("{kind} {id} not found")]
+    NotFound { kind: &'static str, id: String },
+    #[error("project {id} already covers {root}")]
+    AlreadyExists { id: String, root: String },
+    #[error("{what} on disk is not valid: {why}")]
+    Invalid { what: &'static str, why: String },
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UseCaseError {
+    #[error(transparent)]
+    Domain(#[from] monkey_domain::DomainError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}

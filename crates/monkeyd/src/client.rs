@@ -67,7 +67,7 @@ impl Client {
 
 /// Where a daemon for this state root listens.
 pub fn socket_for(state_root: &Path) -> PathBuf {
-    monkey_core::Store::open(state_root)
+    monkey_fs::FsStore::open(state_root)
         .map(|store| store.socket_path())
         .unwrap_or_else(|_| state_root.join("monkey.sock"))
 }
