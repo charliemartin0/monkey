@@ -26,6 +26,21 @@ pub fn raised() -> Color {
     ink("#1a1a1b")
 }
 
+/// The fill under the open item in the rail: the ground, one shade up.
+pub fn selected() -> Color {
+    Color::WHITE.alpha(0.06)
+}
+
+/// The fill under a row the pointer is on: half of a selection.
+pub fn hover() -> Color {
+    Color::WHITE.alpha(0.03)
+}
+
+/// Nothing at all, for a mark that is not drawn.
+pub fn clear() -> Color {
+    Color::WHITE.alpha(0.0)
+}
+
 /// Primary ink.
 pub fn text() -> Color {
     ink("#ebebec")
@@ -112,6 +127,8 @@ mod tests {
     fn elevation_is_lightness_and_a_hairline_is_almost_nothing() {
         assert!(ground().luminance() < panel().luminance());
         assert!(panel().luminance() < raised().luminance());
+        assert!(hover().a < selected().a, "hover is quieter than selection");
+        assert!(selected().a < 0.1, "a selection is a fill, not a block");
         assert!(line().a < 0.1, "a hairline is white at eight percent");
     }
 
