@@ -4,3 +4,4 @@ Cargo.lock.bak
 model.key
 *.png
 !.github/
+.capy-managed.json
