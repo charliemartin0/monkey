@@ -231,6 +231,13 @@ fn open_thread(runtime: &mut Runtime<State>) {
     click(runtime, "captain-c1");
 }
 
+/// Runs frames until every spring has landed.
+fn settle(runtime: &mut Runtime<State>) {
+    for _ in 0..30 {
+        runtime.frame(0.1);
+    }
+}
+
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(0.0);
@@ -299,6 +306,95 @@ fn a_captains_caret_opens_the_issues_it_filed_and_nothing_else() {
     click(&mut runtime, "captain-c1-caret");
     let closed = shown(&runtime);
     assert!(!closed.contains("Draw the parts"), "the caret closes it again: {closed}");
+}
+
+/// The box one element is drawn in.
+fn boxed(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .map(|element| element.rect)
+        .unwrap_or_else(|| panic!("{key} is drawn"))
+}
+
+#[test]
+fn a_rail_of_thirty_filings_keeps_its_row_heights_and_scrolls() {
+    let fake = Fake::filled();
+    {
+        let mut held = fake.snapshot.lock().unwrap();
+        let snapshot = held.as_mut().expect("the fixture reads");
+        for index in 0..30 {
+            snapshot.issues.push(IssueView {
+                id: format!("01m9brk{index:04}"),
+                captain: "c1".into(),
+                title: format!("Follow up on the retry backlog, batch {index}"),
+                status: match index % 3 {
+                    0 => Status::Todo,
+                    1 => Status::InProgress,
+                    _ => Status::Done,
+                },
+                body: String::new(),
+            });
+        }
+    }
+    let mut runtime = runtime_with(Arc::new(fake));
+    click(&mut runtime, "captain-c1-caret");
+    settle(&mut runtime);
+
+    let scroll = boxed(&runtime, "rail-scroll");
+    let rows = boxed(&runtime, "rail-rows");
+    assert!(
+        rows[3] > scroll[3],
+        "the filings outgrow the rail and scroll: {rows:?} against {scroll:?}"
+    );
+
+    let mut previous = boxed(&runtime, "captain-c1")[1];
+    assert_eq!(boxed(&runtime, "captain-c1")[3], 28.0, "a captain is 28pt");
+    for index in 0..3 {
+        let row = boxed(&runtime, &format!("issue-01m9brk{index:04}"));
+        assert_eq!(row[3], 26.0, "a filing keeps its 26pt: {row:?}");
+        assert!(row[1] > previous, "a filing starts under the one before it");
+        previous = row[1];
+    }
+
+    let second = boxed(&runtime, "captain-c2");
+    assert_eq!(second[3], 28.0, "the next captain is not squeezed either");
+    let last = boxed(&runtime, "issue-01m9brk0029");
+    assert!(
+        last[1] + last[3] <= rows[1] + rows[3] - 10.0 + 0.5,
+        "the rail's 10pt bottom padding survives under the last filing: {last:?} in {rows:?}"
+    );
+}
+
+#[test]
+fn a_carets_target_is_larger_than_the_glyph_it_draws() {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let hit = boxed(&runtime, "captain-c1-caret");
+    assert_eq!([hit[2], hit[3]], [20.0, 20.0], "a forgiving target: {hit:?}");
+    let name = boxed(&runtime, "captain-c1-name");
+    assert!((hit[1]..hit[1] + hit[3]).contains(&(name[1] + name[3] * 0.5)), "centred on the name");
+}
+
+#[test]
+fn the_open_item_is_one_accent_bar_flush_with_the_row_it_marks() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    let row = boxed(&runtime, "captain-c1");
+    let mark = boxed(&runtime, "captain-c1-mark");
+    assert_eq!(mark[0], row[0], "the mark is flush with the row's left edge");
+    assert_eq!(mark[2], 2.0, "and two points wide");
+
+    click(&mut runtime, "captain-c1-caret");
+    click(&mut runtime, "issue-01m9scn0001");
+    let row = boxed(&runtime, "issue-01m9scn0001");
+    let mark = boxed(&runtime, "issue-01m9scn0001-mark");
+    assert_eq!(mark[0], row[0], "one rule for a filing too");
+
+    open_palette(&mut runtime);
+    let row = boxed(&runtime, "palette-item-0");
+    let mark = boxed(&runtime, "palette-item-0-mark");
+    assert_eq!(mark[0], row[0], "and one for the palette's row");
+    assert_eq!(mark[2], 2.0);
 }
 
 #[test]

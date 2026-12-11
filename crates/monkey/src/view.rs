@@ -45,15 +45,27 @@ fn rail(s: &State) -> El {
     let name = project
         .map(|project| project.name.clone())
         .unwrap_or_else(|| "Monkey".to_string());
-    let mut rail = col()
+    let mut rows = col()
+        .key("rail-rows")
+        .w_full()
+        .px(8.0)
+        .pb(10.0)
+        .gap(1.0);
+    for captain in &s.snapshot.captains {
+        rows = rows.child(captain_row(s, captain));
+        if s.expanded.iter().any(|known| known == &captain.id) {
+            for issue in s.issues_of(&captain.id) {
+                rows = rows.child(issue_row(s, issue));
+            }
+        }
+    }
+
+    col()
         .key("rail")
         .w(theme::RAIL_W)
         .h_full()
         .shrink()
         .pt(12.0)
-        .px(8.0)
-        .pb(10.0)
-        .gap(1.0)
         .fill(theme::ground())
         .border_sides([0.0, 0.5, 0.0, 0.0], theme::line())
         .child(
@@ -66,17 +78,17 @@ fn rail(s: &State) -> El {
                 .pb(10.0)
                 .w_full()
                 .truncate_middle(),
-        );
-
-    for captain in &s.snapshot.captains {
-        rail = rail.child(captain_row(s, captain));
-        if s.expanded.iter().any(|known| known == &captain.id) {
-            for issue in s.issues_of(&captain.id) {
-                rail = rail.child(issue_row(s, issue));
-            }
-        }
-    }
-    rail
+        )
+        .child(
+            col()
+                .key("rail-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(rows),
+        )
 }
 
 /// A captain: its name, and the caret that opens the issues it filed. Pressing the name opens
@@ -91,7 +103,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .key(format!("captain-{}", captain.id))
         .w_full()
         .h(28.0)
-        .shrink()
+        .shrink_by(0.0)
         .px(8.0)
         .gap(6.0)
         .center_y()
@@ -100,13 +112,14 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .hover(theme::hover())
         .fill(if active { theme::selected() } else { theme::ground() })
         .on_press(move |s: &mut State| s.open_captain(&id));
-    item = item.child(if has_work {
-        caret(open)
-            .key(format!("captain-{}-caret", captain.id))
-            .on_press(move |s: &mut State| s.toggle_captain(&caret_id))
-    } else {
-        spacer().w(10.0).shrink()
-    });
+    item = item.child(el().w(10.0).h(10.0).shrink());
+    if has_work {
+        item = item.child(
+            caret(open)
+                .key(format!("captain-{}-caret", captain.id))
+                .on_press(move |s: &mut State| s.toggle_captain(&caret_id)),
+        );
+    }
     item = item.child(
         text(captain.name.clone())
             .key(format!("captain-{}-name", captain.id))
@@ -119,10 +132,9 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         item = item.child(
             el()
                 .key(format!("captain-{}-mark", captain.id))
-                .w(2.0)
-                .h(12.0)
-                .fill(theme::accent())
-                .shrink(),
+                .absolute(0.0, 8.0)
+                .size(2.0, 12.0)
+                .fill(theme::accent()),
         );
     }
     item
@@ -132,12 +144,12 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
 fn issue_row(s: &State, issue: &IssueView) -> El {
     let active = s.page == Page::Issue(issue.id.clone());
     let id = issue.id.clone();
-    row()
+    let mut item = row()
         .key(format!("issue-{}", issue.id))
         .w_full()
         .h(26.0)
-        .shrink()
-        .pl(24.0)
+        .shrink_by(0.0)
+        .pl(16.0)
         .pr(8.0)
         .gap(6.0)
         .center_y()
@@ -146,17 +158,30 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
         .hover(theme::hover())
         .fill(if active { theme::selected() } else { theme::ground() })
         .on_press(move |s: &mut State| s.open_issue(&id))
+        .child(status_glyph(issue))
         .child(
             text(issue.title.clone())
                 .key(format!("issue-{}-title", issue.id))
                 .font(theme::SMALL)
                 .color(if active { theme::text() } else { theme::muted() })
                 .grow(1.0)
-                .truncate(),
-        )
+                .truncate_middle(),
+        );
+    if active {
+        item = item.child(
+            el()
+                .key(format!("issue-{}-mark", issue.id))
+                .absolute(0.0, 7.0)
+                .size(2.0, 12.0)
+                .fill(theme::accent()),
+        );
+    }
+    item
 }
 
-/// The caret beside a captain: closed points right, open points down.
+/// The caret beside a captain: closed points right, open points down. Its drawn glyph is 10pt,
+/// its box 20, and the extra ten points are the invisible part of the target: a tap a few points
+/// off the glyph opens the filings instead of leaving the captain.
 fn caret(open: bool) -> El {
     canvas_with(move |size, _scale| {
         let [width, height] = size;
@@ -168,9 +193,54 @@ fn caret(open: bool) -> El {
         };
         Shape::new().fill(points, theme::muted())
     })
+    .w(20.0)
+    .h(20.0)
+    .absolute(3.0, 4.0)
+}
+
+/// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while it
+/// is in progress, a solid disc when it is done. Muted ink, nothing else.
+fn status_glyph(issue: &IssueView) -> El {
+    let status = issue.status;
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.6;
+        let ink = theme::muted();
+        match status {
+            Status::Todo => Shape::new().fill(ring(x, y, radius, 1.2), ink),
+            Status::InProgress => {
+                let mut half = vec![[x, y]];
+                for step in 0..=12 {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
+                    half.push([x + radius * angle.cos(), y + radius * angle.sin()]);
+                }
+                Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
+            }
+            Status::Done => Shape::new().fill(disc(x, y, radius), ink),
+        }
+    })
+    .key(format!("issue-{}-status", issue.id))
     .w(10.0)
     .h(10.0)
     .shrink()
+}
+
+fn disc(x: f32, y: f32, radius: f32) -> Vec<[f32; 2]> {
+    (0..24)
+        .map(|step| {
+            let angle = std::f32::consts::TAU * step as f32 / 24.0;
+            [x + radius * angle.cos(), y + radius * angle.sin()]
+        })
+        .collect()
+}
+
+/// A circle's outline as one filled band: the outer edge forward and the inner edge back.
+fn ring(x: f32, y: f32, radius: f32, width: f32) -> Vec<[f32; 2]> {
+    let mut points = disc(x, y, radius);
+    points.extend(disc(x, y, radius - width).into_iter().rev());
+    points
 }
 
 /// One header, the same height on every view: the view's name on the left, its one action on
@@ -630,42 +700,44 @@ fn palette(s: &State) -> El {
     }
     for (index, command) in items.iter().enumerate() {
         let selected = index == palette.selected.min(items.len() - 1);
+        let mut item = row()
+            .key(format!("palette-item-{index}"))
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(if selected { theme::selected() } else { theme::panel() })
+            .on_press(move |s: &mut State| {
+                if let Some(palette) = &mut s.palette {
+                    palette.selected = index;
+                }
+                s.run_palette();
+            });
+        if selected {
+            item = item.child(
+                el()
+                    .key(format!("palette-item-{index}-mark"))
+                    .absolute(0.0, 10.0)
+                    .size(2.0, 12.0)
+                    .fill(theme::accent()),
+            );
+        }
         card = card.child(
-            row()
-                .key(format!("palette-item-{index}"))
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(theme::RADIUS_CONTROL)
-                .fill(if selected { theme::raised() } else { theme::panel() })
-                .on_press(move |s: &mut State| {
-                    if let Some(palette) = &mut s.palette {
-                        palette.selected = index;
-                    }
-                    s.run_palette();
-                })
-                .child(
-                    el()
-                        .key("palette-item-mark")
-                        .w(2.0)
-                        .h(12.0)
-                        .fill(if selected { theme::accent() } else { theme::panel() }),
-                )
-                .child(
-                    text(command.label.clone())
-                        .key(format!("palette-item-{index}-label"))
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .grow(1.0),
-                )
-                .child(
-                    text(if selected { "Enter" } else { "" })
-                        .key("palette-item-hint")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                ),
+            item.child(
+                text(command.label.clone())
+                    .key(format!("palette-item-{index}-label"))
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .grow(1.0),
+            )
+            .child(
+                text(if selected { "Enter" } else { "" })
+                    .key(format!("palette-item-{index}-hint"))
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
+            ),
         );
     }
 
