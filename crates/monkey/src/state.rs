@@ -361,18 +361,47 @@ fn summary_after(body: &str, heading: &str) -> Option<String> {
     (!held.trim().is_empty()).then_some(held.trim().to_string())
 }
 
-/// The first two sentences of a passage, wherever speech would rest.
-fn first_two_sentences(whole: &str) -> String {
+/// How much of the captain's own words home shows: two short sentences, or one whole one
+/// when the first already fills the line.
+const CATCHUP_MAX: usize = 180;
+
+/// The catch-up home shows: the first one or two sentences of what the captain wrote, cut
+/// only where speech actually rests — a full stop that ends a word and is followed by a space
+/// or the end of the passage, so `1.8 s` and `1,284,000,000` are never split. Never a
+/// fragment: when even the first sentence runs past the block, that whole sentence is the
+/// catch-up.
+fn catchup_of(whole: &str) -> String {
     let trimmed = whole.trim();
-    let mut held = trimmed.to_string();
-    let mut count = 0;
-    for (index, mark) in trimmed.char_indices() {
-        if mark == '.' || mark == '!' || mark == '?' {
-            count += 1;
-            if count == 2 {
-                held = trimmed[..index + mark.len_utf8()].to_string();
-                break;
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut ends: Vec<usize> = Vec::new();
+    for (at, mark) in trimmed.char_indices() {
+        let rests = matches!(mark, '.' | '!' | '?');
+        if rests {
+            let after = at + mark.len_utf8();
+            let ends_word = trimmed[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| !before.is_ascii_digit());
+            let space_follows = trimmed[after..].is_empty()
+                || trimmed[after..].starts_with(char::is_whitespace);
+            if ends_word && space_follows {
+                ends.push(after);
             }
+        }
+    }
+    let Some(first) = ends.first().copied() else {
+        return trimmed.to_string();
+    };
+    let mut held = trimmed[..first].trim_end().to_string();
+    if held.chars().count() >= CATCHUP_MAX {
+        return held;
+    }
+    if let Some(second) = ends.get(1).copied() {
+        let together = trimmed[..second].trim_end();
+        if together.chars().count() <= CATCHUP_MAX {
+            held = together.to_string();
         }
     }
     held
@@ -454,7 +483,7 @@ impl State {
                 match part {
                     PartView::Report { title, body } if title != "Untitled report" => {
                         if let Some(summary) = summary_after(body, "Summary") {
-                            report_summary = first_two_sentences(&summary);
+                            report_summary = catchup_of(&summary);
                         }
                     }
                     PartView::Text(line) if !line.trim().is_empty() => {
@@ -465,7 +494,7 @@ impl State {
             }
         }
         if report_summary.is_empty() {
-            first_two_sentences(&last_text)
+            catchup_of(&last_text)
         } else {
             report_summary
         }
@@ -475,10 +504,10 @@ impl State {
     /// then every filing that still needs the person's eyes.
     pub fn waiting(&self) -> Vec<(&'static str, String)> {
         let mut rows = Vec::new();
-        if let Some(plan) = &self.snapshot.plan {
-            if !plan.gate.trim().is_empty() {
-                rows.push(("plan", plan.title.clone()));
-            }
+        if let Some(plan) = &self.snapshot.plan
+            && !plan.gate.trim().is_empty()
+        {
+            rows.push(("plan", plan.title.clone()));
         }
         let Some(captain) = self.shown_captain() else {
             return rows;

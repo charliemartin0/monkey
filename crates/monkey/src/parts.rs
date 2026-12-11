@@ -6,7 +6,7 @@
 //! numbered lists drawn as numbers, code in the mono family, and a bold run a real bold run,
 //! never asterisks on the page.
 
-use rune::{Align, El, LineCap, Shape, Span, canvas_with, col, rich, row, text};
+use rune::{Align, El, LineCap, Shape, Span, canvas_with, col, row, text};
 use rune::tok::motion;
 
 use crate::markdown::{self, Block};
@@ -16,91 +16,58 @@ use crate::theme;
 
 /// One part of an entry, drawn.
 pub fn draw(part: &PartView, key: &str) -> El {
+    draw_in(part, key, theme::BODY)
+}
+
+/// One part of an entry, drawn in the style its speaker's words earn: the person's ask leads
+/// at `LEAD`, the captain's reply reads at `BODY`, and a report or a table is prose either way.
+pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
     match part {
-        PartView::Text(prose) => prose_line(key, prose, theme::text()),
+        PartView::Text(prose) => prose_line(key, prose, font, theme::text()),
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
     }
 }
 
-/// One plain line of prose: wrapped, with the runs markdown gave it drawn as themselves.
-fn prose_line(key: &str, line: &str, ink: rune::Color) -> El {
-    let (content, spans) = styled_line(line);
-    rich(content, spans)
-        .key(key)
-        .font(theme::BODY)
-        .color(ink)
-        .w_full()
-        .wrap()
-}
-
-/// A line of markdown with the runs the window can read asterisks into: `**bold**` a bold
-/// run, `` `code` `` a code run on the raised step, and `1.` a numbered item's mark. The
-/// marks themselves are kept as the text's own prefix, so a hanging indent aligns the words.
-fn styled_line(line: &str) -> (String, Vec<Span>) {
+/// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
+/// drawn as themselves: a bold run bold, an italic run italic, inline code on the quiet step.
+/// Never an asterisk or a backtick on the page.
+fn prose_line(
+    key: &str,
+    line: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+) -> El {
     let mut content = String::new();
     let mut spans: Vec<Span> = Vec::new();
-    let bytes: Vec<char> = line.chars().collect();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes.get(index) == Some(&'*') && bytes.get(index + 1) == Some(&'*') {
-            if let Some(end) = find_pairs(&bytes, index + 2, '*', 2) {
-                let start = content.chars().count();
-                content.extend(&bytes[index + 2..end]);
-                let finish = content.chars().count();
-                spans.push(Span::new(start, finish).bold());
-                index = end + 2;
-                continue;
-            }
+    for run in markdown::runs(line) {
+        let start = content.len();
+        content.push_str(&run.text);
+        let end = content.len();
+        let mut span = Span::new(start, end);
+        let mut styled = false;
+        if run.bold {
+            span = span.bold();
+            styled = true;
         }
-        if bytes.get(index) == Some(&'`') {
-            if let Some(end) = bytes[index + 1..].iter().position(|c| *c == '`').map(|p| index + 1 + p) {
-                let start = content.chars().count();
-                content.extend(&bytes[index + 1..end]);
-                let finish = content.chars().count();
-                spans.push(Span::new(start, finish).mono().bg(theme::raised(), 2.0));
-                index = end + 1;
-                continue;
-            }
+        if run.italic {
+            span = span.italic();
+            styled = true;
         }
-        content.push(bytes[index]);
-        index += 1;
-    }
-    // A numbered item's mark is the digits and the period: muted, and the words hang from it.
-    let number_end = content
-        .char_indices()
-        .scan(0usize, |seen, (at, mark)| {
-            let digit = mark.is_ascii_digit();
-            let keep = *seen < 4 && (digit || (*seen > 0 && mark == '.'));
-            if keep {
-                *seen += digit as usize + (mark == '.') as usize;
-            }
-            keep.then_some(at + mark.len_utf8())
-        })
-        .last();
-    if let Some(end) = number_end {
-        if content[..end].ends_with('.') {
-            spans.insert(0, Span::new(0, content[..end].chars().count()).color(theme::muted()));
+        if run.code {
+            span = span.bg(theme::raised(), 1.5).size(12.0);
+            styled = true;
+        }
+        if styled {
+            spans.push(span);
         }
     }
-    (content, spans)
-}
-
-/// Where a closing run of `count` equal glyphs sits, if it is on this line at all.
-fn find_pairs(bytes: &[char], from: usize, glyph: char, count: usize) -> Option<usize> {
-    let mut run = 0;
-    for (offset, mark) in bytes.iter().enumerate().skip(from) {
-        if *mark == glyph {
-            run += 1;
-            if run >= count {
-                return Some(offset + 1 - count);
-            }
-        } else {
-            run = 0;
-        }
+    let mut element = text(content).key(key).font(font).color(ink).w_full().wrap();
+    if !spans.is_empty() {
+        element = element.spans(spans);
     }
-    None
+    element
 }
 
 /// Columns and rows, with the rules of a page: one hairline under the header that names the
@@ -435,7 +402,7 @@ pub fn prose(key: &str, body: &str) -> El {
             Block::Bullet(line) => crate::view::bullet(block_key, &line)
                 .pt(3.0)
                 .color(theme::text()),
-            Block::Body(line) => prose_line(&block_key, &line, theme::text()).pt(6.0),
+            Block::Body(line) => prose_line(&block_key, &line, theme::BODY, theme::text()).pt(6.0),
             Block::Code(lines) => col()
                 .key(block_key)
                 .w_full()
@@ -626,12 +593,4 @@ mod tests {
         assert_eq!(tick_label(2.5), "2.5");
     }
 
-    #[test]
-    fn bold_runs_code_runs_and_numbered_items_are_drawn_not_printed() {
-        let (content, spans) = styled_line("**the catch-up.**");
-        assert_eq!(content, "the catch-up.");
-        assert_eq!(spans.len(), 1, "one bold run: {spans:?}");
-        let (content, _) = styled_line("1. first step");
-        assert_eq!(content, "1. first step", "the number stays as the prefix");
-    }
 }

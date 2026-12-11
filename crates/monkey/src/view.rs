@@ -30,7 +30,6 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .fill(theme::ground())
-            .child(col().key("error-slot").w_full().shrink().children(error_strip(s)))
             .child(page(s)),
     );
     if s.palette.is_some() {
@@ -242,10 +241,10 @@ fn error_strip(s: &State) -> Option<El> {
     let error = s.error.as_deref()?;
     let mut words = col()
         .key("error-words")
-        .w_full()
-        .max_w(theme::MEASURE)
+        .grow(1.0)
+        .shrink()
         .min_w(0.0)
-        .gap(4.0)
+        .gap(2.0)
         .child(
             text(error.to_string())
                 .key("header-error")
@@ -265,26 +264,29 @@ fn error_strip(s: &State) -> Option<El> {
         );
     }
     Some(
-        row()
+        col()
             .key("error-strip")
-            .w_full()
+            .w(theme::MEASURE)
             .shrink()
-            .gap(12.0)
-            .px(theme::MARGIN)
-            .py(8.0)
-            .fill(theme::danger().alpha(0.08))
-            .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-            .child(words)
-            .child(rune::spacer())
+            .gap(4.0)
+            .pb(10.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
             .child(
-                text("Dismiss")
-                    .key("error-dismiss")
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink()
-                    .px(6.0)
-                    .py(2.0)
-                    .on_press(|s: &mut State| s.error = None),
+                row()
+                    .key("error-line")
+                    .w_full()
+                    .gap(12.0)
+                    .child(words)
+                    .child(
+                        text("Dismiss")
+                            .key("error-dismiss")
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink()
+                            .px(6.0)
+                            .py(2.0)
+                            .on_press(|s: &mut State| s.error = None),
+                    ),
             ),
     )
 }
@@ -522,7 +524,17 @@ fn issue_page(s: &State, id: &str) -> El {
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(column(vec![reading, status_property, filed_property, activity_rows])),
+                .child(
+                    col()
+                        .key("issue-column")
+                        .w(theme::MEASURE)
+                        .shrink()
+                        .children(error_strip(s).map(|strip| strip.pt(24.0)))
+                        .child(reading)
+                        .child(status_property)
+                        .child(filed_property)
+                        .child(activity_rows),
+                ),
         )
 }
 
@@ -620,6 +632,8 @@ fn entry_block(entry: &EntryView, author: Option<&str>) -> El {
                     .wrap(),
                 other => crate::parts::draw(other, &key),
             }
+        } else if entry.role == "person" {
+            crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             crate::parts::draw(part, &key)
         });
@@ -729,6 +743,13 @@ fn composer(s: &State) -> El {
         .pb(24.0)
         .justify_center()
         .child(
+            col()
+                .key("composer-column")
+                .w(theme::MEASURE)
+                .shrink()
+                .gap(8.0)
+                .children(error_strip(s))
+                .child(
             row()
                 .key("composer-field")
                 .w(theme::MEASURE)
@@ -741,6 +762,7 @@ fn composer(s: &State) -> El {
                 .fill(theme::raised())
                 .child(field)
                 .child(send),
+                ),
         )
 }
 

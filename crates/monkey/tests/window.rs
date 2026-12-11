@@ -232,12 +232,6 @@ fn open_thread(runtime: &mut Runtime<State>) {
     click(runtime, "captain-c1");
 }
 
-/// The window's front door: what needs the person, not a conversation's tail.
-fn open_home(runtime: &mut Runtime<State>) {
-    runtime.update(|state, _| {
-        state.page = Page::Home;
-    });
-}
 
 /// Runs frames until every spring has landed.
 fn settle(runtime: &mut Runtime<State>) {
@@ -450,6 +444,62 @@ fn an_empty_report_gets_the_issue_pages_answer() {
     assert!(shown.contains("No description yet."), "not an orphaned heading: {shown}");
 }
 
+/// Replaces the first captain's first thread with these entries.
+fn set_thread_entries(state: &mut State, entries: Vec<EntryView>) {
+    let thread = state
+        .snapshot
+        .captains
+        .first_mut()
+        .and_then(|captain| captain.threads.first_mut())
+        .expect("the fixture's thread");
+    thread.entries = entries;
+}
+
+#[test]
+fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
+    let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
+    state.snapshot = monkey::demo::snapshot();
+    state.thread = "worst-thread".into();
+
+    let catchup = state.catchup();
+    assert!(
+        !catchup.ends_with("1.") && !catchup.ends_with("1.8") && !catchup.ends_with("8 s"),
+        "never cut inside a number: {catchup:?}"
+    );
+    assert!(
+        catchup.ends_with('.') || catchup.ends_with('!') || catchup.ends_with('?'),
+        "it ends where a sentence does: {catchup:?}"
+    );
+    assert!(
+        catchup.chars().count() <= 181,
+        "one or two lines, not the whole report: {} chars, {catchup:?}",
+        catchup.chars().count()
+    );
+
+    let report = |body: &str| EntryView {
+        id: "e1".into(),
+        role: "captain".into(),
+        parts: vec![PartView::Report {
+            title: "Weekly throughput review".into(),
+            body: format!("## Summary\n\n{body}"),
+        }],
+    };
+
+    set_thread_entries(&mut state, vec![report("The p99 is 1.802 s. The cap is three.")]);
+    assert_eq!(
+        state.catchup(),
+        "The p99 is 1.802 s. The cap is three.",
+        "a decimal's stop is not a sentence end, so both short sentences are kept"
+    );
+
+    set_thread_entries(&mut state, vec![report("A line with no full stop at all")]);
+    assert_eq!(
+        state.catchup(),
+        "A line with no full stop at all",
+        "with no sentence end to cut at, the whole line is the catch-up — never a fragment"
+    );
+}
+
 #[test]
 fn a_daemon_error_is_bounded_and_can_be_dismissed() {
     let message = "the daemon said nothing useful at all and this line is meant to be far too long for a quiet page to hold without wrapping";
@@ -464,6 +514,15 @@ fn a_daemon_error_is_bounded_and_can_be_dismissed() {
     assert!(
         words[2] <= strip[2],
         "the words never run past their strip: {words:?} in {strip:?}"
+    );
+    assert!(
+        strip[2] <= monkey::theme::MEASURE + 0.5,
+        "the strip is the column's width, never a band across the window: {strip:?}"
+    );
+    let field = boxed(&runtime, "composer-field");
+    assert!(
+        strip[1] + strip[3] <= field[1] + 0.5,
+        "it sits with the composer it belongs to: {strip:?} over {field:?}"
     );
     assert!(shown(&runtime).contains(message), "the strip carries the whole text");
     assert!(
@@ -535,6 +594,26 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
         .find(|element| element.key.as_deref() == Some("entry-e2") && !element.exiting)
         .expect("the captain's entry");
     assert_eq!(captain.fill.a, 0.0, "the captain's reply is plain text too");
+
+    let size = |key: &str| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .and_then(|element| element.text_style)
+            .map(|style| style.size)
+            .unwrap_or_else(|| panic!("{key} is drawn with type"))
+    };
+    let theirs = size("part-e1-0");
+    let reply = size("part-e2-0");
+    assert!(
+        theirs >= reply,
+        "the person's own words are never smaller than the reply: {theirs} against {reply}"
+    );
+    assert!(
+        theirs >= monkey::theme::BODY.size,
+        "and never below body size, or the ask reads as a caption: {theirs}"
+    );
 }
 
 #[test]

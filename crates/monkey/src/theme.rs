@@ -78,8 +78,8 @@ const MONO: Family = Family::Mono;
 
 /// Body text: 14 on 22 — a line and a half of leading, set rather than inherited.
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).family(SANS).lh(22.0);
-/// A step above body: the issue's title, home's first line. 16/600 on 24.
-pub const TITLE: TextStyle = TextStyle::new(16.0, 600.0).family(SANS).lh(24.0);
+/// The step above every other line: one page's title, the issue's title. 18/600 on 26.
+pub const TITLE: TextStyle = TextStyle::new(18.0, 600.0).family(SANS).lh(26.0);
 /// A heading inside prose: 15/600 on 22.
 pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).family(SANS).lh(22.0);
 /// A control, a composer's placeholder: 13/500 on 18.
@@ -96,14 +96,12 @@ pub const LEAD: TextStyle = TextStyle::new(15.0, 400.0).family(SANS).lh(23.0);
 // ---- the measure -----------------------------------------------------------------------
 
 /// The rail is this wide, always.
-pub const RAIL_W: f32 = 200.0;
+pub const RAIL_W: f32 = 208.0;
 /// A list row is this tall, every row.
 pub const ROW_H: f32 = 32.0;
 /// A side panel — a stored plan — is this wide: narrow enough that the reading column
 /// keeps real margins beside it.
 pub const SIDE_W: f32 = 216.0;
-/// How far in the rail's rows sit.
-pub const INSET: f32 = 16.0;
 /// The measure a body of prose keeps to: 600 points on which a 14pt line stays readable.
 pub const MEASURE: f32 = 600.0;
 /// The air the reading column keeps on either side, at the least.
@@ -161,7 +159,7 @@ mod tests {
         assert_eq!(BODY.weight, 400.0);
         assert_eq!(SMALL.size, 12.0);
         assert_eq!(BODY.line_height, 22.0, "body prose is led, not defaulted");
-        assert_eq!(TITLE.line_height, 24.0);
+        assert_eq!(TITLE.line_height, 26.0);
         assert_eq!(CODE.line_height, 18.0);
         assert!(matches!(BODY.family, Family::Named("Noto Sans")));
         assert!(matches!(TITLE.family, Family::Named("Noto Sans")));
