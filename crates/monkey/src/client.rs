@@ -123,6 +123,12 @@ impl Backend for UnixBackend {
             })
             .transpose()?;
 
+        let issues = self.get(&format!("/projects/{project}/issues"))?;
+        let issues = issues["issues"]
+            .as_array()
+            .map(|issues| issues.iter().map(issue_view).collect())
+            .unwrap_or_default();
+
         Ok(Snapshot {
             project: Some(crate::state::ProjectView {
                 id: project,
@@ -139,6 +145,7 @@ impl Backend for UnixBackend {
             }),
             entries,
             plan,
+            issues,
         })
     }
 
@@ -151,6 +158,23 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
+    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
+        let (project, _) = self.target()?;
+        self.post(
+            &format!("/projects/{project}/issues/{issue}/status"),
+            &json!({ "status": status }),
+        )?;
+        Ok(())
+    }
+}
+
+fn issue_view(issue: &Value) -> crate::state::IssueView {
+    crate::state::IssueView {
+        id: issue["id"].as_str().unwrap_or_default().to_string(),
+        title: issue["title"].as_str().unwrap_or_default().to_string(),
+        status: crate::state::Status::parse(issue["status"].as_str().unwrap_or("todo")),
+        body: issue["body"].as_str().unwrap_or_default().to_string(),
+    }
 }
 
 fn part_view(part: &Value) -> crate::state::PartView {
@@ -178,6 +202,7 @@ fn part_view(part: &Value) -> crate::state::PartView {
         ),
     }
 }
+
 fn series_view(series: &Value) -> crate::state::SeriesView {
     crate::state::SeriesView {
         label: series["label"].as_str().unwrap_or("series").to_string(),

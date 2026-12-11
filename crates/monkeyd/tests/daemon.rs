@@ -99,3 +99,52 @@ fn creating_a_project_over_the_cli_prints_it() {
     let listed = daemon.client().get("/projects").unwrap();
     assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn issues_are_created_listed_and_moved_over_the_socket() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "otter-notes");
+    let daemon = Daemon::start(&state);
+    let client = daemon.client();
+    let project = client
+        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+
+    let created = client
+        .post(
+            &format!("/projects/{id}/issues"),
+            &serde_json::json!({ "title": "Draw the parts" }),
+        )
+        .unwrap();
+    assert_eq!(created["title"], "Draw the parts");
+    assert_eq!(created["status"], "todo", "an issue starts in todo");
+    assert_eq!(created["body"], "");
+    let issue = created["id"].as_str().unwrap();
+
+    client
+        .post(
+            &format!("/projects/{id}/issues"),
+            &serde_json::json!({ "title": "A rail", "body": "Two views." }),
+        )
+        .unwrap();
+
+    let listed = client.get(&format!("/projects/{id}/issues")).unwrap();
+    let listed = listed["issues"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
+    let moved = client
+        .post(
+            &format!("/projects/{id}/issues/{issue}/status"),
+            &serde_json::json!({ "status": "in_progress" }),
+        )
+        .unwrap();
+    assert_eq!(moved["status"], "in_progress");
+
+    let refused = client.post(
+        &format!("/projects/{id}/issues/{issue}/status"),
+        &serde_json::json!({ "status": "blocked" }),
+    );
+    assert!(refused.is_err(), "three statuses, no others");
+}

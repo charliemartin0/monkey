@@ -3,7 +3,7 @@
 //! Implementations live outside this crate: the filesystem under a state root,
 //! an OpenAI-compatible endpoint over HTTP, and the system clock.
 
-use monkey_domain::{Entry, Id, Plan, Project, Routine, Timestamp};
+use monkey_domain::{Entry, Id, Issue, Plan, Project, Routine, Timestamp};
 
 /// Millisecond time. Tests use a clock they control.
 pub trait Clock: Send + Sync {
@@ -76,6 +76,10 @@ pub trait ProjectStore: Send + Sync {
     fn save_plan(&self, project: &Id, plan: &Plan) -> Result<(), StoreError>;
     fn routines(&self, project: &Id) -> Result<Vec<Routine>, StoreError>;
     fn save_routine(&self, project: &Id, routine: &Routine) -> Result<(), StoreError>;
+    /// Every issue on a project, oldest first.
+    fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError>;
+    fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError>;
+    fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

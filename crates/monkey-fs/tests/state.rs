@@ -6,7 +6,9 @@ use std::path::Path;
 
 use monkey_app::ports::{Clock, Model, ModelError, Prompt, ProjectStore};
 use monkey_app::use_cases;
-use monkey_domain::{AnnotationKind, Entry, Gate, Part, Point, Role, Routine, Series, Timestamp};
+use monkey_domain::{
+    AnnotationKind, Entry, Gate, IssueStatus, Part, Point, Role, Routine, Series, Timestamp,
+};
 use monkey_fs::FsStore;
 use tempfile::TempDir;
 
@@ -253,4 +255,33 @@ fn a_project_that_is_not_there_is_not_found() {
         .project(&monkey_domain::Id::parse("missing").unwrap())
         .unwrap_err();
     assert!(error.to_string().contains("not found"), "{error}");
+}
+
+#[test]
+fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "demo");
+    let state = tmp.path().join("state");
+    let store = FsStore::open(&state).unwrap();
+    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let id = project.id().to_string();
+
+    let issue =
+        use_cases::create_issue(&store, &FixedClock, &id, "Draw the parts", "A table, a graph.").unwrap();
+    let path = state
+        .join("projects")
+        .join(&id)
+        .join("issues")
+        .join(format!("{}.toml", issue.id()));
+    assert!(path.is_file(), "an issue is one file: {}", path.display());
+
+    use_cases::set_issue_status(&store, &id, issue.id().as_str(), IssueStatus::InProgress).unwrap();
+    drop(store);
+
+    let reopened = FsStore::open(&state).unwrap();
+    let issues = use_cases::issues(&reopened, &id).unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].title(), "Draw the parts");
+    assert_eq!(issues[0].body(), "A table, a graph.");
+    assert_eq!(issues[0].status(), IssueStatus::InProgress);
 }

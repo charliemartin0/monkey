@@ -91,6 +91,9 @@ pub const ROW_H: f32 = 32.0;
 pub const HEADER_H: f32 = 40.0;
 /// A side panel — an issue's properties, a stored plan — is this wide.
 pub const SIDE_W: f32 = 240.0;
+/// The id column on the issue list, and the gap under it.
+pub const ID_W: f32 = 36.0;
+pub const ID_GAP: f32 = 12.0;
 /// How far in the content's text sits, and how far in a list row starts.
 pub const INSET: f32 = 16.0;
 /// The measure a body of prose keeps to: 72 characters.

@@ -10,6 +10,7 @@
 //!     threads/<id>/transcript.jsonl
 //!     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
 //!     routines/<name>.toml
+//!     issues/<id>.toml
 //! ```
 //!
 //! `AGENTS.md` is never written here: it stays in the folder it belongs to.
@@ -20,10 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use monkey_app::{ProjectRules, ProjectStore, Root, StoreError};
-use monkey_domain::{Entry, Id, Plan, Project, Routine, Thread};
+use monkey_domain::{Entry, Id, Issue, Plan, Project, Routine, Thread};
 
 use crate::dto::{
-    self, AnnotationDto, EntryDto, PlanDto, ProjectDto, RoutineDto,
+    self, AnnotationDto, EntryDto, IssueDto, PlanDto, ProjectDto, RoutineDto,
 };
 
 pub struct FsStore {
@@ -54,6 +55,10 @@ impl FsStore {
 
     fn project_dir(&self, id: &Id) -> PathBuf {
         self.root.join("projects").join(id.as_str())
+    }
+
+    fn issue_dir(&self, project: &Id) -> PathBuf {
+        self.project_dir(project).join("issues")
     }
 
     fn plan_dir(&self, project: &Id, plan: &Id) -> PathBuf {
@@ -339,6 +344,47 @@ impl ProjectStore for FsStore {
         }
         routines.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(routines)
+    }
+
+    fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError> {
+        let dir = self.issue_dir(project);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(&dir, error)),
+        };
+        let mut issues = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| failed(&dir, e))?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let file: IssueDto = read_toml(&path)?;
+            issues.push(file.to_domain()?);
+        }
+        issues.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(issues)
+    }
+
+    fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError> {
+        let path = self.issue_dir(project).join(format!("{issue}.toml"));
+        if !path.exists() {
+            return Err(StoreError::NotFound {
+                kind: "issue",
+                id: issue.to_string(),
+            });
+        }
+        let file: IssueDto = read_toml(&path)?;
+        file.to_domain()
+    }
+
+    fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError> {
+        let dir = self.issue_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join(format!("{}.toml", issue.id())),
+            &IssueDto::from_domain(issue),
+        )
     }
 
     fn save_routine(&self, project: &Id, routine: &Routine) -> Result<(), StoreError> {

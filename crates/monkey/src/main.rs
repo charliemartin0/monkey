@@ -50,6 +50,7 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         scenes: SCENES,
+        on_key: Some(on_key),
         // Capy's face, which is on this machine.
         families: ("Noto Sans", "Adwaita Mono"),
         ..AppSpec::new("Monkey", (1080.0, 720.0), init, monkey::view::view)
@@ -63,6 +64,8 @@ type Scene = (&'static str, fn(&mut State));
 const SCENES: &[Scene] = &[
     ("thread", monkey::demo::thread_scene),
     ("issues", monkey::demo::issues_scene),
+    ("issue", monkey::demo::issue_scene),
+    ("palette", monkey::demo::palette_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
@@ -133,6 +136,15 @@ fn setup(state: &mut State, waker: Waker) {
     state.link.set_waker(waker);
     state.link.refresh();
     state.apply();
+}
+
+/// Keys that reach the window when no control has focus: Ctrl+K opens the palette anywhere.
+fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let consumed = monkey::shortcuts::handle(state, event);
+    if consumed {
+        tx.instant();
+    }
+    consumed
 }
 
 fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
