@@ -93,9 +93,30 @@ impl Api {
             ("POST", ["projects", id, "issues"]) => {
                 let title = field(&request.body, "title")?;
                 let body = field_or_empty(&request.body, "body")?;
-                let issue =
-                    use_cases::create_issue(self.store(), &*self.clock, id, &title, &body)?;
+                let project = use_cases::project(self.store(), id)?;
+                let captain = match field_or_empty(&request.body, "captain")? {
+                    named if named.is_empty() => project.first_captain().id().to_string(),
+                    named => named,
+                };
+                let issue = use_cases::create_issue(
+                    self.store(),
+                    &*self.clock,
+                    id,
+                    &captain,
+                    &title,
+                    &body,
+                )?;
                 Ok(Response::json(201, &issue_json(&issue)))
+            }
+            ("GET", ["projects", id, "captains", captain, "issues"]) => {
+                let issues = use_cases::issues(self.store(), id)?;
+                let issues: Vec<_> = issues
+                    .into_iter()
+                    .filter(|issue| issue.captain().as_str() == *captain)
+                    .collect();
+                Ok(Response::ok(&json!({
+                    "issues": issues.iter().map(issue_json).collect::<Vec<_>>(),
+                })))
             }
             ("GET", ["projects", id, "issues", issue]) => {
                 let issue = use_cases::issue(self.store(), id, issue)?;
@@ -348,9 +369,11 @@ fn part_json(part: &monkey_domain::Part) -> Value {
     }
 }
 
+/// An issue travels with the captain that filed it: the rail hangs it under that captain.
 fn issue_json(issue: &Issue) -> Value {
     json!({
         "id": issue.id().as_str(),
+        "captain": issue.captain().as_str(),
         "title": issue.title(),
         "status": issue.status().as_str(),
         "body": issue.body(),

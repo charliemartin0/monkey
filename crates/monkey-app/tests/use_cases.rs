@@ -493,8 +493,12 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
 
-    let issue = use_cases::create_issue(&store, &FixedClock, &id, "  Draw the parts  ", "").unwrap();
+    let captain = project.first_captain().id().to_string();
+    let issue =
+        use_cases::create_issue(&store, &FixedClock, &id, &captain, "  Draw the parts  ", "")
+            .unwrap();
     assert_eq!(issue.title(), "Draw the parts");
+    assert_eq!(issue.captain().as_str(), captain, "the captain that filed it");
     assert_eq!(issue.status(), IssueStatus::Todo);
     assert_eq!(use_cases::issues(&store, &id).unwrap(), vec![issue.clone()]);
 
@@ -517,6 +521,11 @@ fn an_issue_without_a_title_is_refused_and_nothing_is_stored() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
-    assert!(use_cases::create_issue(&store, &FixedClock, &id, "   ", "body").is_err());
+    let captain = project.first_captain().id().to_string();
+    assert!(use_cases::create_issue(&store, &FixedClock, &id, &captain, "   ", "body").is_err());
+    assert!(
+        use_cases::create_issue(&store, &FixedClock, &id, "nobody", "a title", "body").is_err(),
+        "only a captain of the project files an issue"
+    );
     assert!(use_cases::issues(&store, &id).unwrap().is_empty());
 }

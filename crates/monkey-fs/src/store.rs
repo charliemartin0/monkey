@@ -344,6 +344,7 @@ impl ProjectStore for FsStore {
     }
 
     fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError> {
+        let captain = self.first_captain(project)?;
         let dir = self.issue_dir(project);
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -357,7 +358,7 @@ impl ProjectStore for FsStore {
                 continue;
             }
             let file: IssueDto = read_toml(&path)?;
-            issues.push(file.to_domain()?);
+            issues.push(file.to_domain(&captain)?);
         }
         issues.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(issues)
@@ -372,7 +373,7 @@ impl ProjectStore for FsStore {
             });
         }
         let file: IssueDto = read_toml(&path)?;
-        file.to_domain()
+        file.to_domain(&self.first_captain(project)?)
     }
 
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError> {
@@ -402,6 +403,17 @@ impl ProjectStore for FsStore {
 }
 
 impl FsStore {
+    /// The captain a project starts with: the one an issue filed before captains falls to.
+    fn first_captain(&self, project: &Id) -> Result<Id, StoreError> {
+        let manifest = self.project_dir(project).join("project.toml");
+        let dto: ProjectDto = read_toml(&manifest)?;
+        let first = dto.captains().into_iter().next().ok_or_else(|| StoreError::NotFound {
+            kind: "captain",
+            id: project.to_string(),
+        })?;
+        captain_id(&first.id)
+    }
+
     fn load_captains(
         &self,
         project_dir: &Path,

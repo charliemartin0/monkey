@@ -160,6 +160,7 @@ impl Backend for UnixBackend {
 fn issue_view(issue: &Value) -> crate::state::IssueView {
     crate::state::IssueView {
         id: issue["id"].as_str().unwrap_or_default().to_string(),
+        captain: issue["captain"].as_str().unwrap_or_default().to_string(),
         title: issue["title"].as_str().unwrap_or_default().to_string(),
         status: crate::state::Status::parse(issue["status"].as_str().unwrap_or("todo")),
         body: issue["body"].as_str().unwrap_or_default().to_string(),

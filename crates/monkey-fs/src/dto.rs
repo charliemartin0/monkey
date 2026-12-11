@@ -124,6 +124,10 @@ pub struct RoutineDto {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IssueDto {
     pub id: String,
+    /// The captain that filed it. Absent in files written before a captain owned its issues;
+    /// those read as the project's first captain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<String>,
     pub title: String,
     pub status: String,
     #[serde(default)]
@@ -134,20 +138,26 @@ impl IssueDto {
     pub fn from_domain(issue: &Issue) -> IssueDto {
         IssueDto {
             id: issue.id().to_string(),
+            captain: Some(issue.captain().to_string()),
             title: issue.title().to_string(),
             status: issue.status().as_str().to_string(),
             body: issue.body().to_string(),
         }
     }
 
-    pub fn to_domain(&self) -> Result<Issue, StoreError> {
+    /// Rebuilds the issue, with the captain the file names or the one the project starts with.
+    pub fn to_domain(&self, fallback: &Id) -> Result<Issue, StoreError> {
         let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
             what: "issue",
             why: error.to_string(),
         };
         let id = Id::parse(self.id.clone()).map_err(invalid)?;
+        let captain = match &self.captain {
+            Some(captain) => Id::parse(captain.clone()).map_err(invalid)?,
+            None => fallback.clone(),
+        };
         let status = IssueStatus::parse(&self.status).map_err(invalid)?;
-        Issue::restore(id, self.title.clone(), status, self.body.clone()).map_err(invalid)
+        Issue::restore(id, captain, self.title.clone(), status, self.body.clone()).map_err(invalid)
     }
 }
 

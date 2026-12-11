@@ -269,8 +269,16 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
     let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
     let id = project.id().to_string();
 
-    let issue =
-        use_cases::create_issue(&store, &FixedClock, &id, "Draw the parts", "A table, a graph.").unwrap();
+    let captain = project.first_captain().id().to_string();
+    let issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        &id,
+        &captain,
+        "Draw the parts",
+        "A table, a graph.",
+    )
+    .unwrap();
     let path = state
         .join("projects")
         .join(&id)

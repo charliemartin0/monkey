@@ -261,17 +261,26 @@ pub fn issue(store: &dyn ProjectStore, project: &str, issue: &str) -> Result<Iss
     Ok(store.issue(&Id::parse(project)?, &Id::parse(issue)?)?)
 }
 
-/// An issue starts in Todo. Its title is the only thing it needs.
+/// An issue is filed by a captain, and starts in Todo. Its title is the only thing it needs.
 pub fn create_issue(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
     project: &str,
+    captain: &str,
     title: &str,
     body: &str,
 ) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
-    store.project(&project_id)?;
-    let issue = Issue::new(new_id(clock)?, title, body)?;
+    let captain = Id::parse(captain)?;
+    let stored = store.project(&project_id)?;
+    if stored.captain(&captain).is_none() {
+        return Err(StoreError::NotFound {
+            kind: "captain",
+            id: captain.to_string(),
+        }
+        .into());
+    }
+    let issue = Issue::new(new_id(clock)?, captain, title, body)?;
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }
