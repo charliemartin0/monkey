@@ -232,6 +232,13 @@ fn open_thread(runtime: &mut Runtime<State>) {
     click(runtime, "captain-c1");
 }
 
+/// The window's front door: what needs the person, not a conversation's tail.
+fn open_home(runtime: &mut Runtime<State>) {
+    runtime.update(|state, _| {
+        state.page = Page::Home;
+    });
+}
+
 /// Runs frames until every spring has landed.
 fn settle(runtime: &mut Runtime<State>) {
     for _ in 0..30 {
@@ -278,12 +285,13 @@ fn the_rail_is_captains_and_nothing_thread_shaped() {
         !rail_keys.iter().any(|key| key == "nav-issues"),
         "issues are a captain's, not a sidebar item: {rail_keys:?}"
     );
-    assert_eq!(runtime.state.page, Page::Thread, "a captain's conversation is the front door");
+    assert_eq!(runtime.state.page, Page::Home, "what needs the person is the front door");
 }
 
 #[test]
 fn selecting_a_captain_opens_its_conversation() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     assert_eq!(runtime.state.thread, "t1", "the first captain's conversation is on screen");
 
     click(&mut runtime, "captain-c2");
@@ -428,7 +436,8 @@ fn an_empty_report_gets_the_issue_pages_answer() {
             body: "  \n\n ".into(),
         }];
     }
-    let runtime = runtime_with(Arc::new(fake));
+    let mut runtime = runtime_with(Arc::new(fake));
+    open_thread(&mut runtime);
     let shown = shown(&runtime);
     assert!(shown.contains("Untitled report"), "{shown}");
     assert!(shown.contains("No description yet."), "not an orphaned heading: {shown}");
@@ -454,7 +463,8 @@ fn a_daemon_error_is_bounded_and_can_be_dismissed() {
 
 #[test]
 fn a_charts_axis_labels_stay_inside_the_chart() {
-    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let chart = boxed(&runtime, "part-e2-2");
     let ticks = boxed(&runtime, "part-e2-2-ticks");
     let axis = boxed(&runtime, "part-e2-2-axis");
@@ -473,7 +483,8 @@ fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
         let snapshot = held.as_mut().expect("the fixture reads");
         snapshot.plan = None;
     }
-    let runtime = runtime_with(Arc::new(fake));
+    let mut runtime = runtime_with(Arc::new(fake));
+    open_thread(&mut runtime);
     let entries = boxed(&runtime, "entries");
     assert_eq!(entries[2], 600.0, "prose keeps the 600pt measure: {entries:?}");
     assert_eq!(entries[0], 224.0, "and stays on the column's left edge");
@@ -484,7 +495,8 @@ fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
 
 #[test]
 fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
-    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let theirs = runtime
         .elements()
         .into_iter()
@@ -505,6 +517,7 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
 #[test]
 fn the_send_control_is_accented_only_while_there_is_a_draft() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let fill = |runtime: &Runtime<State>| {
         runtime
             .elements()
@@ -581,6 +594,7 @@ fn a_carets_target_is_larger_than_the_glyph_it_draws() {
 #[test]
 fn the_open_item_is_one_accent_bar_flush_with_the_row_it_marks() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let row = boxed(&runtime, "captain-c1");
     let mark = boxed(&runtime, "captain-c1-mark");
     assert_eq!(mark[0], row[0], "the mark is flush with the row's left edge");

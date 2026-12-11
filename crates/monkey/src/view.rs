@@ -248,6 +248,11 @@ fn ring(x: f32, y: f32, radius: f32, width: f32) -> Vec<[f32; 2]> {
 /// the right.
 fn header(s: &State) -> El {
     let title = match &s.page {
+        Page::Home => s
+            .snapshot
+            .project
+            .as_ref()
+            .map(|project| project.name.clone()),
         Page::Issue(id) => s
             .snapshot
             .issues
@@ -357,7 +362,52 @@ fn page(s: &State) -> El {
     match &s.page {
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
+        Page::Home => home(s),
     }
+}
+
+/// Home: the captain's catch-up, then what it waits on the person for, then what is running.
+fn home(s: &State) -> El {
+    let mut rows = col().key("home-rows").w_full().max_w(theme::MEASURE).gap(6.0);
+    for (index, (kind, title)) in s.waiting().into_iter().enumerate() {
+        rows = rows.child(
+            text(if kind == "plan" {
+                format!("{title} — the plan sits at its gate")
+            } else {
+                title
+            })
+                .key(format!("home-ask-{index}"))
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+    }
+    col()
+        .key("home")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .fill(theme::panel())
+        .px(theme::INSET)
+        .pt(24.0)
+        .child(
+            col()
+                .key("home-column")
+                .w_full()
+                .max_w(theme::MEASURE)
+                .gap(16.0)
+                .child(
+                    text(s.catchup())
+                        .key("home-catchup")
+                        .font(theme::BODY)
+                        .color(theme::text())
+                        .w_full()
+                        .wrap(),
+                )
+                .child(rows),
+        )
 }
 
 /// One issue: a reading column, and its properties in the panel on the right.

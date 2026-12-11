@@ -160,11 +160,13 @@ pub struct Snapshot {
     pub issues: Vec<IssueView>,
 }
 
-/// The page the window is on: a captain's conversation, or one of the issues that captain
-/// filed. There is no page that lists issues, and none that writes one.
+/// The page the window is on: what needs the person first, or a captain's conversation, or
+/// one of the issues that captain filed. There is no page that lists issues, and none that
+/// writes one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
+    Home,
     Thread,
     Issue(String),
 }
@@ -334,6 +336,48 @@ fn read(backend: &dyn Backend) -> Option<Message> {
     })
 }
 
+/// The passage under a `## heading`, up to the next heading or fence.
+fn summary_after(body: &str, heading: &str) -> Option<String> {
+    let mut seen = false;
+    let mut held = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            if seen {
+                break;
+            }
+            seen = rest == heading;
+            continue;
+        }
+        if !seen {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            break;
+        }
+        held.push_str(line);
+        held.push(' ');
+    }
+    (!held.trim().is_empty()).then_some(held.trim().to_string())
+}
+
+/// The first two sentences of a passage, wherever speech would rest.
+fn first_two_sentences(whole: &str) -> String {
+    let trimmed = whole.trim();
+    let mut held = trimmed.to_string();
+    let mut count = 0;
+    for (index, mark) in trimmed.char_indices() {
+        if mark == '.' || mark == '!' || mark == '?' {
+            count += 1;
+            if count == 2 {
+                held = trimmed[..index + mark.len_utf8()].to_string();
+                break;
+            }
+        }
+    }
+    held
+}
+
 /// The window state.
 pub struct State {
     pub link: Link,
@@ -381,6 +425,81 @@ impl State {
             .captains
             .iter()
             .find(|captain| captain.threads.iter().any(|known| known.id == thread))
+    }
+
+    /// Goes back to what needs the person.
+    pub fn go_home(&mut self) {
+        self.goto(Page::Home);
+    }
+
+    /// The window's front door.
+    pub fn home(&mut self) {
+        self.goto(Page::Home);
+    }
+
+    /// The captain's catch-up for home: one or two lines the captain already wrote. The
+    /// summary of the captain's last real report is preferred to a passing remark, and what
+    /// there is gets cut at two sentences.
+    pub fn catchup(&self) -> String {
+        let Some(thread) = self.shown_thread() else {
+            return String::new();
+        };
+        let mut report_summary = String::new();
+        let mut last_text = String::new();
+        for entry in &thread.entries {
+            if entry.role != "captain" {
+                continue;
+            }
+            for part in &entry.parts {
+                match part {
+                    PartView::Report { title, body } if title != "Untitled report" => {
+                        if let Some(summary) = summary_after(body, "Summary") {
+                            report_summary = first_two_sentences(&summary);
+                        }
+                    }
+                    PartView::Text(line) if !line.trim().is_empty() => {
+                        last_text = line.clone();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if report_summary.is_empty() {
+            first_two_sentences(&last_text)
+        } else {
+            report_summary
+        }
+    }
+
+    /// Everything the shown captain is waiting on the person for: the stored plan at its gate,
+    /// then every filing that still needs the person's eyes.
+    pub fn waiting(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(plan) = &self.snapshot.plan {
+            if !plan.gate.trim().is_empty() {
+                rows.push(("plan", plan.title.clone()));
+            }
+        }
+        let Some(captain) = self.shown_captain() else {
+            return rows;
+        };
+        for issue in self.issues_of(&captain.id) {
+            if issue.status == Status::Todo {
+                rows.push(("issue", issue.title.clone()));
+            }
+        }
+        rows
+    }
+
+    /// Everything still running under the shown captain: its filings in progress.
+    pub fn running(&self) -> Vec<(String, Status)> {
+        let Some(captain) = self.shown_captain() else {
+            return Vec::new();
+        };
+        self.issues_of(&captain.id)
+            .filter(|issue| issue.status == Status::InProgress)
+            .map(|issue| (issue.title.clone(), issue.status))
+            .collect()
     }
 
     /// Opens the conversation with a captain: its oldest thread is the page.
