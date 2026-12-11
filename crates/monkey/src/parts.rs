@@ -293,8 +293,10 @@ fn x_label(value: f64) -> String {
     }
 }
 
-/// A report: its heading, then prose in the column — no panel, no box.
+/// A report: its heading, then prose in the column — no panel, no box. An empty body gets the
+/// issue page's answer instead of a heading over nothing.
 fn report(key: &str, title: &str, body: &str) -> El {
+    let empty = body.trim().is_empty();
     col()
         .key(key)
         .w_full()
@@ -307,7 +309,14 @@ fn report(key: &str, title: &str, body: &str) -> El {
                 .w_full()
                 .wrap(),
         )
-        .child(prose(key, body))
+        .child(if empty {
+            text("No description yet.")
+                .key(format!("{key}-empty"))
+                .font(theme::BODY)
+                .color(theme::muted())
+        } else {
+            prose(&format!("{key}-prose"), body)
+        })
 }
 
 /// Markdown as the window reads it: headings a step above body, lists, paragraphs, code, and a
