@@ -1,8 +1,12 @@
-//! The window's paint: Capy's surfaces and type, and Linear's structure.
+//! The window's paint: Capy's surfaces and type — the quietest window of the three
+//! directions.
 //!
-//! Elevation is lightness, nothing else: the ground under the chrome, the panel that holds the
-//! content, the raised step for a field or a hovered row. One accent, used by the send control
-//! and the mark beside the open item, and nowhere else.
+//! Elevation is lightness, nothing else: the ground under the chrome, the panel that holds
+//! a floating layer, the raised step for a field. One accent, used by the send control and
+//! the mark beside the open item, and nowhere else.
+//!
+//! The type is one family on a set ramp. Every size has a reason and every line height is
+//! set, so prose reads at arm's length instead of Whatever the glyph box defaults to.
 
 use rune::Color;
 use rune::tok::{Family, TextStyle};
@@ -11,17 +15,18 @@ fn ink(hex: &str) -> Color {
     rune::color::hex(hex).expect("a palette entry is #rrggbb")
 }
 
-/// The window and the chrome: rail and header.
+/// The window and the chrome: rail and ground, and the ground under the page too — the page
+/// is not a panel you sit on, it is the window itself.
 pub fn ground() -> Color {
     ink("#09090a")
 }
 
-/// The page the content sits on.
+/// The page a floating layer sits on: the palette, a plan kept beside the thread.
 pub fn panel() -> Color {
     ink("#121213")
 }
 
-/// A hovered row, a chosen item, a field.
+/// A field, and a block of code.
 pub fn raised() -> Color {
     ink("#1a1a1b")
 }
@@ -46,7 +51,7 @@ pub fn text() -> Color {
     ink("#ebebec")
 }
 
-/// Secondary ink: meta, ids, statuses, the project's name.
+/// Secondary ink: meta, ids, statuses, the project's name, a reply's author.
 pub fn muted() -> Color {
     ink("#a3a3a6")
 }
@@ -69,39 +74,52 @@ pub fn danger() -> Color {
 // ---- the type --------------------------------------------------------------------------
 
 const SANS: Family = Family::Named("Noto Sans");
+const MONO: Family = Family::Mono;
 
-/// Body text: 14 points of Noto Sans.
-pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).family(SANS);
-/// A step above body: a title, a report's heading.
-pub const TITLE: TextStyle = TextStyle::new(18.0, 600.0).family(SANS);
-/// A heading inside prose.
-pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).family(SANS);
-/// A control or a rail item.
-pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).family(SANS);
-/// Meta: an id, a status, a hint.
-pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).family(SANS);
+/// Body text: 14 on 22 — a line and a half of leading, set rather than inherited.
+pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).family(SANS).lh(22.0);
+/// A step above body: the issue's title, home's first line. 16/600 on 24.
+pub const TITLE: TextStyle = TextStyle::new(16.0, 600.0).family(SANS).lh(24.0);
+/// A heading inside prose: 15/600 on 22.
+pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).family(SANS).lh(22.0);
+/// A control, a composer's placeholder: 13/500 on 18.
+pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(18.0);
+/// Meta: an author's name, a section word, a hint: 12/400 on 17.
+pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).family(SANS).lh(17.0);
+/// Code, whether fenced or degraded from a diagram: 12 on 18, the mono family the app carries.
+pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
+/// A section word: 12/500 with a tracking step, so a caption reads apart from a body line.
+pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.6);
+/// Home's lead line: the catch-up is 15/400 on 23 — a paragraph with presence, not a heading.
+pub const LEAD: TextStyle = TextStyle::new(15.0, 400.0).family(SANS).lh(23.0);
 
 // ---- the measure -----------------------------------------------------------------------
 
 /// The rail is this wide, always.
-pub const RAIL_W: f32 = 208.0;
+pub const RAIL_W: f32 = 200.0;
 /// A list row is this tall, every row.
 pub const ROW_H: f32 = 32.0;
-/// The one header, on every view.
-pub const HEADER_H: f32 = 40.0;
-/// A side panel — an issue's properties, a stored plan — is this wide.
-pub const SIDE_W: f32 = 240.0;
-/// The id column on the issue list, and the gap under it.
-pub const ID_W: f32 = 36.0;
-pub const ID_GAP: f32 = 12.0;
-/// How far in the content's text sits, and how far in a list row starts.
+/// A side panel — a stored plan — is this wide: narrow enough that the reading column
+/// keeps real margins beside it.
+pub const SIDE_W: f32 = 216.0;
+/// How far in the rail's rows sit.
 pub const INSET: f32 = 16.0;
-/// The measure a body of prose keeps to: 72 characters.
+/// The measure a body of prose keeps to: 600 points on which a 14pt line stays readable.
 pub const MEASURE: f32 = 600.0;
+/// The air the reading column keeps on either side, at the least.
+pub const MARGIN: f32 = 28.0;
+/// The gap between one entry and the next: what separates speakers is air, not lines.
+pub const ENTRY_GAP: f32 = 24.0;
+/// The gap between the parts of one entry: one breath, tighter than the one above.
+pub const PART_GAP: f32 = 10.0;
+/// How many running rows home shows before its rest is said in one line.
+pub const HOME_ROWS: usize = 5;
+/// How many waiting rows home holds on the first fold. The waiting rows are taller than
+/// the running ones, so the first fold carries fewer of them.
+pub const HOME_WAITING: usize = 4;
+
 /// The composer field's corners.
 pub const RADIUS_FIELD: f32 = 12.0;
-/// The corners of a message the person wrote: a step on the panel, never a card.
-pub const RADIUS_MESSAGE: f32 = 10.0;
 /// The send control's corners, and the palette's.
 pub const RADIUS_CONTROL: f32 = 8.0;
 
@@ -138,11 +156,15 @@ mod tests {
     }
 
     #[test]
-    fn the_type_is_one_sans_at_capys_sizes() {
+    fn the_type_is_one_sans_with_its_line_heights_set() {
         assert_eq!(BODY.size, 14.0);
         assert_eq!(BODY.weight, 400.0);
         assert_eq!(SMALL.size, 12.0);
+        assert_eq!(BODY.line_height, 22.0, "body prose is led, not defaulted");
+        assert_eq!(TITLE.line_height, 24.0);
+        assert_eq!(CODE.line_height, 18.0);
         assert!(matches!(BODY.family, Family::Named("Noto Sans")));
         assert!(matches!(TITLE.family, Family::Named("Noto Sans")));
+        assert!(matches!(CODE.family, Family::Mono));
     }
 }

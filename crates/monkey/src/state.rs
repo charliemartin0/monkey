@@ -502,6 +502,17 @@ impl State {
             .collect()
     }
 
+    /// Answers a waiting row in place: the row's own words quoted into the composer, on the
+    /// captain's conversation, ready to send.
+    pub fn answer(&mut self, what: &str) {
+        let quote: String = what.chars().take(64).collect();
+        self.draft = TextEdit::new(format!("On “{quote}” — "));
+        if let Some(captain) = self.shown_captain() {
+            let id = captain.id.clone();
+            self.open_captain(&id);
+        }
+    }
+
     /// Opens the conversation with a captain: its oldest thread is the page.
     pub fn open_captain(&mut self, id: &str) {
         if let Some(thread) = self
