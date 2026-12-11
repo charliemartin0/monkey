@@ -58,6 +58,7 @@ impl Status {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueView {
     pub id: String,
+    pub captain: String,
     pub title: String,
     pub status: Status,
     pub body: String,
@@ -111,57 +112,87 @@ pub struct PlanView {
     pub markdown: String,
 }
 
-/// One reading of the project: who it is, what was said, the plan on file, its issues.
+/// One thread a captain owns: its id, the line it is known by, and what was said on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadView {
+    pub id: String,
+    pub title: String,
+    pub entries: Vec<EntryView>,
+}
+
+impl ThreadView {
+    /// The line a thread is known by: the first thing said on it, one line long.
+    pub fn title_of(entries: &[EntryView]) -> String {
+        let first = entries
+            .iter()
+            .find_map(|entry| match entry.parts.first() {
+                Some(PartView::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let line = first.lines().next().unwrap_or_default().trim();
+        if line.is_empty() {
+            return "New thread".to_string();
+        }
+        let mut title: String = line.chars().take(48).collect();
+        if line.chars().count() > 48 {
+            title.push('…');
+        }
+        title
+    }
+}
+
+/// A persistent agent, as the window draws it: its name and its threads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptainView {
+    pub id: String,
+    pub name: String,
+    pub threads: Vec<ThreadView>,
+}
+
+/// One reading of the project: who it is, its captains and their threads, the plan on file,
+/// and its issues.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub project: Option<ProjectView>,
-    pub entries: Vec<EntryView>,
+    pub captains: Vec<CaptainView>,
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
 }
 
-/// The page the window is on. The rail is the only way between the two sections, and an issue
-/// opens from the list.
+/// The page the window is on: a captain's conversation, or one of the issues that captain
+/// filed. There is no page that lists issues, and none that writes one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
-    Issues,
-    Issue(String),
     Thread,
+    Issue(String),
 }
 
-impl Page {
-    /// Whether this page belongs under Issues in the rail.
-    pub fn is_issues(&self) -> bool {
-        matches!(self, Page::Issues | Page::Issue(_))
-    }
+/// One thing the palette can do: open the conversation with a captain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub captain: String,
+    pub label: String,
 }
 
-/// What the command palette can do. There are three, and there will be three.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    GotoIssues,
-    GotoThread,
+/// The palette's commands, in the order the captains arrived.
+pub fn commands(captains: &[CaptainView]) -> Vec<PaletteCommand> {
+    captains
+        .iter()
+        .map(|captain| PaletteCommand {
+            captain: captain.id.clone(),
+            label: format!("Talk to {}", captain.name),
+        })
+        .collect()
 }
-
-impl Action {
-    pub fn label(self) -> &'static str {
-        match self {
-            Action::GotoIssues => "Go to issues",
-            Action::GotoThread => "Go to thread",
-        }
-    }
-}
-
-/// Every command, in the order the palette lists them.
-pub const ACTIONS: [Action; 2] = [Action::GotoIssues, Action::GotoThread];
 
 /// The commands whose label holds what was typed, in palette order.
-pub fn matching(query: &str) -> Vec<Action> {
+pub fn matching(query: &str, captains: &[CaptainView]) -> Vec<PaletteCommand> {
     let query = query.trim().to_lowercase();
-    ACTIONS
+    commands(captains)
         .into_iter()
-        .filter(|action| query.is_empty() || action.label().to_lowercase().contains(&query))
+        .filter(|command| query.is_empty() || command.label.to_lowercase().contains(&query))
         .collect()
 }
 
@@ -181,8 +212,8 @@ impl Palette {
     }
 
     /// The rows to draw, and which of them is selected after the query changed.
-    pub fn items(&self) -> Vec<Action> {
-        matching(&self.query.text)
+    pub fn items(&self, captains: &[CaptainView]) -> Vec<PaletteCommand> {
+        matching(&self.query.text, captains)
     }
 }
 
@@ -314,6 +345,9 @@ pub struct State {
     pub palette: Option<Palette>,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
+    /// The thread on screen, and the captains whose threads are showing in the rail.
+    pub thread: String,
+    pub expanded: Vec<String>,
 }
 
 impl State {
@@ -326,18 +360,71 @@ impl State {
             page: Page::default(),
             palette: None,
             status_menu: false,
+            thread: String::new(),
+            expanded: Vec::new(),
         }
+    }
+
+    /// The thread on screen, once the daemon has named its captains.
+    pub fn shown_thread(&self) -> Option<&ThreadView> {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|thread| thread.id == self.thread)
+            .or_else(|| self.snapshot.captains.first()?.threads.first())
+    }
+
+    /// The captain a thread belongs to.
+    pub fn captain_of(&self, thread: &str) -> Option<&CaptainView> {
+        self.snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.threads.iter().any(|known| known.id == thread))
+    }
+
+    /// Opens the conversation with a captain: its oldest thread is the page.
+    pub fn open_captain(&mut self, id: &str) {
+        if let Some(thread) = self
+            .snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.id == id)
+            .and_then(|captain| captain.threads.first())
+        {
+            self.thread = thread.id.clone();
+        }
+        self.goto(Page::Thread);
+    }
+
+    /// The captain whose conversation is on screen.
+    pub fn shown_captain(&self) -> Option<&CaptainView> {
+        self.shown_thread()
+            .and_then(|thread| self.captain_of(&thread.id))
+    }
+
+    /// Shows or hides the issues a captain filed. A captain's work is the only thing a row
+    /// opens onto.
+    pub fn toggle_captain(&mut self, id: &str) {
+        if self.expanded.iter().any(|known| known == id) {
+            self.expanded.retain(|known| known != id);
+        } else {
+            self.expanded.push(id.to_string());
+        }
+    }
+
+    /// The issues one captain filed, oldest first.
+    pub fn issues_of<'a>(&'a self, captain: &str) -> impl Iterator<Item = &'a IssueView> {
+        self.snapshot
+            .issues
+            .iter()
+            .filter(move |issue| issue.captain == captain)
     }
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
         self.page = page;
         self.status_menu = false;
-    }
-
-    /// Opens the issue list.
-    pub fn goto_issues(&mut self) {
-        self.goto(Page::Issues);
     }
 
     /// Opens one issue.
@@ -358,6 +445,19 @@ impl State {
         match self.link.take() {
             Some(Message::Snapshot(snapshot)) => {
                 let changed = snapshot != self.snapshot;
+                let known = snapshot
+                    .captains
+                    .iter()
+                    .flat_map(|captain| captain.threads.iter())
+                    .any(|thread| thread.id == self.thread);
+                if !known {
+                    self.thread = snapshot
+                        .captains
+                        .first()
+                        .and_then(|captain| captain.threads.first())
+                        .map(|thread| thread.id.clone())
+                        .unwrap_or_default();
+                }
                 self.snapshot = snapshot;
                 let had_error = self.error.take().is_some();
                 changed || had_error
@@ -416,10 +516,11 @@ impl State {
 
     /// Moves the palette's selection by `step`, clamped to the rows there are.
     pub fn move_palette(&mut self, step: isize) {
+        let captains = self.snapshot.captains.clone();
         let Some(palette) = &mut self.palette else {
             return;
         };
-        let count = palette.items().len();
+        let count = palette.items(&captains).len();
         if count == 0 {
             palette.selected = 0;
             return;
@@ -429,28 +530,22 @@ impl State {
         palette.selected = next.clamp(0, last as isize) as usize;
     }
 
-    /// The action under the palette's selection, if the palette is open.
-    pub fn chosen(&self) -> Option<Action> {
+    /// The command under the palette's selection, if the palette is open.
+    pub fn chosen(&self) -> Option<PaletteCommand> {
         let palette = self.palette.as_ref()?;
-        let items = palette.items();
-        items.get(palette.selected.min(items.len().saturating_sub(1))).copied()
+        let items = palette.items(&self.snapshot.captains);
+        items
+            .get(palette.selected.min(items.len().saturating_sub(1)))
+            .cloned()
     }
 
-    /// Runs the action under the palette's selection and closes it.
+    /// Runs the command under the palette's selection and closes it.
     pub fn run_palette(&mut self) {
-        let Some(palette) = &self.palette else {
-            return;
-        };
-        let items = palette.items();
-        let Some(action) = items.get(palette.selected.min(items.len().saturating_sub(1))).copied()
-        else {
+        let Some(command) = self.chosen() else {
             return;
         };
         self.palette = None;
-        match action {
-            Action::GotoIssues => self.goto_issues(),
-            Action::GotoThread => self.goto(Page::Thread),
-        }
+        self.open_captain(&command.captain);
     }
 }
 
@@ -459,11 +554,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_palette_filters_to_the_three_commands() {
-        assert_eq!(matching(""), ACTIONS);
-        assert_eq!(matching("issue"), vec![Action::GotoIssues]);
-        assert_eq!(matching("thread"), vec![Action::GotoThread]);
-        assert!(matching("nothing like this").is_empty());
+    fn the_palette_offers_a_captain_per_row_and_nothing_else() {
+        let captains = vec![
+            CaptainView {
+                id: "c1".to_string(),
+                name: "monkey".to_string(),
+                threads: Vec::new(),
+            },
+            CaptainView {
+                id: "c2".to_string(),
+                name: "reviewer".to_string(),
+                threads: Vec::new(),
+            },
+        ];
+        let labels: Vec<String> = matching("", &captains)
+            .into_iter()
+            .map(|command| command.label)
+            .collect();
+        assert_eq!(labels, ["Talk to monkey", "Talk to reviewer"]);
+        assert_eq!(matching("review", &captains).len(), 1);
+        assert!(matching("nothing like this", &captains).is_empty());
     }
 
     #[test]
@@ -479,6 +589,7 @@ mod tests {
     fn a_short_id_is_the_tail_of_the_id_in_capitals() {
         let issue = IssueView {
             id: "01m9gbfrtk000".to_string(),
+            captain: "c1".to_string(),
             title: "Draw the parts".to_string(),
             status: Status::Todo,
             body: String::new(),

@@ -68,7 +68,8 @@ pub trait ProjectStore: Send + Sync {
     /// Appends one entry to the captain's thread. Appending is its own operation,
     /// so a wake-up that lands while a turn is in flight is never overwritten by
     /// the turn's write.
-    fn append_entry(&self, project: &Id, entry: &Entry) -> Result<(), StoreError>;
+    /// Adds an entry to one thread of one project.
+    fn append_entry(&self, project: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
     /// The captain's rules, the crew's rules and every `AGENTS.md`.
     fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError>;
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;

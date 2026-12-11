@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    Backend, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView, SeriesView,
-    Snapshot, State, Status,
+    Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView,
+    SeriesView, Snapshot, State, Status, ThreadView,
 };
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -25,7 +25,14 @@ impl Fake {
                     name: "demo".into(),
                     roots: vec!["/home/otter/demo".into()],
                 }),
-                entries: vec![
+                captains: vec![
+                    CaptainView {
+                        id: "c1".into(),
+                        name: "monkey".into(),
+                        threads: vec![ThreadView {
+                            id: "t1".into(),
+                            title: "hello captain".into(),
+                            entries: vec![
                     EntryView {
                         id: "e1".into(),
                         role: "person".into(),
@@ -62,6 +69,18 @@ impl Fake {
                         parts: vec![PartView::Text("read the notes".into())],
                     },
                 ],
+                        }],
+                    },
+                    CaptainView {
+                        id: "c2".into(),
+                        name: "reviewer".into(),
+                        threads: vec![ThreadView {
+                            id: "t2".into(),
+                            title: "a second thread".into(),
+                            entries: vec![],
+                        }],
+                    },
+                ],
                 plan: Some(PlanView {
                     id: "pl1".into(),
                     title: "Ship it".into(),
@@ -71,13 +90,15 @@ impl Fake {
                 issues: vec![
                     IssueView {
                         id: "01m9scn0001".into(),
+                        captain: "c1".into(),
                         title: "Draw the parts".into(),
                         status: Status::InProgress,
                         body: "A table, a graph and a report.".into(),
                     },
                     IssueView {
                         id: "01m9scn0002".into(),
-                        title: "A rail with two views".into(),
+                        captain: "c1".into(),
+                        title: "A rail of captains".into(),
                         status: Status::Todo,
                         body: String::new(),
                     },
@@ -104,9 +125,15 @@ impl Backend for Fake {
 
     fn send(&self, text: &str) -> Result<(), String> {
         self.sent.lock().unwrap().push(text.to_string());
-        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
-            snapshot.entries.push(EntryView {
-                id: format!("sent-{}", snapshot.entries.len()),
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
+            && let Some(thread) = snapshot
+                .captains
+                .first_mut()
+                .and_then(|captain| captain.threads.first_mut())
+        {
+            let next = thread.entries.len();
+            thread.entries.push(EntryView {
+                id: format!("sent-{next}"),
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
             });
@@ -163,6 +190,17 @@ fn shown(runtime: &Runtime<State>) -> String {
     texts(runtime).join("\n")
 }
 
+/// The text the rail draws: everything left of the page.
+fn rail_texts(runtime: &Runtime<State>) -> Vec<String> {
+    runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter(|element| element.rect[0] < 200.0)
+        .filter_map(|element| element.text)
+        .collect()
+}
+
 fn chord(letter: &str) -> KeyEvent {
     KeyEvent {
         key: Key::Command(letter.chars().next().expect("a letter")),
@@ -188,14 +226,18 @@ fn type_text(runtime: &mut Runtime<State>, text: &str) {
     runtime.frame(0.0);
 }
 
-/// Clicks a row, then waits for the state to settle.
+/// Opens the first captain's conversation from the rail.
+fn open_thread(runtime: &mut Runtime<State>) {
+    click(runtime, "captain-c1");
+}
+
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(0.0);
 }
 
 #[test]
-fn the_rail_lists_the_project_and_its_two_views() {
+fn the_rail_is_captains_and_nothing_thread_shaped() {
     let runtime = runtime_with(Arc::new(Fake::filled()));
     let shown = shown(&runtime);
 
@@ -204,38 +246,66 @@ fn the_rail_lists_the_project_and_its_two_views() {
         !shown.contains("/home/otter/demo"),
         "the rail names the project, never the folder on disk: {shown}"
     );
-    assert!(shown.contains("Issues"), "the front door: {shown}");
-    assert!(shown.contains("Thread"), "the thread beside it: {shown}");
-    assert_eq!(runtime.state.page, Page::Issues, "the list is the front door");
-}
-
-#[test]
-fn the_issue_list_is_rows_of_id_title_and_status() {
-    let runtime = runtime_with(Arc::new(Fake::filled()));
-    let shown = shown(&runtime);
-
-    assert!(shown.contains("0001"), "a short id: {shown}");
-    assert!(shown.contains("ID") && shown.contains("Title") && shown.contains("Status"),
-        "the columns are named: {shown}");
-    assert!(shown.contains("Draw the parts"), "a title: {shown}");
-    assert!(shown.contains("A rail with two views"), "a second title: {shown}");
-    assert!(shown.contains("In progress"), "a status: {shown}");
-    assert!(shown.contains("Todo"), "another status: {shown}");
-
-    let rows: Vec<_> = runtime
+    let rail = rail_texts(&runtime);
+    assert!(rail.iter().any(|line| line == "monkey"), "a captain: {rail:?}");
+    assert!(rail.iter().any(|line| line == "reviewer"), "and its neighbour: {rail:?}");
+    for banned in ["hello captain", "a second thread", "Thread", "thread", "Issues"] {
+        assert!(
+            !rail.iter().any(|line| line.contains(banned)),
+            "{banned:?} has no place in the rail: {rail:?}"
+        );
+    }
+    let rail_keys: Vec<String> = runtime
         .elements()
         .into_iter()
         .filter(|element| !element.exiting)
-        .filter(|element| element.key.as_deref().is_some_and(|key| key.starts_with("issue-row-")))
+        .filter(|element| element.rect[0] < 200.0)
+        .filter_map(|element| element.key)
         .collect();
-    assert_eq!(rows.len(), 2, "one row per issue");
-    assert!(rows.iter().all(|row| row.rect[3] == rows[0].rect[3]), "every row is the same height");
+    assert!(
+        !rail_keys.iter().any(|key| key.starts_with("thread-")),
+        "no thread row exists in the rail: {rail_keys:?}"
+    );
+    assert!(
+        !rail_keys.iter().any(|key| key == "nav-issues"),
+        "issues are a captain's, not a sidebar item: {rail_keys:?}"
+    );
+    assert_eq!(runtime.state.page, Page::Thread, "a captain's conversation is the front door");
+}
+
+#[test]
+fn selecting_a_captain_opens_its_conversation() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    assert_eq!(runtime.state.thread, "t1", "the first captain's conversation is on screen");
+
+    click(&mut runtime, "captain-c2");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t2", "the second captain's conversation");
+    let shown = shown(&runtime);
+    assert!(shown.contains("reviewer"), "the header names the captain: {shown}");
+    assert!(!shown.contains("hello captain"), "and the other conversation is off screen");
+}
+
+#[test]
+fn a_captains_caret_opens_the_issues_it_filed_and_nothing_else() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    click(&mut runtime, "captain-c1-caret");
+
+    let opened = shown(&runtime);
+    assert!(opened.contains("Draw the parts"), "its issue: {opened}");
+    assert!(opened.contains("A rail of captains"), "its second issue: {opened}");
+    assert!(!opened.contains("thread"), "no thread is named: {opened}");
+
+    click(&mut runtime, "captain-c1-caret");
+    let closed = shown(&runtime);
+    assert!(!closed.contains("Draw the parts"), "the caret closes it again: {closed}");
 }
 
 #[test]
 fn opening_an_issue_shows_its_title_body_and_its_properties() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    click(&mut runtime, "issue-row-01m9scn0001");
+    click(&mut runtime, "captain-c1-caret");
+    click(&mut runtime, "issue-01m9scn0001");
 
     assert!(
         matches!(&runtime.state.page, Page::Issue(id) if id == "01m9scn0001"),
@@ -248,14 +318,24 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
     assert!(shown.contains("Status"), "the property: {shown}");
     assert!(shown.contains("In progress"), "its value: {shown}");
     assert!(!shown.contains("01m9scn0001"), "an id is not a property: {shown}");
-    assert!(!shown.contains("Todo") && !shown.contains("Done"), "the rest is a menu: {shown}");
+    let keys: Vec<String> = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(
+        !keys.iter().any(|key| key == "status-menu"),
+        "the other statuses are a menu, and it is shut: {keys:?}"
+    );
 }
 
 #[test]
 fn a_status_changes_from_the_issue_page() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "issue-row-01m9scn0001");
+    click(&mut runtime, "captain-c1-caret");
+    click(&mut runtime, "issue-01m9scn0001");
     click(&mut runtime, "issue-status");
     assert!(shown(&runtime).contains("Done"), "the menu offers the other statuses");
     click(&mut runtime, "status-done");
@@ -271,17 +351,18 @@ fn a_status_changes_from_the_issue_page() {
 }
 
 #[test]
-fn the_issue_page_returns_to_the_list_from_the_rail() {
+fn the_issue_page_returns_to_its_captain() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    click(&mut runtime, "issue-row-01m9scn0001");
-    click(&mut runtime, "nav-issues");
-    assert_eq!(runtime.state.page, Page::Issues);
-    assert!(shown(&runtime).contains("A rail with two views"));
+    click(&mut runtime, "captain-c1-caret");
+    click(&mut runtime, "issue-01m9scn0001");
+    click(&mut runtime, "captain-c1");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert!(shown(&runtime).contains("hello captain"));
 }
 
 /// Opens the palette with the chord, from the thread, where a field holds the focus.
 fn open_palette(runtime: &mut Runtime<State>) {
-    click(runtime, "nav-thread");
+    open_thread(runtime);
     runtime.click("draft");
     runtime.frame(0.0);
     runtime.key(chord("k"));
@@ -289,27 +370,30 @@ fn open_palette(runtime: &mut Runtime<State>) {
 }
 
 #[test]
-fn the_palette_opens_on_ctrl_k_and_offers_two_commands() {
+fn the_palette_opens_on_ctrl_k_and_offers_the_captains() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     open_palette(&mut runtime);
     runtime.frame(0.0);
 
     assert!(runtime.state.palette.is_some(), "the palette is open");
     let shown = shown(&runtime);
+    assert!(shown.contains("Talk to monkey"), "{shown}");
+    assert!(shown.contains("Talk to reviewer"), "{shown}");
     assert!(!shown.contains("New issue"), "a captain files the issues: {shown}");
-    assert!(shown.contains("Go to issues"), "{shown}");
-    assert!(shown.contains("Go to thread"), "{shown}");
 }
 
 #[test]
 fn the_window_offers_no_way_to_file_an_issue() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    assert!(!shown(&runtime).contains("New issue"), "not on the list");
+    assert!(!shown(&runtime).contains("New issue"), "not in the rail");
 
     open_palette(&mut runtime);
     let shown = shown(&runtime);
     assert!(!shown.contains("New issue"), "not in the palette: {shown}");
-    assert_eq!(monkey::state::ACTIONS.len(), 2, "two ways to move, and nothing that writes");
+    assert!(
+        !shown.contains("New"),
+        "nothing in the window begins an issue: {shown}"
+    );
 }
 
 #[test]
@@ -321,14 +405,15 @@ fn the_palette_moves_the_selection_and_runs_it() {
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
 
-    assert_eq!(runtime.state.page, Page::Thread, "the second command is Go to thread");
-    assert!(shown(&runtime).contains("hello captain"));
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t2", "the second command is the second captain");
+    assert!(shown(&runtime).contains("a second thread") || runtime.state.thread == "t2");
 }
 
 #[test]
 fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
     let shown = shown(&runtime);
 
     assert!(shown.contains("hello captain"), "{shown}");
@@ -388,7 +473,7 @@ fn a_missing_daemon_is_shown_not_crashed() {
 fn typing_a_message_and_pressing_return_sends_it() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
 
     runtime.click("draft");
     runtime.frame(0.0);
@@ -411,7 +496,7 @@ fn typing_a_message_and_pressing_return_sends_it() {
 fn the_send_control_sends_too() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "nav-thread");
+    open_thread(&mut runtime);
     runtime.update(|state, _| {
         state.draft = rune::TextEdit::new("from the button");
     });

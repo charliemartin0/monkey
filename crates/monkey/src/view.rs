@@ -5,9 +5,9 @@
 //! lightness; the only corners in the window are the composer's and the palette's.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text, text_input};
+use rune::{Cx, El, ScrollSpec, Shape, canvas_with, col, el, row, spacer, text, text_input};
 
-use crate::state::{EntryView, IssueView, Page, PlanView, State, Status};
+use crate::state::{CaptainView, EntryView, IssueView, Page, PlanView, State, Status};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -38,8 +38,8 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     screen
 }
 
-/// The rail: the project, then its two views. Dimmer than the page, no pills, no bars except
-/// the one mark beside the view that is open.
+/// The rail: the project, then its captains. A caret marks a captain that has work; opening it
+/// shows the issues it filed, never a thread.
 fn rail(s: &State) -> El {
     let project = s.snapshot.project.as_ref();
     let name = project
@@ -68,49 +68,130 @@ fn rail(s: &State) -> El {
                 .truncate_middle(),
         );
 
-    rail = rail.child(view_item(s, "issues", "Issues", Page::Issues));
-    rail.child(view_item(s, "thread", "Thread", Page::Thread))
+    for captain in &s.snapshot.captains {
+        rail = rail.child(captain_row(s, captain));
+        if s.expanded.iter().any(|known| known == &captain.id) {
+            for issue in s.issues_of(&captain.id) {
+                rail = rail.child(issue_row(s, issue));
+            }
+        }
+    }
+    rail
 }
 
-fn view_item(s: &State, key: &str, label: &str, page: Page) -> El {
-    let active = match page {
-        Page::Thread => s.page == Page::Thread,
-        _ => s.page.is_issues(),
-    };
+/// A captain: its name, and the caret that opens the issues it filed. Pressing the name opens
+/// the conversation with it.
+fn captain_row(s: &State, captain: &CaptainView) -> El {
+    let active = s.page == Page::Thread && s.shown_captain().is_some_and(|shown| shown.id == captain.id);
+    let open = s.expanded.iter().any(|known| known == &captain.id);
+    let has_work = s.issues_of(&captain.id).next().is_some();
+    let id = captain.id.clone();
+    let caret_id = captain.id.clone();
     let mut item = row()
-        .key(format!("nav-{key}"))
+        .key(format!("captain-{}", captain.id))
         .w_full()
         .h(28.0)
+        .shrink()
         .px(8.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .motion(motion::SNAPPY)
         .hover(theme::hover())
         .fill(if active { theme::selected() } else { theme::ground() })
-        .on_press(move |s: &mut State| s.goto(page.clone()));
+        .on_press(move |s: &mut State| s.open_captain(&id));
+    item = item.child(if has_work {
+        caret(open)
+            .key(format!("captain-{}-caret", captain.id))
+            .on_press(move |s: &mut State| s.toggle_captain(&caret_id))
+    } else {
+        spacer().w(10.0).shrink()
+    });
     item = item.child(
-        el()
-            .key(format!("nav-{key}-mark"))
-            .w(2.0)
-            .h(12.0)
-            .fill(if active { theme::accent() } else { theme::clear() }),
-    );
-    item.child(
-        text(label)
-            .key(format!("nav-{key}-label"))
+        text(captain.name.clone())
+            .key(format!("captain-{}-name", captain.id))
             .font(theme::LABEL)
-            .color(if active { theme::text() } else { theme::muted() }),
-    )
+            .color(if active { theme::text() } else { theme::muted() })
+            .grow(1.0)
+            .truncate_middle(),
+    );
+    if active {
+        item = item.child(
+            el()
+                .key(format!("captain-{}-mark", captain.id))
+                .w(2.0)
+                .h(12.0)
+                .fill(theme::accent())
+                .shrink(),
+        );
+    }
+    item
+}
+
+/// One issue a captain filed, under its captain: its title, one line.
+fn issue_row(s: &State, issue: &IssueView) -> El {
+    let active = s.page == Page::Issue(issue.id.clone());
+    let id = issue.id.clone();
+    row()
+        .key(format!("issue-{}", issue.id))
+        .w_full()
+        .h(26.0)
+        .shrink()
+        .pl(24.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .motion(motion::SNAPPY)
+        .hover(theme::hover())
+        .fill(if active { theme::selected() } else { theme::ground() })
+        .on_press(move |s: &mut State| s.open_issue(&id))
+        .child(
+            text(issue.title.clone())
+                .key(format!("issue-{}-title", issue.id))
+                .font(theme::SMALL)
+                .color(if active { theme::text() } else { theme::muted() })
+                .grow(1.0)
+                .truncate(),
+        )
+}
+
+/// The caret beside a captain: closed points right, open points down.
+fn caret(open: bool) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let points = if open {
+            vec![[x - 3.0, y - 1.5], [x + 3.0, y - 1.5], [x, y + 2.0]]
+        } else {
+            vec![[x - 1.5, y - 3.0], [x + 2.0, y], [x - 1.5, y + 3.0]]
+        };
+        Shape::new().fill(points, theme::muted())
+    })
+    .w(10.0)
+    .h(10.0)
+    .shrink()
 }
 
 /// One header, the same height on every view: the view's name on the left, its one action on
 /// the right.
 fn header(s: &State) -> El {
     let title = match &s.page {
-        Page::Issues | Page::Issue(_) => "Issues",
-        Page::Thread => "Thread",
-    };
+        Page::Issue(id) => s
+            .snapshot
+            .issues
+            .iter()
+            .find(|issue| &issue.id == id)
+            .and_then(|issue| {
+                s.snapshot
+                    .captains
+                    .iter()
+                    .find(|captain| captain.id == issue.captain)
+            })
+            .map(|captain| captain.name.clone()),
+        Page::Thread => s.shown_captain().map(|captain| captain.name.clone()),
+    }
+    .unwrap_or_else(|| "Monkey".to_string());
     row()
         .key("page-header")
         .w_full()
@@ -146,129 +227,9 @@ fn header_action(s: &State) -> El {
 /// The page: the content, on the panel.
 fn page(s: &State) -> El {
     match &s.page {
-        Page::Issues => issues(s),
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
     }
-}
-
-/// The issue list: rows on shared columns, the whole row hot, under one header.
-fn issues(s: &State) -> El {
-    let mut body = col()
-        .key("issues-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .fill(theme::panel());
-
-    if s.snapshot.issues.is_empty() {
-        body = body.child(
-            col()
-                .key("issues-empty")
-                .w_full()
-                .grow(1.0)
-                .px(theme::INSET)
-                .pt(20.0)
-                .gap(6.0)
-                .child(
-                    text("No issues yet.")
-                        .key("issues-empty-title")
-                        .font(theme::BODY)
-                        .color(theme::text()),
-                )
-                .child(
-                    text("A captain files an issue when the work needs one, and it lands here.")
-                        .key("issues-empty-hint")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                ),
-        );
-    } else {
-        let list = col()
-            .key("issues-list")
-            .w_full()
-            .pb(8.0)
-            .child(column_header())
-            .children(s.snapshot.issues.iter().map(issue_row));
-        body = body.child(
-            list.scroll(ScrollSpec { stick_bottom: false })
-                .shrink()
-                .min_h(0.0),
-        );
-    }
-
-    body
-}
-
-/// The header over the list: the same three columns, on the cells' own x.
-fn column_header() -> El {
-    row()
-        .key("issues-columns")
-        .w_full()
-        .h(28.0)
-        .shrink()
-        .px(theme::INSET)
-        .gap(theme::ID_GAP)
-        .center_y()
-        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-        .child(
-            text("ID")
-                .key("issues-column-id")
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w(theme::ID_W),
-        )
-        .child(
-            text("Title")
-                .key("issues-column-title")
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .grow(1.0),
-        )
-        .child(
-            text("Status")
-                .key("issues-column-status")
-                .font(theme::SMALL)
-                .color(theme::muted()),
-        )
-}
-
-/// One row: a short id, the title, the status at the right edge. No radius, no border.
-fn issue_row(issue: &IssueView) -> El {
-    let id = issue.id.clone();
-    let done = issue.status == Status::Done;
-    row()
-        .key(format!("issue-row-{}", issue.id))
-        .w_full()
-        .h(theme::ROW_H)
-        .shrink()
-        .px(theme::INSET)
-        .gap(theme::ID_GAP)
-        .center_y()
-        .motion(motion::SNAPPY)
-        .hover(theme::raised())
-        .on_press(move |s: &mut State| s.open_issue(&id))
-        .child(
-            text(issue.short_id())
-                .key(format!("issue-id-{}", issue.id))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w(theme::ID_W),
-        )
-        .child(
-            text(issue.title.clone())
-                .key(format!("issue-title-{}", issue.id))
-                .font(theme::BODY)
-                .color(if done { theme::muted() } else { theme::text() })
-                .grow(1.0)
-                .truncate_middle(),
-        )
-        .child(
-            text(issue.status.label())
-                .key(format!("issue-status-{}", issue.id))
-                .font(theme::SMALL)
-                .color(theme::muted()),
-        )
 }
 
 /// One issue: a reading column, and its properties in the panel on the right.
@@ -440,7 +401,11 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(16.0);
-    if s.snapshot.entries.is_empty() {
+    let said = s
+        .shown_thread()
+        .map(|thread| thread.entries.as_slice())
+        .unwrap_or_default();
+    if said.is_empty() {
         entries = entries.child(
             text("Nothing said yet.")
                 .key("empty")
@@ -448,7 +413,7 @@ fn transcript(s: &State) -> El {
                 .color(theme::muted()),
         );
     }
-    for entry in &s.snapshot.entries {
+    for entry in said {
         entries = entries.child(entry_block(entry));
     }
     col()
@@ -628,7 +593,7 @@ fn palette(s: &State) -> El {
     let Some(palette) = &s.palette else {
         return col();
     };
-    let items = palette.items();
+    let items = palette.items(&s.snapshot.captains);
     let mut card = col()
         .key("palette")
         .w(520.0)
@@ -663,7 +628,7 @@ fn palette(s: &State) -> El {
                 .py(8.0),
         );
     }
-    for (index, action) in items.iter().enumerate() {
+    for (index, command) in items.iter().enumerate() {
         let selected = index == palette.selected.min(items.len() - 1);
         card = card.child(
             row()
@@ -689,7 +654,7 @@ fn palette(s: &State) -> El {
                         .fill(if selected { theme::accent() } else { theme::panel() }),
                 )
                 .child(
-                    text(action.label())
+                    text(command.label.clone())
                         .key(format!("palette-item-{index}-label"))
                         .font(theme::BODY)
                         .color(theme::text())

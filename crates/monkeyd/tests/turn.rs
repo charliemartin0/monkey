@@ -66,6 +66,12 @@ fn one_turn_reaches_the_model_and_the_reply_survives_a_restart() {
         .unwrap();
     let entries = transcript["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
+
+    let project = daemon.client().get(&format!("/projects/{id}")).unwrap();
+    let said = project["captains"][0]["threads"][0]["entries"]
+        .as_array()
+        .expect("a captain carries its thread's entries");
+    assert_eq!(said.len(), 2, "the window draws a thread it was sent: {said:?}");
     assert_eq!(entries[0]["parts"][0]["text"], "hello captain");
     assert_eq!(entries[1]["parts"][0]["text"], "the captain answers");
 }

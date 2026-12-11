@@ -50,7 +50,7 @@ fn creating_a_project_writes_its_captain_and_keeps_agents_md_out_of_kit_state() 
     assert!(!dir.join("AGENTS.md").exists(), "AGENTS.md stays with the code");
     assert!(
         dir.join("threads")
-            .join(project.thread().id().as_str())
+            .join(project.first_thread().id().as_str())
             .join("transcript.jsonl")
             .is_file()
     );
@@ -60,7 +60,8 @@ fn creating_a_project_writes_its_captain_and_keeps_agents_md_out_of_kit_state() 
     let captain = fs::read_to_string(dir.join("captain.md")).unwrap();
     assert!(captain.contains("Captain for demo"), "{captain}");
     let manifest = fs::read_to_string(dir.join("project.toml")).unwrap();
-    assert!(manifest.contains("thread = "), "{manifest}");
+    assert!(manifest.contains("[[captains]]"), "{manifest}");
+    assert!(manifest.contains(project.first_thread().id().as_str()), "{manifest}");
     assert!(manifest.contains("demo"), "{manifest}");
 }
 
@@ -78,7 +79,7 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
             &Echo,
             &FixedClock,
             project.id().as_str(),
-            project.thread().id().as_str(),
+            project.first_thread().id().as_str(),
             "hello",
         )
         .unwrap();
@@ -89,7 +90,7 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
     let listed = store.projects().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id(), project.id());
-    let transcript = &listed[0].thread().entries();
+    let transcript = &listed[0].first_thread().entries();
     assert_eq!(transcript.len(), 2);
     assert_eq!(transcript[0].text(), "hello");
     assert_eq!(transcript[1].text(), "you said: hello");
@@ -126,11 +127,13 @@ fn a_multi_part_entry_round_trips_through_the_store() {
         parts.clone(),
     )
     .unwrap();
-    store.append_entry(project.id(), &entry).unwrap();
+    store
+        .append_entry(project.id(), project.first_thread().id(), &entry)
+        .unwrap();
 
     let reopened = FsStore::open(&root).unwrap();
     let stored = reopened.project(project.id()).unwrap();
-    let read = &stored.thread().entries()[0];
+    let read = &stored.first_thread().entries()[0];
     assert_eq!(read.parts(), parts.as_slice());
     assert_eq!(read.role(), Role::Captain);
 }
@@ -266,8 +269,16 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
     let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
     let id = project.id().to_string();
 
-    let issue =
-        use_cases::create_issue(&store, &FixedClock, &id, "Draw the parts", "A table, a graph.").unwrap();
+    let captain = project.first_captain().id().to_string();
+    let issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        &id,
+        &captain,
+        "Draw the parts",
+        "A table, a graph.",
+    )
+    .unwrap();
     let path = state
         .join("projects")
         .join(&id)
@@ -284,4 +295,46 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
     assert_eq!(issues[0].title(), "Draw the parts");
     assert_eq!(issues[0].body(), "A table, a graph.");
     assert_eq!(issues[0].status(), IssueStatus::InProgress);
+}
+
+#[test]
+fn a_captain_and_its_threads_read_back_after_reopening() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "crew");
+    let root = tmp.path().join("state");
+    let id = {
+        let store = FsStore::open(&root).unwrap();
+        let created =
+            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        let mut project = store.project(created.id()).unwrap();
+        project
+            .start_captain(
+                monkey_domain::Id::parse("c2").unwrap(),
+                "reviewer",
+                monkey_domain::Id::parse("t2").unwrap(),
+            )
+            .unwrap();
+        project
+            .start_thread(
+                &monkey_domain::Id::parse("c2").unwrap(),
+                monkey_domain::Id::parse("t3").unwrap(),
+            )
+            .unwrap();
+        store.save_project(&project).unwrap();
+        created.id().clone()
+    };
+
+    let reopened = FsStore::open(&root).unwrap();
+    let project = reopened.project(&id).unwrap();
+    let names: Vec<&str> = project.captains().iter().map(|c| c.name()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[1], "reviewer");
+    let threads: Vec<&str> = project
+        .captain(&monkey_domain::Id::parse("c2").unwrap())
+        .unwrap()
+        .threads()
+        .iter()
+        .map(|thread| thread.id().as_str())
+        .collect();
+    assert_eq!(threads, ["t2", "t3"]);
 }

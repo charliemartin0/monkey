@@ -25,7 +25,7 @@ monkey - the Monkey window
 
 Usage:
   monkey [--state DIR] [--project ID]
-  monkey --scene thread|issues --snap OUT.png
+  monkey --scene captains|captains-open|thread|issue|palette --snap OUT.png
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -63,7 +63,8 @@ type Scene = (&'static str, fn(&mut State));
 /// The states `--scene` can name: the window with data, no daemon behind it.
 const SCENES: &[Scene] = &[
     ("thread", monkey::demo::thread_scene),
-    ("issues", monkey::demo::issues_scene),
+    ("captains", monkey::demo::captains_closed_scene),
+    ("captains-open", monkey::demo::captains_open_scene),
     ("issue", monkey::demo::issue_scene),
     ("palette", monkey::demo::palette_scene),
 ];

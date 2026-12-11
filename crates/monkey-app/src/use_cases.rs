@@ -59,6 +59,7 @@ pub fn create_project(
         vec![root.path],
         clock.now(),
         new_id(clock)?,
+        new_id(clock)?,
     )?;
     store.save_project(&project)?;
     Ok(project)
@@ -86,8 +87,9 @@ pub fn take_turn(
     text: &str,
 ) -> Result<(Entry, Entry), UseCaseError> {
     let id = Id::parse(project_id)?;
+    let thread = Id::parse(thread_id)?;
     let project = store.project(&id)?;
-    if project.thread().id() != &Id::parse(thread_id)? {
+    if project.thread(&thread).is_none() {
         return Err(StoreError::NotFound {
             kind: "thread",
             id: thread_id.to_string(),
@@ -96,15 +98,16 @@ pub fn take_turn(
     }
 
     let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, text)?;
-    store.append_entry(&id, &message)?;
+    store.append_entry(&id, &thread, &message)?;
 
     let project = store.project(&id)?;
     let rules = store.rules(&project)?;
-    let prompt = prompt::prompt(&rules, project.thread());
+    let transcript = project.thread(&thread).expect("the thread is there");
+    let prompt = prompt::prompt(&rules, transcript);
     let reply = model.reply(&prompt)?;
 
     let answer = Entry::new(new_id(clock)?, clock.now(), Role::Captain, reply)?;
-    store.append_entry(&id, &answer)?;
+    store.append_entry(&id, &thread, &answer)?;
     Ok((message, answer))
 }
 
@@ -214,7 +217,8 @@ pub fn fire_due_routines(
                 Role::Routine,
                 routine.prompt(),
             )?;
-            store.append_entry(project.id(), &entry)?;
+            let thread = project.first_thread().id().clone();
+            store.append_entry(project.id(), &thread, &entry)?;
             let mut fired_routine = routine.clone();
             fired_routine.fired(now);
             store.save_routine(project.id(), &fired_routine)?;
@@ -257,17 +261,26 @@ pub fn issue(store: &dyn ProjectStore, project: &str, issue: &str) -> Result<Iss
     Ok(store.issue(&Id::parse(project)?, &Id::parse(issue)?)?)
 }
 
-/// An issue starts in Todo. Its title is the only thing it needs.
+/// An issue is filed by a captain, and starts in Todo. Its title is the only thing it needs.
 pub fn create_issue(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
     project: &str,
+    captain: &str,
     title: &str,
     body: &str,
 ) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
-    store.project(&project_id)?;
-    let issue = Issue::new(new_id(clock)?, title, body)?;
+    let captain = Id::parse(captain)?;
+    let stored = store.project(&project_id)?;
+    if stored.captain(&captain).is_none() {
+        return Err(StoreError::NotFound {
+            kind: "captain",
+            id: captain.to_string(),
+        }
+        .into());
+    }
+    let issue = Issue::new(new_id(clock)?, captain, title, body)?;
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }

@@ -1,6 +1,6 @@
-//! An issue: the unit of work a project carries. A title, a body, and where it stands.
+//! An issue: the unit of work a captain files. A title, a body, and where it stands.
 //!
-//! An issue is not a ticket and not a task. It belongs to a project, it has three states, and
+//! An issue is not a ticket and not a task. A captain files it, it has three states, and
 //! nothing here knows how it is stored or shown.
 
 use crate::{DomainError, Id};
@@ -49,17 +49,24 @@ impl IssueStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
     id: Id,
+    captain: Id,
     title: String,
     status: IssueStatus,
     body: String,
 }
 
 impl Issue {
-    /// A new issue, in Todo, with a title someone can read.
-    pub fn new(id: Id, title: impl Into<String>, body: impl Into<String>) -> Result<Issue, DomainError> {
+    /// A new issue, filed by a captain, in Todo, with a title someone can read.
+    pub fn new(
+        id: Id,
+        captain: Id,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<Issue, DomainError> {
         let title = checked(title.into())?;
         Ok(Issue {
             id,
+            captain,
             title,
             status: IssueStatus::Todo,
             body: body.into(),
@@ -69,6 +76,7 @@ impl Issue {
     /// Rebuilds an issue read from storage, in whatever state it was left.
     pub fn restore(
         id: Id,
+        captain: Id,
         title: impl Into<String>,
         status: IssueStatus,
         body: impl Into<String>,
@@ -76,6 +84,7 @@ impl Issue {
         let title = checked(title.into())?;
         Ok(Issue {
             id,
+            captain,
             title,
             status,
             body: body.into(),
@@ -84,6 +93,11 @@ impl Issue {
 
     pub fn id(&self) -> &Id {
         &self.id
+    }
+
+    /// The captain that filed it.
+    pub fn captain(&self) -> &Id {
+        &self.captain
     }
 
     pub fn title(&self) -> &str {
@@ -118,7 +132,10 @@ mod tests {
 
     #[test]
     fn an_issue_starts_in_todo_and_moves_between_three_states() {
-        let mut issue = Issue::new(Id::parse("i1").unwrap(), "  Draw the parts  ", "").unwrap();
+        let mut issue =
+            Issue::new(Id::parse("i1").unwrap(), Id::parse("c1").unwrap(), "  Draw the parts  ", "")
+                .unwrap();
+        assert_eq!(issue.captain(), &Id::parse("c1").unwrap(), "the captain that filed it");
         assert_eq!(issue.title(), "Draw the parts");
         assert_eq!(issue.status(), IssueStatus::Todo);
         issue.set_status(IssueStatus::InProgress);
@@ -130,9 +147,12 @@ mod tests {
 
     #[test]
     fn an_issue_without_a_title_is_refused() {
-        assert!(Issue::new(Id::parse("i1").unwrap(), "   ", "body").is_err());
         assert!(
-            Issue::restore(Id::parse("i1").unwrap(), "", IssueStatus::Done, "").is_err()
+            Issue::new(Id::parse("i1").unwrap(), Id::parse("c1").unwrap(), "   ", "body").is_err()
+        );
+        assert!(
+            Issue::restore(Id::parse("i1").unwrap(), Id::parse("c1").unwrap(), "", IssueStatus::Done, "")
+                .is_err()
         );
     }
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use monkey_app::StoreError;
 use monkey_domain::{
     Annotation, AnnotationKind, Entry, Gate, Id, Issue, IssueStatus, Part, Point, Project, Role,
-    Series, Thread, Timestamp,
+    Series, Timestamp,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,7 +16,44 @@ pub struct ProjectDto {
     pub name: String,
     pub roots: Vec<String>,
     pub created: String,
-    pub thread: String,
+    pub captains: Vec<CaptainDto>,
+    /// The shape before a captain carried threads: one captain, and one thread.
+    /// Read when `captains` is empty, never written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+}
+
+/// A captain on disk: its id, its name, and the threads it owns.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CaptainDto {
+    pub id: String,
+    pub name: String,
+    pub threads: Vec<String>,
+}
+
+impl ProjectDto {
+    /// The captains as stored, with the one-captain shape folded in.
+    pub fn captains(&self) -> Vec<CaptainDto> {
+        if !self.captains.is_empty() {
+            return self
+                .captains
+                .iter()
+                .map(|captain| CaptainDto {
+                    id: captain.id.clone(),
+                    name: captain.name.clone(),
+                    threads: captain.threads.clone(),
+                })
+                .collect();
+        }
+        match &self.thread {
+            Some(thread) => vec![CaptainDto {
+                id: "captain".to_string(),
+                name: self.name.clone(),
+                threads: vec![thread.clone()],
+            }],
+            None => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +124,10 @@ pub struct RoutineDto {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IssueDto {
     pub id: String,
+    /// The captain that filed it. Absent in files written before a captain owned its issues;
+    /// those read as the project's first captain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<String>,
     pub title: String,
     pub status: String,
     #[serde(default)]
@@ -97,20 +138,26 @@ impl IssueDto {
     pub fn from_domain(issue: &Issue) -> IssueDto {
         IssueDto {
             id: issue.id().to_string(),
+            captain: Some(issue.captain().to_string()),
             title: issue.title().to_string(),
             status: issue.status().as_str().to_string(),
             body: issue.body().to_string(),
         }
     }
 
-    pub fn to_domain(&self) -> Result<Issue, StoreError> {
+    /// Rebuilds the issue, with the captain the file names or the one the project starts with.
+    pub fn to_domain(&self, fallback: &Id) -> Result<Issue, StoreError> {
         let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
             what: "issue",
             why: error.to_string(),
         };
         let id = Id::parse(self.id.clone()).map_err(invalid)?;
+        let captain = match &self.captain {
+            Some(captain) => Id::parse(captain.clone()).map_err(invalid)?,
+            None => fallback.clone(),
+        };
         let status = IssueStatus::parse(&self.status).map_err(invalid)?;
-        Issue::restore(id, self.title.clone(), status, self.body.clone()).map_err(invalid)
+        Issue::restore(id, captain, self.title.clone(), status, self.body.clone()).map_err(invalid)
     }
 }
 
@@ -208,14 +255,14 @@ impl EntryDto {
 
 pub fn project_to_domain(
     dto: ProjectDto,
-    thread: Thread,
+    captains: Vec<monkey_domain::Captain>,
 ) -> Result<Project, StoreError> {
     let id = Id::parse(dto.id).map_err(invalid_project)?;
     let created = stamp_from_string(&dto.created).ok_or_else(|| StoreError::Invalid {
         what: "project.toml",
         why: format!("unknown time {:?}", dto.created),
     })?;
-    Project::restore(id, dto.name, dto.roots, created, thread).map_err(invalid_project)
+    Project::restore(id, dto.name, dto.roots, created, captains).map_err(invalid_project)
 }
 
 pub fn project_from_domain(project: &Project) -> ProjectDto {
@@ -224,7 +271,20 @@ pub fn project_from_domain(project: &Project) -> ProjectDto {
         name: project.name().to_string(),
         roots: project.roots().to_vec(),
         created: stamp_to_string(project.created()),
-        thread: project.thread().id().to_string(),
+        captains: project
+            .captains()
+            .iter()
+            .map(|captain| CaptainDto {
+                id: captain.id().to_string(),
+                name: captain.name().to_string(),
+                threads: captain
+                    .threads()
+                    .iter()
+                    .map(|thread| thread.id().to_string())
+                    .collect(),
+            })
+            .collect(),
+        thread: None,
     }
 }
 

@@ -61,7 +61,12 @@ impl ProjectStore for MemoryStore {
             })
     }
 
-    fn append_entry(&self, project: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
+    fn append_entry(
+        &self,
+        project: &Id,
+        thread: &Id,
+        entry: &monkey_domain::Entry,
+    ) -> Result<(), StoreError> {
         let mut projects = self.projects.lock().unwrap();
         let stored = projects
             .iter_mut()
@@ -70,8 +75,12 @@ impl ProjectStore for MemoryStore {
                 kind: "project",
                 id: project.to_string(),
             })?;
-        stored.record(entry.clone());
-        Ok(())
+        stored
+            .record_on(thread.clone(), entry.clone())
+            .map_err(|error| StoreError::Invalid {
+                what: "thread",
+                why: error.to_string(),
+            })
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
@@ -210,7 +219,7 @@ fn creating_a_project_makes_its_captain_with_it() {
     assert_eq!(project.name(), "demo");
     assert_eq!(project.roots(), ["/home/otter/demo"]);
     assert_eq!(store.projects().unwrap(), vec![project.clone()]);
-    assert!(!project.thread().id().as_str().is_empty());
+    assert!(!project.first_thread().id().as_str().is_empty());
 }
 
 #[test]
@@ -231,7 +240,7 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
         &model,
         &FixedClock,
         project.id().as_str(),
-        project.thread().id().as_str(),
+        project.first_thread().id().as_str(),
         "hello",
     )
     .unwrap();
@@ -247,8 +256,8 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
     assert_eq!(prompt.history[0].text, "hello");
 
     let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.thread().entries().len(), 2);
-    assert_eq!(stored.thread().entries()[1].text(), "done");
+    assert_eq!(stored.first_thread().entries().len(), 2);
+    assert_eq!(stored.first_thread().entries()[1].text(), "done");
 }
 
 #[test]
@@ -288,14 +297,16 @@ fn the_model_reads_a_table_and_a_graph_as_named_parts() {
         parts,
     )
     .unwrap();
-    store.append_entry(project.id(), &entry).unwrap();
+    store
+        .append_entry(project.id(), project.first_thread().id(), &entry)
+        .unwrap();
 
     use_cases::take_turn(
         &store,
         &TableBackend,
         &FixedClock,
         project.id().as_str(),
-        project.thread().id().as_str(),
+        project.first_thread().id().as_str(),
         "and now?",
     )
     .unwrap();
@@ -317,15 +328,15 @@ fn a_failed_model_call_leaves_the_persons_message_stored() {
         &Broken,
         &FixedClock,
         project.id().as_str(),
-        project.thread().id().as_str(),
+        project.first_thread().id().as_str(),
         "are you there?",
     )
     .unwrap_err();
     assert!(error.to_string().contains("no key"), "{error}");
 
     let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.thread().entries().len(), 1, "the person's words survive");
-    assert_eq!(stored.thread().entries()[0].text(), "are you there?");
+    assert_eq!(stored.first_thread().entries().len(), 1, "the person's words survive");
+    assert_eq!(stored.first_thread().entries()[0].text(), "are you there?");
 }
 
 #[test]
@@ -434,8 +445,8 @@ fn a_due_routine_wakes_the_captain_once_and_records_when_it_ran() {
     assert_eq!(fired[0].entry.text(), "read the notes and say what changed");
 
     let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.thread().entries().len(), 1, "a wake-up is a transcript entry");
-    assert_eq!(stored.thread().entries()[0].role(), monkey_domain::Role::Routine);
+    assert_eq!(stored.first_thread().entries().len(), 1, "a wake-up is a transcript entry");
+    assert_eq!(stored.first_thread().entries()[0].role(), monkey_domain::Role::Routine);
 
     let again = use_cases::fire_due_routines(&store, &FixedClock).unwrap();
     assert!(again.is_empty(), "the interval has not passed");
@@ -463,10 +474,17 @@ fn a_restored_project_keeps_the_entries_of_its_thread() {
         "demo",
         vec!["/tmp/demo".into()],
         Timestamp::from_millis(1),
-        Thread::restore(Id::parse("t1").unwrap(), vec![]),
+        vec![
+            monkey_domain::Captain::restore(
+                Id::parse("c1").unwrap(),
+                "demo",
+                vec![Thread::restore(Id::parse("t1").unwrap(), vec![])],
+            )
+            .unwrap(),
+        ],
     )
     .unwrap();
-    assert!(project.thread().entries().is_empty());
+    assert!(project.first_thread().entries().is_empty());
 }
 
 #[test]
@@ -475,8 +493,12 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
 
-    let issue = use_cases::create_issue(&store, &FixedClock, &id, "  Draw the parts  ", "").unwrap();
+    let captain = project.first_captain().id().to_string();
+    let issue =
+        use_cases::create_issue(&store, &FixedClock, &id, &captain, "  Draw the parts  ", "")
+            .unwrap();
     assert_eq!(issue.title(), "Draw the parts");
+    assert_eq!(issue.captain().as_str(), captain, "the captain that filed it");
     assert_eq!(issue.status(), IssueStatus::Todo);
     assert_eq!(use_cases::issues(&store, &id).unwrap(), vec![issue.clone()]);
 
@@ -499,6 +521,11 @@ fn an_issue_without_a_title_is_refused_and_nothing_is_stored() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
-    assert!(use_cases::create_issue(&store, &FixedClock, &id, "   ", "body").is_err());
+    let captain = project.first_captain().id().to_string();
+    assert!(use_cases::create_issue(&store, &FixedClock, &id, &captain, "   ", "body").is_err());
+    assert!(
+        use_cases::create_issue(&store, &FixedClock, &id, "nobody", "a title", "body").is_err(),
+        "only a captain of the project files an issue"
+    );
     assert!(use_cases::issues(&store, &id).unwrap().is_empty());
 }
