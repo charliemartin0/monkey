@@ -232,6 +232,7 @@ fn open_thread(runtime: &mut Runtime<State>) {
     click(runtime, "captain-c1");
 }
 
+
 /// Runs frames until every spring has landed.
 fn settle(runtime: &mut Runtime<State>) {
     for _ in 0..30 {
@@ -278,12 +279,13 @@ fn the_rail_is_captains_and_nothing_thread_shaped() {
         !rail_keys.iter().any(|key| key == "nav-issues"),
         "issues are a captain's, not a sidebar item: {rail_keys:?}"
     );
-    assert_eq!(runtime.state.page, Page::Thread, "a captain's conversation is the front door");
+    assert_eq!(runtime.state.page, Page::Home, "what needs the person is the front door");
 }
 
 #[test]
 fn selecting_a_captain_opens_its_conversation() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     assert_eq!(runtime.state.thread, "t1", "the first captain's conversation is on screen");
 
     click(&mut runtime, "captain-c2");
@@ -299,14 +301,20 @@ fn a_captains_caret_opens_the_issues_it_filed_and_nothing_else() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     click(&mut runtime, "captain-c1-caret");
 
-    let opened = shown(&runtime);
-    assert!(opened.contains("Draw the parts"), "its issue: {opened}");
-    assert!(opened.contains("A rail of captains"), "its second issue: {opened}");
-    assert!(!opened.contains("thread"), "no thread is named: {opened}");
+    let opened = rail_texts(&runtime);
+    assert!(opened.iter().any(|line| line.contains("Draw the parts")), "its issue: {opened:?}");
+    assert!(opened.iter().any(|line| line.contains("A rail of captains")), "its second issue: {opened:?}");
+    assert!(
+        opened.iter().all(|line| !line.contains("thread")),
+        "no thread is named: {opened:?}"
+    );
 
     click(&mut runtime, "captain-c1-caret");
-    let closed = shown(&runtime);
-    assert!(!closed.contains("Draw the parts"), "the caret closes it again: {closed}");
+    let closed = rail_texts(&runtime);
+    assert!(
+        closed.iter().all(|line| !line.contains("Draw the parts")),
+        "the caret closes it again: {closed:?}"
+    );
 }
 
 /// The box one element is drawn in.
@@ -381,7 +389,8 @@ fn a_plan_reads_as_a_document_in_its_pane() {
         let snapshot = held.as_mut().expect("the fixture reads");
         snapshot.plan = Some(rich_plan());
     }
-    let runtime = runtime_with(Arc::new(fake));
+    let mut runtime = runtime_with(Arc::new(fake));
+    open_thread(&mut runtime);
     let shown = shown(&runtime);
 
     assert!(!shown.contains("**"), "no literal bold markers: {shown}");
@@ -428,20 +437,93 @@ fn an_empty_report_gets_the_issue_pages_answer() {
             body: "  \n\n ".into(),
         }];
     }
-    let runtime = runtime_with(Arc::new(fake));
+    let mut runtime = runtime_with(Arc::new(fake));
+    open_thread(&mut runtime);
     let shown = shown(&runtime);
     assert!(shown.contains("Untitled report"), "{shown}");
     assert!(shown.contains("No description yet."), "not an orphaned heading: {shown}");
 }
 
+/// Replaces the first captain's first thread with these entries.
+fn set_thread_entries(state: &mut State, entries: Vec<EntryView>) {
+    let thread = state
+        .snapshot
+        .captains
+        .first_mut()
+        .and_then(|captain| captain.threads.first_mut())
+        .expect("the fixture's thread");
+    thread.entries = entries;
+}
+
+#[test]
+fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
+    let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
+    state.snapshot = monkey::demo::snapshot();
+    state.thread = "worst-thread".into();
+
+    let catchup = state.catchup();
+    assert!(
+        !catchup.ends_with("1.") && !catchup.ends_with("1.8") && !catchup.ends_with("8 s"),
+        "never cut inside a number: {catchup:?}"
+    );
+    assert!(
+        catchup.ends_with('.') || catchup.ends_with('!') || catchup.ends_with('?'),
+        "it ends where a sentence does: {catchup:?}"
+    );
+    assert!(
+        catchup.chars().count() <= 181,
+        "one or two lines, not the whole report: {} chars, {catchup:?}",
+        catchup.chars().count()
+    );
+
+    let report = |body: &str| EntryView {
+        id: "e1".into(),
+        role: "captain".into(),
+        parts: vec![PartView::Report {
+            title: "Weekly throughput review".into(),
+            body: format!("## Summary\n\n{body}"),
+        }],
+    };
+
+    set_thread_entries(&mut state, vec![report("The p99 is 1.802 s. The cap is three.")]);
+    assert_eq!(
+        state.catchup(),
+        "The p99 is 1.802 s. The cap is three.",
+        "a decimal's stop is not a sentence end, so both short sentences are kept"
+    );
+
+    set_thread_entries(&mut state, vec![report("A line with no full stop at all")]);
+    assert_eq!(
+        state.catchup(),
+        "A line with no full stop at all",
+        "with no sentence end to cut at, the whole line is the catch-up — never a fragment"
+    );
+}
+
 #[test]
 fn a_daemon_error_is_bounded_and_can_be_dismissed() {
-    let message = "the daemon said nothing useful at all and this line is meant to be far too long for a quiet header to hold without a bound on it";
+    let message = "the daemon said nothing useful at all and this line is meant to be far too long for a quiet page to hold without wrapping";
     let mut runtime = runtime_with(Arc::new(Fake::broken(message)));
-    let header = boxed(&runtime, "header-error");
-    assert!(header[2] <= 360.0, "the header's error is bounded: {header:?}");
-    let title = boxed(&runtime, "page-title");
-    assert!(header[0] >= title[0] + title[2], "it starts after the title, never on it");
+    let error = boxed(&runtime, "header-error");
+    assert!(
+        error[2] <= monkey::theme::MEASURE,
+        "the page's error wraps at the measure: {error:?}"
+    );
+    let strip = boxed(&runtime, "error-strip");
+    let words = boxed(&runtime, "error-words");
+    assert!(
+        words[2] <= strip[2],
+        "the words never run past their strip: {words:?} in {strip:?}"
+    );
+    assert!(
+        strip[2] <= monkey::theme::MEASURE + 0.5,
+        "the strip is the column's width, never a band across the window: {strip:?}"
+    );
+    let field = boxed(&runtime, "composer-field");
+    assert!(
+        strip[1] + strip[3] <= field[1] + 0.5,
+        "it sits with the composer it belongs to: {strip:?} over {field:?}"
+    );
     assert!(shown(&runtime).contains(message), "the strip carries the whole text");
     assert!(
         shown(&runtime).contains("Check that monkeyd is running"),
@@ -454,7 +536,8 @@ fn a_daemon_error_is_bounded_and_can_be_dismissed() {
 
 #[test]
 fn a_charts_axis_labels_stay_inside_the_chart() {
-    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let chart = boxed(&runtime, "part-e2-2");
     let ticks = boxed(&runtime, "part-e2-2-ticks");
     let axis = boxed(&runtime, "part-e2-2-axis");
@@ -473,38 +556,70 @@ fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
         let snapshot = held.as_mut().expect("the fixture reads");
         snapshot.plan = None;
     }
-    let runtime = runtime_with(Arc::new(fake));
+    let mut runtime = runtime_with(Arc::new(fake));
+    open_thread(&mut runtime);
     let entries = boxed(&runtime, "entries");
-    assert_eq!(entries[2], 600.0, "prose keeps the 600pt measure: {entries:?}");
-    assert_eq!(entries[0], 224.0, "and stays on the column's left edge");
+    assert_eq!(entries[2], monkey::theme::MEASURE, "prose keeps the measure: {entries:?}");
+    let centred = monkey::theme::RAIL_W + (1080.0 - monkey::theme::RAIL_W - monkey::theme::MEASURE) * 0.5;
+    assert_eq!(entries[0], centred, "the column is centred, not leftover: {entries:?}");
     let field = boxed(&runtime, "composer-field");
-    assert_eq!(field[2], 600.0, "the composer sits at the same measure: {field:?}");
-    assert_eq!(field[0], entries[0], "on the same left edge");
+    assert_eq!(field[2], monkey::theme::MEASURE, "the composer sits at the same measure: {field:?}");
+    assert_eq!(field[0], entries[0], "on the column's own left edge");
 }
 
 #[test]
 fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
-    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let theirs = runtime
         .elements()
         .into_iter()
         .find(|element| element.key.as_deref() == Some("entry-e1") && !element.exiting)
         .expect("the person's entry");
-    assert!(theirs.fill.a > 0.03, "a fill, not a card: {}", theirs.fill.hex());
-    assert!(theirs.fill.a < 0.08, "and a quiet one: {}", theirs.fill.hex());
-    assert_eq!(theirs.radius, 10.0, "10pt corners");
+    assert_eq!(theirs.fill.a, 0.0, "text is the only ornament: {}", theirs.fill.hex());
+    assert!(
+        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-author")),
+        "no badge on the person's own words"
+    );
 
+    let author = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("entry-e2-author") && !element.exiting)
+        .expect("the captain's signature");
+    assert_eq!(author.text.as_deref(), Some("monkey"), "the reply is signed by its author");
     let captain = runtime
         .elements()
         .into_iter()
         .find(|element| element.key.as_deref() == Some("entry-e2") && !element.exiting)
         .expect("the captain's entry");
-    assert_eq!(captain.fill.a, 0.0, "the captain's reply is plain text");
+    assert_eq!(captain.fill.a, 0.0, "the captain's reply is plain text too");
+
+    let size = |key: &str| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .and_then(|element| element.text_style)
+            .map(|style| style.size)
+            .unwrap_or_else(|| panic!("{key} is drawn with type"))
+    };
+    let theirs = size("part-e1-0");
+    let reply = size("part-e2-0");
+    assert!(
+        theirs >= reply,
+        "the person's own words are never smaller than the reply: {theirs} against {reply}"
+    );
+    assert!(
+        theirs >= monkey::theme::BODY.size,
+        "and never below body size, or the ask reads as a caption: {theirs}"
+    );
 }
 
 #[test]
 fn the_send_control_is_accented_only_while_there_is_a_draft() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let fill = |runtime: &Runtime<State>| {
         runtime
             .elements()
@@ -581,6 +696,7 @@ fn a_carets_target_is_larger_than_the_glyph_it_draws() {
 #[test]
 fn the_open_item_is_one_accent_bar_flush_with_the_row_it_marks() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    open_thread(&mut runtime);
     let row = boxed(&runtime, "captain-c1");
     let mark = boxed(&runtime, "captain-c1-mark");
     assert_eq!(mark[0], row[0], "the mark is flush with the row's left edge");

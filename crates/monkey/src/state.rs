@@ -160,11 +160,13 @@ pub struct Snapshot {
     pub issues: Vec<IssueView>,
 }
 
-/// The page the window is on: a captain's conversation, or one of the issues that captain
-/// filed. There is no page that lists issues, and none that writes one.
+/// The page the window is on: what needs the person first, or a captain's conversation, or
+/// one of the issues that captain filed. There is no page that lists issues, and none that
+/// writes one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
+    Home,
     Thread,
     Issue(String),
 }
@@ -334,6 +336,77 @@ fn read(backend: &dyn Backend) -> Option<Message> {
     })
 }
 
+/// The passage under a `## heading`, up to the next heading or fence.
+fn summary_after(body: &str, heading: &str) -> Option<String> {
+    let mut seen = false;
+    let mut held = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            if seen {
+                break;
+            }
+            seen = rest == heading;
+            continue;
+        }
+        if !seen {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            break;
+        }
+        held.push_str(line);
+        held.push(' ');
+    }
+    (!held.trim().is_empty()).then_some(held.trim().to_string())
+}
+
+/// How much of the captain's own words home shows: two short sentences, or one whole one
+/// when the first already fills the line.
+const CATCHUP_MAX: usize = 180;
+
+/// The catch-up home shows: the first one or two sentences of what the captain wrote, cut
+/// only where speech actually rests — a full stop that ends a word and is followed by a space
+/// or the end of the passage, so `1.8 s` and `1,284,000,000` are never split. Never a
+/// fragment: when even the first sentence runs past the block, that whole sentence is the
+/// catch-up.
+fn catchup_of(whole: &str) -> String {
+    let trimmed = whole.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut ends: Vec<usize> = Vec::new();
+    for (at, mark) in trimmed.char_indices() {
+        let rests = matches!(mark, '.' | '!' | '?');
+        if rests {
+            let after = at + mark.len_utf8();
+            let ends_word = trimmed[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| !before.is_ascii_digit());
+            let space_follows = trimmed[after..].is_empty()
+                || trimmed[after..].starts_with(char::is_whitespace);
+            if ends_word && space_follows {
+                ends.push(after);
+            }
+        }
+    }
+    let Some(first) = ends.first().copied() else {
+        return trimmed.to_string();
+    };
+    let mut held = trimmed[..first].trim_end().to_string();
+    if held.chars().count() >= CATCHUP_MAX {
+        return held;
+    }
+    if let Some(second) = ends.get(1).copied() {
+        let together = trimmed[..second].trim_end();
+        if together.chars().count() <= CATCHUP_MAX {
+            held = together.to_string();
+        }
+    }
+    held
+}
+
 /// The window state.
 pub struct State {
     pub link: Link,
@@ -381,6 +454,92 @@ impl State {
             .captains
             .iter()
             .find(|captain| captain.threads.iter().any(|known| known.id == thread))
+    }
+
+    /// Goes back to what needs the person.
+    pub fn go_home(&mut self) {
+        self.goto(Page::Home);
+    }
+
+    /// The window's front door.
+    pub fn home(&mut self) {
+        self.goto(Page::Home);
+    }
+
+    /// The captain's catch-up for home: one or two lines the captain already wrote. The
+    /// summary of the captain's last real report is preferred to a passing remark, and what
+    /// there is gets cut at two sentences.
+    pub fn catchup(&self) -> String {
+        let Some(thread) = self.shown_thread() else {
+            return String::new();
+        };
+        let mut report_summary = String::new();
+        let mut last_text = String::new();
+        for entry in &thread.entries {
+            if entry.role != "captain" {
+                continue;
+            }
+            for part in &entry.parts {
+                match part {
+                    PartView::Report { title, body } if title != "Untitled report" => {
+                        if let Some(summary) = summary_after(body, "Summary") {
+                            report_summary = catchup_of(&summary);
+                        }
+                    }
+                    PartView::Text(line) if !line.trim().is_empty() => {
+                        last_text = line.clone();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if report_summary.is_empty() {
+            catchup_of(&last_text)
+        } else {
+            report_summary
+        }
+    }
+
+    /// Everything the shown captain is waiting on the person for: the stored plan at its gate,
+    /// then every filing that still needs the person's eyes.
+    pub fn waiting(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(plan) = &self.snapshot.plan
+            && !plan.gate.trim().is_empty()
+        {
+            rows.push(("plan", plan.title.clone()));
+        }
+        let Some(captain) = self.shown_captain() else {
+            return rows;
+        };
+        for issue in self.issues_of(&captain.id) {
+            if issue.status == Status::Todo {
+                rows.push(("issue", issue.title.clone()));
+            }
+        }
+        rows
+    }
+
+    /// Everything still running under the shown captain: its filings in progress.
+    pub fn running(&self) -> Vec<(String, Status)> {
+        let Some(captain) = self.shown_captain() else {
+            return Vec::new();
+        };
+        self.issues_of(&captain.id)
+            .filter(|issue| issue.status == Status::InProgress)
+            .map(|issue| (issue.title.clone(), issue.status))
+            .collect()
+    }
+
+    /// Answers a waiting row in place: the row's own words quoted into the composer, on the
+    /// captain's conversation, ready to send.
+    pub fn answer(&mut self, what: &str) {
+        let quote: String = what.chars().take(64).collect();
+        self.draft = TextEdit::new(format!("On “{quote}” — "));
+        if let Some(captain) = self.shown_captain() {
+            let id = captain.id.clone();
+            self.open_captain(&id);
+        }
     }
 
     /// Opens the conversation with a captain: its oldest thread is the page.

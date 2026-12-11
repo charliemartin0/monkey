@@ -2,8 +2,11 @@
 //!
 //! A part is data; this is the only place that decides what it looks like. Everything sits in
 //! the transcript's column at the column's width — no card around a part, no nest of panels.
+//! Prose is typeset here: headings a step above body with air before them, bullets that hang,
+//! numbered lists drawn as numbers, code in the mono family, and a bold run a real bold run,
+//! never asterisks on the page.
 
-use rune::{Align, El, GridTrack, LineCap, Shape, canvas_with, col, el, row, text};
+use rune::{Align, El, LineCap, Shape, Span, canvas_with, col, row, text};
 use rune::tok::motion;
 
 use crate::markdown::{self, Block};
@@ -13,27 +16,69 @@ use crate::theme;
 
 /// One part of an entry, drawn.
 pub fn draw(part: &PartView, key: &str) -> El {
+    draw_in(part, key, theme::BODY)
+}
+
+/// One part of an entry, drawn in the style its speaker's words earn: the person's ask leads
+/// at `LEAD`, the captain's reply reads at `BODY`, and a report or a table is prose either way.
+pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
     match part {
-        PartView::Text(prose) => text(prose.clone())
-            .key(key)
-            .font(theme::BODY)
-            .color(theme::text())
-            .w_full()
-            .wrap(),
+        PartView::Text(prose) => prose_line(key, prose, font, theme::text()),
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
     }
 }
 
-/// Columns and rows, with the issue list's rules: one row height, a hairline between rows, no
-/// radius and no box. The first column starts on the transcript's own left edge.
+/// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
+/// drawn as themselves: a bold run bold, an italic run italic, inline code on the quiet step.
+/// Never an asterisk or a backtick on the page.
+fn prose_line(
+    key: &str,
+    line: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+) -> El {
+    let mut content = String::new();
+    let mut spans: Vec<Span> = Vec::new();
+    for run in markdown::runs(line) {
+        let start = content.len();
+        content.push_str(&run.text);
+        let end = content.len();
+        let mut span = Span::new(start, end);
+        let mut styled = false;
+        if run.bold {
+            span = span.bold();
+            styled = true;
+        }
+        if run.italic {
+            span = span.italic();
+            styled = true;
+        }
+        if run.code {
+            span = span.bg(theme::raised(), 1.5).size(12.0);
+            styled = true;
+        }
+        if styled {
+            spans.push(span);
+        }
+    }
+    let mut element = text(content).key(key).font(font).color(ink).w_full().wrap();
+    if !spans.is_empty() {
+        element = element.spans(spans);
+    }
+    element
+}
+
+/// Columns and rows, with the rules of a page: one hairline under the header that names the
+/// columns, none between the rows — the rows carry themselves. Numbers stay numbers, at the
+/// size a person reads, and the first column starts on the column's own left edge.
 fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
-    let tracks: Vec<GridTrack> = columns
+    let tracks: Vec<rune::GridTrack> = columns
         .iter()
         .map(|column| {
             let glyphs = column.chars().count() as f32;
-            GridTrack::new((glyphs * 7.0 + 28.0).max(96.0), 1.0)
+            rune::GridTrack::new((glyphs * 7.0 + 28.0).max(96.0), 1.0)
         })
         .collect();
 
@@ -58,14 +103,17 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
             row()
                 .key(format!("{key}-row-{row_index}"))
                 .w_full()
-                .h(theme::ROW_H)
+                .h(36.0)
                 .grid_columns(&tracks)
-                .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
                 .children(values.iter().enumerate().map(|(index, value)| {
                     text(value.clone())
                         .key(format!("{key}-cell-{row_index}-{index}"))
                         .font(theme::BODY)
-                        .color(theme::text())
+                        .color(if index == 0 {
+                            theme::text()
+                        } else {
+                            theme::text().alpha(0.85)
+                        })
                         .px(if index == 0 { 0.0 } else { 12.0 })
                         .truncate_middle()
                 })),
@@ -75,7 +123,8 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
     col().key(key).w_full().child(header).child(body)
 }
 
-/// A graph: its caption, tick labels down the left, and bars for one series or lines for several.
+/// A graph: its caption, tick labels down the left, and bars for one series or lines for
+/// several. Its gridlines are the faintest guides that still guide.
 fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     let values: Vec<f64> = series
         .iter()
@@ -146,7 +195,7 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    el()
+                    rune::el()
                         .key(format!("{key}-legend-{index}-swatch"))
                         .w(10.0)
                         .h(2.0)
@@ -164,16 +213,18 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     let mut chart = col()
         .key(key)
         .w_full()
-        .pt(2.0)
+        .pt(10.0)
         .pb(2.0)
         .gap(6.0)
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
                 .font(theme::BODY)
-                .color(theme::text()),
+                .color(theme::text())
+                .w_full()
+                .wrap(),
         )
-        .child(row().w_full().child(labels).child(plot))
+        .child(row().key(format!("{key}-plot-row")).w_full().child(labels).child(plot))
         .child(spine);
     if series.len() > 1 {
         chart = chart.child(legend);
@@ -237,9 +288,9 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
     let mut shape = Shape::new();
     for step in 0..3 {
         let y = 2.0 + (floor - 2.0) * step as f32 / 2.0;
-        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::muted().alpha(0.16));
+        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::muted().alpha(0.10));
     }
-    shape = shape.rect([0.0, floor, width, 1.0], theme::muted().alpha(0.4));
+    shape = shape.rect([0.0, floor, width, 1.0], theme::muted().alpha(0.28));
 
     if series.len() == 1 {
         let points = &series[0].points;
@@ -295,14 +346,13 @@ fn x_label(value: f64) -> String {
     }
 }
 
-/// A report: its heading, then prose in the column — no panel, no box. An empty body gets the
-/// issue page's answer instead of a heading over nothing.
+/// A report: its title a heading, then its prose — no panel, no box, air doing the separating.
 fn report(key: &str, title: &str, body: &str) -> El {
     let empty = body.trim().is_empty();
     col()
         .key(key)
         .w_full()
-        .gap(8.0)
+        .pt(6.0)
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
@@ -316,15 +366,22 @@ fn report(key: &str, title: &str, body: &str) -> El {
                 .key(format!("{key}-empty"))
                 .font(theme::BODY)
                 .color(theme::muted())
+                .pt(4.0)
+                .w_full()
         } else {
-            prose(&format!("{key}-prose"), body)
+            prose_pt(&format!("{key}-prose"), body, 6.0)
         })
 }
 
-/// Markdown as the window reads it: headings a step above body, lists, paragraphs, code, and a
-/// mermaid fence drawn.
+/// Where a report's prose begins: `pt` below its title, so the title keeps its own air.
+fn prose_pt(key: &str, body: &str, pt: f32) -> El {
+    prose(key, body).pt(pt)
+}
+
+/// Markdown as the window reads it: headings with air before them, paragraphs led, lists
+/// hanging, code mono on the quiet step. Every block's place in the rhythm says what it is.
 pub fn prose(key: &str, body: &str) -> El {
-    let mut prose = col().key(key).w_full().gap(8.0);
+    let mut prose = col().key(key).w_full().gap(0.0);
     for (index, block) in markdown::blocks(body).into_iter().enumerate() {
         let block_key = format!("{key}-{index}");
         prose = prose.child(match block {
@@ -332,35 +389,31 @@ pub fn prose(key: &str, body: &str) -> El {
                 .key(block_key)
                 .font(theme::HEADING)
                 .color(theme::text())
+                .pt(16.0)
                 .w_full()
                 .wrap(),
             Block::Subheading(line) => text(line)
                 .key(block_key)
                 .font(theme::LABEL)
                 .color(theme::text())
+                .pt(12.0)
                 .w_full()
                 .wrap(),
-            Block::Bullet(line) => text(format!("• {line}"))
-                .key(block_key)
-                .font(theme::BODY)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
-            Block::Body(line) => text(line)
-                .key(block_key)
-                .font(theme::BODY)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
+            Block::Bullet(line) => crate::view::bullet(block_key, &line)
+                .pt(3.0)
+                .color(theme::text()),
+            Block::Body(line) => prose_line(&block_key, &line, theme::BODY, theme::text()).pt(6.0),
             Block::Code(lines) => col()
                 .key(block_key)
                 .w_full()
                 .gap(2.0)
-                .padding(10.0)
+                .pt(8.0)
+                .py(10.0).px(14.0)
                 .fill(theme::raised())
+                .radius(8.0)
                 .children(lines.into_iter().map(|line| {
                     text(line)
-                        .font(theme::SMALL)
+                        .font(theme::CODE)
                         .color(theme::muted())
                         .w_full()
                         .wrap()
@@ -407,13 +460,13 @@ fn diagram(key: &str, source: &str) -> El {
                 .truncate_middle(),
         );
     }
-    surface.motion(motion::SNAPPY)
+    surface.pt(8.0).motion(motion::SNAPPY)
 }
 
 fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
     let mut shape = Shape::new();
     for placed in boxes {
-        shape = shape.rect([placed.x, placed.y, placed.w, placed.h], theme::panel());
+        shape = shape.rect([placed.x, placed.y, placed.w, placed.h], theme::ground());
         let [x, y, w, h] = [placed.x, placed.y, placed.w, placed.h];
         shape = shape.line([x, y], [x + w, y], 1.0, LineCap::Butt, theme::line());
         shape = shape.line([x, y + h], [x + w, y + h], 1.0, LineCap::Butt, theme::line());
@@ -438,11 +491,13 @@ fn preformatted(key: &str, source: &str, reason: &str) -> El {
         .key(key)
         .w_full()
         .gap(3.0)
-        .padding(10.0)
+        .pt(8.0)
+        .py(10.0).px(14.0)
         .fill(theme::raised())
+        .radius(8.0)
         .children(source.lines().map(|line| {
             text(line.to_string())
-                .font(theme::SMALL)
+                .font(theme::CODE)
                 .color(theme::muted())
                 .w_full()
                 .wrap()
@@ -452,6 +507,7 @@ fn preformatted(key: &str, source: &str, reason: &str) -> El {
                 .key(format!("{key}-reason"))
                 .font(theme::SMALL)
                 .color(theme::muted())
+                .pt(4.0)
                 .w_full()
                 .wrap(),
         )
@@ -536,4 +592,5 @@ mod tests {
         assert_eq!(tick_label(4.0), "4");
         assert_eq!(tick_label(2.5), "2.5");
     }
+
 }

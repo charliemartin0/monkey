@@ -1,11 +1,13 @@
-//! The window: chrome in an inverted L — a rail and one header — and the content beneath it.
+//! The window as Capy's thread: chrome nearly invisible, one centred reading column,
+//! text as the only ornament.
 //!
-//! The rail lists the project's views, the header names the view and offers its one action, and
-//! the page is the content: a list of issues, one issue, or the captain's thread. Elevation is
-//! lightness; the only corners in the window are the composer's and the palette's.
+//! No header bar and no borders on the chrome: the rail is a whisper on the ground, the page
+//! is the window itself with one centred column of prose in it, and the composer belongs to
+//! the column — the same width, the same centre. Who is speaking is a muted line of
+//! attribution above the captain's words, never a badge or a card.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, Shape, canvas_with, col, el, row, spacer, text, text_input};
+use rune::{Cx, El, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{CaptainView, EntryView, IssueView, Page, PlanView, State, Status};
 use crate::theme;
@@ -19,28 +21,25 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             crate::shortcuts::handle(s, event)
         })
         .child(rail(s));
-    screen = screen
-        .child(
-            col()
-                .key("main")
-                .grow(1.0)
-                .shrink()
-                .h_full()
-                .min_h(0.0)
-                .min_w(0.0)
-                .fill(theme::ground())
-                .child(header(s))
-                .child(col().key("error-slot").w_full().shrink().children(error_strip(s)))
-                .child(page(s)),
-        );
+    screen = screen.child(
+        col()
+            .key("main")
+            .grow(1.0)
+            .shrink()
+            .h_full()
+            .min_h(0.0)
+            .min_w(0.0)
+            .fill(theme::ground())
+            .child(page(s)),
+    );
     if s.palette.is_some() {
         screen = screen.child(palette(s));
     }
     screen
 }
 
-/// The rail: the project, then its captains. A caret marks a captain that has work; opening it
-/// shows the issues it filed, never a thread.
+/// The rail: the project, then its captains — a whisper of names on the ground, no border,
+/// no fill. The open item's mark is the only ornament the rail carries.
 fn rail(s: &State) -> El {
     let project = s.snapshot.project.as_ref();
     let name = project
@@ -51,7 +50,7 @@ fn rail(s: &State) -> El {
         .w_full()
         .px(8.0)
         .pb(10.0)
-        .gap(1.0);
+        .gap(2.0);
     for captain in &s.snapshot.captains {
         rows = rows.child(captain_row(s, captain));
         if s.expanded.iter().any(|known| known == &captain.id) {
@@ -66,17 +65,15 @@ fn rail(s: &State) -> El {
         .w(theme::RAIL_W)
         .h_full()
         .shrink()
-        .pt(12.0)
+        .pt(16.0)
         .fill(theme::ground())
-        .border_sides([0.0, 0.5, 0.0, 0.0], theme::line())
         .child(
             text(name)
                 .key("project")
-                .font(theme::LABEL)
-                .color(theme::text())
+                .font(theme::SMALL)
+                .color(theme::muted())
                 .px(8.0)
-                .pt(4.0)
-                .pb(10.0)
+                .pb(14.0)
                 .w_full()
                 .truncate_middle(),
         )
@@ -92,8 +89,7 @@ fn rail(s: &State) -> El {
         )
 }
 
-/// A captain: its name, and the caret that opens the issues it filed. Pressing the name opens
-/// the conversation with it.
+/// A captain: its caret on one line with its name. Pressing the name opens the conversation.
 fn captain_row(s: &State, captain: &CaptainView) -> El {
     let active = s.page == Page::Thread && s.shown_captain().is_some_and(|shown| shown.id == captain.id);
     let open = s.expanded.iter().any(|known| known == &captain.id);
@@ -108,12 +104,8 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
-        .radius(theme::RADIUS_CONTROL)
-        .motion(motion::SNAPPY)
-        .hover(theme::hover())
-        .fill(if active { theme::selected() } else { theme::ground() })
         .on_press(move |s: &mut State| s.open_captain(&id));
-    item = item.child(el().w(10.0).h(10.0).shrink());
+    item = item.child(el_w(10.0));
     if has_work {
         item = item.child(
             caret(open)
@@ -141,7 +133,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
     item
 }
 
-/// One issue a captain filed, under its captain: its title, one line.
+/// One issue a captain filed: its state's glyph, then its title, one line.
 fn issue_row(s: &State, issue: &IssueView) -> El {
     let active = s.page == Page::Issue(issue.id.clone());
     let id = issue.id.clone();
@@ -150,14 +142,10 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
         .w_full()
         .h(26.0)
         .shrink_by(0.0)
-        .pl(16.0)
+        .pl(24.0)
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .radius(theme::RADIUS_CONTROL)
-        .motion(motion::SNAPPY)
-        .hover(theme::hover())
-        .fill(if active { theme::selected() } else { theme::ground() })
         .on_press(move |s: &mut State| s.open_issue(&id))
         .child(status_glyph(issue))
         .child(
@@ -180,9 +168,12 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
     item
 }
 
+fn el_w(width: f32) -> El {
+    rune::el().w(width).h(10.0).shrink()
+}
+
 /// The caret beside a captain: closed points right, open points down. Its drawn glyph is 10pt,
-/// its box 20, and the extra ten points are the invisible part of the target: a tap a few points
-/// off the glyph opens the filings instead of leaving the captain.
+/// its box 20, and the extra ten points are the invisible part of the target.
 fn caret(open: bool) -> El {
     canvas_with(move |size, _scale| {
         let [width, height] = size;
@@ -199,8 +190,8 @@ fn caret(open: bool) -> El {
     .absolute(3.0, 4.0)
 }
 
-/// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while it
-/// is in progress, a solid disc when it is done. Muted ink, nothing else.
+/// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while
+/// it is in progress, a solid disc when it is done. Muted ink, nothing else.
 fn status_glyph(issue: &IssueView) -> El {
     let status = issue.status;
     canvas_with(move |size, _scale| {
@@ -244,74 +235,19 @@ fn ring(x: f32, y: f32, radius: f32, width: f32) -> Vec<[f32; 2]> {
     points
 }
 
-/// One header, the same height on every view: the view's name on the left, its one action on
-/// the right.
-fn header(s: &State) -> El {
-    let title = match &s.page {
-        Page::Issue(id) => s
-            .snapshot
-            .issues
-            .iter()
-            .find(|issue| &issue.id == id)
-            .and_then(|issue| {
-                s.snapshot
-                    .captains
-                    .iter()
-                    .find(|captain| captain.id == issue.captain)
-            })
-            .map(|captain| captain.name.clone()),
-        Page::Thread => s.shown_captain().map(|captain| captain.name.clone()),
-    }
-    .unwrap_or_else(|| "Monkey".to_string());
-    row()
-        .key("page-header")
-        .w_full()
-        .shrink()
-        .h(theme::HEADER_H)
-        .px(theme::INSET)
-        .center_y()
-        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-        .child(
-            text(title)
-                .key("page-title")
-                .font(theme::LABEL)
-                .color(theme::text())
-                .shrink()
-                .truncate_middle(),
-        )
-        .child(spacer())
-        .child(header_action(s))
-}
-
-fn header_action(s: &State) -> El {
-    match &s.error {
-        Some(error) => text(error.clone())
-            .key("header-error")
-            .font(theme::SMALL)
-            .color(theme::danger())
-            .pl(theme::INSET)
-            .max_w(360.0)
-            .truncate_middle(),
-        None => text("")
-            .key("header-quiet")
-            .font(theme::SMALL)
-            .color(theme::muted()),
-    }
-}
-
-/// A daemon error, in full, under the header: it wraps instead of running across the window, and
-/// it can be dismissed. When the daemon's own words give no next step, the strip adds one.
+/// A daemon error: said in full at the top of the page, with the next step under it and a
+/// way to dismiss it. No header for it to hang off — this window has none.
 fn error_strip(s: &State) -> Option<El> {
     let error = s.error.as_deref()?;
     let mut words = col()
         .key("error-words")
-        .w_full()
-        .max_w(theme::MEASURE)
+        .grow(1.0)
+        .shrink()
         .min_w(0.0)
         .gap(2.0)
         .child(
             text(error.to_string())
-                .key("error-text")
+                .key("header-error")
                 .font(theme::SMALL)
                 .color(theme::danger())
                 .w_full()
@@ -328,48 +264,64 @@ fn error_strip(s: &State) -> Option<El> {
         );
     }
     Some(
-        row()
+        col()
             .key("error-strip")
-            .w_full()
+            .w(theme::MEASURE)
             .shrink()
-            .gap(12.0)
-            .px(theme::INSET)
-            .py(8.0)
-            .fill(theme::danger().alpha(0.08))
-            .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-            .child(words)
-            .child(spacer())
+            .gap(4.0)
+            .pb(10.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
             .child(
-                text("Dismiss")
-                    .key("error-dismiss")
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink()
-                    .px(6.0)
-                    .py(2.0)
-                    .on_press(|s: &mut State| s.error = None),
+                row()
+                    .key("error-line")
+                    .w_full()
+                    .gap(12.0)
+                    .child(words)
+                    .child(
+                        text("Dismiss")
+                            .key("error-dismiss")
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink()
+                            .px(6.0)
+                            .py(2.0)
+                            .on_press(|s: &mut State| s.error = None),
+                    ),
             ),
     )
 }
 
-/// The page: the content, on the panel.
+/// The page: what needs the person, a captain's conversation, or one of the issues that
+/// captain filed.
 fn page(s: &State) -> El {
     match &s.page {
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
+        Page::Home => home(s),
     }
 }
 
-/// One issue: a reading column, and its properties in the panel on the right.
+/// The reading column: the measure, centred in the page, so its margins are felt rather than
+/// leftover.
+fn column(children: Vec<El>) -> El {
+    row()
+        .key("column-outer")
+        .w_full()
+        .justify_center()
+        .child(col().key("column").w(theme::MEASURE).shrink().children(children))
+}
+
+/// One issue as a page: its title, who filed it, its prose, the facts of its life, and its
+/// properties — all in the reading column, like a letter about one thing.
 fn issue_page(s: &State, id: &str) -> El {
     let Some(issue) = s.open() else {
         return col()
             .key("issue")
             .w_full()
             .grow(1.0)
-            .fill(theme::panel())
-            .px(theme::INSET)
-            .pt(20.0)
+            .fill(theme::ground())
+            .px(theme::MARGIN)
+            .pt(40.0)
             .child(
                 text(format!("No issue {id} on this project."))
                     .key("issue-missing")
@@ -377,60 +329,117 @@ fn issue_page(s: &State, id: &str) -> El {
                     .color(theme::muted()),
             );
     };
+    let caption = "PROPERTIES".to_string();
+    let activity = "ACTIVITY".to_string();
+    let filed_by = s
+        .snapshot
+        .captains
+        .iter()
+        .find(|captain| captain.id == issue.captain)
+        .map(|captain| captain.name.clone());
 
     let reading = col()
         .key("issue-body")
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .min_w(0.0)
-        .px(theme::INSET)
-        .py(20.0)
-        .gap(14.0)
+        .w(theme::MEASURE)
+        .pt(44.0)
+        .pb(28.0)
+        .gap(0.0)
         .child(
             text(issue.title.clone())
                 .key("issue-title")
                 .font(theme::TITLE)
                 .color(theme::text())
-                .max_w(theme::MEASURE)
+                .w_full()
                 .wrap(),
         )
-        .child(match issue.body() {
-            Some(body) => col()
-                .key("issue-prose")
-                .max_w(theme::MEASURE)
-                .child(crate::parts::prose("issue-body-text", body)),
-            None => text("No description yet.")
-                .key("issue-body-empty")
-                .font(theme::BODY)
-                .color(theme::muted()),
-        });
+        .child(
+            row()
+                .key("issue-byline")
+                .w_full()
+                .pt(8.0)
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "Filed by {}",
+                        filed_by.as_deref().unwrap_or("its captain")
+                    ))
+                    .key("issue-byline-filed")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .wrap(),
+                ),
+        );
+    let reading = reading.child(
+        col()
+            .key("issue-prose")
+            .pt(20.0)
+            .child(match issue.body() {
+                Some(body) => crate::parts::prose("issue-body-text", body),
+                None => text("No description yet.")
+                    .key("issue-body-empty")
+                    .font(theme::BODY)
+                    .color(theme::muted()),
+            }),
+    );
 
     let mut status_property = col()
         .key("property-status")
         .w_full()
         .gap(6.0)
+        .pt(8.0)
         .child(
-            text("Status")
-                .key("property-status-name")
-                .font(theme::SMALL)
-                .color(theme::muted()),
+            text(caption)
+                .key("issue-properties-caption")
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                ,
         )
         .child(
             row()
-                .key("issue-status")
+                .key("issue-status-row")
                 .w_full()
-                .h(28.0)
-                .px(8.0)
-                .radius(theme::RADIUS_CONTROL)
-                .border(0.5, theme::line())
-                .center_y()
-                .motion(motion::SNAPPY)
-                .hover(theme::hover())
+                .pt(8.0)
+                .gap(12.0)
+                .border_sides([0.0, 0.5, 0.0, 0.0], theme::line())
                 .on_press(|s: &mut State| s.toggle_status_menu())
                 .child(
+                    text("Status")
+                        .key("property-status-name")
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w(90.0),
+                )
+
+                .child(
                     text(issue.status.label())
-                        .key("issue-status-value")
+                        .key("issue-status")
+                        .font(theme::BODY)
+                        .color(theme::text()),
+                ),
+        );
+
+    let filed_property = col()
+        .key("property-filed")
+        .w_full()
+        .pt(8.0)
+        .gap(0.0)
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+        .child(
+            row()
+                .key("issue-filed-row")
+                .w_full()
+                .pt(10.0)
+                .gap(12.0)
+                .child(
+                    text("Filed by")
+                        .key("property-filed-name")
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w(90.0),
+                )
+                .child(
+                    text(filed_by.clone().unwrap_or_else(|| "its captain".to_string()))
+                        .key("property-filed-value")
                         .font(theme::BODY)
                         .color(theme::text()),
                 ),
@@ -443,6 +452,7 @@ fn issue_page(s: &State, id: &str) -> El {
                 .key("status-menu")
                 .w_full()
                 .gap(1.0)
+                .pt(4.0)
                 .modal(true, |s: &mut State| s.status_menu = false)
                 .children(
                     Status::ALL
@@ -453,12 +463,10 @@ fn issue_page(s: &State, id: &str) -> El {
                             row()
                                 .key(format!("status-{}", status.as_str()))
                                 .w_full()
-                                .h(28.0)
-                                .radius(theme::RADIUS_CONTROL)
+                                .h(24.0)
                                 .center_y()
-                                .motion(motion::SNAPPY)
-                                .hover(theme::hover())
                                 .on_press(move |s: &mut State| s.set_status(&id, status))
+                                .child(el_w(102.0))
                                 .child(
                                     text(status.label())
                                         .font(theme::BODY)
@@ -469,41 +477,69 @@ fn issue_page(s: &State, id: &str) -> El {
         );
     }
 
-    let properties = col()
-        .key("issue-properties")
-        .w(theme::SIDE_W)
-        .h_full()
-        .shrink()
-        .px(16.0)
-        .py(20.0)
-        .gap(18.0)
-        .fill(theme::panel())
-        .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
-        .child(status_property);
+    let mut activity_rows = col().key("issue-activity").w_full().pt(8.0).gap(8.0);
+    activity_rows = activity_rows.child(
+        text(activity)
+            .key("issue-activity-caption")
+            .font(theme::CAPTION)
+            .color(theme::muted()),
+    );
+    let facts = [
+        format!("Filed by {}", filed_by.as_deref().unwrap_or("its captain")),
+        format!("{} — where it stands now", issue.status.label()),
+    ];
+    for (index, fact) in facts.iter().enumerate() {
+        activity_rows = activity_rows.child(
+            col()
+                .key(format!("issue-activity-{index}"))
+                .w_full()
+                .pt(if index == 0 { 8.0 } else { 2.0 })
+                .border_sides(if index == 0 {
+                    [0.0, 0.5, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }, theme::line())
+                .child(
+                    text(fact.clone())
+                        .key(format!("issue-activity-{index}-fact-line"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
 
-    row()
+    col()
         .key("issue")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(theme::panel())
+        .fill(theme::ground())
         .child(
-            row()
+            col()
+                .key("issue-scroll")
+                .w_full()
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
-                .min_w(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
                 .child(
-                    reading
-                        .scroll(ScrollSpec { stick_bottom: false })
+                    col()
+                        .key("issue-column")
+                        .w(theme::MEASURE)
                         .shrink()
-                        .min_h(0.0),
+                        .children(error_strip(s).map(|strip| strip.pt(24.0)))
+                        .child(reading)
+                        .child(status_property)
+                        .child(filed_property)
+                        .child(activity_rows),
                 ),
         )
-        .child(properties)
 }
 
-/// The captain's thread: the content, a plan beside it when one is stored, the composer under it.
+/// The captain's thread: the reading column with the conversation in it, a plan kept beside
+/// it when one is stored, and the composer pinned under the column.
 fn thread(s: &State) -> El {
     let content = col()
         .key("thread-column")
@@ -511,7 +547,7 @@ fn thread(s: &State) -> El {
         .shrink()
         .min_h(0.0)
         .min_w(0.0)
-        .fill(theme::panel())
+        .fill(theme::ground())
         .child(transcript(s))
         .child(composer(s));
 
@@ -520,7 +556,7 @@ fn thread(s: &State) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(theme::panel())
+        .fill(theme::ground())
         .child(content);
     if let Some(plan) = &s.snapshot.plan {
         page = page.child(plan_panel(plan));
@@ -529,7 +565,7 @@ fn thread(s: &State) -> El {
 }
 
 fn transcript(s: &State) -> El {
-    let mut entries = col().key("entries").w_full().gap(16.0);
+    let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
     let said = s
         .shown_thread()
         .map(|thread| thread.entries.as_slice())
@@ -542,8 +578,9 @@ fn transcript(s: &State) -> El {
                 .color(theme::muted()),
         );
     }
+    let author = s.shown_captain().map(|captain| captain.name.clone());
     for entry in said {
-        entries = entries.child(entry_block(entry));
+        entries = entries.child(entry_block(entry, author.as_deref()));
     }
     col()
         .key("transcript")
@@ -555,27 +592,33 @@ fn transcript(s: &State) -> El {
             col()
                 .key("transcript-scroll")
                 .w_full()
-                .px(theme::INSET)
-                .pt(20.0)
-                .pb(8.0)
-                .scroll(ScrollSpec::stick_bottom())
-                .scroll_edge_fade(20.0)
+                .grow(1.0)
                 .shrink()
                 .min_h(0.0)
-                .child(entries.max_w(theme::MEASURE)),
+                .pt(36.0)
+                .pb(16.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_edge_fade(20.0)
+                .child(row().key("transcript-center").w_full().justify_center().child(col().key("transcript-column").w(theme::MEASURE).shrink().child(entries))),
         )
 }
 
-/// One entry: the person's own words sit on the 6% step, the captain's reply is plain text, and
-/// a routine is one muted line. No card, no label, no badge.
-fn entry_block(entry: &EntryView) -> El {
+/// One entry: the person's words come as prose; the captain's words carry a muted line of
+/// attribution above them, the way a letter is signed at the start; a routine is one muted
+/// line.
+fn entry_block(entry: &EntryView, author: Option<&str>) -> El {
     let routine = entry.role == "routine";
-    let mut block = col().key(format!("entry-{}", entry.id)).w_full().gap(8.0);
-    if entry.role == "person" {
-        block = block
-            .padding(10.0)
-            .radius(theme::RADIUS_MESSAGE)
-            .fill(theme::selected());
+    let mut block = col()
+        .key(format!("entry-{}", entry.id))
+        .w_full()
+        .gap(theme::PART_GAP);
+    if entry.role == "captain" {
+        block = block.child(
+            text(author.unwrap_or("the captain").to_string())
+                .key(format!("entry-{}-author", entry.id))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
     }
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
@@ -586,9 +629,11 @@ fn entry_block(entry: &EntryView) -> El {
                     .font(theme::SMALL)
                     .color(theme::muted())
                     .w_full()
-                    .truncate_middle(),
+                    .wrap(),
                 other => crate::parts::draw(other, &key),
             }
+        } else if entry.role == "person" {
+            crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             crate::parts::draw(part, &key)
         });
@@ -596,8 +641,9 @@ fn entry_block(entry: &EntryView) -> El {
     block
 }
 
-/// A stored plan: the same panel an issue's properties use, on the same edge, holding the plan
-/// as the document it is.
+/// A stored plan: a side panel on the same edge, holding the plan as the document #14 reads
+/// it — the parsed blocks, drawn by `document_view` in this window's type — under a caption
+/// and a title of this pane's own.
 fn plan_panel(plan: &PlanView) -> El {
     let mut document = crate::markdown::document(&plan.markdown);
     if document
@@ -612,20 +658,20 @@ fn plan_panel(plan: &PlanView) -> El {
         .w(theme::SIDE_W)
         .h_full()
         .shrink()
-        .px(16.0)
-        .py(20.0)
-        .gap(12.0)
+        .px(20.0)
+        .pt(36.0)
+        .gap(10.0)
         .fill(theme::panel())
-        .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
         .child(
             col()
                 .key("plan-title-block")
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .child(
-                    text("Plan")
+                    text(format!("Plan — gate: {}", plan.gate))
                         .key("plan-gate")
-                        .font(theme::SMALL)
+                        .font(theme::CAPTION)
                         .color(theme::muted()),
                 )
                 .child(
@@ -638,14 +684,30 @@ fn plan_panel(plan: &PlanView) -> El {
                 ),
         )
         .child(
-            crate::markdown::document_view(&document, "plan-lines")
-                .scroll(ScrollSpec { stick_bottom: false })
+            col()
+                .key("plan-scroll")
+                .w_full()
+                .grow(1.0)
                 .shrink()
-                .min_h(0.0),
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(crate::markdown::document_view(&document, "plan-lines")),
         )
 }
 
-/// The composer: a field on the raised step, with the send control inside its right edge.
+/// A bullet that hangs: the mark muted, the words where they belong.
+pub fn bullet(key: String, line: &str) -> El {
+    rune::rich(format!("•  {line}"), vec![rune::Span::new(0, 1).color(theme::muted())])
+        .key(key)
+        .font(theme::BODY)
+        .hanging_indent_chars(3)
+        .w_full()
+        .wrap()
+}
+
+/// The composer: a field on the raised step, the width of the reading column and centred on
+/// it, with the send control inside its right edge. No border, no box — it belongs to the
+/// column.
 fn composer(s: &State) -> El {
     let field = text_input(&s.draft, theme::BODY)
         .key("draft")
@@ -659,9 +721,9 @@ fn composer(s: &State) -> El {
     let ready = !s.draft.text.trim().is_empty();
     let send = row()
         .key("send")
-        .h(24.0)
+        .h(26.0)
         .shrink()
-        .px(10.0)
+        .px(12.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .fill(if ready { theme::accent() } else { theme::clear() })
@@ -671,34 +733,165 @@ fn composer(s: &State) -> El {
             text("Send")
                 .key("send-label")
                 .font(theme::SMALL)
-                .color(if ready { theme::text() } else { theme::muted() }),
+                .color(if ready { theme::ground() } else { theme::muted() }),
         );
 
     row()
         .key("composer")
         .w_full()
         .shrink()
-        .px(theme::INSET)
-        .pb(theme::INSET)
+        .pb(24.0)
+        .justify_center()
         .child(
+            col()
+                .key("composer-column")
+                .w(theme::MEASURE)
+                .shrink()
+                .gap(8.0)
+                .children(error_strip(s))
+                .child(
             row()
                 .key("composer-field")
-                .w_full()
-                .max_w(theme::MEASURE)
-                .gap(8.0)
+                .w(theme::MEASURE)
+                .gap(10.0)
                 .center_y()
-                .pl(12.0)
-                .pr(4.0)
-                .py(4.0)
+                .pl(14.0)
+                .pr(6.0)
+                .py(7.0)
                 .radius(theme::RADIUS_FIELD)
                 .fill(theme::raised())
-                .border(0.5, theme::line())
                 .child(field)
                 .child(send),
+                ),
         )
 }
 
-/// The command palette: the only other rounded surface, floating over the window.
+/// Home: the page the window opens on. The captain's catch-up at the top of the column, then
+/// everything it waits on the person for — each row answers in place: pressing it quotes the
+/// row into the composer — then what is still running.
+fn home(s: &State) -> El {
+    let waiting: Vec<(&'static str, String)> = s.waiting();
+    let held_back = waiting.len().saturating_sub(theme::HOME_WAITING);
+    let mut waiting_rows = col().key("home-waiting").w_full().gap(4.0);
+    for (index, (kind, title)) in waiting.into_iter().take(theme::HOME_WAITING).enumerate() {
+        let quoted = title.clone();
+        waiting_rows = waiting_rows.child(
+            col()
+                .key(format!("home-ask-{index}"))
+                .w_full()
+                .child(
+                    text(title)
+                        .key(format!("home-ask-{index}-title"))
+                        .font(theme::BODY)
+                        .color(theme::text())
+                        .w_full()
+                        .wrap()
+                        .on_press(move |s: &mut State| s.answer(&quoted)),
+                )
+                .child(
+                    text(if kind == "plan" {
+                        "the plan sits at its gate — reply to rule on it"
+                    } else {
+                        "filed by your captain — reply to rule on it"
+                    })
+                    .key(format!("home-ask-{index}-meta"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .pt(1.0)
+                    .w_full()
+                    .wrap(),
+                ),
+        );
+    }
+
+    if held_back > 0 {
+        waiting_rows = waiting_rows.child(
+            text(format!("and {held_back} more filings waiting on you"))
+                .key("home-ask-more")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(6.0)
+                .w_full(),
+        );
+    }
+
+    let running: Vec<(String, Status)> = s.running();
+    let running_held = running.len().saturating_sub(theme::HOME_ROWS);
+    let mut running_rows = col().key("home-running").w_full().gap(6.0);
+    for (index, (title, _)) in running.into_iter().take(theme::HOME_ROWS).enumerate() {
+        running_rows = running_rows.child(
+            text(title)
+                .key(format!("home-run-{index}"))
+                .font(theme::BODY)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if running_held > 0 {
+        running_rows = running_rows.child(
+            text(format!("and {running_held} more still running"))
+                .key("home-run-more")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(6.0)
+                .w_full(),
+        );
+    }
+
+    let body = col()
+        .key("home-column")
+        .w(theme::MEASURE)
+        .pt(32.0)
+        .pb(16.0)
+        .gap(0.0)
+        .child(
+            text(s.catchup())
+                .key("home-catchup")
+                .font(theme::LEAD)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text("WAITING ON YOU")
+                .key("home-waiting-caption")
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                
+                .pt(20.0),
+        )
+        .child(waiting_rows.pt(10.0))
+        .child(
+            text("STILL RUNNING")
+                .key("home-running-caption")
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                
+                .pt(20.0),
+        )
+        .child(running_rows.pt(10.0));
+
+    col()
+        .key("home")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::ground())
+        .child(
+            col()
+                .key("home-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(column(vec![body])),
+        )
+        .child(composer(s))
+}
+
+/// The command palette: the one floating layer, centred over the column.
 fn palette(s: &State) -> El {
     let Some(palette) = &s.palette else {
         return col();
@@ -743,12 +936,12 @@ fn palette(s: &State) -> El {
         let mut item = row()
             .key(format!("palette-item-{index}"))
             .w_full()
-            .h(32.0)
+            .h(30.0)
             .px(10.0)
             .gap(8.0)
             .center_y()
             .radius(theme::RADIUS_CONTROL)
-            .fill(if selected { theme::selected() } else { theme::panel() })
+            .fill(if selected { theme::selected() } else { theme::clear() })
             .on_press(move |s: &mut State| {
                 if let Some(palette) = &mut s.palette {
                     palette.selected = index;
@@ -759,7 +952,7 @@ fn palette(s: &State) -> El {
             item = item.child(
                 el()
                     .key(format!("palette-item-{index}-mark"))
-                    .absolute(0.0, 10.0)
+                    .absolute(0.0, 9.0)
                     .size(2.0, 12.0)
                     .fill(theme::accent()),
             );
