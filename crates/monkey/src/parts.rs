@@ -164,6 +164,8 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     let mut chart = col()
         .key(key)
         .w_full()
+        .pt(2.0)
+        .pb(2.0)
         .gap(6.0)
         .child(
             text(title.to_string())
@@ -243,7 +245,7 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
         let points = &series[0].points;
         let count = points.len().max(1) as f32;
         let slot = width / count;
-        let bar = (slot * 0.56).max(2.0);
+        let bar = (slot * 0.56).clamp(2.0, 24.0);
         for (index, (_, value)) in points.iter().enumerate() {
             let x = index as f32 * slot + (slot - bar) * 0.5;
             let y = y_of(*value);
@@ -490,6 +492,43 @@ mod tests {
             4.0,
         );
         assert!(lines.ops.len() >= 6, "gridlines, a floor and two lines: {}", lines.ops.len());
+    }
+
+    fn bar_rects(shape: &Shape) -> Vec<[f32; 4]> {
+        shape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                rune::shape::Op::Rect { rect, .. }
+                    if rect[2] < 100.0 && rect[3] > 4.0 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bar_is_capped_and_keeps_a_gap_between_neighbours() {
+        let one = plot_shape([560.0, 132.0], &series(&[(1.0, 3.5)]), 0.0, 4.0);
+        let bars = bar_rects(&one);
+        assert_eq!(bars.len(), 1, "one point, one bar: {bars:?}");
+        assert!(bars[0][2] <= 24.0 + 0.01, "not a slab: {bars:?}");
+        assert!(bars[0][2] >= 20.0, "a bar, not a hairline: {bars:?}");
+        assert!(
+            (bars[0][0] + bars[0][2] * 0.5 - 280.0).abs() < 0.5,
+            "centred in its slot: {bars:?}"
+        );
+
+        let points: Vec<(f64, f64)> = (1..=12).map(|x| (x as f64, x as f64)).collect();
+        let many = plot_shape([560.0, 132.0], &series(&points), 0.0, 12.0);
+        let bars = bar_rects(&many);
+        assert_eq!(bars.len(), 12, "twelve points, twelve bars");
+        for pair in bars.windows(2) {
+            let gap = pair[1][0] - (pair[0][0] + pair[0][2]);
+            assert!(gap > 8.0, "a gap between bars: {gap} in {bars:?}");
+        }
     }
 
     #[test]
