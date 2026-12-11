@@ -16,37 +16,21 @@ pub struct ProjectView {
     pub roots: Vec<String>,
 }
 
-/// One part of an entry, as the daemon said it. The window draws text; a table, a graph and a
-/// report are named until the slice that draws them.
+/// One line on a graph: its name and the points it joins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesView {
+    pub label: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// One part of an entry, as the daemon said it. The data is the daemon's; drawing it is the
+/// window's.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartView {
     Text(String),
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
-    Graph { title: String, series: usize },
+    Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },
-}
-
-impl PartView {
-    /// How a part reads when the window does not draw it.
-    pub fn label(&self) -> Option<String> {
-        match self {
-            PartView::Text(_) => None,
-            PartView::Table { columns, rows } => {
-                Some(format!("[table: {} columns, {} rows]", columns.len(), rows.len()))
-            }
-            PartView::Graph { title, series } => Some(format!("[graph: {title}, {series} series]")),
-            PartView::Report { title, .. } => Some(format!("[report: {title}]")),
-        }
-    }
-
-    /// The prose this part shows as text, if any.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            PartView::Text(text) => Some(text),
-            PartView::Report { body, .. } => Some(body),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,10 +139,7 @@ impl Link {
             loop {
                 let command = receiver.recv_timeout(Duration::from_secs(1));
                 let message = match command {
-                    Ok(Command::Send(text)) => match backend.send(&text) {
-                        Ok(()) => read(&*backend),
-                        Err(error) => Some(Message::Failed(error)),
-                    },
+                    Ok(Command::Send(text)) => branch(&*backend, || backend.send(&text)),
                     Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => read(&*backend),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
@@ -177,6 +158,17 @@ impl Link {
                 }
             }
         });
+    }
+}
+
+/// A command that changes something: run it, then read the project again.
+fn branch(
+    backend: &dyn Backend,
+    command: impl FnOnce() -> Result<(), String>,
+) -> Option<Message> {
+    match command() {
+        Ok(()) => read(backend),
+        Err(error) => Some(Message::Failed(error)),
     }
 }
 
@@ -238,5 +230,16 @@ impl State {
         }
         self.draft = TextEdit::default();
         self.link.send(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_knows_whether_it_belongs_under_issues() {
+        assert!(Page::Issues.is_issues());
+        assert!(!Page::Thread.is_issues());
     }
 }

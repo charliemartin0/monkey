@@ -15,6 +15,7 @@ use monkey::state::{Link, State};
 struct Launch {
     state_root: PathBuf,
     project: Option<String>,
+    scene: Option<String>,
 }
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -24,10 +25,14 @@ monkey - the Monkey window
 
 Usage:
   monkey [--state DIR] [--project ID]
+  monkey --scene thread|issues --snap OUT.png
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
-first. Without --project it shows the only project there is.
+first. Without --project it shows the only project there is. --scene renders a
+named state of the window itself (no daemon, no model), and every other flag
+belongs to Rune: --snap writes a PNG, --size sets the window, --tree writes the
+element tree.
 ";
 
 fn main() {
@@ -44,20 +49,32 @@ fn main() {
     rune::run(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
+        scenes: SCENES,
         // Capy's face, which is on this machine.
         families: ("Noto Sans", "Adwaita Mono"),
         ..AppSpec::new("Monkey", (1080.0, 720.0), init, monkey::view::view)
     });
 }
 
+/// One named state of the window.
+type Scene = (&'static str, fn(&mut State));
+
+/// The states `--scene` can name: the window with data, no daemon behind it.
+const SCENES: &[Scene] = &[
+    ("thread", monkey::demo::thread_scene),
+    ("issues", monkey::demo::issues_scene),
+];
+
 fn launch() -> Result<Option<Launch>, String> {
     let mut state_root = None;
     let mut project = None;
+    let mut scene = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--state" => state_root = Some(PathBuf::from(args.next().ok_or("--state needs a folder")?)),
             "--project" => project = Some(args.next().ok_or("--project needs an id")?),
+            "--scene" => scene = Some(args.next().ok_or("--scene needs a name")?),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(None);
@@ -70,6 +87,9 @@ fn launch() -> Result<Option<Launch>, String> {
                 if let Some(dir) = other.strip_prefix("--state=") {
                     state_root = Some(PathBuf::from(dir));
                 }
+                if let Some(name) = other.strip_prefix("--scene=") {
+                    scene = Some(name.to_string());
+                }
                 // Everything else belongs to Rune's own headless flags
                 // (`--snap`, `--tree`, `--scene`, ...), which it reads itself.
             }
@@ -78,6 +98,7 @@ fn launch() -> Result<Option<Launch>, String> {
     Ok(Some(Launch {
         state_root: state_root.unwrap_or_else(default_state_root),
         project,
+        scene,
     }))
 }
 
@@ -96,6 +117,11 @@ fn default_state_root() -> PathBuf {
 
 fn init() -> State {
     let launch = LAUNCH.get().expect("launch arguments");
+    if launch.scene.is_some() {
+        let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
+        state.snapshot = monkey::demo::snapshot();
+        return state;
+    }
     let backend = Arc::new(UnixBackend::new(
         launch.state_root.join("monkey.sock"),
         launch.project.clone(),

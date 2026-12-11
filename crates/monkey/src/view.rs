@@ -7,7 +7,7 @@
 use rune::tok::motion;
 use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text, text_input};
 
-use crate::state::{EntryView, Page, PartView, PlanView, State};
+use crate::state::{EntryView, Page, PlanView, State};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -238,43 +238,17 @@ fn entry_block(entry: &EntryView) -> El {
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
         block = block.child(if routine {
-            text(part.text().unwrap_or_default().to_string())
-                .key(key)
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .truncate_middle()
-        } else {
             match part {
-                PartView::Text(prose) => text(prose.clone())
-                    .key(key)
-                    .font(theme::BODY)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap(),
-                PartView::Report { .. } => col()
-                    .key(format!("{key}-block"))
-                    .w_full()
-                    .gap(4.0)
-                    .child(
-                        text(part.label().unwrap_or_default())
-                            .key(format!("{key}-label"))
-                            .font(theme::SMALL)
-                            .color(theme::muted()),
-                    )
-                    .child(
-                        text(part.text().unwrap_or_default().to_string())
-                            .key(key)
-                            .font(theme::BODY)
-                            .color(theme::text())
-                            .w_full()
-                            .wrap(),
-                    ),
-                other => text(other.label().unwrap_or_default())
+                crate::state::PartView::Text(line) => text(line.clone())
                     .key(key)
                     .font(theme::SMALL)
-                    .color(theme::muted()),
+                    .color(theme::muted())
+                    .w_full()
+                    .truncate_middle(),
+                other => crate::parts::draw(other, &key),
             }
+        } else {
+            crate::parts::draw(part, &key)
         });
     }
     block

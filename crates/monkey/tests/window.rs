@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use monkey::state::{Backend, EntryView, Link, Page, PartView, PlanView, ProjectView, Snapshot, State};
+use monkey::state::{
+    Backend, EntryView, Link, Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State,
+};
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -34,15 +36,21 @@ impl Fake {
                             PartView::Text("the answer".into()),
                             PartView::Table {
                                 columns: vec!["day".into(), "requests".into()],
-                                rows: vec![vec!["mon".into(), "3".into()]],
+                                rows: vec![
+                                    vec!["mon".into(), "3".into()],
+                                    vec!["tue".into(), "5".into()],
+                                ],
                             },
                             PartView::Graph {
                                 title: "Requests".into(),
-                                series: 1,
+                                series: vec![SeriesView {
+                                    label: "requests".into(),
+                                    points: vec![(1.0, 3.0), (2.0, 5.0), (3.0, 2.0), (4.0, 6.0)],
+                                }],
                             },
                             PartView::Report {
                                 title: "Write-up".into(),
-                                body: "Quiet Monday.".into(),
+                                body: "# Summary\n\nQuiet Monday.\n- three deploys\n\n```mermaid\ngraph TD\n  A[Ask] --> B[Plan]\n```\n".into(),
                             },
                         ],
                     },
@@ -179,10 +187,17 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
     assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
     assert!(shown.contains("Do the thing."), "the plan's markdown: {shown}");
-    assert!(shown.contains("[table: 2 columns, 1 rows]"), "a part it does not draw yet: {shown}");
-    assert!(shown.contains("[graph: Requests, 1 series]"), "{shown}");
-    assert!(shown.contains("[report: Write-up]"), "{shown}");
-    assert!(shown.contains("Quiet Monday."), "a report's body: {shown}");
+    assert!(shown.contains("day") && shown.contains("requests"), "a table's header: {shown}");
+    assert!(shown.contains("mon") && shown.contains("tue"), "a table's rows: {shown}");
+    assert!(shown.contains("Requests"), "a graph's title: {shown}");
+    assert!(shown.contains("6") && shown.contains("3"), "a graph's tick labels: {shown}");
+    assert!(shown.contains("Write-up"), "a report's title: {shown}");
+    assert!(shown.contains("Summary"), "a report's heading: {shown}");
+    assert!(shown.contains("three deploys"), "a report's list: {shown}");
+    assert!(shown.contains("Ask") && shown.contains("Plan"), "a mermaid fence drawn: {shown}");
+    for label in ["[table:", "[graph:", "[report:"] {
+        assert!(!shown.contains(label), "{label} is a part nobody drew: {shown}");
+    }
 
     for label in ["You", "Captain", "Routine"] {
         assert!(

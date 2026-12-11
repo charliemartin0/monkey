@@ -150,6 +150,7 @@ impl Backend for UnixBackend {
         )?;
         Ok(())
     }
+
 }
 
 fn part_view(part: &Value) -> crate::state::PartView {
@@ -163,7 +164,10 @@ fn part_view(part: &Value) -> crate::state::PartView {
         },
         "graph" => crate::state::PartView::Graph {
             title: part["title"].as_str().unwrap_or("graph").to_string(),
-            series: part["series"].as_array().map(Vec::len).unwrap_or(0),
+            series: part["series"]
+                .as_array()
+                .map(|series| series.iter().map(series_view).collect())
+                .unwrap_or_default(),
         },
         "report" => crate::state::PartView::Report {
             title: part["title"].as_str().unwrap_or("report").to_string(),
@@ -172,6 +176,23 @@ fn part_view(part: &Value) -> crate::state::PartView {
         _ => crate::state::PartView::Text(
             part["text"].as_str().unwrap_or_default().to_string(),
         ),
+    }
+}
+fn series_view(series: &Value) -> crate::state::SeriesView {
+    crate::state::SeriesView {
+        label: series["label"].as_str().unwrap_or("series").to_string(),
+        points: series["points"]
+            .as_array()
+            .map(|points| {
+                points
+                    .iter()
+                    .filter_map(|point| match point.as_array().map(Vec::as_slice) {
+                        Some([x, y]) => Some((x.as_f64()?, y.as_f64()?)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
