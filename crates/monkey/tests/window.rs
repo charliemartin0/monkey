@@ -7,6 +7,7 @@ use monkey::state::{
     Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView,
     SeriesView, Snapshot, State, Status, ThreadView,
 };
+use monkey::theme;
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -316,6 +317,61 @@ fn boxed(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
         .find(|element| !element.exiting && element.key.as_deref() == Some(key))
         .map(|element| element.rect)
         .unwrap_or_else(|| panic!("{key} is drawn"))
+}
+
+#[test]
+fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
+    let fake = Fake::filled();
+    {
+        let mut held = fake.snapshot.lock().unwrap();
+        let snapshot = held.as_mut().expect("the fixture reads");
+        snapshot.plan = None;
+    }
+    let runtime = runtime_with(Arc::new(fake));
+    let entries = boxed(&runtime, "entries");
+    assert_eq!(entries[2], 600.0, "prose keeps the 600pt measure: {entries:?}");
+    assert_eq!(entries[0], 224.0, "and stays on the column's left edge");
+    let field = boxed(&runtime, "composer-field");
+    assert_eq!(field[2], 600.0, "the composer sits at the same measure: {field:?}");
+    assert_eq!(field[0], entries[0], "on the same left edge");
+}
+
+#[test]
+fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let theirs = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("entry-e1") && !element.exiting)
+        .expect("the person's entry");
+    assert!(theirs.fill.a > 0.03, "a fill, not a card: {}", theirs.fill.hex());
+    assert!(theirs.fill.a < 0.08, "and a quiet one: {}", theirs.fill.hex());
+    assert_eq!(theirs.radius, 10.0, "10pt corners");
+
+    let captain = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("entry-e2") && !element.exiting)
+        .expect("the captain's entry");
+    assert_eq!(captain.fill.a, 0.0, "the captain's reply is plain text");
+}
+
+#[test]
+fn the_send_control_is_accented_only_while_there_is_a_draft() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    let fill = |runtime: &Runtime<State>| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("send") && !element.exiting)
+            .map(|element| element.fill.hex())
+            .expect("the send control")
+    };
+    assert_ne!(fill(&runtime), theme::accent().hex(), "nothing to send, no accent");
+
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("a question"));
+    settle(&mut runtime);
+    assert_eq!(fill(&runtime), theme::accent().hex(), "a draft earns the accent");
 }
 
 #[test]
