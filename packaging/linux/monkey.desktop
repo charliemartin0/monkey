@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Monkey
+GenericName=Agentic Development Environment
+Comment=Your project. Your captain. Your machine.
+Exec=monkey
+Icon=monkey
+Terminal=false
+Categories=Development;
+Keywords=agent;development;terminal;captain;
+StartupNotify=true
+StartupWMClass=monkey

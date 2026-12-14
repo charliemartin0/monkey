@@ -1,19 +1,28 @@
+<p align="center">
+  <img src="brand/assets/banners/readme-banner.png" width="800"
+       alt="Monkey banner: a smiling monkey peeking over a graphite terminal outlined in banana yellow with a &gt;_ prompt, next to the lowercase wordmark monkey and the tagline Your project. Your captain. Your machine.">
+</p>
+
 # Monkey
 
+**Your project. Your captain. Your machine.**
+
 An open-source development ADE for the [Otter](https://github.com/charliemartin0/otter)
-distribution: one persistent captain per project, and every thread belongs to that
-captain. No account, no plan, no cloud to rent. If the model endpoint is missing,
-that is an error the window shows, not an upsell.
+distribution: one root bot, **Monkey**, that routes to a bot per project — each
+project is created with one — and to the specialists you add for processes you
+repeat. Every thread belongs to a bot, and a project is the folder that thread runs
+in. No account, no plan, no cloud to rent. If the model endpoint is missing, that is
+an error the window shows, not an upsell.
 
 This repository is being built in slices. The first slice proves the loop on one
 machine, before the `otter-monkey` package and the tailnet exist:
 
-1. `monkeyd` creates a project from a folder, and its captain with it.
+1. `monkeyd` creates a project from a folder, and its project bot with it.
 2. A message reaches an OpenAI-compatible model and the reply survives a restart.
-3. `captain.md` and an `AGENTS.md` in the project folder are in the prompt, read
-   fresh on every turn.
-4. A routine wakes the captain on an interval and leaves a transcript entry, with
-   no model call.
+3. The bot's charter and notes, the project's `crew.md` and an `AGENTS.md` in the
+   project folder are in the prompt, read fresh on every turn.
+4. A routine wakes a bot on an interval and leaves a transcript entry, with no
+   model call.
 5. The model URL and name come from a config file; the key from a file only its
    owner can read.
 6. A plan document is stored as versioned markdown, and an annotation record
@@ -27,7 +36,7 @@ slice stores all four; the window draws text, a report's body, and names a table
 or a graph until the slice that draws them.
 
 Out of the first slice, in order: the annotation gestures and the diff viewer,
-crew threads, git and draft pull requests from the captain, then the tailnet and
+crew threads, git and draft pull requests from a bot, then the tailnet and
 the package.
 
 ## The engine
@@ -48,7 +57,7 @@ mkdir -p ~/.local/share/monkey/engine/omp
 cp scripts/omp-models.yml ~/.local/share/monkey/engine/omp/models.yml   # then edit it
 
 monkeyd config engine set --model synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
-monkeyd ask list                       # what the captain is waiting on
+monkeyd ask list                       # what a bot is waiting on
 monkeyd ask answer <ask> Approve
 ```
 
@@ -74,7 +83,7 @@ kill mid-turn, a resumed session) and prints what it proved. It is not part of
 
 ## Two binaries
 
-- `monkeyd` is the agent: projects, captains, threads, routines, and the model
+- `monkeyd` is the agent: bots, projects, threads, routines, and the model
   client. It has no window. It speaks HTTP JSON over `<state>/monkey.sock`.
 - `monkey` is the Rune window. It is a view of one project on a local `monkeyd`;
   it stores nothing that would be a second source of truth.
@@ -87,7 +96,7 @@ cargo build
 # 1. the agent
 ./target/debug/monkeyd --state ~/.local/share/monkey serve &
 
-# 2. a project, with its captain
+# 2. a project, with its bot
 ./target/debug/monkeyd project new ~/code/some-folder
 
 # 3. the model endpoint and its key
@@ -134,18 +143,18 @@ the window and never in a request body: it travels as `Authorization: Bearer`.
 
 `monkeyd` answers HTTP/1.1 on `<state>/monkey.sock`: one request per connection,
 JSON in and JSON out. A turn runs on its own connection's thread, so every other
-route keeps answering while the captain works.
+route keeps answering while the bot works.
 
 | Route | What it answers |
 | --- | --- |
 | `GET /health` | the daemon is up |
 | `GET /projects`, `POST /projects` | projects; create from a folder |
-| `GET /projects/:id` | one project with its captains and threads |
+| `GET /projects/:id` | one project with its bots and threads |
 | `GET /projects/:id/threads/:thread` | the transcript, the session, the cost, the asks |
 | `POST /projects/:id/threads/:thread/messages` | one turn; answers when it settles |
 | `GET /projects/:id/asks` | open asks first, then the recent settled ones |
 | `POST /projects/:id/asks/:ask/answer` | `{"answer": "..."}`, or `{"decline": true}` |
-| `GET /projects/:id/live` | what is happening **now**, per thread and per captain |
+| `GET /projects/:id/live` | what is happening **now**, per thread and per bot |
 | `GET /projects/:id/threads/:thread/tools/:call_id` | one tool call's whole output while the turn is live; 410 with the transcript row after it settles |
 | `GET /projects/:id/issues`, `POST …`, `POST …/status` | issues |
 | `GET /projects/:id/plans`, `POST …`, `…/versions`, `…/approve`, `…/annotations` | plans |
@@ -193,10 +202,11 @@ empty rather than missing.
 }
 ```
 
-`status` is `waiting` while the captain is blocked on an ask, `working` while a
-turn is in flight, and `idle` otherwise; a captain's status is the worst of its
-threads'. `text` is the message being streamed — a finished message is cleared,
-because by then it is in the transcript.
+`status` is `waiting` while the bot is blocked on an ask, `working` while a turn is
+in flight, and `idle` otherwise; a bot's status is the worst of its threads'.
+`captains` and `captain` are the names the window in flight still reads — the values
+are bots, and a thread carries `bot` beside them. `text` is the message being
+streamed — a finished message is cleared, because by then it is in the transcript.
 
 `message_id` is the id the streaming message will be stored under: the block the
 window is drawing and the entry that replaces it are one row, by key, so a turn
@@ -293,7 +303,7 @@ offer "land this branch" as an issue.
   bots/<id>/catch-up.md    what changed since the person was last here
   bots/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
   bots/<id>/proposals/<id>.toml
-  projects/<id>/project.toml   id, name, roots, created, the bots that may act here
+  projects/<id>/project.toml   version 2: id, name, roots, created, the bots that may act here
   projects/<id>/crew.md        rules every thread in the project reads
   projects/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
   projects/<id>/routines/<name>.toml, plans/<id>/plan.toml, v1.md, ..., annotations.jsonl
@@ -307,9 +317,9 @@ is injected into every turn from there.
 
 ## Crates
 
-- `monkey-domain`: `Bot`, `Project`, `Thread`, `Routine`, `Plan`, `Annotation`,
-  `Gate`, `Part`, `Dispatch`, and the invariants. No serde, no files, no clock, no
-  HTTP.
+- `monkey-domain`: `Bot` (with its kinds and charter), `Project`, `Thread`,
+  `Routine`, `Plan`, `Annotation`, `Gate`, `Part`, `Dispatch`, and the invariants.
+  No serde, no files, no clock, no HTTP.
 - `monkey-app`: the use cases and the ports they need — `ProjectStore`, `Model`,
   `Engine`, `Dispatcher`, `Clock`. No filesystem, no HTTP client, no processes.
 - `monkey-fs`: `ProjectStore` over a state root; the TOML and JSON shapes live here.
@@ -326,3 +336,9 @@ GPL-3.0-or-later, the same as Otter. Rune itself is MIT. `omp`, the engine this
 repository drives, is MIT (© Stencil Labs; a fork of pi-mono © Mario Zechner): the
 pin and the attribution are in [`NOTICES`](NOTICES), and no omp code is copied
 here — the adapter speaks its wire protocol.
+
+The brand — the mascot, the wordmark, the palette, the banners and the icons in
+[`brand/`](brand) — is © 2026 Charlie Martin and is not covered by the GPL. The
+provenance is recorded in [`NOTICES`](NOTICES); production draws a vector redrawn
+from the approved reference, and [`brand/README.md`](brand/README.md) says which
+files are reference and which are resampled.
