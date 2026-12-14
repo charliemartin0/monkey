@@ -111,6 +111,7 @@ pub enum PartView {
     /// One tool call: the command on one line, and what it printed, kept whole. While the call
     /// is in flight `done` is false and `output` is what has arrived so far.
     Tool {
+        call: String,
         command: String,
         output: Vec<String>,
         done: bool,
@@ -193,14 +194,18 @@ pub struct LiveView {
     pub settled: bool,
 }
 
-/// One tool call in flight as `/live` names it: its id, its name, and the one line the
-/// daemon says about it. The output lines are a known gap — the wire does not carry them
-/// yet, so the live row draws this one line and never a count it cannot fill.
+/// One tool call in flight as `/live` names it: its id, its name, the one line the daemon
+/// says about it, and the end of what it has printed — at most `tail::LINES` lines, with
+/// `lines` counting the whole output. The count is the daemon's, so the clamp under the tail
+/// says what it is not showing without the window ever guessing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LiveToolView {
     pub call: String,
     pub name: String,
     pub summary: String,
+    pub tail: Vec<String>,
+    pub lines: usize,
+    pub done: bool,
 }
 
 /// One thread's half of a `/live` reading: the status the rail draws and whatever the
@@ -210,6 +215,9 @@ pub struct ThreadLive {
     pub thread: String,
     pub status: TurnState,
     pub open_asks: usize,
+    /// The entry this turn is writing into, as `/live` spells it: the id the store will
+    /// write the same words under, so the block that streams is the block that settles.
+    pub entry: String,
     pub streaming: bool,
     pub settled: bool,
     pub text: String,
@@ -436,6 +444,17 @@ pub trait Backend: Send + Sync {
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
+    /// One tool call's whole output, while its turn is live. A call whose turn has settled
+    /// answers [`ToolOutput::Settled`]: the store holds it, and the transcript is the place.
+    fn tool_output(&self, call: &str) -> Result<ToolOutput, String>;
+}
+
+/// What the tool route says: the output in full, or that the turn has settled and the store
+/// carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutput {
+    Lines(Vec<String>),
+    Settled,
 }
 
 impl Snapshot {
@@ -452,6 +471,11 @@ impl Snapshot {
                 .filter(|thread| thread.id == reading.thread)
             {
                 thread.live.state = reading.status;
+                thread.live.entry = if reading.entry.is_empty() {
+                    thread.live.entry.clone()
+                } else {
+                    reading.entry.clone()
+                };
                 thread.live.streaming = reading.streaming;
                 thread.live.settled = reading.settled;
                 thread.live.text = reading.text.clone();
@@ -481,12 +505,15 @@ enum Command {
     Refresh,
     SetStatus(String, String),
     AnswerAsk(String, Option<String>, bool),
+    ToolOutput(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Snapshot(Box<Snapshot>),
     Failed(String),
+    /// The answer to one tool call's output request, by the call it was asked for.
+    ToolOutput(String, ToolOutput),
 }
 
 /// The daemon link: a worker thread, so a turn never blocks a frame.
@@ -533,6 +560,12 @@ impl Link {
         let _ = self.commands.send(Command::AnswerAsk(ask, answer, decline));
     }
 
+    /// Asks the daemon for one live call's whole output. Cheap and rare: only a person
+    /// opening a tail asks.
+    pub fn tool_output(&self, call: String) {
+        let _ = self.commands.send(Command::ToolOutput(call));
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").take()
@@ -573,7 +606,11 @@ impl Link {
                     // stream is read from, and the person would watch a still window while
                     // the words arrived. Sends and answers run beside the poll, then ask for
                     // one full read.
-                    Ok(offloaded @ (Command::Send(_) | Command::AnswerAsk(..))) => {
+                    Ok(
+                        offloaded @ (Command::Send(_)
+                        | Command::AnswerAsk(..)
+                        | Command::ToolOutput(_)),
+                    ) => {
                         // A turn is about to open: read at the streaming cadence from the
                         // first tick, not the quiet one.
                         wait = POLL_STREAMING;
@@ -675,9 +712,10 @@ fn tick(
     changed.then(|| Message::Snapshot(Box::new(held.clone())))
 }
 
-/// Runs a command the daemon answers only when it is finished — a turn, an answer — on a
-/// thread of its own, so the poll keeps reading while it runs. Its failure reaches the window
-/// through the same inbox a failed read does, and its success asks for one full read.
+/// Runs a command the daemon answers only when it is finished — a turn, an answer, a call's
+/// whole output — on a thread of its own, so the poll keeps reading while it runs. Its answer
+/// or failure reaches the window through the same inbox a failed read does, and either way
+/// one full read follows: the store may have moved while the request was open.
 fn offload(
     backend: Arc<dyn Backend>,
     inbox: Arc<Mutex<Option<Message>>>,
@@ -687,14 +725,21 @@ fn offload(
 ) {
     thread::spawn(move || {
         let result = match command {
-            Command::Send(text) => backend.send(&text),
-            Command::AnswerAsk(ask, answer, decline) => {
-                backend.answer_ask(&ask, answer.as_deref(), decline)
-            }
-            _ => Ok(()),
+            Command::Send(text) => backend.send(&text).map(|()| None),
+            Command::AnswerAsk(ask, answer, decline) => backend
+                .answer_ask(&ask, answer.as_deref(), decline)
+                .map(|()| None),
+            Command::ToolOutput(call) => backend
+                .tool_output(&call)
+                .map(|output| Some(Message::ToolOutput(call.clone(), output))),
+            _ => Ok(None),
         };
-        if let Err(error) = result {
-            *inbox.lock().expect("inbox lock") = Some(Message::Failed(error));
+        let message = match result {
+            Ok(answer) => answer,
+            Err(error) => Some(Message::Failed(error)),
+        };
+        if let Some(message) = message {
+            *inbox.lock().expect("inbox lock") = Some(message);
             if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
                 wake();
             }
@@ -851,6 +896,8 @@ impl Cues {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldLive {
     pub thread: String,
+    /// The entry the held words belong to: the hold releases the moment the store has it.
+    pub entry: String,
     pub text: String,
     pub tools: Vec<LiveToolView>,
     /// The transcript's length when the stream's last words were read.
@@ -868,6 +915,8 @@ pub const LIVE_HOLD: Duration = Duration::from_millis(1500);
 /// in flight. `running` is the daemon's `streaming`, which is also what the mark reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveRow {
+    /// The entry the words belong to, so the block carries the keys its own row will carry.
+    pub entry: String,
     pub text: String,
     pub tools: Vec<LiveToolView>,
     pub running: bool,
@@ -893,6 +942,10 @@ pub struct State {
     pub cues: Option<Cues>,
     /// Tool-output parts the person has expanded to their whole tail, by part key.
     pub expanded_tools: Vec<String>,
+    /// Live tool calls the person has opened, by call id, and the whole output the daemon
+    /// sent for each. A poll carries the tail; only opening one asks for the rest.
+    pub expanded_live: Vec<String>,
+    pub live_outputs: std::collections::BTreeMap<String, Vec<String>>,
     /// True in a `--scene` run, where the fixture (not the link) owns the state.
     pub scripted: bool,
     /// The run's clock as the last poll saw it. Cues armed by the person are timed from it.
@@ -915,6 +968,8 @@ impl State {
             expanded: Vec::new(),
             cues: None,
             expanded_tools: Vec::new(),
+            expanded_live: Vec::new(),
+            live_outputs: std::collections::BTreeMap::new(),
             scripted: false,
             clock: 0.0,
             held_live: None,
@@ -1020,6 +1075,8 @@ impl State {
                     .expect("the live entry exists")
                     .parts
                     .push(PartView::Tool {
+                        // A scene's call has no wire id: nothing asks one for more output.
+                        call: String::new(),
                         command: command.to_string(),
                         output: Vec::new(),
                         done: false,
@@ -1123,6 +1180,29 @@ impl State {
     /// Whether a part of the shown entries is expanded to its whole tail.
     pub fn tool_expanded(&self, key: &str) -> bool {
         self.expanded_tools.iter().any(|known| known == key)
+    }
+
+    /// Opens or closes one live call's tail. Opening the first time asks the daemon for the
+    /// output in full; a tail already fetched is never asked for twice.
+    pub fn expand_live(&mut self, call: &str) {
+        if self.expanded_live.iter().any(|known| known == call) {
+            self.expanded_live.retain(|known| known != call);
+            return;
+        }
+        self.expanded_live.push(call.to_string());
+        if !self.live_outputs.contains_key(call) {
+            self.link.tool_output(call.to_string());
+        }
+    }
+
+    /// Whether the person has opened one live call.
+    pub fn live_expanded(&self, call: &str) -> bool {
+        self.expanded_live.iter().any(|known| known == call)
+    }
+
+    /// The whole output the daemon sent for one live call, when it has been asked for.
+    pub fn live_output(&self, call: &str) -> Option<&[String]> {
+        self.live_outputs.get(call).map(Vec::as_slice)
     }
 
     /// The open asks, in arrival order.
@@ -1376,18 +1456,11 @@ impl State {
         let Some(held) = &self.held_live else {
             return;
         };
-        // The store's own row is the truth the moment it carries the same words — its length
-        // alone would say nothing, because the daemon writes the entry before the window's
-        // next read and the hold would then draw the answer twice.
-        let carried = thread.entries.iter().any(|entry| {
-            entry.parts.iter().any(|part| match part {
-                PartView::Text(words) => {
-                    let remembered: String = held.text.chars().take(40).collect();
-                    !remembered.is_empty() && words.contains(&remembered)
-                }
-                _ => false,
-            })
-        });
+        // The store's row under the same id is the truth the moment it is there: the block
+        // that streamed and the block that settled are one entry, and the held copy of it
+        // has nothing left to show.
+        let carried = !held.entry.is_empty()
+            && thread.entries.iter().any(|entry| entry.id == held.entry);
         if live.streaming || carried || entries > held.entries || held.at.elapsed() > LIVE_HOLD {
             self.held_live = None;
         }
@@ -1397,8 +1470,20 @@ impl State {
     /// the held ones across a settle. `None` once the transcript is the only truth.
     pub fn live_row(&self) -> Option<LiveRow> {
         let thread = self.shown_thread()?;
+        // A store read and a live read are separate requests, so the store can carry the
+        // entry the wire is still naming: its row is the truth, and the streamed copy would
+        // be the same block drawn twice under one key.
+        if !thread.live.entry.is_empty()
+            && thread
+                .entries
+                .iter()
+                .any(|entry| entry.id == thread.live.entry)
+        {
+            return None;
+        }
         if thread.live.streaming && !thread.live.text.trim().is_empty() {
             return Some(LiveRow {
+                entry: thread.live.entry.clone(),
                 text: thread.live.text.clone(),
                 tools: thread.live.tools.clone(),
                 running: true,
@@ -1406,6 +1491,7 @@ impl State {
         }
         let held = self.held_live.as_ref()?;
         (held.thread == thread.id).then(|| LiveRow {
+            entry: held.entry.clone(),
             text: held.text.clone(),
             tools: held.tools.clone(),
             running: false,
@@ -1456,6 +1542,7 @@ impl State {
                 {
                     self.held_live = Some(HeldLive {
                         thread: id,
+                        entry: live.entry,
                         text: live.text,
                         tools: live.tools,
                         entries,
@@ -1469,6 +1556,39 @@ impl State {
             Some(Message::Failed(error)) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
                 self.error = Some(error);
+                changed || expired
+            }
+            // One live call's whole output, asked for by a person opening its tail. A call
+            // whose turn settled answers so: the store's own tool row is the output then,
+            // and it is already in the transcript.
+            Some(Message::ToolOutput(call, output)) => {
+                let lines = match output {
+                    ToolOutput::Lines(lines) => Some(lines),
+                    ToolOutput::Settled => self
+                        .shown_thread()
+                        .and_then(|thread| {
+                            thread
+                                .entries
+                                .iter()
+                                .flat_map(|entry| entry.parts.iter())
+                                .find_map(|part| match part {
+                                    PartView::Tool {
+                                        call: stored,
+                                        output,
+                                        ..
+                                    } if *stored == call => Some(output.clone()),
+                                    _ => None,
+                                })
+                        })
+                        .or_else(|| self.live_outputs.get(&call).cloned()),
+                };
+                let changed = match lines {
+                    Some(lines) if self.live_outputs.get(&call) != Some(&lines) => {
+                        self.live_outputs.insert(call, lines);
+                        true
+                    }
+                    _ => false,
+                };
                 changed || expired
             }
             None => expired,

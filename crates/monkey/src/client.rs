@@ -186,6 +186,26 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
+    /// One live call's whole output. The route answers plain text while the turn is live and
+    /// a JSON 410 once it settled, so it is read here rather than through `get`, which only
+    /// speaks JSON and treats a 410 as a failure.
+    fn tool_output(&self, call: &str) -> Result<crate::state::ToolOutput, String> {
+        let (project, thread) = self.target()?;
+        let request = format!(
+            "GET /projects/{project}/threads/{thread}/tools/{call} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+        );
+        let raw = unix_request(&self.socket, &request)?;
+        let (status, text) = split_response(&raw)?;
+        match status {
+            200 => Ok(crate::state::ToolOutput::Lines(lines_of(&text))),
+            410 => Ok(crate::state::ToolOutput::Settled),
+            _ => Err(serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("monkeyd answered {status} for call {call}"))),
+        }
+    }
+
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
         let (project, _) = self.target()?;
         let body = match answer {
@@ -217,6 +237,7 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                     thread["status"].as_str().unwrap_or("idle"),
                 ),
                 open_asks: thread["open_asks"].as_u64().unwrap_or(0) as usize,
+                entry: view["message_id"].as_str().unwrap_or_default().to_string(),
                 streaming: view["streaming"].as_bool().unwrap_or(false),
                 settled: view["settled"].as_bool().unwrap_or(false),
                 text: view["text"].as_str().unwrap_or_default().to_string(),
@@ -226,9 +247,16 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                         tools
                             .iter()
                             .map(|tool| crate::state::LiveToolView {
-                                call: tool["call"].as_str().unwrap_or_default().to_string(),
+                                call: tool["call_id"]
+                                    .as_str()
+                                    .or_else(|| tool["call"].as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
                                 name: tool["name"].as_str().unwrap_or_default().to_string(),
                                 summary: tool["summary"].as_str().unwrap_or_default().to_string(),
+                                tail: lines_of(tool["tail"].as_str().unwrap_or_default()),
+                                lines: tool["lines"].as_u64().unwrap_or(0) as usize,
+                                done: tool["done"].as_bool().unwrap_or(false),
                             })
                             .collect()
                     })
@@ -312,6 +340,15 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
     }
 }
 
+/// Text as lines: what a tool route answers with, kept whole.
+fn lines_of(text: &str) -> Vec<String> {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    body.split('\n').map(str::to_string).collect()
+}
+
 fn part_view(part: &Value) -> crate::state::PartView {
     match part["kind"].as_str().unwrap_or("text") {
         "table" => crate::state::PartView::Table {
@@ -333,6 +370,7 @@ fn part_view(part: &Value) -> crate::state::PartView {
             body: part["body"].as_str().unwrap_or_default().to_string(),
         },
         "tool" => crate::state::PartView::Tool {
+            call: part["call"].as_str().unwrap_or_default().to_string(),
             command: part["command"].as_str().unwrap_or_default().to_string(),
             output: strings(&part["output"]),
             done: part["done"].as_bool().unwrap_or(false),

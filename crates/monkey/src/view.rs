@@ -671,11 +671,10 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
             crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             match part {
-                PartView::Tool { command, output, done } => crate::parts::tool(
+                PartView::Tool { command, output, .. } => crate::parts::tool(
                     &key,
                     command,
                     output,
-                    *done,
                     s.tool_expanded(&key),
                     true,
                 ),
@@ -734,23 +733,34 @@ fn activity_line(key: &str, author: Option<&str>, live: bool, running: bool) -> 
 }
 
 /// The block the engine is writing, from `/live`: the captain's attribution with the
-/// breathing mark, the words so far, and the tool calls in flight as one mono line each.
+/// breathing mark, the words so far, and the tool calls in flight as a tool block each.
 ///
-/// This is the wired path, so it is drawn under keys of its own rather than an entry's —
-/// the wire does not yet carry the id that joins the streamed block to the entry the store
-/// will write (the named follow-up). Text grows downward at a fixed top and a fixed left;
-/// the block keeps its place for a moment across a settle, then yields to the store's row.
+/// The wire names the entry this turn is writing into, and the store writes the same words
+/// under that id, so the block carries the entry's own keys: what streams and what settles
+/// are one block — same key, same width, same place — and the mark is the only thing that
+/// stops. A daemon that names no entry falls back to keys of the live row's own.
 fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
     let author = s.shown_captain().map(|captain| captain.name.clone());
+    let base = if row.entry.is_empty() {
+        "live-row".to_string()
+    } else {
+        format!("entry-{}", row.entry)
+    };
     let mut block = col()
-        .key("live-row")
+        .key(base.clone())
         .w_full()
         .gap(theme::PART_GAP)
-        .child(activity_line("live-row", author.as_deref(), true, row.running));
+        .child(activity_line(&base, author.as_deref(), true, row.running));
     if !row.text.trim().is_empty() {
+        // The words sit where the stored entry's first part sits, under the same key.
+        let key = if row.entry.is_empty() {
+            format!("{base}-text")
+        } else {
+            format!("part-{}-0", row.entry)
+        };
         block = block.child(
             text(row.text.clone())
-                .key("live-row-text")
+                .key(key)
                 .font(theme::BODY)
                 .color(theme::text())
                 .w_full()
@@ -763,14 +773,34 @@ fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
         } else {
             format!("{} · {}", tool.name, tool.summary)
         };
-        block = block.child(
-            text(line)
-                .key(format!("live-tool-{index}"))
-                .font(theme::CODE)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
+        let key = if tool.call.is_empty() {
+            format!("live-tool-{index}")
+        } else {
+            format!("live-tool-{}", tool.call)
+        };
+        let opened = !tool.call.is_empty() && s.live_expanded(&tool.call);
+        block = block.child(match (opened, s.live_output(&tool.call)) {
+            // Opened and answered: the whole output, grown in place beside the tail's top.
+            (true, Some(output)) => crate::parts::live_tool(
+                &key,
+                &tool.call,
+                &line,
+                output,
+                tool.lines.max(output.len()),
+                true,
+                true,
+            ),
+            // Opened and still asking: the tail stays, and the count says what is coming.
+            _ => crate::parts::live_tool(
+                &key,
+                &tool.call,
+                &line,
+                &tool.tail,
+                tool.lines,
+                opened,
+                !tool.call.is_empty(),
+            ),
+        });
     }
     block
 }

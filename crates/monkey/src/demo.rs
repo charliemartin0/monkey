@@ -812,6 +812,7 @@ impl Backend for DemoBackend {
                                 && ask.resolution == AskResolution::Open
                         })
                         .count(),
+                    entry: thread.live.entry.clone(),
                     streaming: thread.live.streaming,
                     settled: thread.live.settled,
                     text: thread.live.text.clone(),
@@ -840,5 +841,11 @@ impl Backend for DemoBackend {
             at: "10:14".to_string(),
         };
         Ok(())
+    }
+
+    /// A scene's tool calls carry no output behind them: the fixture draws the tail it
+    /// already has, and nothing in a scene asks for the rest.
+    fn tool_output(&self, call: &str) -> Result<crate::state::ToolOutput, String> {
+        Err(format!("a scene has no output for {call}"))
     }
 }

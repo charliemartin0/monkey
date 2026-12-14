@@ -27,9 +27,9 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
-        PartView::Tool { command, output, done } => {
-            tool(key, command, output, *done, false, false)
-        }
+        PartView::Tool {
+            command, output, ..
+        } => tool(key, command, output, false, false),
         PartView::Crew { name, line } => crew_line(key, name, line),
     }
 }
@@ -54,12 +54,58 @@ pub fn tool(
     key: &str,
     command: &str,
     output: &[String],
-    done: bool,
     expanded: bool,
     interactive: bool,
 ) -> El {
-    let _ = done;
-    let (hidden, shown) = tail(output, expanded);
+    tool_block(
+        key,
+        command,
+        output,
+        output.len(),
+        expanded,
+        interactive.then(|| Press::Part(key.to_string())),
+    )
+}
+
+/// One tool call as the wire streams it: the block a stored call draws, over the tail a poll
+/// carries. `total` is the daemon's count of every line the call printed, so the clamp says
+/// what it is not showing; opening it asks the daemon for the rest.
+pub fn live_tool(
+    key: &str,
+    call: &str,
+    command: &str,
+    output: &[String],
+    total: usize,
+    expanded: bool,
+    interactive: bool,
+) -> El {
+    tool_block(
+        key,
+        command,
+        output,
+        total.max(output.len()),
+        expanded,
+        interactive.then(|| Press::Live(call.to_string())),
+    )
+}
+
+/// What the clamp line's press does: open a stored part, or open a live call's tail.
+#[derive(Debug, Clone)]
+enum Press {
+    Part(String),
+    Live(String),
+}
+
+/// The block itself, over however much of the output is in hand and the count of all of it.
+fn tool_block(
+    key: &str,
+    command: &str,
+    output: &[String],
+    total: usize,
+    expanded: bool,
+    press: Option<Press>,
+) -> El {
+    let (hidden, shown) = tail_of(output, total, expanded);
     let block = col()
         .key(key)
         .w_full()
@@ -83,10 +129,16 @@ pub fn tool(
         .py(10.0)
         .px(14.0)
         .gap(2.0);
-    let clamp_words = match (hidden, expanded) {
-        (Some(hidden), _) => format!("… {hidden} lines above · Show all {}", output.len()),
-        (None, true) => "Show less".to_string(),
-        (None, false) => String::new(),
+    // Three readings of the same clamp: what is above the tail and a way to see it, what is
+    // above a tail already being fetched, and the way back from the whole output.
+    let clamp_words = if hidden > 0 && !expanded {
+        format!("… {hidden} lines above · Show all {total}")
+    } else if hidden > 0 {
+        format!("… {hidden} lines above")
+    } else if expanded {
+        "Show less".to_string()
+    } else {
+        String::new()
     };
     if !clamp_words.is_empty() {
         let mut clamp = text(clamp_words)
@@ -96,18 +148,19 @@ pub fn tool(
             .pb(6.0)
             .w_full()
             .wrap();
-        if interactive {
-            let part_key = key.to_string();
+        if let Some(press) = &press {
+            let press = press.clone();
             clamp = clamp
-                .on_press(move |s: &mut State| {
-                    s.toggle_tool(&part_key);
+                .on_press(move |s: &mut State| match &press {
+                    Press::Part(key) => s.toggle_tool(key),
+                    Press::Live(call) => s.expand_live(call),
                 })
                 .py(2.0)
                 .pr(6.0);
         }
         lines = lines.child(clamp);
     }
-    let first = output.len() - shown.len();
+    let first = total - shown.len();
     for (index, line) in shown.into_iter().enumerate() {
         lines = lines.child(
             text(line.clone())
@@ -121,15 +174,19 @@ pub fn tool(
     block.child(lines)
 }
 
-/// The lines a tool's output shows: the whole of it when it fits or the person asked for
-/// all of it, else the tail the window keeps — with how many lines sit above it.
-fn tail(output: &[String], expanded: bool) -> (Option<usize>, Vec<&String>) {
-    if expanded || output.len() <= theme::TOOL_TAIL {
-        (None, output.iter().collect())
+/// The lines a tool's output shows: the whole of what is in hand when it fits or the person
+/// asked for all of it, else the tail the window keeps. `hidden` counts every line the call
+/// printed that is not on screen, whether the window never received it or it is clamped.
+fn tail_of(output: &[String], total: usize, expanded: bool) -> (usize, Vec<&String>) {
+    let shown: Vec<&String> = if expanded || output.len() <= theme::TOOL_TAIL {
+        output.iter().collect()
     } else {
-        let cut = output.len() - theme::TOOL_TAIL;
-        (Some(cut), output.iter().skip(cut).collect())
-    }
+        output
+            .iter()
+            .skip(output.len() - theme::TOOL_TAIL)
+            .collect()
+    };
+    (total.saturating_sub(shown.len()), shown)
 }
 
 /// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
@@ -699,16 +756,31 @@ mod tests {
     #[test]
     fn a_tool_output_keeps_its_tail_and_says_what_is_hidden() {
         let short: Vec<String> = ["one", "two"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(tail(&short, false), (None, vec![&short[0], &short[1]]));
+        let (hidden, shown) = tail_of(&short, short.len(), false);
+        assert_eq!((hidden, shown), (0, vec![&short[0], &short[1]]));
 
         let forty: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
-        let (hidden, shown) = tail(&forty, false);
-        assert_eq!(hidden, Some(37), "37 lines above the 3 the window keeps");
+        let (hidden, shown) = tail_of(&forty, forty.len(), false);
+        assert_eq!(hidden, 37, "37 lines above the 3 the window keeps");
         assert_eq!(shown.len(), theme::TOOL_TAIL);
         assert_eq!(shown.last().map(|line| line.as_str()), Some("line 40"));
 
-        let (hidden, shown) = tail(&forty, true);
-        assert_eq!(hidden, None);
+        let (hidden, shown) = tail_of(&forty, forty.len(), true);
+        assert_eq!(hidden, 0);
         assert_eq!(shown.len(), 40, "the person asked for all of it");
+    }
+
+    /// The live half: a poll carries only a tail, and the daemon's count is the whole truth
+    /// about what sits above it — never the tail's own length.
+    #[test]
+    fn a_live_tail_hides_what_it_never_received() {
+        let tail: Vec<String> = (981..=1000).map(|n| format!("line {n}")).collect();
+        let (hidden, shown) = tail_of(&tail, 1000, false);
+        assert_eq!(hidden, 997, "1000 lines printed, 3 on screen");
+        assert_eq!(shown.last().map(|line| line.as_str()), Some("line 1000"));
+
+        let (hidden, shown) = tail_of(&tail, 1000, true);
+        assert_eq!(hidden, 980, "opened, but the rest is still being fetched");
+        assert_eq!(shown.len(), tail.len());
     }
 }

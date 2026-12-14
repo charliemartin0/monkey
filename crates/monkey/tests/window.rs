@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use monkey::state::{
     AskResolution, Backend, CaptainView, EntryView, IssueView, Link, LiveReply, LiveToolView,
     Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State, Status, ThreadLive,
-    ThreadView, TurnState,
+    ThreadView, ToolOutput, TurnState,
 };
 use monkey::theme;
 use monkey::view::view;
@@ -23,6 +23,9 @@ struct Fake {
     send_hold: Mutex<Option<Duration>>,
     sends_finished: Mutex<usize>,
     polls: Mutex<usize>,
+    /// What the tool route answers per call, and the calls it was asked for.
+    outputs: Mutex<std::collections::BTreeMap<String, ToolOutput>>,
+    asked: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -124,6 +127,8 @@ impl Fake {
             send_hold: Mutex::new(None),
             sends_finished: Mutex::new(0),
             polls: Mutex::new(0),
+            outputs: Mutex::new(std::collections::BTreeMap::new()),
+            asked: Mutex::new(Vec::new()),
         }
     }
 
@@ -136,6 +141,8 @@ impl Fake {
             send_hold: Mutex::new(None),
             sends_finished: Mutex::new(0),
             polls: Mutex::new(0),
+            outputs: Mutex::new(std::collections::BTreeMap::new()),
+            asked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -158,6 +165,7 @@ impl Backend for Fake {
                 threads.push(ThreadLive {
                     thread: thread.id.clone(),
                     status: thread.live.state,
+                    entry: thread.live.entry.clone(),
                     open_asks: snapshot
                         .asks
                         .iter()
@@ -180,6 +188,19 @@ impl Backend for Fake {
             captains,
             asks: fetch_asks.then_some(snapshot.asks),
         })
+    }
+
+    /// The tool route: whatever the test put behind the call, or the settle it would answer
+    /// once the turn is over.
+    fn tool_output(&self, call: &str) -> Result<ToolOutput, String> {
+        self.asked.lock().unwrap().push(call.to_string());
+        Ok(self
+            .outputs
+            .lock()
+            .unwrap()
+            .get(call)
+            .cloned()
+            .unwrap_or(ToolOutput::Settled))
     }
 
     fn send(&self, text: &str) -> Result<(), String> {
@@ -1046,10 +1067,14 @@ fn stream(fake: &Fake, text: &str) {
     thread.live.streaming = true;
     thread.live.settled = false;
     thread.live.text = text.to_string();
+    thread.live.entry = "e77".into();
     thread.live.tools = vec![LiveToolView {
         call: "call-1".into(),
         name: "bash".into(),
         summary: "tail -n 200 /var/log/queue/soak.err".into(),
+        tail: (981..=1000).map(|n| format!("line {n}")).collect(),
+        lines: 1000,
+        done: false,
     }];
     thread.live.context_percent = Some(94);
     thread.live.queued = 3;
@@ -1101,9 +1126,9 @@ fn a_streaming_turn_is_one_block_that_grows_at_a_fixed_top() {
     pump(&mut runtime, |state| state.live_row().is_some());
 
     let top = |runtime: &Runtime<State>| {
-        boxed(runtime, "live-row")[1] - boxed(runtime, "transcript-column")[1]
+        boxed(runtime, "entry-e77")[1] - boxed(runtime, "transcript-column")[1]
     };
-    let first = boxed(&runtime, "live-row");
+    let first = boxed(&runtime, "entry-e77");
     let first_top = top(&runtime);
     assert!(texts(&runtime).iter().any(|line| line.contains("Holding the soak")), "{:?}", texts(&runtime));
     assert!(texts(&runtime).iter().any(|line| line == "bash · tail -n 200 /var/log/queue/soak.err"),
@@ -1117,7 +1142,7 @@ fn a_streaming_turn_is_one_block_that_grows_at_a_fixed_top() {
         state.live_row().is_some_and(|row| row.text.contains("p99"))
     });
 
-    let second = boxed(&runtime, "live-row");
+    let second = boxed(&runtime, "entry-e77");
     let second_top = top(&runtime);
     assert_eq!(second[0], first[0], "the block's left edge never moves");
     assert!(
@@ -1152,8 +1177,13 @@ fn a_settle_holds_the_streamed_block_until_the_store_carries_it() {
     assert_eq!(held.text, "Three measurements, one break", "the same words, not a redraw");
     assert!(!held.running, "and its mark has stopped");
     assert!(texts(&runtime).iter().any(|line| line.contains("Three measurements")), "{:?}", texts(&runtime));
+    assert_eq!(
+        runtime.state.live_row().map(|row| row.entry),
+        Some("e77".to_string()),
+        "the held block keeps the entry id the wire named"
+    );
 
-    // The store catches up: the same words arrive as an entry, and the held block yields.
+    // The store catches up under the same id, and the held copy of that entry yields.
     {
         let mut guard = fake.snapshot.lock().unwrap();
         let snapshot = guard.as_mut().expect("the fixture reads");
@@ -1300,4 +1330,188 @@ fn the_wired_ask_list_is_read_and_an_answer_reaches_the_route() {
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
     assert_eq!(runtime.state.snapshot.asks.len(), 1, "the ask route's row is in the window");
+}
+
+/// The wire names the entry the turn is writing into, and the store writes the same words
+/// under that id: the block that streams and the block that settles are one block, so
+/// settling re-keys nothing and moves nothing. Only the mark stops.
+#[test]
+fn the_live_block_carries_the_entry_the_store_will_write_it_under() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "Three measurements, one break");
+    // This test is about the words and the mark: the call in flight is the other test's.
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        guard
+            .as_mut()
+            .expect("the fixture reads")
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .expect("the fixture's thread")
+            .live
+            .tools = Vec::new();
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| !element.exiting && element.key.as_deref() == Some("entry-e77")),
+        "the streamed block is keyed by the entry the daemon named, not a block of its own"
+    );
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.key.as_deref() == Some("entry-e77-mark")),
+        "the mark rides the attribution line"
+    );
+    let content_top = |runtime: &Runtime<State>| boxed(runtime, "transcript-column")[1];
+    let words = boxed(&runtime, "part-e77-0");
+    assert!(words[3] > 0.0, "and the words sit where the entry's first part sits");
+
+    // The store catches up under that id: the same node stays, the words do not move, and
+    // the mark is still there with nothing to say.
+    settle_for(&fake);
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.snapshot.captains[0].turn == TurnState::Waiting
+    });
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().expect("the fixture reads");
+        let thread = snapshot
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .expect("the fixture's thread");
+        thread.entries.push(EntryView {
+            id: "e77".into(),
+            role: "captain".into(),
+            parts: vec![PartView::Text("Three measurements, one break".into())],
+        });
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_none());
+
+    let settled = boxed(&runtime, "part-e77-0");
+    assert_eq!(settled[0], words[0], "the words keep their left edge");
+    assert_eq!(settled[2], words[2], "and their width");
+    assert_eq!(
+        settled[1] - content_top(&runtime),
+        words[1] - content_top(&runtime),
+        "and their place in the transcript: settling is not a redraw"
+    );
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.key.as_deref() == Some("entry-e77-mark")),
+        "the entry keeps its mark; the wire said the turn is over, so it stopped breathing"
+    );
+}
+
+/// A poll carries a tail, never a command's whole output, so the clamp counts from the
+/// daemon's own line count — and opening it asks the route for the rest.
+#[test]
+fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "reading the log");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+
+    let shown = texts(&runtime);
+    assert!(
+        shown.iter().any(|line| line == "… 997 lines above · Show all 1000"),
+        "the count is the daemon's 1000 lines, not the 20 the poll carried: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == "line 1000"),
+        "the newest line is on screen: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|line| line == "line 1"),
+        "and what the poll never carried is not invented: {shown:?}"
+    );
+
+    // Opening it asks the route once, and draws the whole output when the answer lands.
+    {
+        let mut guard = fake.outputs.lock().unwrap();
+        guard.insert(
+            "call-1".to_string(),
+            ToolOutput::Lines((1..=1000).map(|n| format!("line {n}")).collect()),
+        );
+    }
+    click(&mut runtime, "live-tool-call-1-clamp");
+    pump(&mut runtime, |state| state.live_output("call-1").is_some());
+    assert_eq!(
+        fake.asked.lock().unwrap().as_slice(),
+        ["call-1".to_string()],
+        "one request for the call the person opened, through the tool route"
+    );
+    let shown = texts(&runtime);
+    assert!(shown.iter().any(|line| line == "line 1"), "all of it, in place: {shown:?}");
+    assert!(shown.iter().any(|line| line == "Show less"), "{shown:?}");
+
+    // A call whose turn settled answers 410: the store's own tool row is the output then,
+    // so the block falls back to it rather than showing nothing.
+    {
+        *fake.outputs.lock().unwrap() = std::collections::BTreeMap::new();
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().expect("the fixture reads");
+        snapshot
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .expect("the fixture's thread")
+            .entries
+            .push(EntryView {
+                id: "e78".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Tool {
+                    call: "call-2".into(),
+                    command: "bash · tail -n 200 /var/log/queue/soak.err".into(),
+                    output: (1..=40).map(|n| format!("stored {n}")).collect(),
+                    done: true,
+                }],
+            });
+    }
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = guard
+            .as_mut()
+            .expect("the fixture reads")
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .expect("the fixture's thread");
+        thread.live.tools = vec![LiveToolView {
+            call: "call-2".into(),
+            name: "bash".into(),
+            summary: "tail the soak".into(),
+            tail: vec!["stored 38".into(), "stored 39".into(), "stored 40".into()],
+            lines: 40,
+            done: true,
+        }];
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.live_row().is_some_and(|row| row.tools.iter().any(|tool| tool.call == "call-2"))
+    });
+    click(&mut runtime, "live-tool-call-2-clamp");
+    pump(&mut runtime, |state| state.live_output("call-2").is_some());
+    assert!(
+        texts(&runtime).iter().any(|line| line == "stored 1"),
+        "the settled call's output comes from the store's tool part: {:?}",
+        texts(&runtime)
+    );
 }
