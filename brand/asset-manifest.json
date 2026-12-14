@@ -1,0 +1,272 @@
+[
+  {
+    "path": "assets/banners/github-social-1280x640.png",
+    "width": 1280,
+    "height": 640,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/banners/readme-banner.png",
+    "width": 1523,
+    "height": 346,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-128.png",
+    "width": 128,
+    "height": 128,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-16.png",
+    "width": 16,
+    "height": 16,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-24.png",
+    "width": 24,
+    "height": 24,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-256.png",
+    "width": 256,
+    "height": 256,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-32.png",
+    "width": 32,
+    "height": 32,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-48.png",
+    "width": 48,
+    "height": 48,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-512.png",
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/banana-64.png",
+    "width": 64,
+    "height": 64,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-128.png",
+    "width": 128,
+    "height": 128,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-16.png",
+    "width": 16,
+    "height": 16,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-24.png",
+    "width": 24,
+    "height": 24,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-256.png",
+    "width": 256,
+    "height": 256,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-32.png",
+    "width": 32,
+    "height": 32,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-48.png",
+    "width": 48,
+    "height": 48,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-512.png",
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/cream-64.png",
+    "width": 64,
+    "height": 64,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-128.png",
+    "width": 128,
+    "height": 128,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-16.png",
+    "width": 16,
+    "height": 16,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-24.png",
+    "width": 24,
+    "height": 24,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-256.png",
+    "width": 256,
+    "height": 256,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-32.png",
+    "width": 32,
+    "height": 32,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-48.png",
+    "width": 48,
+    "height": 48,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-512.png",
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-64.png",
+    "width": 64,
+    "height": 64,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/graphite-native.png",
+    "width": 227,
+    "height": 225,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-128.png",
+    "width": 128,
+    "height": 128,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-16.png",
+    "width": 16,
+    "height": 16,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-24.png",
+    "width": 24,
+    "height": 24,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-256.png",
+    "width": 256,
+    "height": 256,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-32.png",
+    "width": 32,
+    "height": 32,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-48.png",
+    "width": 48,
+    "height": 48,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-512.png",
+    "width": 512,
+    "height": 512,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/icons/transparent-64.png",
+    "width": 64,
+    "height": 64,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/compact-banana.png",
+    "width": 292,
+    "height": 127,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/compact-dark.png",
+    "width": 292,
+    "height": 122,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/light-with-tagline.png",
+    "width": 813,
+    "height": 216,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/primary-dark.png",
+    "width": 729,
+    "height": 232,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/primary-light.png",
+    "width": 556,
+    "height": 191,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/wordmark-dark.png",
+    "width": 671,
+    "height": 151,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/logos/wordmark-light.png",
+    "width": 363,
+    "height": 91,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/mascot/terminal-monkey-dark.png",
+    "width": 204,
+    "height": 212,
+    "format": "PNG"
+  },
+  {
+    "path": "assets/mascot/terminal-monkey.png",
+    "width": 218,
+    "height": 232,
+    "format": "PNG"
+  },
+  {
+    "path": "reference/approved-no-hat-concept.png",
+    "width": 1536,
+    "height": 1024,
+    "format": "PNG"
+  }
+]

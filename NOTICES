@@ -17,3 +17,19 @@ The pin
   @oh-my-pi/pi-coding-agent 19.6.1. Upgrades are deliberate: replay the five
   scenarios in handoffs/MONK-14/client.mjs against the new version before moving
   the pin, then run scripts/smoke-engine.sh here.
+
+The brand — brand/ (the approved Monkey terminal brand pack)
+  © 2026 Charlie Martin, supplied by him as this repository's own approved brand
+  asset on 2026-12-14. GPL-3.0-or-later covers the code in this repository; it does
+  not cover the brand, and the images are not relicensed by it.
+  The raster originals and the approved reference
+  (brand/reference/approved-no-hat-concept.png) are his, and every PNG in brand/
+  is cropped or resampled from them.
+  No third-party licence applies as far as the pack shows: it bundles no fonts,
+  no photographs and no third-party artwork. brand/tokens/brand.css names Nunito
+  Sans and JetBrains Mono, but as suggestions for whoever writes the CSS — no font
+  file ships here, so no font licence is in play. The pack's own note that larger
+  PNGs are resampled rather than native high-resolution art is recorded in
+  brand/README.md, which is also where production's vector redraw is pointed.
+  Upstream: charliemartin0/monkey, branch of record for the pack: none — the
+  files here are the pack, byte for byte.

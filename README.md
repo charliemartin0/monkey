@@ -1,4 +1,11 @@
+<p align="center">
+  <img src="brand/assets/banners/readme-banner.png" width="800"
+       alt="Monkey banner: a smiling monkey peeking over a graphite terminal outlined in banana yellow with a &gt;_ prompt, next to the lowercase wordmark monkey and the tagline Your project. Your captain. Your machine.">
+</p>
+
 # Monkey
+
+**Your project. Your captain. Your machine.**
 
 An open-source development ADE for the [Otter](https://github.com/charliemartin0/otter)
 distribution: one persistent captain per project, and every thread belongs to that
@@ -255,3 +262,9 @@ GPL-3.0-or-later, the same as Otter. Rune itself is MIT. `omp`, the engine this
 repository drives, is MIT (© Stencil Labs; a fork of pi-mono © Mario Zechner): the
 pin and the attribution are in [`NOTICES`](NOTICES), and no omp code is copied
 here — the adapter speaks its wire protocol.
+
+The brand — the mascot, the wordmark, the palette, the banners and the icons in
+[`brand/`](brand) — is © 2026 Charlie Martin and is not covered by the GPL. The
+provenance is recorded in [`NOTICES`](NOTICES); production draws a vector redrawn
+from the approved reference, and [`brand/README.md`](brand/README.md) says which
+files are reference and which are resampled.
