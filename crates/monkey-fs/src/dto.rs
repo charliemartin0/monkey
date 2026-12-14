@@ -10,49 +10,62 @@ use monkey_domain::{
     Point, Project, Role, Series, SessionId, Timestamp,
 };
 
+/// A project on disk, version 2: the bots that may act in it, default first.
+///
+/// Version 1 files carry `captains` instead; they are read once by the upgrade
+/// and rewritten, with the old file kept beside itself as `project.toml.v1`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectDto {
+    #[serde(default = "one")]
+    pub version: u32,
     pub id: String,
     pub name: String,
     pub roots: Vec<String>,
     pub created: String,
-    #[serde(default)]
-    pub captains: Vec<CaptainDto>,
+    /// The bots allowed here, in order: the first one is the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bots: Vec<String>,
+    /// Version 1 only: the captains a project used to own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captains: Vec<LegacyCaptainDto>,
     /// The shape before a captain carried threads: one captain, and one thread.
-    /// Read when `captains` is empty, never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
 }
 
-/// A captain on disk: its id, its name, and the threads it owns.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CaptainDto {
-    pub id: String,
-    pub name: String,
-    pub threads: Vec<ThreadDto>,
+fn one() -> u32 {
+    1
 }
 
-/// A thread on disk: its id and the engine session it is bound to.
+/// A version 1 captain on disk: its id, its name, and the threads it owned.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LegacyCaptainDto {
+    pub id: String,
+    pub name: String,
+    pub threads: Vec<LegacyThreadDto>,
+}
+
+/// A version 1 thread on disk: its id and the engine session it is bound to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ThreadDto {
-    /// A thread as this build writes it.
-    Session(ThreadRecord),
+pub enum LegacyThreadDto {
+    /// A thread as version 1 wrote it.
+    Session(LegacyThreadRecord),
     /// A thread written before threads carried a session: one plain id.
     Id(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ThreadRecord {
+pub struct LegacyThreadRecord {
     pub id: String,
     pub session: String,
 }
 
-impl ThreadDto {
+impl LegacyThreadDto {
     pub fn id(&self) -> &str {
         match self {
-            ThreadDto::Session(record) => &record.id,
-            ThreadDto::Id(id) => id,
+            LegacyThreadDto::Session(record) => &record.id,
+            LegacyThreadDto::Id(id) => id,
         }
     }
 
@@ -61,11 +74,169 @@ impl ThreadDto {
     /// read of an old thread names the same session.
     pub fn session(&self) -> String {
         match self {
-            ThreadDto::Session(record) => record.session.clone(),
-            ThreadDto::Id(id) => {
+            LegacyThreadDto::Session(record) => record.session.clone(),
+            LegacyThreadDto::Id(id) => {
                 uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, id.as_bytes()).to_string()
             }
         }
+    }
+}
+
+/// A bot on disk: its record, and the tunables its agent definition is projected
+/// from. The record is the truth; the `.omp/agents` definition is generated.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BotDto {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub charter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
+}
+
+/// One thread's own file: which bot owns it and which session it speaks through.
+/// Its project is where the file lives, so there is no second place to drift.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThreadFile {
+    pub id: String,
+    pub session: String,
+    pub bot: String,
+}
+
+/// A dispatch on disk. Only the shape is written in this slice; nothing runs yet.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DispatchDto {
+    pub id: String,
+    pub bot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub assignment: String,
+    pub state: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// A proposal on disk: the root bot's suggestion, with the records it points at.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProposalDto {
+    pub id: String,
+    pub pattern: String,
+    pub charter: String,
+    pub ask: String,
+    pub state: String,
+    #[serde(default)]
+    pub evidence: Vec<EvidenceDto>,
+}
+
+/// One row of evidence. Exactly one source is named.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EvidenceDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<String>,
+    pub at: String,
+    pub line: String,
+}
+
+impl EvidenceDto {
+    pub fn from_domain(evidence: &monkey_domain::Evidence) -> EvidenceDto {
+        let mut dto = EvidenceDto {
+            thread: None,
+            entry: None,
+            dispatch: None,
+            project: None,
+            routine: None,
+            at: stamp_to_string(evidence.at),
+            line: evidence.line.clone(),
+        };
+        match &evidence.source {
+            monkey_domain::EvidenceSource::Thread { thread, entry } => {
+                dto.thread = Some(thread.to_string());
+                dto.entry = Some(entry.to_string());
+            }
+            monkey_domain::EvidenceSource::Dispatch(id) => dto.dispatch = Some(id.to_string()),
+            monkey_domain::EvidenceSource::Routine { project, name } => {
+                dto.project = Some(project.to_string());
+                dto.routine = Some(name.clone());
+            }
+        }
+        dto
+    }
+
+    pub fn to_domain(&self) -> Result<monkey_domain::Evidence, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "proposal",
+            why: error.to_string(),
+        };
+        let source = match (&self.thread, &self.entry, &self.dispatch, &self.project, &self.routine) {
+            (Some(thread), Some(entry), _, _, _) => monkey_domain::EvidenceSource::Thread {
+                thread: Id::parse(thread.clone()).map_err(invalid)?,
+                entry: Id::parse(entry.clone()).map_err(invalid)?,
+            },
+            (_, _, Some(dispatch), _, _) => {
+                monkey_domain::EvidenceSource::Dispatch(Id::parse(dispatch.clone()).map_err(invalid)?)
+            }
+            (_, _, _, Some(project), Some(routine)) => monkey_domain::EvidenceSource::Routine {
+                project: Id::parse(project.clone()).map_err(invalid)?,
+                name: routine.clone(),
+            },
+            _ => {
+                return Err(StoreError::Invalid {
+                    what: "proposal",
+                    why: "evidence names no record".to_string(),
+                });
+            }
+        };
+        let at = stamp_from_string(&self.at).ok_or_else(|| StoreError::Invalid {
+            what: "proposal",
+            why: format!("unknown time {:?}", self.at),
+        })?;
+        monkey_domain::Evidence::new(source, at, self.line.clone()).map_err(invalid)
+    }
+}
+
+impl ProposalDto {
+    pub fn to_domain(&self) -> Result<monkey_domain::Proposal, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "proposal",
+            why: error.to_string(),
+        };
+        let state = monkey_domain::ProposalState::parse(&self.state).ok_or_else(|| {
+            StoreError::Invalid {
+                what: "proposal",
+                why: format!("unknown state {:?}", self.state),
+            }
+        })?;
+        let evidence = self
+            .evidence
+            .iter()
+            .map(EvidenceDto::to_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        monkey_domain::Proposal::restore(
+            Id::parse(self.id.clone()).map_err(invalid)?,
+            self.pattern.clone(),
+            evidence,
+            self.charter.clone(),
+            Id::parse(self.ask.clone()).map_err(invalid)?,
+            state,
+        )
+        .map_err(invalid)
     }
 }
 
@@ -164,22 +335,23 @@ impl CostDto {
     }
 }
 
-/// A session id read from a project manifest, or the one an old thread derives.
+/// A session id read from a thread's own file, or the one an old thread derives.
 pub fn session_from(value: &str) -> Result<SessionId, StoreError> {
     SessionId::parse(value).map_err(|error| StoreError::Invalid {
-        what: "project.toml",
+        what: "thread.toml",
         why: error.to_string(),
     })
 }
 
 impl ProjectDto {
-    /// The captains as stored, with the one-captain shape folded in.
-    pub fn captains(&self) -> Vec<CaptainDto> {
+    /// The captains as stored, with the one-captain shape folded in. Read by the
+    /// version 1 upgrade only.
+    pub fn captains(&self) -> Vec<LegacyCaptainDto> {
         if !self.captains.is_empty() {
             return self
                 .captains
                 .iter()
-                .map(|captain| CaptainDto {
+                .map(|captain| LegacyCaptainDto {
                     id: captain.id.clone(),
                     name: captain.name.clone(),
                     threads: captain.threads.clone(),
@@ -187,10 +359,10 @@ impl ProjectDto {
                 .collect();
         }
         match &self.thread {
-            Some(thread) => vec![CaptainDto {
+            Some(thread) => vec![LegacyCaptainDto {
                 id: "captain".to_string(),
                 name: self.name.clone(),
-                threads: vec![ThreadDto::Id(thread.clone())],
+                threads: vec![LegacyThreadDto::Id(thread.clone())],
             }],
             None => Vec::new(),
         }
@@ -402,42 +574,29 @@ impl EntryDto {
     }
 }
 
-pub fn project_to_domain(
-    dto: ProjectDto,
-    captains: Vec<monkey_domain::Captain>,
-) -> Result<Project, StoreError> {
+pub fn project_to_domain(dto: ProjectDto) -> Result<Project, StoreError> {
     let id = Id::parse(dto.id).map_err(invalid_project)?;
     let created = stamp_from_string(&dto.created).ok_or_else(|| StoreError::Invalid {
         what: "project.toml",
         why: format!("unknown time {:?}", dto.created),
     })?;
-    Project::restore(id, dto.name, dto.roots, created, captains).map_err(invalid_project)
+    let bots = dto
+        .bots
+        .iter()
+        .map(|bot| Id::parse(bot.clone()).map_err(invalid_project))
+        .collect::<Result<Vec<_>, _>>()?;
+    Project::restore(id, dto.name, dto.roots, created, bots).map_err(invalid_project)
 }
 
 pub fn project_from_domain(project: &Project) -> ProjectDto {
     ProjectDto {
+        version: 2,
         id: project.id().to_string(),
         name: project.name().to_string(),
         roots: project.roots().to_vec(),
         created: stamp_to_string(project.created()),
-        captains: project
-            .captains()
-            .iter()
-            .map(|captain| CaptainDto {
-                id: captain.id().to_string(),
-                name: captain.name().to_string(),
-                threads: captain
-                    .threads()
-                    .iter()
-                    .map(|thread| {
-                        ThreadDto::Session(ThreadRecord {
-                            id: thread.id().to_string(),
-                            session: thread.session_id().to_string(),
-                        })
-                    })
-                    .collect(),
-            })
-            .collect(),
+        bots: project.bots().iter().map(|bot| bot.to_string()).collect(),
+        captains: Vec::new(),
         thread: None,
     }
 }

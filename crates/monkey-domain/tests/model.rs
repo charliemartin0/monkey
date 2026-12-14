@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Part, Plan, Point, Project, Role,
-    Routine, Series, SessionId, Timestamp,
+    Annotation, AnnotationKind, Bot, BotKind, Dispatch, DispatchState, DomainError, Entry, Evidence,
+    EvidenceSource, Gate, Id, Plan, Project, Proposal, ProposalState, Role, Routine, SessionId,
+    Thread, Timestamp,
 };
 
 fn id(value: &str) -> Id {
@@ -23,79 +24,102 @@ fn project() -> Project {
         "monkey",
         vec!["/home/otter/Projects/monkey".into()],
         Timestamp::from_millis(1),
-        id("c1"),
-        id("t1"),
-        session('1'),
+        vec![id("b1")],
     )
     .unwrap()
 }
 
 #[test]
-fn a_project_starts_with_its_captain_and_that_captains_thread() {
+fn a_project_carries_the_bots_that_may_act_in_it_default_first() {
     let project = project();
-    let captain = project.captain(&id("c1")).expect("one captain");
-    assert_eq!(captain.name(), "monkey");
-    assert_eq!(captain.first_thread().id(), &id("t1"));
-    assert_eq!(project.first_thread().id(), &id("t1"));
-    assert!(project.thread(&id("t1")).unwrap().entries().is_empty());
-    assert!(project.thread(&id("nope")).is_none());
+    assert_eq!(project.bots(), [id("b1")]);
+    assert_eq!(project.default_bot(), &id("b1"));
+    assert!(project.allows(&id("b1")));
+    assert!(!project.allows(&id("nope")));
     assert_eq!(project.name(), "monkey");
+    assert!(project.bots().len() == 1, "a project starts with one bot");
 }
 
 #[test]
-fn a_captain_owns_its_threads_and_a_project_can_hold_more_than_one() {
+fn a_project_can_take_more_bots_but_never_the_same_one_twice() {
     let mut project = project();
-    project
-        .start_captain(id("c2"), "Reviewer", id("t2"), session('2'))
-        .unwrap();
-    project
-        .start_thread(&id("c1"), id("t3"), session('3'))
-        .unwrap();
+    project.add_bot(id("b2")).unwrap();
+    assert_eq!(project.bots(), [id("b1"), id("b2")], "in the order they arrived");
+    assert_eq!(project.default_bot(), &id("b1"), "the default stays first");
 
-    let captains: Vec<&str> = project.captains().iter().map(|c| c.name()).collect();
-    assert_eq!(captains, ["monkey", "Reviewer"], "in the order they arrived");
-
-    let first = project.captain(&id("c1")).unwrap();
-    let threads: Vec<&str> = first.threads().iter().map(|t| t.id().as_str()).collect();
-    assert_eq!(threads, ["t1", "t3"], "a captain's oldest thread first");
-    assert_eq!(project.thread(&id("t2")).unwrap().id(), &id("t2"));
-
-    assert!(
-        project
-            .start_captain(id("c2"), "again", id("t9"), session('9'))
-            .is_err()
-    );
-    assert!(
-        project
-            .start_thread(&id("c1"), id("t1"), session('8'))
-            .is_err(),
-        "a thread id is used once"
-    );
-    assert!(
-        project
-            .start_thread(&id("nope"), id("t9"), session('7'))
-            .is_err()
-    );
-
-    let entry = Entry::new(id("e1"), Timestamp::from_millis(2), Role::Person, "hi").unwrap();
-    project.record_on(id("t2"), entry.clone()).unwrap();
-    assert_eq!(
-        project.thread(&id("t2")).unwrap().entries(),
-        std::slice::from_ref(&entry)
-    );
-    assert!(project.record_on(id("nope"), entry).is_err());
+    let error = project.add_bot(id("b2")).unwrap_err();
+    assert!(error.to_string().contains("already acts"), "{error}");
 }
 
 #[test]
-fn a_project_without_a_name_or_a_folder_is_refused() {
+fn a_thread_belongs_to_exactly_one_bot_and_may_name_a_project() {
+    let thread = Thread::start(id("t1"), id("b1"), Some(id("p1")), session('1'));
+    assert_eq!(thread.bot(), &id("b1"));
+    assert_eq!(thread.project(), Some(&id("p1")));
+    assert!(thread.entries().is_empty());
+
+    let restored = Thread::restore(
+        id("t1"),
+        id("b1"),
+        Some(id("p1")),
+        session('1'),
+        Vec::new(),
+    );
+    assert_eq!(restored, thread, "a thread read back is the thread written");
+
+    let rootless = Thread::start(id("t2"), id("b9"), None, session('2'));
+    assert_eq!(rootless.project(), None, "the root bot's thread has no folder");
+    assert_eq!(rootless.bot(), &id("b9"));
+}
+
+#[test]
+fn the_root_bot_acts_everywhere_and_another_bot_only_where_listed() {
+    let project = project();
+    let root = Bot::start(id("b0"), "Monkey", BotKind::Root, "Routes work.").unwrap();
+    let resident = Bot::start(id("b1"), "monkey", BotKind::Project, "Keeps this folder.").unwrap();
+    let stranger = Bot::start(id("b2"), "Reviewer", BotKind::Specialist, "Reviews.").unwrap();
+
+    assert!(root.may_act_in(&project), "the root bot is implicitly allowed");
+    assert!(resident.may_act_in(&project));
+    assert!(!stranger.may_act_in(&project), "a specialist is not implied");
+}
+
+#[test]
+fn a_bot_needs_a_name_a_kind_and_a_charter_of_at_most_two_thousand_characters() {
+    assert!(
+        Bot::start(id("b1"), "  ", BotKind::Project, "charter").is_err(),
+        "a name cannot be blank"
+    );
+    assert!(
+        Bot::start(id("b1"), "monkey", BotKind::Project, "   ").is_err(),
+        "a charter cannot be blank"
+    );
+    let long = "x".repeat(monkey_domain::CHARTER_LIMIT + 1);
+    let error = Bot::start(id("b1"), "monkey", BotKind::Project, long).unwrap_err();
+    assert!(error.to_string().contains("2000"), "{error}");
+
+    let exact = "x".repeat(monkey_domain::CHARTER_LIMIT);
+    assert!(Bot::start(id("b1"), "monkey", BotKind::Project, exact).is_ok());
+
+    for (kind, text) in [
+        (BotKind::Root, "root"),
+        (BotKind::Project, "project"),
+        (BotKind::Specialist, "specialist"),
+    ] {
+        assert_eq!(BotKind::parse(text), Some(kind));
+        assert_eq!(kind.as_str(), text);
+    }
+    assert_eq!(BotKind::parse("captain"), None);
+}
+
+#[test]
+fn a_project_without_a_name_a_folder_or_a_bot_is_refused() {
     let error = Project::start(
         id("p1"),
         "  ",
         vec!["/tmp".into()],
         Timestamp::from_millis(1),
-        id("c1"),
-        id("t1"),
-        session('1'),
+        vec![id("b1")],
     )
     .unwrap_err();
     assert!(matches!(error, DomainError::Invalid(_)));
@@ -106,17 +130,29 @@ fn a_project_without_a_name_or_a_folder_is_refused() {
         "x",
         vec![],
         Timestamp::from_millis(1),
-        id("c1"),
-        id("t1"),
-        session('1'),
+        vec![id("b1")],
     )
     .unwrap_err();
     assert!(error.to_string().contains("folder"), "{error}");
+
+    let error = Project::start(id("p1"), "x", vec!["/tmp".into()], Timestamp::from_millis(1), vec![])
+        .unwrap_err();
+    assert!(error.to_string().contains("bot"), "{error}");
+
+    let error = Project::start(
+        id("p1"),
+        "x",
+        vec!["/tmp".into()],
+        Timestamp::from_millis(1),
+        vec![id("b1"), id("b1")],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("twice"), "{error}");
 }
 
 #[test]
-fn an_entry_cannot_be_empty_and_a_person_can_talk_to_the_captain() {
-    let mut project = project();
+fn an_entry_cannot_be_empty_and_a_person_can_talk_to_their_bot() {
+    let mut thread = Thread::start(id("t1"), id("b1"), Some(id("p1")), session('1'));
     let empty = Entry::new(
         id("e0"),
         Timestamp::from_millis(2),
@@ -133,92 +169,55 @@ fn an_entry_cannot_be_empty_and_a_person_can_talk_to_the_captain() {
         "hello",
     )
     .unwrap();
-    project.record(entry.clone());
-    assert_eq!(project.thread(&id("t1")).unwrap().entries(), [entry]);
+    thread.record(entry.clone());
+    assert_eq!(thread.entries(), [entry]);
 }
 
 #[test]
-fn an_entry_can_carry_a_table_a_graph_and_a_report_beside_its_text() {
-    let series = Series::new(
-        "requests",
-        vec![Point::new(0.0, 3.0), Point::new(1.0, 9.0)],
-    )
-    .unwrap();
-    let parts = vec![
-        Part::text("The week in numbers."),
-        Part::table(
-            vec!["day".into(), "requests".into()],
-            vec![
-                vec!["mon".into(), "3".into()],
-                vec!["tue".into(), "9".into()],
-            ],
+fn a_dispatch_runs_to_one_terminal_state_and_never_comes_back() {
+    let mut dispatch =
+        Dispatch::start(id("d1"), id("b1"), Some(id("t1")), Some(id("p1")), "review #1", Timestamp::from_millis(1))
+            .unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Pending);
+    dispatch.settle(DispatchState::Running, None, None).unwrap();
+    dispatch
+        .settle(DispatchState::Done, Some(0.02), Some("{\"ok\":true}".into()))
+        .unwrap();
+    assert_eq!(dispatch.cost(), Some(0.02));
+    assert_eq!(dispatch.result(), Some("{\"ok\":true}"));
+
+    let error = dispatch.settle(DispatchState::Running, None, None).unwrap_err();
+    assert!(error.to_string().contains("already done"), "{error}");
+
+    assert!(Dispatch::start(id("d2"), id("b1"), None, None, "  ", Timestamp::from_millis(1)).is_err());
+}
+
+#[test]
+fn a_proposal_needs_a_pattern_a_charter_and_two_rows_of_evidence() {
+    let row = |at: u64| {
+        Evidence::new(
+            EvidenceSource::Thread {
+                thread: id("t1"),
+                entry: id(&format!("e{at}")),
+            },
+            Timestamp::from_millis(at),
+            "ran the release checklist",
         )
-        .unwrap(),
-        Part::graph("Requests", vec![series]).unwrap(),
-        Part::report("Write-up", "Three on Monday, nine on Tuesday.").unwrap(),
-    ];
-    let entry = Entry::from_parts(
-        id("e1"),
-        Timestamp::from_millis(2),
-        Role::Captain,
-        parts.clone(),
-    )
-    .unwrap();
-
-    assert_eq!(entry.parts(), parts.as_slice());
-    assert_eq!(entry.text(), "The week in numbers.");
-    assert_eq!(
-        entry.parts()[1].summary(),
-        "[table: 2 columns, 2 rows]",
-        "a part the reader cannot see is still named"
-    );
-    assert_eq!(entry.parts()[2].summary(), "[graph: Requests, 1 series]");
-    assert_eq!(entry.parts()[3].summary(), "[report: Write-up]");
-}
-
-#[test]
-fn a_tool_part_is_a_row_of_its_own_with_every_line_it_printed() {
-    // A call that printed nothing is still a call: an empty output does not make
-    // the entry blank.
-    let part = Part::Tool {
-        call: "call_1".into(),
-        name: "bash".into(),
-        command: "true".into(),
-        output: Vec::new(),
+        .unwrap()
     };
-    let entry = Entry::from_parts(id("e1"), Timestamp::from_millis(2), Role::Captain, vec![part])
-        .expect("a finished call is never a blank part");
-    assert_eq!(entry.text(), "", "a tool prints no prose");
-    assert_eq!(entry.parts()[0].summary(), "[tool: bash, 0 lines]");
-}
 
-#[test]
-fn a_table_row_that_does_not_fit_its_columns_is_refused() {
-    let error = Part::table(
-        vec!["a".into(), "b".into()],
-        vec![vec!["only one".into()]],
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("2 values"), "{error}");
-    assert!(Part::table(vec![], vec![]).is_err());
-}
+    let error = Proposal::start(id("pr1"), "release", vec![row(1)], "Ship it.", id("a1")).unwrap_err();
+    assert!(error.to_string().contains("evidence"), "{error}");
 
-#[test]
-fn a_graph_needs_a_title_a_series_and_a_point() {
-    assert!(Part::graph("", vec![Series::new("s", vec![Point::new(0.0, 1.0)]).unwrap()]).is_err());
-    assert!(Part::graph("throughput", vec![]).is_err());
-    assert!(Series::new("s", vec![]).is_err());
-    assert!(Series::new("", vec![Point::new(0.0, 1.0)]).is_err());
-}
+    let mut proposal =
+        Proposal::start(id("pr1"), "release", vec![row(1), row(2)], "Ship it.", id("a1")).unwrap();
+    assert_eq!(proposal.pattern(), "release");
+    assert_eq!(proposal.state(), ProposalState::Open);
+    assert_eq!(proposal.ask(), &id("a1"));
 
-#[test]
-fn an_entry_needs_at_least_one_part_and_not_only_blank_ones() {
-    let at = Timestamp::from_millis(1);
-    assert!(Entry::from_parts(id("e1"), at, Role::Person, vec![]).is_err());
-    assert!(
-        Entry::from_parts(id("e1"), at, Role::Person, vec![Part::text("   ")]).is_err()
-    );
-    assert!(Part::report("", "body").is_err());
+    proposal.resolve(ProposalState::Dismissed).unwrap();
+    assert!(proposal.resolve(ProposalState::Accepted).is_err(), "one decision");
+    assert!(Evidence::new(EvidenceSource::Dispatch(id("d1")), Timestamp::from_millis(1), " ").is_err());
 }
 
 #[test]

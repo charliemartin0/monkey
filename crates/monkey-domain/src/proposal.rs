@@ -1,0 +1,171 @@
+//! A proposal: the root bot suggesting a new bot, backed by what already
+//! happened.
+//!
+//! A suggestion is only honest if it points at durable records, so a proposal is
+//! refused without at least two evidence rows naming real entries, dispatches or
+//! routines. The decision rides the ask the proposal carries.
+
+use crate::{DomainError, Id, Timestamp};
+
+/// How many rows of evidence a proposal needs before it may be raised.
+pub const EVIDENCE_FLOOR: usize = 2;
+
+/// What became of a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalState {
+    /// Waiting for the person's answer to its ask.
+    Open,
+    /// Accepted: the bot it names was created.
+    Accepted,
+    /// Turned down, for this pattern, for good.
+    Dismissed,
+}
+
+impl ProposalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProposalState::Open => "open",
+            ProposalState::Accepted => "accepted",
+            ProposalState::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<ProposalState> {
+        match value.trim() {
+            "open" => Some(ProposalState::Open),
+            "accepted" => Some(ProposalState::Accepted),
+            "dismissed" => Some(ProposalState::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// A durable record a proposal points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceSource {
+    /// One entry in one thread.
+    Thread { thread: Id, entry: Id },
+    /// One dispatch.
+    Dispatch(Id),
+    /// One routine, by the project it lives in and its name.
+    Routine { project: Id, name: String },
+}
+
+/// One row of evidence: what happened, when, and how it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    pub source: EvidenceSource,
+    pub at: Timestamp,
+    pub line: String,
+}
+
+impl Evidence {
+    pub fn new(source: EvidenceSource, at: Timestamp, line: impl Into<String>) -> Result<Evidence, DomainError> {
+        let line = line.into().trim().to_string();
+        if line.is_empty() {
+            return Err(DomainError::invalid("evidence needs a line"));
+        }
+        Ok(Evidence { source, at, line })
+    }
+}
+
+/// The root bot's suggestion that a repeated process deserves its own bot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proposal {
+    id: Id,
+    pattern: String,
+    evidence: Vec<Evidence>,
+    charter: String,
+    ask: Id,
+    state: ProposalState,
+}
+
+impl Proposal {
+    /// Raises a proposal. Its pattern is a short stable key, and its evidence
+    /// names at least two records so a suggestion is never a vibe.
+    pub fn start(
+        id: Id,
+        pattern: impl Into<String>,
+        evidence: Vec<Evidence>,
+        charter: impl Into<String>,
+        ask: Id,
+    ) -> Result<Proposal, DomainError> {
+        let pattern = pattern.into().trim().to_string();
+        if pattern.is_empty() {
+            return Err(DomainError::invalid("a proposal needs a pattern"));
+        }
+        if evidence.len() < EVIDENCE_FLOOR {
+            return Err(DomainError::invalid(format!(
+                "a proposal needs at least {EVIDENCE_FLOOR} rows of evidence"
+            )));
+        }
+        let charter = charter.into().trim().to_string();
+        if charter.is_empty() {
+            return Err(DomainError::invalid("a proposal needs a charter draft"));
+        }
+        Ok(Proposal {
+            id,
+            pattern,
+            evidence,
+            charter,
+            ask,
+            state: ProposalState::Open,
+        })
+    }
+
+    /// Rebuilds a proposal read from storage, checking the same invariants.
+    pub fn restore(
+        id: Id,
+        pattern: impl Into<String>,
+        evidence: Vec<Evidence>,
+        charter: impl Into<String>,
+        ask: Id,
+        state: ProposalState,
+    ) -> Result<Proposal, DomainError> {
+        let mut proposal = Proposal::start(id, pattern, evidence, charter, ask)?;
+        proposal.state = state;
+        Ok(proposal)
+    }
+
+    pub fn id(&self) -> &Id {
+        &self.id
+    }
+
+    /// The short key that names the repeated process: dismissing one proposal
+    /// dismisses the pattern.
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn evidence(&self) -> &[Evidence] {
+        &self.evidence
+    }
+
+    pub fn charter(&self) -> &str {
+        &self.charter
+    }
+
+    /// The ask that carries the decision.
+    pub fn ask(&self) -> &Id {
+        &self.ask
+    }
+
+    pub fn state(&self) -> ProposalState {
+        self.state
+    }
+
+    pub fn resolve(&mut self, state: ProposalState) -> Result<(), DomainError> {
+        if self.state != ProposalState::Open {
+            return Err(DomainError::invalid(format!(
+                "proposal {} is already {}",
+                self.id,
+                self.state.as_str()
+            )));
+        }
+        if state == ProposalState::Open {
+            return Err(DomainError::invalid("a proposal resolves to a decision"));
+        }
+        self.state = state;
+        Ok(())
+    }
+}

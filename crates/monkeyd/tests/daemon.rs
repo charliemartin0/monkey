@@ -1,4 +1,4 @@
-//! The daemon as a process: it creates a project and its captain, keeps them
+//! The daemon as a process: it creates a project and its bot, keeps them
 //! across a restart, and refuses to run twice on one state root.
 
 mod common;
@@ -10,7 +10,7 @@ use common::{BIN, Daemon, folder};
 use tempfile::TempDir;
 
 #[test]
-fn the_daemon_creates_a_project_with_its_captain_and_the_state_survives_a_restart() {
+fn the_daemon_creates_a_project_with_its_bot_and_the_state_survives_a_restart() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
     let project_folder = folder(tmp.path(), "otter-notes");
@@ -26,9 +26,13 @@ fn the_daemon_creates_a_project_with_its_captain_and_the_state_survives_a_restar
         let id = project["id"].as_str().unwrap();
         let dir = state.join("projects").join(id);
         assert!(dir.join("project.toml").is_file());
-        assert!(dir.join("captain.md").is_file());
-        assert!(dir.join("notes.md").is_file());
         assert!(dir.join("crew.md").is_file());
+        let bot = project["captains"][0]["id"].as_str().unwrap();
+        let bot_dir = state.join("bots").join(bot);
+        assert!(bot_dir.join("bot.toml").is_file());
+        assert!(bot_dir.join("rules.md").is_file());
+        assert!(bot_dir.join("notes.md").is_file());
+        assert!(bot_dir.join("catch-up.md").is_file());
         daemon.stop();
         project
     };
@@ -150,7 +154,7 @@ fn issues_are_created_listed_and_moved_over_the_socket() {
 }
 
 #[test]
-fn a_project_lists_its_captains_with_their_threads() {
+fn a_project_lists_its_bots_with_their_threads() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");
     let project_folder = folder(tmp.path(), "crew");
@@ -162,9 +166,10 @@ fn a_project_lists_its_captains_with_their_threads() {
     let id = project["id"].as_str().unwrap();
 
     let read = client.get(&format!("/projects/{id}")).unwrap();
-    let captains = read["captains"].as_array().expect("captains are listed");
+    let captains = read["captains"].as_array().expect("the bots are listed");
     assert_eq!(captains.len(), 1, "{captains:?}");
-    assert_eq!(captains[0]["name"], "crew", "the project's own captain");
+    assert_eq!(captains[0]["name"], "crew", "the project's own bot");
+    assert_eq!(captains[0]["kind"], "project");
     let threads = captains[0]["threads"].as_array().unwrap();
     assert_eq!(threads.len(), 1, "with the thread it answers on");
     assert_eq!(threads[0]["id"], project["thread"], "the project's first thread");

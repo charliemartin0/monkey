@@ -7,7 +7,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use monkey_domain::{Ask, Entry, Id, Issue, Plan, Project, Routine, Thread, Timestamp};
+use monkey_domain::{
+    Ask, Bot, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, Thread, Timestamp,
+};
 
 /// Millisecond time. Tests use a clock they control.
 pub trait Clock: Send + Sync {
@@ -23,17 +25,43 @@ pub struct Root {
     pub name: String,
 }
 
-/// The rules a turn is built from, read fresh for every turn.
+/// The rules a turn is built from, read fresh for every turn: the bot's own
+/// record and prose, and the project's rules when the thread runs in one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectRules {
-    /// `captain.md` in kit state.
-    pub captain: String,
-    /// `crew.md` in kit state.
+pub struct BotRules {
+    /// The bot's name, so the system message says who is answering.
+    pub name: String,
+    /// The bot's charter: what it does and what it does not.
+    pub charter: String,
+    /// `rules.md` in the bot's own folder.
+    pub rules: String,
+    /// `crew.md` in a project's folder.
     pub crew: String,
-    /// `notes.md` in kit state.
+    /// `notes.md` in the bot's own folder.
     pub notes: String,
     /// `AGENTS.md` from each project root, with the path it came from.
     pub agents: Vec<(String, String)>,
+}
+
+/// A bot's engine tunables: what its generated agent definition grants a
+/// subagent. They live in the bot's own `bot.toml`, never in a second file
+/// anyone edits by hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tunables {
+    /// The omp model role the agent definition asks for, if it pins one.
+    pub model_role: Option<String>,
+    /// The tools the agent may use. Empty means the engine's default.
+    pub tools: Vec<String>,
+    /// The MCP servers it sees: `none`, `*`, or a comma-separated list.
+    pub mcp: Option<String>,
+}
+
+/// What a bot's catch-up says, and when it was last written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUp {
+    pub text: String,
+    /// When the catch-up was last rewritten, so a turn can count what is newer.
+    pub at: Option<Timestamp>,
 }
 
 /// One message the model reads.
@@ -62,14 +90,18 @@ pub trait Model: Send + Sync {
     fn reply(&self, prompt: &Prompt) -> Result<String, ModelError>;
 }
 
-/// What one thread asks the engine to open: the project it works on, the thread
-/// with its session, and the rules the captain answers by.
+/// What one thread asks the engine to open: the bot answering, the project it
+/// works in when it has one, the thread with its session, and the rules it
+/// answers by.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionRequest<'a> {
-    pub project: &'a Project,
+    pub bot: &'a Bot,
+    /// The project folder the session works in. The root bot's own threads have
+    /// none, and the engine starts them in the state root.
+    pub project: Option<&'a Project>,
     pub thread: &'a Thread,
-    /// The captain's rules as the system message, and the conversation so far.
-    /// The engine keeps its own history; the rules are the host's.
+    /// The bot's rules as the system message, and the conversation so far. The
+    /// engine keeps its own history; the rules are the host's.
     pub prompt: &'a Prompt,
 }
 
@@ -199,39 +231,71 @@ pub struct EngineState {
     pub queued: usize,
 }
 
-/// One thread as the store records it, and the captain it belongs to. A live read
+/// One thread as the store records it, and the bot it belongs to. A live read
 /// names every thread without reading a transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterThread {
-    pub captain: Id,
+    pub bot: Id,
     pub thread: Id,
 }
 
-/// Persistence: projects with their captains, plans with their markup.
+/// One thread, named cheaply: which bot owns it and which folder it runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRef {
+    pub thread: Id,
+    pub bot: Id,
+    pub project: Option<Id>,
+}
+
+/// Persistence: bots with their threads and catch-ups, projects with the bots
+/// that may act in them, plans with their markup.
 pub trait ProjectStore: Send + Sync {
     /// Resolves a folder the person pointed at into a canonical root.
     fn resolve_root(&self, folder: &str) -> Result<Root, StoreError>;
+
     fn projects(&self) -> Result<Vec<Project>, StoreError>;
     fn project(&self, id: &Id) -> Result<Project, StoreError>;
-    /// Every captain and thread a project has, without any transcript. The live
-    /// read polls this, so it stays cheap however long the conversation got.
-    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError>;
     fn save_project(&self, project: &Project) -> Result<(), StoreError>;
-    /// Appends one entry to the captain's thread. Appending is its own operation,
-    /// so a wake-up that lands while a turn is in flight is never overwritten by
-    /// the turn's write.
-    /// Adds an entry to one thread of one project.
-    fn append_entry(&self, project: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
+
+    /// Every bot, the root bot first.
+    fn bots(&self) -> Result<Vec<Bot>, StoreError>;
+    fn bot(&self, id: &Id) -> Result<Bot, StoreError>;
+    fn save_bot(&self, bot: &Bot) -> Result<(), StoreError>;
+
+    /// Every thread, named only: which bot owns it and where it runs.
+    fn threads(&self) -> Result<Vec<ThreadRef>, StoreError>;
+    /// One thread with its whole transcript.
+    fn thread(&self, bot: &Id, thread: &Id) -> Result<Thread, StoreError>;
+    /// Writes a thread's own record, so a new thread exists on disk before
+    /// anything is said in it.
+    fn save_thread(&self, thread: &Thread) -> Result<(), StoreError>;
+    /// Every bot and thread a project has, without any transcript. The live read
+    /// polls this, so it stays cheap however long the conversation got.
+    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError>;
+
+    /// Appends one entry to a bot's thread. Appending is its own operation, so a
+    /// wake-up that lands while a turn is in flight is never overwritten by the
+    /// turn's write.
+    fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
     /// Stores an ask and its resolution: one file per ask, overwritten as it is answered.
-    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError>;
-    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError>;
+    fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError>;
+    fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError>;
     /// Every ask a thread raised, oldest first.
-    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError>;
+    fn asks(&self, bot: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError>;
     /// What the engine last reported this thread cost.
-    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError>;
-    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError>;
-    /// The captain's rules, the crew's rules and every `AGENTS.md`.
-    fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError>;
+    fn save_cost(&self, bot: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError>;
+    fn cost(&self, bot: &Id, thread: &Id) -> Result<Option<Cost>, StoreError>;
+
+    /// The bot's own rules and prose, and the project's when the thread runs in
+    /// one, read fresh for the turn.
+    fn rules(&self, bot: &Bot, project: Option<&Project>) -> Result<BotRules, StoreError>;
+    /// The engine tunables the bot's agent definition is projected from.
+    fn tunables(&self, bot: &Id) -> Result<Tunables, StoreError>;
+    /// The bot's catch-up as last written, if it has one.
+    fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError>;
+    /// Rewrites a bot's catch-up from durable facts.
+    fn save_catch_up(&self, bot: &Id, text: &str) -> Result<(), StoreError>;
+
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;
     fn plan(&self, project: &Id, plan: &Id) -> Result<Plan, StoreError>;
     fn save_plan(&self, project: &Id, plan: &Plan) -> Result<(), StoreError>;
@@ -241,6 +305,11 @@ pub trait ProjectStore: Send + Sync {
     fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError>;
     fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError>;
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError>;
+
+    /// Background work, newest first. The shape exists before anything runs.
+    fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError>;
+    /// The bot's proposals, oldest first.
+    fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

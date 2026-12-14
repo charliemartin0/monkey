@@ -1,20 +1,24 @@
-//! Turning the rules and the transcript into the model's input.
+//! Turning a bot's rules and a transcript into the model's input.
 //!
-//! Read fresh on every turn: editing `captain.md`, `crew.md` or an `AGENTS.md`
-//! changes the very next request.
+//! Read fresh on every turn: editing a bot's `rules.md`, a project's `crew.md` or
+//! an `AGENTS.md` changes the very next request.
 
 use monkey_domain::{Entry, Role, Thread};
 
-use crate::ports::{ProjectRules, Prompt, PromptLine, Speaker};
+use crate::ports::{BotRules, Prompt, PromptLine, Speaker};
 
-const PREAMBLE: &str = "You are the captain for this Monkey project. Every thread belongs to you.";
-
-/// The system message: captain, crew, notes, then every `AGENTS.md`.
-pub fn system_prompt(rules: &ProjectRules) -> String {
-    let mut out = String::from(PREAMBLE);
-    section(&mut out, "Captain rules (captain.md)", &rules.captain);
+/// The system message: who the bot is, then its rules, its notes, the project's
+/// crew rules and every `AGENTS.md`.
+pub fn system_prompt(rules: &BotRules) -> String {
+    let mut out = String::from("You are a bot in Monkey, a development app on this person's machine.");
+    if !rules.name.trim().is_empty() {
+        out = format!("You are {}, a bot in Monkey, a development app on this person's machine.", rules.name.trim());
+    }
+    out.push_str("\n\nEvery thread you hold belongs to you. You answer the person on it and nothing you cannot see is yours to assume.");
+    section(&mut out, "Charter", &rules.charter);
+    section(&mut out, "Your rules (rules.md)", &rules.rules);
+    section(&mut out, "Your notes (notes.md)", &rules.notes);
     section(&mut out, "Crew rules (crew.md)", &rules.crew);
-    section(&mut out, "Captain notes (notes.md)", &rules.notes);
     for (path, text) in &rules.agents {
         section(&mut out, &format!("Project rules (AGENTS.md at {path})"), text);
     }
@@ -67,7 +71,7 @@ pub fn conversation(thread: &Thread) -> Vec<PromptLine> {
         .collect()
 }
 
-pub fn prompt(rules: &ProjectRules, thread: &Thread) -> Prompt {
+pub fn prompt(rules: &BotRules, thread: &Thread) -> Prompt {
     Prompt {
         system: system_prompt(rules),
         history: conversation(thread),

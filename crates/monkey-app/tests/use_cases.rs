@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
-    Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError, ProjectRules, ProjectStore,
-    Prompt, Root, RosterThread, Session, SessionRequest,
+    BotRules, CatchUp, Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError,
+    ProjectStore, Prompt, Root, RosterThread, Session, SessionRequest, ThreadRef, Tunables,
 };
 use monkey_app::{Activity, Live, StoreError, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
-    AnnotationKind, DomainError, Gate, Id, Issue, IssueStatus, Plan, Project, Routine, Thread,
-    Timestamp,
+    AnnotationKind, Bot, Dispatch, DomainError, Gate, Id, Issue, IssueStatus, Plan,
+    Project, Proposal, Routine, Thread, Timestamp,
 };
 
 struct FixedClock;
@@ -28,20 +28,45 @@ impl Clock for FixedClock {
 #[derive(Default)]
 struct MemoryStore {
     projects: Mutex<Vec<Project>>,
+    bots: Mutex<Vec<Bot>>,
+    threads: Mutex<Vec<Thread>>,
     plans: Mutex<Vec<(String, Plan)>>,
     routines: Mutex<Vec<(String, Routine)>>,
     issues: Mutex<Vec<(String, Issue)>>,
     asks: Mutex<Vec<(String, Ask)>>,
     costs: Mutex<Vec<(String, String, Cost)>>,
-    rules: Mutex<ProjectRules>,
+    catch_ups: Mutex<Vec<(String, String)>>,
+    rules: Mutex<BotRules>,
 }
 
 impl MemoryStore {
-    fn with_rules(rules: ProjectRules) -> MemoryStore {
+    fn with_rules(rules: BotRules) -> MemoryStore {
         MemoryStore {
             rules: Mutex::new(rules),
             ..MemoryStore::default()
         }
+    }
+
+    fn owns(&self, bot: &Id, thread: &Id) -> Option<Thread> {
+        self.threads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|known| known.id() == thread && known.bot() == bot)
+            .cloned()
+    }
+
+    fn record_entry(&self, bot: &Id, thread: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().unwrap();
+        let stored = threads
+            .iter_mut()
+            .find(|known| known.id() == thread && known.bot() == bot)
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "thread",
+                id: thread.to_string(),
+            })?;
+        stored.record(entry.clone());
+        Ok(())
     }
 }
 
@@ -70,92 +95,6 @@ impl ProjectStore for MemoryStore {
             })
     }
 
-    fn append_entry(
-        &self,
-        project: &Id,
-        thread: &Id,
-        entry: &monkey_domain::Entry,
-    ) -> Result<(), StoreError> {
-        let mut projects = self.projects.lock().unwrap();
-        let stored = projects
-            .iter_mut()
-            .find(|known| known.id() == project)
-            .ok_or_else(|| StoreError::NotFound {
-                kind: "project",
-                id: project.to_string(),
-            })?;
-        stored
-            .record_on(thread.clone(), entry.clone())
-            .map_err(|error| StoreError::Invalid {
-                what: "thread",
-                why: error.to_string(),
-            })
-    }
-
-    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
-        let mut asks = self.asks.lock().unwrap();
-        asks.retain(|(owner, known)| {
-            !(owner == &format!("{project}/{thread}") && known.id() == ask.id())
-        });
-        asks.push((format!("{project}/{thread}"), ask.clone()));
-        Ok(())
-    }
-
-    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError> {
-        self.asks
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(owner, known)| owner.starts_with(project.as_str()) && known.id() == ask)
-            .map(|(_, ask)| ask.clone())
-            .ok_or_else(|| StoreError::NotFound {
-                kind: "ask",
-                id: ask.to_string(),
-            })
-    }
-
-    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
-        Ok(self
-            .asks
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(owner, _)| owner == &format!("{project}/{thread}"))
-            .map(|(_, ask)| ask.clone())
-            .collect())
-    }
-
-    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
-        let mut costs = self.costs.lock().unwrap();
-        costs.retain(|(owner, known, _)| !(owner == project.as_str() && known == thread.as_str()));
-        costs.push((project.to_string(), thread.to_string(), *cost));
-        Ok(())
-    }
-
-    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
-        Ok(self
-            .costs
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(owner, known, _)| owner == project.as_str() && known == thread.as_str())
-            .map(|(_, _, cost)| *cost))
-    }
-
-    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError> {
-        let project = self.project(project)?;
-        Ok(project
-            .captains()
-            .iter()
-            .flat_map(|captain| {
-                captain.threads().iter().map(|thread| RosterThread {
-                    captain: captain.id().clone(),
-                    thread: thread.id().clone(),
-                })
-            })
-            .collect())
-    }
-
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
         let mut projects = self.projects.lock().unwrap();
         projects.retain(|known| known.id() != project.id());
@@ -163,8 +102,152 @@ impl ProjectStore for MemoryStore {
         Ok(())
     }
 
-    fn rules(&self, _project: &Project) -> Result<ProjectRules, StoreError> {
+    fn bots(&self) -> Result<Vec<Bot>, StoreError> {
+        Ok(self.bots.lock().unwrap().clone())
+    }
+
+    fn bot(&self, id: &Id) -> Result<Bot, StoreError> {
+        self.bots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|bot| bot.id() == id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "bot",
+                id: id.to_string(),
+            })
+    }
+
+    fn save_bot(&self, bot: &Bot) -> Result<(), StoreError> {
+        let mut bots = self.bots.lock().unwrap();
+        bots.retain(|known| known.id() != bot.id());
+        bots.push(bot.clone());
+        Ok(())
+    }
+
+    fn tunables(&self, _bot: &Id) -> Result<Tunables, StoreError> {
+        Ok(Tunables::default())
+    }
+
+    fn threads(&self) -> Result<Vec<ThreadRef>, StoreError> {
+        Ok(self
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|thread| ThreadRef {
+                thread: thread.id().clone(),
+                bot: thread.bot().clone(),
+                project: thread.project().cloned(),
+            })
+            .collect())
+    }
+
+    fn thread(&self, bot: &Id, thread: &Id) -> Result<Thread, StoreError> {
+        self.owns(bot, thread).ok_or_else(|| StoreError::NotFound {
+            kind: "thread",
+            id: thread.to_string(),
+        })
+    }
+
+    fn save_thread(&self, thread: &Thread) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().unwrap();
+        threads.retain(|known| known.id() != thread.id());
+        threads.push(thread.clone());
+        Ok(())
+    }
+
+    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError> {
+        Ok(self
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|thread| thread.project() == Some(project))
+            .map(|thread| RosterThread {
+                bot: thread.bot().clone(),
+                thread: thread.id().clone(),
+            })
+            .collect())
+    }
+
+    fn append_entry(&self, bot: &Id, thread: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
+        self.record_entry(bot, thread, entry)
+    }
+
+    fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
+        let mut asks = self.asks.lock().unwrap();
+        asks.retain(|(owner, known)| {
+            !(owner == &format!("{bot}/{thread}") && known.id() == ask.id())
+        });
+        asks.push((format!("{bot}/{thread}"), ask.clone()));
+        Ok(())
+    }
+
+    fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError> {
+        self.asks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, known)| owner == &format!("{bot}/{thread}") && known.id() == ask)
+            .map(|(_, ask)| ask.clone())
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "ask",
+                id: ask.to_string(),
+            })
+    }
+
+    fn asks(&self, bot: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
+        Ok(self
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(owner, _)| owner == &format!("{bot}/{thread}"))
+            .map(|(_, ask)| ask.clone())
+            .collect())
+    }
+
+    fn save_cost(&self, bot: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
+        let mut costs = self.costs.lock().unwrap();
+        costs.retain(|(owner, known, _)| !(owner == bot.as_str() && known == thread.as_str()));
+        costs.push((bot.to_string(), thread.to_string(), *cost));
+        Ok(())
+    }
+
+    fn cost(&self, bot: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
+        Ok(self
+            .costs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, known, _)| owner == bot.as_str() && known == thread.as_str())
+            .map(|(_, _, cost)| *cost))
+    }
+
+    fn rules(&self, _bot: &Bot, _project: Option<&Project>) -> Result<BotRules, StoreError> {
         Ok(self.rules.lock().unwrap().clone())
+    }
+
+    fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError> {
+        Ok(self
+            .catch_ups
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, _)| owner == bot.as_str())
+            .map(|(_, text)| CatchUp {
+                text: text.clone(),
+                at: Some(FixedClock.now()),
+            }))
+    }
+
+    fn save_catch_up(&self, bot: &Id, text: &str) -> Result<(), StoreError> {
+        let mut catch_ups = self.catch_ups.lock().unwrap();
+        catch_ups.retain(|(owner, _)| owner != bot.as_str());
+        catch_ups.push((bot.to_string(), text.to_string()));
+        Ok(())
     }
 
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError> {
@@ -248,6 +331,55 @@ impl ProjectStore for MemoryStore {
         routines.push((project.to_string(), routine.clone()));
         Ok(())
     }
+
+    fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    fn proposals(&self, _bot: &Id) -> Result<Vec<Proposal>, StoreError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The double, behind either a plain value or an `Arc` the tests share.
+trait StoreExt {
+    fn store(&self) -> &MemoryStore;
+}
+
+impl StoreExt for MemoryStore {
+    fn store(&self) -> &MemoryStore {
+        self
+    }
+}
+
+impl StoreExt for Arc<MemoryStore> {
+    fn store(&self) -> &MemoryStore {
+        self
+    }
+}
+
+/// The first thread of a project, with its entries.
+fn thread_record<S: StoreExt>(store: &S, project: &Project) -> Thread {
+    store
+        .store()
+        .thread(&bot_of(project), &thread_of(store, project))
+        .unwrap()
+}
+
+/// The bot a project starts with, and the thread it answers on.
+fn bot_of(project: &Project) -> Id {
+    project.default_bot().clone()
+}
+
+fn thread_of<S: StoreExt>(store: &S, project: &Project) -> Id {
+    store
+        .store()
+        .roster(project.id())
+        .unwrap()
+        .into_iter()
+        .find(|entry| &entry.bot == project.default_bot())
+        .map(|entry| entry.thread)
+        .expect("a project starts with a thread")
 }
 
 /// Records the prompt it was handed and answers with a fixed line.
@@ -348,9 +480,11 @@ impl Session for ModelTurn {
     fn park(&self) {}
 }
 
-fn rules() -> ProjectRules {
-    ProjectRules {
-        captain: "Answer in one line.".into(),
+fn rules() -> BotRules {
+    BotRules {
+        name: "demo".into(),
+        charter: "You keep this project's notes.".into(),
+        rules: "Answer in one line.".into(),
         crew: "Stay inside the roots.".into(),
         notes: "The person prefers short answers.".into(),
         agents: vec![("/tmp/demo/AGENTS.md".into(), "Run the tests.".into())],
@@ -364,7 +498,7 @@ fn creating_a_project_makes_its_captain_with_it() {
     assert_eq!(project.name(), "demo");
     assert_eq!(project.roots(), ["/home/otter/demo"]);
     assert_eq!(store.projects().unwrap(), vec![project.clone()]);
-    assert!(!project.first_thread().id().as_str().is_empty());
+    assert!(!thread_of(&store, &project).as_str().is_empty());
 }
 
 #[test]
@@ -385,8 +519,8 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
         &store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "hello",
     )
     .unwrap();
@@ -401,9 +535,8 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
     assert_eq!(prompt.history.len(), 1);
     assert_eq!(prompt.history[0].text, "hello");
 
-    let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.first_thread().entries().len(), 2);
-    assert_eq!(stored.first_thread().entries()[1].text(), "done");
+    assert_eq!(thread_record(&store, &project).entries().len(), 2);
+    assert_eq!(thread_record(&store, &project).entries()[1].text(), "done");
 }
 
 #[test]
@@ -444,7 +577,7 @@ fn the_model_reads_a_table_and_a_graph_as_named_parts() {
     )
     .unwrap();
     store
-        .append_entry(project.id(), project.first_thread().id(), &entry)
+        .append_entry(&bot_of(&project), &thread_of(&store, &project), &entry)
         .unwrap();
 
     let engine = ModelEngine::new(Arc::new(TableBackend) as Arc<dyn Model>);
@@ -452,8 +585,8 @@ fn the_model_reads_a_table_and_a_graph_as_named_parts() {
         &store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "and now?",
     )
     .unwrap();
@@ -475,16 +608,15 @@ fn a_failed_model_call_leaves_the_persons_message_stored() {
         &store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "are you there?",
     )
     .unwrap_err();
     assert!(error.to_string().contains("no key"), "{error}");
 
-    let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.first_thread().entries().len(), 1, "the person's words survive");
-    assert_eq!(stored.first_thread().entries()[0].text(), "are you there?");
+    assert_eq!(thread_record(&store, &project).entries().len(), 1, "the person's words survive");
+    assert_eq!(thread_record(&store, &project).entries()[0].text(), "are you there?");
 }
 
 #[test]
@@ -497,7 +629,7 @@ fn a_turn_on_a_thread_that_is_not_the_captains_is_refused() {
         &store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
+        bot_of(&project).as_str(),
         "someone-else",
         "hello",
     )
@@ -593,9 +725,8 @@ fn a_due_routine_wakes_the_captain_once_and_records_when_it_ran() {
     assert_eq!(fired[0].entry.role(), monkey_domain::Role::Routine);
     assert_eq!(fired[0].entry.text(), "read the notes and say what changed");
 
-    let stored = store.project(project.id()).unwrap();
-    assert_eq!(stored.first_thread().entries().len(), 1, "a wake-up is a transcript entry");
-    assert_eq!(stored.first_thread().entries()[0].role(), monkey_domain::Role::Routine);
+    assert_eq!(thread_record(&store, &project).entries().len(), 1, "a wake-up is a transcript entry");
+    assert_eq!(thread_record(&store, &project).entries()[0].role(), monkey_domain::Role::Routine);
 
     let again = use_cases::fire_due_routines(&store, &FixedClock).unwrap();
     assert!(again.is_empty(), "the interval has not passed");
@@ -617,28 +748,26 @@ fn a_routine_that_is_not_due_is_left_alone() {
 }
 
 #[test]
-fn a_restored_project_keeps_the_entries_of_its_thread() {
+fn a_restored_project_and_thread_keep_what_was_written() {
     let project = Project::restore(
         Id::parse("p1").unwrap(),
         "demo",
         vec!["/tmp/demo".into()],
         Timestamp::from_millis(1),
-        vec![
-            monkey_domain::Captain::restore(
-                Id::parse("c1").unwrap(),
-                "demo",
-                vec![Thread::restore(
-                    Id::parse("t1").unwrap(),
-                    monkey_domain::SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e432")
-                        .unwrap(),
-                    vec![],
-                )],
-            )
-            .unwrap(),
-        ],
+        vec![Id::parse("b1").unwrap()],
     )
     .unwrap();
-    assert!(project.first_thread().entries().is_empty());
+    assert_eq!(project.default_bot(), &Id::parse("b1").unwrap());
+    let thread = Thread::restore(
+        Id::parse("t1").unwrap(),
+        Id::parse("b1").unwrap(),
+        Some(Id::parse("p1").unwrap()),
+        monkey_domain::SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e432").unwrap(),
+        vec![],
+    );
+    assert!(thread.entries().is_empty());
+    assert_eq!(thread.bot(), &Id::parse("b1").unwrap());
+    assert_eq!(thread.project(), Some(&Id::parse("p1").unwrap()));
 }
 
 #[test]
@@ -647,7 +776,7 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
 
-    let captain = project.first_captain().id().to_string();
+    let captain = project.default_bot().to_string();
     let issue =
         use_cases::create_issue(&store, &FixedClock, &id, &captain, "  Draw the parts  ", "")
             .unwrap();
@@ -675,7 +804,7 @@ fn an_issue_without_a_title_is_refused_and_nothing_is_stored() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let id = project.id().to_string();
-    let captain = project.first_captain().id().to_string();
+    let captain = project.default_bot().to_string();
     assert!(use_cases::create_issue(&store, &FixedClock, &id, &captain, "   ", "body").is_err());
     assert!(
         use_cases::create_issue(&store, &FixedClock, &id, "nobody", "a title", "body").is_err(),
@@ -825,20 +954,20 @@ fn ask_store() -> (Arc<MemoryStore>, Project) {
 fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
     let (store, project) = ask_store();
     let engine = Arc::new(FakeEngine::new(FakeScript::default()));
-    let project_id = project.id().as_str().to_string();
-    let thread_id = project.first_thread().id().as_str().to_string();
+    let bot_id = bot_of(&project).as_str().to_string();
+    let thread_id = thread_of(&store, &project).as_str().to_string();
 
     let turn = {
         let store = Arc::clone(&store);
         let engine = Arc::clone(&engine);
-        let project_id = project_id.clone();
+        let bot_id = bot_id.clone();
         let thread_id = thread_id.clone();
         std::thread::spawn(move || {
             use_cases::take_turn_within(
                 &*store,
                 &*engine,
                 &FixedClock,
-                &project_id,
+                &bot_id,
                 &thread_id,
                 "run echo hi",
                 Duration::from_secs(10),
@@ -850,7 +979,7 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
     for _ in 0..400 {
         let raised = store
             .asks(
-                &Id::parse(project_id.clone()).unwrap(),
+                &Id::parse(bot_id.clone()).unwrap(),
                 &Id::parse(thread_id.clone()).unwrap(),
             )
             .unwrap();
@@ -865,7 +994,7 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
     let answered = use_cases::answer_ask(
         &*store,
         &*engine,
-        &project_id,
+        &bot_id,
         &thread_id,
         ask.id().as_str(),
         "Approve",
@@ -879,9 +1008,8 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
     assert_eq!(turn.asks[0].options(), ["Approve", "Deny"]);
     assert_eq!(turn.answer.text(), "you said Approve");
 
-    let stored = store.project(project.id()).unwrap();
     assert_eq!(
-        stored.first_thread().entries().len(),
+        thread_record(&store, &project).entries().len(),
         2,
         "the person's words and the captain's answer"
     );
@@ -896,8 +1024,8 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
 fn an_ask_can_be_declined() {
     let (store, project) = ask_store();
     let engine = Arc::new(FakeEngine::new(FakeScript::default()));
-    let project_id = project.id().as_str().to_string();
-    let thread_id = project.first_thread().id().as_str().to_string();
+    let bot_id = bot_of(&project).as_str().to_string();
+    let thread_id = thread_of(&store, &project).as_str().to_string();
 
     let ask = monkey_domain::Ask::new(
         Id::parse("a1").unwrap(),
@@ -909,10 +1037,10 @@ fn an_ask_can_be_declined() {
     )
     .unwrap();
     store
-        .save_ask(project.id(), project.first_thread().id(), &ask)
+        .save_ask(&bot_of(&project), &thread_of(&store, &project), &ask)
         .unwrap();
     let declined =
-        use_cases::decline_ask(&*store, &*engine, &project_id, &thread_id, "a1").unwrap();
+        use_cases::decline_ask(&*store, &*engine, &bot_id, &thread_id, "a1").unwrap();
     assert_eq!(
         declined.resolution(),
         &monkey_domain::AskResolution::Declined
@@ -931,8 +1059,8 @@ fn an_engine_failure_mid_turn_leaves_an_interrupted_entry() {
         &*store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "do it",
         Duration::from_secs(5),
     )
@@ -961,8 +1089,8 @@ fn a_turn_past_its_deadline_is_filed_as_interrupted_rather_than_left_silent() {
         &*store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "think forever",
         Duration::from_millis(60),
     )
@@ -991,13 +1119,13 @@ fn a_restart_closes_the_turn_the_daemon_left_open_once() {
     )
     .unwrap();
     store
-        .append_entry(project.id(), project.first_thread().id(), &message)
+        .append_entry(&bot_of(&project), &thread_of(&store, &project), &message)
         .unwrap();
 
     let filed = use_cases::reconcile_interrupted(&*store, Some(&engine), &FixedClock).unwrap();
     assert_eq!(filed, 1);
-    let stored = store.project(project.id()).unwrap();
-    let entries = stored.first_thread().entries();
+    let record = thread_record(&store, &project);
+    let entries = record.entries();
     assert_eq!(entries.len(), 2);
     assert!(entries[1].text().contains("this turn was interrupted"));
     assert!(
@@ -1026,8 +1154,8 @@ fn the_cost_the_engine_reports_is_stored_with_the_thread() {
         &*store,
         &engine,
         &FixedClock,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
         "hi",
         Duration::from_secs(5),
     )
@@ -1035,8 +1163,8 @@ fn the_cost_the_engine_reports_is_stored_with_the_thread() {
     assert_eq!(turn.cost.map(|cost| cost.tokens), Some(93_917));
     let cost = use_cases::cost(
         &*store,
-        project.id().as_str(),
-        project.first_thread().id().as_str(),
+        bot_of(&project).as_str(),
+        thread_of(&store, &project).as_str(),
     )
     .unwrap()
     .expect("the cost is stored");
@@ -1047,7 +1175,7 @@ fn the_cost_the_engine_reports_is_stored_with_the_thread() {
 fn every_thread_carries_a_session_minted_with_it() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
-    let first = project.first_thread().session_id().clone();
+    let first = store.thread(&bot_of(&project), &thread_of(&store, &project)).unwrap().session_id().clone();
     assert_eq!(
         first.as_str().len(),
         36,
@@ -1056,11 +1184,12 @@ fn every_thread_carries_a_session_minted_with_it() {
     );
 
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/other").unwrap();
-    assert_ne!(
-        project.first_thread().session_id(),
-        &first,
-        "a second project gets a second session"
-    );
+    let second = store
+        .thread(&bot_of(&project), &thread_of(&store, &project))
+        .unwrap()
+        .session_id()
+        .clone();
+    assert_ne!(second, first, "a second project gets a second session");
 }
 
 // ---- the live projection, driven by a streaming engine ----
@@ -1167,8 +1296,8 @@ fn await_view(live: &Live, project: &Id, thread: &Id, done: impl Fn(&monkey_app:
 fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/live").unwrap();
-    let id = project.id().clone();
-    let thread = project.first_thread().id().clone();
+    let id = bot_of(&project);
+    let thread = &thread_of(&store, &project).clone();
     let engine = StreamingEngine {
         release: Arc::new(AtomicBool::new(false)),
     };
@@ -1187,7 +1316,7 @@ fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
             )
         });
 
-        let view = await_view(&live, &id, &thread, |view| !view.text.is_empty());
+        let view = await_view(&live, &id, thread, |view| !view.text.is_empty());
         assert_eq!(view.text, "half ");
         assert!(view.streaming, "the answer is arriving");
         assert!(!view.settled);
@@ -1209,10 +1338,11 @@ fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
             "the id is the engine's name, and the turn's"
         );
 
-        let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
+        let project_view =
+            use_cases::live_project(&store, &live, project.id().as_str()).unwrap();
         assert_eq!(project_view.threads.len(), 1);
         assert_eq!(project_view.threads[0].status, Activity::Working);
-        assert_eq!(project_view.captains[0].status, Activity::Working);
+        assert_eq!(project_view.bots[0].status, Activity::Working);
 
         engine.release.store(true, Ordering::SeqCst);
         let turn = turn.join().unwrap().unwrap();
@@ -1223,19 +1353,20 @@ fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
             "one identity across the settle: the stored entry is the block"
         );
 
-        let view = live.view(&id, &thread);
+        let view = live.view(&id, thread);
         assert!(view.settled, "a settled turn leaves nothing live: {view:?}");
         assert!(view.text.is_empty());
         assert!(view.message_id.is_none(), "a settled block is nobody's row");
         assert_eq!(live.running(), 0);
 
-        let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
+        let project_view =
+            use_cases::live_project(&store, &live, project.id().as_str()).unwrap();
         assert_eq!(
             project_view.threads[0].status,
             Activity::Idle,
             "the store is the only truth again"
         );
-        assert_eq!(project_view.captains[0].status, Activity::Idle);
+        assert_eq!(project_view.bots[0].status, Activity::Idle);
     });
 }
 
@@ -1248,14 +1379,13 @@ fn a_thread_with_no_turn_in_flight_reads_as_settled_and_empty() {
     assert_eq!(view.threads.len(), 1);
     assert_eq!(view.threads[0].status, Activity::Idle);
     assert_eq!(view.threads[0].view, monkey_app::LiveView::empty());
-    assert_eq!(view.captains[0].captain, *project.first_captain().id());
+    assert_eq!(view.bots[0].bot, *project.default_bot());
 }
 
 #[test]
 fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
     let (store, project) = ask_store();
-    let project_id = project.id().clone();
-    let thread_id = project.first_thread().id().clone();
+    let thread_id = &thread_of(&store, &project).clone();
 
     let mut answered = monkey_domain::Ask::new(
         Id::parse("a1").unwrap(),
@@ -1267,7 +1397,7 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
     )
     .unwrap();
     answered.answer("Approve").unwrap();
-    store.save_ask(&project_id, &thread_id, &answered).unwrap();
+    store.save_ask(&bot_of(&project), thread_id, &answered).unwrap();
     let open = monkey_domain::Ask::new(
         Id::parse("a2").unwrap(),
         Timestamp::from_millis(2_000),
@@ -1277,20 +1407,21 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
         true,
     )
     .unwrap();
-    store.save_ask(&project_id, &thread_id, &open).unwrap();
+    store.save_ask(&bot_of(&project), thread_id, &open).unwrap();
 
     let asks = use_cases::project_asks(&*store, project.id().as_str()).unwrap();
     assert_eq!(asks.open.len(), 1);
     assert_eq!(asks.open[0].ask.id().as_str(), "a2", "what blocks leads");
-    assert_eq!(asks.open[0].thread, thread_id);
-    assert_eq!(asks.open[0].captain, *project.first_captain().id());
+    assert_eq!(&asks.open[0].thread, thread_id);
+    assert_eq!(&asks.open[0].bot, project.default_bot());
     assert_eq!(asks.resolved.len(), 1);
     assert_eq!(asks.resolved[0].ask.id().as_str(), "a1");
     assert_eq!(asks.resolved[0].ask.resolution().answer(), Some("Approve"));
 
     // The answer route is given the ask alone; it must find the thread itself.
     let found = use_cases::ask_thread(&*store, project.id().as_str(), "a2").unwrap();
-    assert_eq!(found, thread_id);
+    assert_eq!(&found.thread, thread_id);
+    assert_eq!(&found.bot, project.default_bot());
     assert!(
         use_cases::ask_thread(&*store, project.id().as_str(), "a9").is_err(),
         "an ask nobody raised is not found"
@@ -1299,15 +1430,14 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
     let view = use_cases::live_project(&*store, &Live::new(), project.id().as_str()).unwrap();
     assert_eq!(view.threads[0].status, Activity::Waiting);
     assert_eq!(view.threads[0].open_asks, 1);
-    assert_eq!(view.captains[0].status, Activity::Waiting);
-    assert_eq!(view.captains[0].open_asks, 1);
+    assert_eq!(view.bots[0].status, Activity::Waiting);
+    assert_eq!(view.bots[0].open_asks, 1);
 }
 
 #[test]
 fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
     let (store, project) = ask_store();
-    let project_id = project.id().clone();
-    let thread_id = project.first_thread().id().clone();
+    let thread_id = &thread_of(&store, &project).clone();
     for index in 0..30u64 {
         let mut ask = monkey_domain::Ask::new(
             Id::parse(format!("s{index:02}")).unwrap(),
@@ -1319,7 +1449,7 @@ fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
         )
         .unwrap();
         ask.answer("Approve").unwrap();
-        store.save_ask(&project_id, &thread_id, &ask).unwrap();
+        store.save_ask(&bot_of(&project), thread_id, &ask).unwrap();
     }
 
     let asks = use_cases::project_asks(&*store, project.id().as_str()).unwrap();
@@ -1440,8 +1570,8 @@ impl Session for ToolsTurn {
 fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
     let store = MemoryStore::default();
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/tools").unwrap();
-    let id = project.id().clone();
-    let thread = project.first_thread().id().clone();
+    let id = bot_of(&project);
+    let thread = &thread_of(&store, &project).clone();
 
     let turn = use_cases::take_turn(
         &store,
@@ -1454,8 +1584,10 @@ fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
     .unwrap();
     assert_eq!(turn.answer.text(), "all forty lines are there");
 
-    let project = store.project(&id).unwrap();
-    let entries = project.thread(&thread).unwrap().entries();
+    let stored = store
+        .thread(&bot_of(&project), &thread_of(&store, &project))
+        .unwrap();
+    let entries = stored.entries();
     let row = entries
         .iter()
         .find(|entry| {

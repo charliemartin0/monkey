@@ -1,4 +1,4 @@
-//! One captain turn over the daemon socket, against a mock model: what is sent,
+//! One bot turn over the daemon socket, against a mock model: what is sent,
 //! what is stored, and what survives a restart.
 
 mod common;
@@ -77,7 +77,7 @@ fn one_turn_reaches_the_model_and_the_reply_survives_a_restart() {
 }
 
 #[test]
-fn editing_captain_md_or_agents_md_changes_the_next_request() {
+fn editing_a_bots_rules_or_agents_md_changes_the_next_request() {
     let tmp = TempDir::new().unwrap();
     let mock = MockModel::start("noted");
     let state = state_ready(&tmp, &mock);
@@ -103,12 +103,16 @@ fn editing_captain_md_or_agents_md_changes_the_next_request() {
 
     say("first");
     let first = mock.system_prompt(0);
-    assert!(first.contains("Captain for rules"), "{first}");
+    assert!(
+        first.contains("You are rules, the bot for the rules project"),
+        "{first}"
+    );
     assert!(first.contains("Use tabs."), "{first}");
     assert!(!first.contains("Answer in haiku."), "{first}");
 
-    let captain = state.join("projects").join(&id).join("captain.md");
-    fs::write(&captain, "Answer in haiku.\n").unwrap();
+    let bot = project["captains"][0]["id"].as_str().unwrap().to_string();
+    let rules = state.join("bots").join(&bot).join("rules.md");
+    fs::write(&rules, "Answer in haiku.\n").unwrap();
     fs::write(project_folder.join("AGENTS.md"), "Use spaces.\n").unwrap();
 
     say("second");

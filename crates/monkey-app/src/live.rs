@@ -84,7 +84,7 @@ pub struct LiveTool {
 /// what the engine last said about the session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveTurn {
-    project: Id,
+    bot: Id,
     thread: Id,
     started_at: Timestamp,
     message_id: Option<Id>,
@@ -100,9 +100,9 @@ pub struct LiveTurn {
 }
 
 impl LiveTurn {
-    fn new(project: Id, thread: Id, at: Timestamp) -> LiveTurn {
+    fn new(bot: Id, thread: Id, at: Timestamp) -> LiveTurn {
         LiveTurn {
-            project,
+            bot,
             thread,
             started_at: at,
             message_id: None,
@@ -116,8 +116,8 @@ impl LiveTurn {
         }
     }
 
-    pub fn project(&self) -> &Id {
-        &self.project
+    pub fn bot(&self) -> &Id {
+        &self.bot
     }
 
     pub fn thread(&self) -> &Id {
@@ -328,7 +328,7 @@ pub fn activity(view: &LiveView, open_asks: usize) -> Activity {
     }
 }
 
-/// The turns in flight, keyed by the thread they belong to.
+/// The turns in flight, keyed by the bot and thread they belong to.
 ///
 /// Cloning is cheap and shares the same map: the daemon holds one, every turn
 /// writes its own thread's entry, and every poll reads them.
@@ -344,27 +344,27 @@ impl Live {
 
     /// Starts a turn and returns the stamp that names it. A previous entry for the
     /// same thread is replaced: one turn per thread is what the session allows.
-    pub fn begin(&self, project: &Id, thread: &Id, at: Timestamp) -> Timestamp {
+    pub fn begin(&self, bot: &Id, thread: &Id, at: Timestamp) -> Timestamp {
         let mut turns = self.turns.lock().expect("live lock poisoned");
         turns.insert(
-            (project.clone(), thread.clone()),
-            LiveTurn::new(project.clone(), thread.clone(), at),
+            (bot.clone(), thread.clone()),
+            LiveTurn::new(bot.clone(), thread.clone(), at),
         );
         at
     }
 
     /// Folds one event of the turn in flight. An event for a thread with no turn
     /// in flight (a turn that settled between the read and the fold) is dropped.
-    pub fn observe(&self, project: &Id, thread: &Id, event: &EngineEvent, at: Timestamp) {
+    pub fn observe(&self, bot: &Id, thread: &Id, event: &EngineEvent, at: Timestamp) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        if let Some(turn) = turns.get_mut(&(project.clone(), thread.clone())) {
+        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone())) {
             turn.observe(event, at);
         }
     }
 
-    pub fn refresh(&self, project: &Id, thread: &Id, state: EngineState) {
+    pub fn refresh(&self, bot: &Id, thread: &Id, state: EngineState) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        if let Some(turn) = turns.get_mut(&(project.clone(), thread.clone())) {
+        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone())) {
             turn.refresh(state);
         }
     }
@@ -372,9 +372,9 @@ impl Live {
     /// Drops the turn `started` names, once it settles: from here the store is
     /// the whole answer. A turn that has already been replaced by a newer one on
     /// the same thread leaves the newer entry alone.
-    pub fn end(&self, project: &Id, thread: &Id, started: Timestamp) {
+    pub fn end(&self, bot: &Id, thread: &Id, started: Timestamp) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        let key = (project.clone(), thread.clone());
+        let key = (bot.clone(), thread.clone());
         if turns.get(&key).map(LiveTurn::started_at) == Some(started) {
             turns.remove(&key);
         }
@@ -382,24 +382,24 @@ impl Live {
 
     /// Everything one call printed, in full, while its turn is live. None once
     /// the turn settles: from then on the transcript is the truth.
-    pub fn tool_output(&self, project: &Id, thread: &Id, call: &str) -> Option<String> {
+    pub fn tool_output(&self, bot: &Id, thread: &Id, call: &str) -> Option<String> {
         let turns = self.turns.lock().expect("live lock poisoned");
         turns
-            .get(&(project.clone(), thread.clone()))
+            .get(&(bot.clone(), thread.clone()))
             .and_then(|turn| turn.outputs.get(call).cloned())
     }
 
-    pub fn turn(&self, project: &Id, thread: &Id) -> Option<LiveTurn> {
+    pub fn turn(&self, bot: &Id, thread: &Id) -> Option<LiveTurn> {
         self.turns
             .lock()
             .expect("live lock poisoned")
-            .get(&(project.clone(), thread.clone()))
+            .get(&(bot.clone(), thread.clone()))
             .cloned()
     }
 
     /// The view a poll gets: the turn, or the empty view a thread with no child has.
-    pub fn view(&self, project: &Id, thread: &Id) -> LiveView {
-        match self.turn(project, thread) {
+    pub fn view(&self, bot: &Id, thread: &Id) -> LiveView {
+        match self.turn(bot, thread) {
             Some(turn) => LiveView::of(&turn),
             None => LiveView::empty(),
         }
@@ -539,10 +539,10 @@ mod tests {
     #[test]
     fn the_run_of_a_tool_is_kept_for_the_one_route_that_asks_for_it() {
         let live = Live::new();
-        let (project, thread) = ids();
-        let started = live.begin(&project, &thread, at(1));
+        let (bot, thread) = ids();
+        let started = live.begin(&bot, &thread, at(1));
         live.observe(
-            &project,
+            &bot,
             &thread,
             &EngineEvent::ToolStarted {
                 call: "c1".to_string(),
@@ -552,7 +552,7 @@ mod tests {
             at(2),
         );
         live.observe(
-            &project,
+            &bot,
             &thread,
             &EngineEvent::Tool {
                 call: "c1".to_string(),
@@ -565,15 +565,15 @@ mod tests {
         );
 
         assert_eq!(
-            live.tool_output(&project, &thread, "c1").as_deref(),
+            live.tool_output(&bot, &thread, "c1").as_deref(),
             Some(numbered(40).as_str()),
             "the route gets every line, not the tail"
         );
-        assert_eq!(live.tool_output(&project, &thread, "nobody"), None);
+        assert_eq!(live.tool_output(&bot, &thread, "nobody"), None);
 
-        live.end(&project, &thread, started);
+        live.end(&bot, &thread, started);
         assert_eq!(
-            live.tool_output(&project, &thread, "c1"),
+            live.tool_output(&bot, &thread, "c1"),
             None,
             "after the settle the store is the truth"
         );
@@ -622,13 +622,13 @@ mod tests {
     #[test]
     fn a_settled_turn_leaves_no_entry_behind() {
         let live = Live::new();
-        let (project, thread) = ids();
-        let started = live.begin(&project, &thread, at(1));
-        live.observe(&project, &thread, &delta("hello"), at(2));
-        assert!(live.view(&project, &thread).is_live());
+        let (bot, thread) = ids();
+        let started = live.begin(&bot, &thread, at(1));
+        live.observe(&bot, &thread, &delta("hello"), at(2));
+        assert!(live.view(&bot, &thread).is_live());
 
-        live.end(&project, &thread, started);
-        let view = live.view(&project, &thread);
+        live.end(&bot, &thread, started);
+        let view = live.view(&bot, &thread);
         assert_eq!(view, LiveView::empty());
         assert!(view.settled && !view.streaming && view.text.is_empty());
         assert_eq!(live.running(), 0);
@@ -637,18 +637,18 @@ mod tests {
     #[test]
     fn a_late_turn_ending_does_not_clear_a_newer_one() {
         let live = Live::new();
-        let (project, thread) = ids();
-        let first = live.begin(&project, &thread, at(1));
-        let second = live.begin(&project, &thread, at(2));
+        let (bot, thread) = ids();
+        let first = live.begin(&bot, &thread, at(1));
+        let second = live.begin(&bot, &thread, at(2));
         assert_ne!(first, second);
 
-        live.end(&project, &thread, first);
+        live.end(&bot, &thread, first);
         assert!(
-            live.view(&project, &thread).is_live(),
+            live.view(&bot, &thread).is_live(),
             "the older turn must not take the newer one's entry"
         );
-        live.end(&project, &thread, second);
-        assert!(!live.view(&project, &thread).is_live());
+        live.end(&bot, &thread, second);
+        assert!(!live.view(&bot, &thread).is_live());
     }
 
     #[test]
@@ -664,10 +664,10 @@ mod tests {
     #[test]
     fn an_event_for_a_thread_with_no_turn_is_ignored() {
         let live = Live::new();
-        let (project, thread) = ids();
-        live.observe(&project, &thread, &delta("nobody"), at(1));
+        let (bot, thread) = ids();
+        live.observe(&bot, &thread, &delta("nobody"), at(1));
         assert_eq!(live.running(), 0);
-        assert_eq!(live.view(&project, &thread), LiveView::empty());
+        assert_eq!(live.view(&bot, &thread), LiveView::empty());
     }
 
     #[test]

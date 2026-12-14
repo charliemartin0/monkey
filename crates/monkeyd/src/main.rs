@@ -15,6 +15,10 @@ monkeyd - the Monkey daemon
 
 Usage:
   monkeyd [--state DIR] serve
+  monkeyd [--state DIR] home
+  monkeyd [--state DIR] bot list
+  monkeyd [--state DIR] bot say [--bot ID] <text...>
+  monkeyd [--state DIR] bot rules [--bot ID] [--project ID]
   monkeyd [--state DIR] project new <folder>
   monkeyd [--state DIR] project list
   monkeyd [--state DIR] say [--project ID] <text...>
@@ -76,6 +80,8 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Some("serve") => monkeyd::serve(&state).map_err(|error| error.to_string()),
+        Some("home") => home(&client),
+        Some("bot") => bot(&client, &words[1..]),
         Some("project") => project(&client, &words[1..]),
         Some("say") => say(&client, &words[1..]),
         Some("plan") => plan(&client, &words[1..]),
@@ -87,6 +93,204 @@ fn run() -> Result<(), String> {
             print!("{USAGE}");
             Ok(())
         }
+    }
+}
+
+/// The three bands of home, as the daemon serves them.
+fn home(client: &Client) -> Result<(), String> {
+    let home: Value = client.get("/home").map_err(|error| error.to_string())?;
+    let root = &home["root"];
+    println!(
+        "monkey ({})",
+        root["bot"].as_str().unwrap_or("no root bot")
+    );
+    for line in root["catch_up"].as_str().unwrap_or("").lines() {
+        println!("  {line}");
+    }
+    let asks = home["needs"]["asks"].as_array().cloned().unwrap_or_default();
+    println!("\nneeds you ({} ask(s))", asks.len());
+    for ask in asks {
+        println!(
+            "  {}  {}  [{}]",
+            ask["id"].as_str().unwrap_or("?"),
+            ask["title"].as_str().unwrap_or("?").replace('\n', " / "),
+            ask["bot"].as_str().unwrap_or("?")
+        );
+    }
+    let proposals = home["needs"]["proposals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for proposal in proposals {
+        println!(
+            "  proposal {}  {}",
+            proposal["id"].as_str().unwrap_or("?"),
+            proposal["charter_draft"].as_str().unwrap_or("")
+        );
+    }
+    let bots = home["changed"]["bots"].as_array().cloned().unwrap_or_default();
+    println!("\nchanged ({} bot(s))", bots.len());
+    for bot in bots {
+        println!(
+            "  {}  {}  {}",
+            bot["name"].as_str().unwrap_or("?"),
+            bot["kind"].as_str().unwrap_or("?"),
+            bot["catch_up"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+        );
+    }
+    let plans = home["changed"]["plans"].as_array().cloned().unwrap_or_default();
+    for plan in plans {
+        println!(
+            "  plan {}  {}  ({})",
+            plan["plan"].as_str().unwrap_or("?"),
+            plan["title"].as_str().unwrap_or("?"),
+            plan["gate"].as_str().unwrap_or("?")
+        );
+    }
+    let threads = home["threads"].as_array().cloned().unwrap_or_default();
+    println!("\nthreads ({})", threads.len());
+    for thread in threads {
+        println!(
+            "  {}  {}  {}  {}  {}",
+            thread["id"].as_str().unwrap_or("?"),
+            thread["bot_kind"].as_str().unwrap_or("?"),
+            thread["status"].as_str().unwrap_or("?"),
+            thread["open_asks"].as_u64().unwrap_or(0),
+            thread["last"]["text"].as_str().unwrap_or("(empty)")
+        );
+    }
+    Ok(())
+}
+
+fn bot(client: &Client, words: &[String]) -> Result<(), String> {
+    match words.first().map(String::as_str) {
+        Some("list") => {
+            let bots = bots(client)?;
+            for bot in bots {
+                println!(
+                    "{}  {}  {}  | {}",
+                    bot["id"].as_str().unwrap_or("?"),
+                    bot["kind"].as_str().unwrap_or("?"),
+                    bot["name"].as_str().unwrap_or("?"),
+                    bot["catch_up"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("say") => {
+            let mut wanted = None;
+            let mut text: Vec<&str> = Vec::new();
+            let mut args = words[1..].iter();
+            while let Some(word) = args.next() {
+                if word == "--bot" {
+                    wanted = Some(args.next().ok_or("--bot needs an id")?.as_str());
+                } else {
+                    text.push(word);
+                }
+            }
+            let text = text.join(" ");
+            if text.trim().is_empty() {
+                return Err("bot say needs something to say".into());
+            }
+            let chosen = choose_bot(client, wanted)?;
+            let id = chosen["id"].as_str().unwrap_or_default();
+            let bot: Value = client
+                .get(&format!("/bots/{id}"))
+                .map_err(|error| error.to_string())?;
+            let thread = bot["threads"]
+                .as_array()
+                .and_then(|threads| threads.first())
+                .and_then(|thread| thread["id"].as_str())
+                .ok_or_else(|| format!("bot {id} has no thread"))?;
+            let answer: Value = client
+                .post(
+                    &format!("/bots/{id}/threads/{thread}/messages"),
+                    &json!({ "text": text }),
+                )
+                .map_err(|error| error.to_string())?;
+            for entry in answer["entries"].as_array().into_iter().flatten() {
+                if entry["role"] != "captain" {
+                    continue;
+                }
+                for part in entry["parts"].as_array().into_iter().flatten() {
+                    match part["kind"].as_str() {
+                        Some("text") => println!("{}", part["text"].as_str().unwrap_or_default()),
+                        Some("report") => println!("{}", part["body"].as_str().unwrap_or_default()),
+                        Some(other) => println!("[{other}]"),
+                        None => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("rules") => {
+            let mut wanted = None;
+            let mut project = None;
+            let mut args = words[1..].iter();
+            while let Some(word) = args.next() {
+                match word.as_str() {
+                    "--bot" => wanted = Some(args.next().ok_or("--bot needs an id")?.as_str()),
+                    "--project" => {
+                        project = Some(args.next().ok_or("--project needs an id")?.as_str())
+                    }
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+            }
+            let bot = choose_bot(client, wanted)?;
+            let id = bot["id"].as_str().unwrap_or_default();
+            let rules: Value = client
+                .post(
+                    &format!("/bots/{id}/rules"),
+                    &json!({ "project": project }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!("# {}", rules["name"].as_str().unwrap_or(id));
+            println!("\n{}", rules["charter"].as_str().unwrap_or(""));
+            for section in ["rules", "crew", "notes"] {
+                let text = rules[section].as_str().unwrap_or("");
+                if !text.trim().is_empty() {
+                    println!("\n## {section}\n\n{text}");
+                }
+            }
+            for agent in rules["agents"].as_array().into_iter().flatten() {
+                println!(
+                    "\n## AGENTS.md at {}\n\n{}",
+                    agent["path"].as_str().unwrap_or("?"),
+                    agent["text"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: monkeyd bot list | bot say [--bot ID] <text...> | bot rules [--bot ID]".into()),
+    }
+}
+
+fn bots(client: &Client) -> Result<Vec<Value>, String> {
+    let bots: Value = client.get("/bots").map_err(|error| error.to_string())?;
+    Ok(bots["bots"].as_array().cloned().unwrap_or_default())
+}
+
+fn choose_bot(client: &Client, wanted: Option<&str>) -> Result<Value, String> {
+    let bots = bots(client)?;
+    match wanted {
+        Some(id) => bots
+            .into_iter()
+            .find(|bot| bot["id"].as_str() == Some(id))
+            .ok_or_else(|| format!("no bot {id}")),
+        None => bots
+            .into_iter()
+            .find(|bot| bot["kind"].as_str() == Some("root"))
+            .ok_or_else(|| "no root bot: is the daemon running?".to_string()),
     }
 }
 
@@ -339,12 +543,8 @@ fn ask(client: &Client, words: &[String]) -> Result<(), String> {
             Ok(())
         }
         [verb, id, value] if verb == "answer" => {
-            let (project, thread) = open_ask(client, id)?;
             let answered: Value = client
-                .post(
-                    &format!("/projects/{project}/threads/{thread}/asks/{id}"),
-                    &json!({ "answer": value }),
-                )
+                .post(&format!("/asks/{id}/answer"), &json!({ "answer": value }))
                 .map_err(|error| error.to_string())?;
             println!(
                 "answered {} with {}",
@@ -354,32 +554,14 @@ fn ask(client: &Client, words: &[String]) -> Result<(), String> {
             Ok(())
         }
         [verb, id] if verb == "decline" => {
-            let (project, thread) = open_ask(client, id)?;
             let answered: Value = client
-                .post(
-                    &format!("/projects/{project}/threads/{thread}/asks/{id}"),
-                    &json!({ "decline": true }),
-                )
+                .post(&format!("/asks/{id}/answer"), &json!({ "decline": true }))
                 .map_err(|error| error.to_string())?;
             println!("declined {}", ask_id(&answered));
             Ok(())
         }
         _ => Err("usage: monkeyd ask list | ask answer <ask> <value> | ask decline <ask>".into()),
     }
-}
-
-fn open_ask(client: &Client, id: &str) -> Result<(String, String), String> {
-    let open: Value = client.get("/asks").map_err(|error| error.to_string())?;
-    let ask = open["asks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|ask| ask["id"].as_str() == Some(id))
-        .ok_or_else(|| format!("no open ask {id}: run `monkeyd ask list`"))?;
-    Ok((
-        ask["project"].as_str().unwrap_or_default().to_string(),
-        ask["thread"].as_str().unwrap_or_default().to_string(),
-    ))
 }
 
 fn ask_id(ask: &Value) -> &str {

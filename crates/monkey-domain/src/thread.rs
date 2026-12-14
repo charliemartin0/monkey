@@ -1,4 +1,4 @@
-//! A captain's thread: everything said on the project, oldest first.
+//! A bot's thread: everything said in one conversation, oldest first.
 //!
 //! An entry is a sequence of parts. Text is one kind; a table, a graph and a
 //! report are others. The data belongs to the entry; drawing it belongs to the
@@ -232,32 +232,46 @@ impl Entry {
     }
 }
 
-/// The captain's thread. Created with the project, never on its own.
+/// The bot's thread. Created with a bot, never on its own.
 ///
 /// It is bound to one engine session for its whole life: the session id is minted
 /// with the thread and has no setter, because the engine's history is addressed by
-/// it and a second id would be a second conversation.
+/// it and a second id would be a second conversation. It belongs to exactly one
+/// bot, and names the project folder it runs in when it has one; both are minted
+/// with it and never moved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Thread {
     id: Id,
+    bot: Id,
+    project: Option<Id>,
     session: SessionId,
     entries: Vec<Entry>,
 }
 
 impl Thread {
-    pub(crate) fn start(id: Id, session: SessionId) -> Thread {
+    pub fn start(id: Id, bot: Id, project: Option<Id>, session: SessionId) -> Thread {
         Thread {
             id,
+            bot,
+            project,
             session,
             entries: Vec::new(),
         }
     }
 
-    /// Rebuilds a thread read from storage. It only becomes meaningful once
-    /// [`crate::Project::restore`] attaches it to the captain that owns it.
-    pub fn restore(id: Id, session: SessionId, entries: Vec<Entry>) -> Thread {
+    /// Rebuilds a thread read from storage. A thread has no meaning without the
+    /// bot it belongs to, so the caller passes both back in.
+    pub fn restore(
+        id: Id,
+        bot: Id,
+        project: Option<Id>,
+        session: SessionId,
+        entries: Vec<Entry>,
+    ) -> Thread {
         Thread {
             id,
+            bot,
+            project,
             session,
             entries,
         }
@@ -265,6 +279,16 @@ impl Thread {
 
     pub fn id(&self) -> &Id {
         &self.id
+    }
+
+    /// The bot this thread belongs to. No thread exists without one.
+    pub fn bot(&self) -> &Id {
+        &self.bot
+    }
+
+    /// The project folder the thread runs in, when it runs in one.
+    pub fn project(&self) -> Option<&Id> {
+        self.project.as_ref()
     }
 
     /// The engine session this thread speaks through, minted at creation.
@@ -276,7 +300,8 @@ impl Thread {
         &self.entries
     }
 
-    pub(crate) fn record(&mut self, entry: Entry) {
+    /// Adds one entry to the thread it belongs to.
+    pub fn record(&mut self, entry: Entry) {
         self.entries.push(entry);
     }
 }

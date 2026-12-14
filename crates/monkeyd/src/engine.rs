@@ -34,6 +34,9 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
                 agent_dir: section.agent_dir,
                 overlay: section.overlay,
                 key_file: section.key_file,
+                // The root bot's own thread is about no project: it works in the
+                // state root, which is the daemon's own folder.
+                work_dir: state.to_path_buf(),
                 ..monkey_omp::EngineConfig::default()
             };
             let engine = Arc::new(
