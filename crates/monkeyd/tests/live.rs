@@ -54,6 +54,7 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         Arc::new(SystemClock),
         None,
     ));
+    let image = Arc::new(monkeyd::Images::new(store.root()));
     let api = Arc::new(Api {
         store,
         engine,
@@ -61,6 +62,7 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
         dispatches,
+        image,
     });
     Fixture {
         api,
@@ -78,7 +80,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         path: path.to_string(),
         body: body.to_string(),
     });
-    let value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
+    let value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
     (response.status, value)
 }
 
@@ -483,7 +485,7 @@ fn a_tool_call_is_clamped_on_the_poll_read_in_full_while_live_and_pointed_at_onc
         });
         assert_eq!(fetch.status, 200);
         assert_eq!(fetch.content_type, "text/plain; charset=utf-8");
-        assert_eq!(fetch.body, numbers(40), "the fetch is every line, not the tail");
+        assert_eq!(fetch.text_of(), numbers(40), "the fetch is every line, not the tail");
 
         fixture.release.store(true, Ordering::SeqCst);
         let (status, answer) = turn.join().unwrap();

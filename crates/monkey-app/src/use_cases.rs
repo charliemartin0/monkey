@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
+    Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
     DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan, Project, Proposal, Role, Routine,
     SessionId, Thread, Timestamp,
 };
@@ -1499,6 +1499,9 @@ pub struct HomeBot {
     pub bot: Id,
     pub name: String,
     pub kind: BotKind,
+    /// The fact of its avatar, never the bytes: whether there is one, and what
+    /// it is. The bytes are one route away.
+    pub avatar: Option<Avatar>,
     pub catch_up: String,
     pub updated_at: Option<Timestamp>,
 }
@@ -1563,6 +1566,7 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
             bot: bot.id().clone(),
             name: bot.name().to_string(),
             kind: bot.kind(),
+            avatar: store.avatar(bot.id())?,
             catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
             updated_at: known.and_then(|known| known.at),
         });

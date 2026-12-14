@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use monkey_fs::FsStore;
-use monkeyd::config::{self, EngineConfig, ModelConfig};
+use monkeyd::config::{self, EngineConfig, ImageConfig, ModelConfig};
 use monkeyd::{Client, default_state_root};
 use serde_json::{Value, json};
 
@@ -40,6 +40,9 @@ Usage:
   monkeyd [--state DIR] config engine set --model PROVIDER/MODEL [--overlay FILE]
                                       [--agent-dir DIR] [--key-file FILE]
   monkeyd [--state DIR] config engine off
+  monkeyd [--state DIR] config image set --base-url URL --model NAME [--key-file FILE]
+  monkeyd [--state DIR] config image show
+  monkeyd [--state DIR] config image off
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
@@ -718,6 +721,19 @@ fn config_command(state: &Path, words: &[String]) -> Result<(), String> {
                 }
                 Err(error) => println!("{error}"),
             }
+            match ImageConfig::load(state) {
+                Ok(Some(image)) => {
+                    println!("image_base_url {}", image.base_url);
+                    println!("image_model {}", image.model);
+                    println!("image_key_file {}", image.key_file.display());
+                    match image.read_key() {
+                        Ok(_) => println!("image key present"),
+                        Err(error) => println!("image key unusable: {error}"),
+                    }
+                }
+                Ok(None) => println!("image endpoint: none (no avatars are drawn here)"),
+                Err(error) => println!("image endpoint: {error}"),
+            }
             Ok(())
         }
         [verb, rest @ ..] if verb == "set" => {
@@ -753,7 +769,9 @@ fn config_command(state: &Path, words: &[String]) -> Result<(), String> {
             Ok(())
         }
         [verb, rest @ ..] if verb == "engine" => engine_command(state, rest),
-        _ => Err("usage: monkeyd config show | config set ... | config key | config engine ..."
+        [verb, rest @ ..] if verb == "image" => image_command(state, rest),
+        _ => Err("usage: monkeyd config show | config set ... | config key | config engine ... | \
+                 config image ..."
             .into()),
     }
 }
@@ -822,6 +840,61 @@ fn engine_command(state: &Path, words: &[String]) -> Result<(), String> {
         }
         _ => Err("usage: monkeyd config engine set --model PROVIDER/MODEL [--overlay FILE] \
                  [--agent-dir DIR] [--key-file FILE] | config engine show | config engine off"
+            .into()),
+    }
+}
+
+fn image_command(state: &Path, words: &[String]) -> Result<(), String> {
+    match words {
+        [verb] if verb == "show" => {
+            match ImageConfig::load(state) {
+                Ok(Some(config)) => {
+                    println!("base_url {}", config.base_url);
+                    println!("model {}", config.model);
+                    println!("key_file {}", config.key_file.display());
+                    match config.read_key() {
+                        Ok(_) => println!("key present"),
+                        Err(error) => println!("key unusable: {error}"),
+                    }
+                }
+                Ok(None) => println!("no [image] configured: no avatars are drawn here"),
+                Err(error) => println!("{error}"),
+            }
+            Ok(())
+        }
+        [verb] if verb == "off" => {
+            config::clear_image(state).map_err(|error| error.to_string())?;
+            println!("removed [image]: no avatars are drawn here");
+            Ok(())
+        }
+        [verb, rest @ ..] if verb == "set" => {
+            let mut base_url = None;
+            let mut model = None;
+            let mut key_file = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let word = rest[index].as_str();
+                let value = rest
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--base-url" => base_url = Some(value),
+                    "--model" => model = Some(value),
+                    "--key-file" => key_file = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            let base_url = base_url.ok_or("--base-url is required")?;
+            let model = model.ok_or("--model is required")?;
+            config::save_image(state, &base_url, &model, key_file.as_deref())
+                .map_err(|error| error.to_string())?;
+            println!("wrote [image] into {}", ModelConfig::path(state).display());
+            Ok(())
+        }
+        _ => Err("usage: monkeyd config image set --base-url URL --model NAME [--key-file FILE] | \
+                 config image show | config image off"
             .into()),
     }
 }

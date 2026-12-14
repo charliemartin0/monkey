@@ -13,7 +13,16 @@
 //! overlay = "engine/extra-overlay.yml"  # optional, relative to the state root
 //! # key_file = "model.key"              # defaults to the model's key
 //! # agent_dir = "engine/omp"            # defaults to inside the state root
+//!
+//! [image]                                # optional: bot avatars
+//! base_url = "http://127.0.0.1:8081/v1"  # an OpenAI-compatible images API
+//! model = "an-image-model"
+//! # key_file = "image.key"              # defaults to the model's key
 //! ```
+//!
+//! `[image]` is optional and additive: absent, or with an empty `base_url` or
+//! `model`, means this install generates no avatars, and the route that asks for
+//! one says exactly that.
 //!
 //! The key lives in a file of its own — `model.key` by default — readable only by
 //! its owner. It is never in this file, never in argv, never in a log and never
@@ -57,6 +66,21 @@ pub enum ConfigError {
     KeyInsecure(PathBuf, u32),
     #[error("the model key at {0} is empty")]
     KeyEmpty(PathBuf),
+    #[error("the image key is missing: put it in {0} with `monkeyd config image set --key-file`")]
+    ImageKeyMissing(PathBuf),
+    #[error("the image key at {0} is readable by other users ({1:04o}); chmod 600 it")]
+    ImageKeyInsecure(PathBuf, u32),
+    #[error("the image key at {0} is empty")]
+    ImageKeyEmpty(PathBuf),
+}
+
+/// What reading a key file can go wrong with, before it is told in the words of
+/// whichever endpoint the key belongs to.
+enum KeyProblem {
+    Missing,
+    Insecure(u32),
+    Empty,
+    Io(std::io::Error),
 }
 
 /// Where the model is, which model it is, and where its key lives.
@@ -114,33 +138,89 @@ impl ModelConfig {
 
     /// Reads the key. A file other users can read is refused.
     pub fn read_key(&self) -> Result<String, ConfigError> {
-        let text = match fs::read_to_string(&self.key_file) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ConfigError::KeyMissing(self.key_file.clone()));
+        read_key_at(&self.key_file).map_err(|problem| match problem {
+            KeyProblem::Missing => ConfigError::KeyMissing(self.key_file.clone()),
+            KeyProblem::Insecure(mode) => {
+                ConfigError::KeyInsecure(self.key_file.clone(), mode)
             }
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: self.key_file.clone(),
-                    source,
-                });
-            }
-        };
-        if let Some(mode) = mode_of(&self.key_file)
-            && mode & 0o077 != 0
-        {
-            return Err(ConfigError::KeyInsecure(self.key_file.clone(), mode));
-        }
-        let key = text.trim().to_string();
-        if key.is_empty() {
-            return Err(ConfigError::KeyEmpty(self.key_file.clone()));
-        }
-        Ok(key)
+            KeyProblem::Empty => ConfigError::KeyEmpty(self.key_file.clone()),
+            KeyProblem::Io(source) => ConfigError::Io {
+                path: self.key_file.clone(),
+                source,
+            },
+        })
     }
 
     /// `POST <base_url>/chat/completions`.
     pub fn chat_url(&self) -> String {
         format!("{}/chat/completions", self.base_url)
+    }
+}
+
+/// Where avatars are drawn: an OpenAI-compatible images API, which model, and
+/// where its key lives. Absent or empty means this install generates none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageConfig {
+    /// The OpenAI-compatible base URL, without a trailing slash.
+    pub base_url: String,
+    pub model: String,
+    /// The key file, resolved against the state root.
+    pub key_file: PathBuf,
+}
+
+impl ImageConfig {
+    /// The `[image]` section, or `None` when this install draws no avatars.
+    pub fn load(state_root: &Path) -> Result<Option<ImageConfig>, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let file: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        let Some(image) = file.image else {
+            return Ok(None);
+        };
+        let base_url = image.base_url.trim().trim_end_matches('/').to_string();
+        let model = image.model.trim().to_string();
+        if base_url.is_empty() || model.is_empty() {
+            return Ok(None);
+        }
+        let key_file = match image.key_file.as_deref() {
+            Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
+            _ => match file.model.key_file.as_deref() {
+                Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
+                _ => state_root.join("model.key"),
+            },
+        };
+        Ok(Some(ImageConfig {
+            base_url,
+            model,
+            key_file,
+        }))
+    }
+
+    /// Reads the key. A file other users can read is refused.
+    pub fn read_key(&self) -> Result<String, ConfigError> {
+        read_key_at(&self.key_file).map_err(|problem| match problem {
+            KeyProblem::Missing => ConfigError::ImageKeyMissing(self.key_file.clone()),
+            KeyProblem::Insecure(mode) => {
+                ConfigError::ImageKeyInsecure(self.key_file.clone(), mode)
+            }
+            KeyProblem::Empty => ConfigError::ImageKeyEmpty(self.key_file.clone()),
+            KeyProblem::Io(source) => ConfigError::Io {
+                path: self.key_file.clone(),
+                source,
+            },
+        })
+    }
+
+    /// `POST <base_url>/images/generations`.
+    pub fn images_url(&self) -> String {
+        format!("{}/images/generations", self.base_url)
     }
 }
 
@@ -213,6 +293,28 @@ fn resolve(state_root: &Path, relative: &str) -> PathBuf {
     }
 }
 
+/// Reads a key file, refusing one other users can read. The problem is named
+/// generically here; each endpoint says it in its own words.
+fn read_key_at(path: &Path) -> Result<String, KeyProblem> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KeyProblem::Missing);
+        }
+        Err(source) => return Err(KeyProblem::Io(source)),
+    };
+    if let Some(mode) = mode_of(path)
+        && mode & 0o077 != 0
+    {
+        return Err(KeyProblem::Insecure(mode));
+    }
+    let key = text.trim().to_string();
+    if key.is_empty() {
+        return Err(KeyProblem::Empty);
+    }
+    Ok(key)
+}
+
 impl From<ConfigError> for ModelError {
     fn from(error: ConfigError) -> Self {
         ModelError::Unconfigured(error.to_string())
@@ -224,7 +326,19 @@ struct ConfigFile {
     #[serde(default)]
     model: ModelSection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<ImageSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     engine: Option<EngineSection>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ImageSection {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_file: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -257,17 +371,17 @@ pub fn save_config(
     key_file: Option<&str>,
 ) -> Result<(), ConfigError> {
     let path = ModelConfig::path(state_root);
-    let engine = fs::read_to_string(&path)
+    let existing = fs::read_to_string(&path)
         .ok()
-        .and_then(|text| toml::from_str::<ConfigFile>(&text).ok())
-        .and_then(|file| file.engine);
+        .and_then(|text| toml::from_str::<ConfigFile>(&text).ok());
     let file = ConfigFile {
         model: ModelSection {
             base_url: base_url.trim().to_string(),
             model: model.trim().to_string(),
             key_file: key_file.map(str::to_string),
         },
-        engine,
+        image: existing.as_ref().and_then(|file| file.image.clone()),
+        engine: existing.and_then(|file| file.engine),
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -308,6 +422,56 @@ pub fn save_engine(
         source,
     })?;
     fs::write(&path, text).map_err(|source| ConfigError::Io { path, source })
+}
+
+/// Writes the `[image]` section, keeping everything else as it is.
+pub fn save_image(
+    state_root: &Path,
+    base_url: &str,
+    model: &str,
+    key_file: Option<&str>,
+) -> Result<(), ConfigError> {
+    let path = ModelConfig::path(state_root);
+    let mut file: ConfigFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    file.image = Some(ImageSection {
+        base_url: base_url.trim().to_string(),
+        model: model.trim().to_string(),
+        key_file: key_file.map(str::to_string),
+    });
+    write_config(state_root, &path, &file)
+}
+
+/// Removes the `[image]` section: no avatars are generated here any more.
+pub fn clear_image(state_root: &Path) -> Result<(), ConfigError> {
+    let path = ModelConfig::path(state_root);
+    let mut file: ConfigFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    file.image = None;
+    write_config(state_root, &path, &file)
+}
+
+fn write_config(
+    state_root: &Path,
+    path: &Path,
+    file: &ConfigFile,
+) -> Result<(), ConfigError> {
+    let text = toml::to_string(file).map_err(|source| ConfigError::TomlEncode {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    fs::create_dir_all(state_root).map_err(|source| ConfigError::Io {
+        path: state_root.to_path_buf(),
+        source,
+    })?;
+    fs::write(path, text).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Removes the `[engine]` section, so the daemon answers through the model again.
@@ -369,3 +533,61 @@ fn set_mode(path: &Path, mode: u32) {
 
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_section_is_optional() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        assert!(ImageConfig::load(root).unwrap().is_none(), "no file, no avatars");
+
+        save_config(root, "http://127.0.0.1:8080/v1", "a-model", None).unwrap();
+        assert!(ImageConfig::load(root).unwrap().is_none(), "no [image], no avatars");
+
+        save_image(root, "", "an-image-model", None).unwrap();
+        assert!(
+            ImageConfig::load(root).unwrap().is_none(),
+            "an empty base_url means no avatars"
+        );
+        save_image(root, "http://127.0.0.1:8081/v1/", "  ", None).unwrap();
+        assert!(
+            ImageConfig::load(root).unwrap().is_none(),
+            "an empty model means no avatars"
+        );
+    }
+
+    #[test]
+    fn the_image_key_follows_the_engine_rule_and_falls_back_to_the_models_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        save_config(root, "http://127.0.0.1:8080/v1", "a-model", Some("model.key")).unwrap();
+        save_image(root, "http://127.0.0.1:8081/v1/", "an-image-model", None).unwrap();
+        let image = ImageConfig::load(root).unwrap().unwrap();
+        assert_eq!(image.key_file, root.join("model.key"));
+        assert_eq!(image.images_url(), "http://127.0.0.1:8081/v1/images/generations");
+
+        save_image(root, "http://127.0.0.1:8081/v1", "an-image-model", Some("image.key")).unwrap();
+        let image = ImageConfig::load(root).unwrap().unwrap();
+        assert_eq!(image.key_file, root.join("image.key"));
+    }
+
+    #[test]
+    fn writing_the_model_section_never_clobbers_the_image_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        save_image(root, "http://127.0.0.1:8081/v1", "an-image-model", None).unwrap();
+        save_config(root, "http://127.0.0.1:8080/v1", "a-model", None).unwrap();
+        save_engine(root, "synthetic/a-model", None, None, None).unwrap();
+
+        let image = ImageConfig::load(root).unwrap().expect("[image] survived both writes");
+        assert_eq!(image.model, "an-image-model");
+        clear_image(root).unwrap();
+        assert!(ImageConfig::load(root).unwrap().is_none());
+        // The other sections are untouched by clearing the image endpoint.
+        assert_eq!(ModelConfig::load(root).unwrap().model, "a-model");
+        assert_eq!(EngineConfig::load(root).unwrap().unwrap().model, "synthetic/a-model");
+    }
+}

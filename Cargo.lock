@@ -1773,6 +1773,7 @@ dependencies = [
 name = "monkeyd"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "monkey-app",
  "monkey-domain",

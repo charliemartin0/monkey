@@ -6,6 +6,7 @@
 //! define them.
 
 mod ask;
+mod avatar;
 mod bot;
 mod dispatch;
 mod error;
@@ -20,6 +21,7 @@ mod thread;
 mod time;
 
 pub use ask::{Ask, AskResolution};
+pub use avatar::{AVATAR_FILE, Avatar, AvatarSource};
 pub use bot::{Bot, BotKind, CHARTER_LIMIT};
 pub use dispatch::{Dispatch, DispatchEngine, DispatchResult, DispatchState};
 pub use error::DomainError;

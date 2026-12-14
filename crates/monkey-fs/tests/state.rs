@@ -14,8 +14,8 @@ use monkey_app::ports::{
 };
 use monkey_app::use_cases;
 use monkey_domain::{
-    AnnotationKind, Ask, BotKind, Dispatch, DispatchEngine, DispatchResult, Entry, Gate, Id,
-    IssueStatus, Part, Point, Role, Routine, Series, SessionId, Timestamp,
+    AVATAR_FILE, AnnotationKind, Ask, Avatar, BotKind, Dispatch, DispatchEngine, DispatchResult,
+    Entry, Gate, Id, IssueStatus, Part, Point, Role, Routine, Series, SessionId, Timestamp,
 };
 use monkey_fs::FsStore;
 use tempfile::TempDir;
@@ -710,6 +710,119 @@ fn the_cost_the_engine_reported_reads_back_after_reopening() {
     assert_eq!(stored.tokens, 93_917);
     assert!((stored.usd - cost.usd).abs() < 1e-12);
     assert_eq!(stored.context_percent, Some(9.85));
+}
+
+fn generated(id: &str, at: u64) -> Avatar {
+    Avatar::generated(
+        Id::parse(id).unwrap(),
+        AVATAR_FILE,
+        "One square app icon, flat shapes.",
+        "an-image-model",
+        Timestamp::from_millis(at),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_avatar_round_trips_and_its_record_names_the_file() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "avatar");
+    let avatar = generated("av1", 1_000);
+
+    assert!(store.avatar(&made.bot).unwrap().is_none(), "no avatar is normal");
+
+    assert!(
+        store
+            .save_avatar(&made.bot, None, &avatar, b"\x89PNG bytes")
+            .unwrap()
+    );
+    let dir = root.join("bots").join(made.bot.as_str());
+    assert_eq!(fs::read(dir.join("avatar.png")).unwrap(), b"\x89PNG bytes");
+    assert!(dir.join("avatar.toml").is_file());
+
+    let store = FsStore::open(&root).unwrap();
+    let stored = store.avatar(&made.bot).unwrap().expect("the record survived a reopen");
+    assert_eq!(stored.source(), monkey_domain::AvatarSource::Generated);
+    assert_eq!(stored.prompt(), Some("One square app icon, flat shapes."));
+    assert_eq!(stored.model(), Some("an-image-model"));
+    assert_eq!(
+        store.avatar_bytes(&made.bot, &stored).unwrap(),
+        b"\x89PNG bytes"
+    );
+}
+
+#[test]
+fn a_generation_from_a_replaced_record_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "avatar");
+    let first = generated("av1", 1_000);
+    assert!(store.save_avatar(&made.bot, None, &first, b"first").unwrap());
+
+    let second = generated("av2", 2_000);
+    assert!(
+        store
+            .save_avatar(&made.bot, Some(first.id()), &second, b"second")
+            .unwrap()
+    );
+
+    // A generation that started from the first record, finishing late.
+    let late = generated("av3", 3_000);
+    assert!(
+        !store
+            .save_avatar(&made.bot, Some(first.id()), &late, b"late")
+            .unwrap(),
+        "a stale generation must not overwrite a newer avatar"
+    );
+    let stored = store.avatar(&made.bot).unwrap().unwrap();
+    assert_eq!(stored.id(), second.id());
+    assert_eq!(store.avatar_bytes(&made.bot, &stored).unwrap(), b"second");
+}
+
+#[test]
+fn a_generation_after_a_clear_writes_nothing_and_the_file_is_gone() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "avatar");
+    let first = generated("av1", 1_000);
+    assert!(store.save_avatar(&made.bot, None, &first, b"first").unwrap());
+
+    store.clear_avatar(&made.bot).unwrap();
+    assert!(store.avatar(&made.bot).unwrap().is_none());
+    let dir = root.join("bots").join(made.bot.as_str());
+    assert!(!dir.join("avatar.png").exists());
+    assert!(!dir.join("avatar.toml").exists());
+
+    let late = generated("av2", 2_000);
+    assert!(
+        !store
+            .save_avatar(&made.bot, Some(first.id()), &late, b"late")
+            .unwrap(),
+        "a cleared avatar must stay cleared"
+    );
+    assert!(store.avatar(&made.bot).unwrap().is_none());
+    assert!(!dir.join("avatar.png").exists());
+
+    // Clearing twice is not an error: the bot simply has no avatar.
+    store.clear_avatar(&made.bot).unwrap();
+}
+
+#[test]
+fn an_avatar_record_that_names_a_missing_file_is_a_store_error() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "avatar");
+    let avatar = generated("av1", 1_000);
+    assert!(store.save_avatar(&made.bot, None, &avatar, b"bytes").unwrap());
+    fs::remove_file(root.join("bots").join(made.bot.as_str()).join("avatar.png")).unwrap();
+
+    let error = store.avatar_bytes(&made.bot, &avatar).unwrap_err();
+    assert!(error.to_string().contains("not there"), "{error}");
 }
 
 #[test]

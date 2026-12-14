@@ -17,7 +17,8 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
-    pub body: String,
+    /// Bytes, not text: an avatar is a picture and must arrive unchanged.
+    pub body: Vec<u8>,
     pub content_type: &'static str,
 }
 
@@ -25,7 +26,7 @@ impl Response {
     pub fn json(status: u16, value: &serde_json::Value) -> Self {
         Response {
             status,
-            body: value.to_string(),
+            body: value.to_string().into_bytes(),
             content_type: "application/json; charset=utf-8",
         }
     }
@@ -35,9 +36,23 @@ impl Response {
     pub fn text(status: u16, body: impl Into<String>) -> Self {
         Response {
             status,
-            body: body.into(),
+            body: body.into().into_bytes(),
             content_type: "text/plain; charset=utf-8",
         }
+    }
+
+    /// The thing itself, as bytes: a bot's avatar.
+    pub fn bytes(status: u16, body: Vec<u8>, content_type: &'static str) -> Self {
+        Response {
+            status,
+            body,
+            content_type,
+        }
+    }
+
+    /// The body as text, for readers that only want the words.
+    pub fn text_of(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
     }
 
     pub fn ok(value: &serde_json::Value) -> Self {
@@ -147,7 +162,7 @@ pub fn write_response(stream: &mut UnixStream, response: &Response) -> io::Resul
         response.body.len()
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(response.body.as_bytes())?;
+    stream.write_all(&response.body)?;
     stream.flush()
 }
 
@@ -158,6 +173,18 @@ pub fn request(
     path: &str,
     body: Option<&str>,
 ) -> io::Result<(u16, String)> {
+    let (status, _, bytes) = request_raw(socket, method, path, body)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
+/// The same, keeping the body as the bytes that were sent: a picture, not text.
+/// Returns the status, the content type and the body.
+pub fn request_raw(
+    socket: &std::path::Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> io::Result<(u16, String, Vec<u8>)> {
     let mut stream = UnixStream::connect(socket)?;
     let body = body.unwrap_or("");
     let head = format!(
@@ -177,7 +204,16 @@ pub fn request(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| invalid("response has no status"))?;
-    Ok((status, String::from_utf8_lossy(&raw[end + 4..]).to_string()))
+    let content_type = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    Ok((status, content_type, raw[end + 4..].to_vec()))
 }
 
 #[cfg(test)]
@@ -220,7 +256,7 @@ mod tests {
     #[test]
     fn errors_are_json() {
         let response = Response::error(404, "no such project");
-        assert_eq!(response.body, "{\"error\":\"no such project\"}");
+        assert_eq!(response.body, b"{\"error\":\"no such project\"}");
         assert_eq!(response.reason(), "Not Found");
     }
 }

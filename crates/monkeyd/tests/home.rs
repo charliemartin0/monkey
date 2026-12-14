@@ -161,6 +161,7 @@ fn fixture(tmp: &TempDir) -> Fixture {
         Arc::new(SystemClock),
         None,
     ));
+    let image = Arc::new(monkeyd::Images::new(store.root()));
     let api = Arc::new(Api {
         store,
         engine,
@@ -168,6 +169,7 @@ fn fixture(tmp: &TempDir) -> Fixture {
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
         dispatches,
+        image,
     });
     Fixture {
         api,
@@ -186,7 +188,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         path: path.to_string(),
         body: body.to_string(),
     });
-    let value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
+    let value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
     (value_status(response.status, &value), value)
 }
 
@@ -311,7 +313,7 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
     assert_eq!(status, 200, "{answered}");
     assert_eq!(answered["answer"], "Approve");
     let response = turn.join().unwrap();
-    assert_eq!(response.status, 201, "{}", response.body);
+    assert_eq!(response.status, 201, "{}", response.text_of());
 
     let home = until(&fixture.api, |home| {
         home["needs"]["asks"].as_array().unwrap().is_empty()
@@ -373,7 +375,7 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
     );
     assert_eq!(status, 200);
     let response = turn.join().unwrap();
-    assert_eq!(response.status, 201, "{}", response.body);
+    assert_eq!(response.status, 201, "{}", response.text_of());
 
     let home = get(&fixture.api, "/home");
     let bots = home["changed"]["bots"].as_array().unwrap();

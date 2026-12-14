@@ -109,7 +109,8 @@ struct Fixture {
 }
 
 fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
-    let store = Arc::new(FsStore::open(tmp.path().join("state")).unwrap());
+    let store_root = tmp.path().join("state");
+    let store = Arc::new(FsStore::open(&store_root).unwrap());
     let project = use_cases::create_project(&*store, &SystemClock, tmp.path().to_str().unwrap())
         .unwrap();
     let script = Arc::new(Script::default());
@@ -132,6 +133,7 @@ fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
         clock,
         live: Arc::new(Live::new()),
         dispatches,
+        image: Arc::new(monkeyd::Images::new(store_root)),
     });
     Fixture {
         api,
@@ -150,7 +152,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
     });
     (
         response.status,
-        serde_json::from_str(&response.body).unwrap_or(Value::Null),
+        serde_json::from_str(&response.text_of()).unwrap_or(Value::Null),
     )
 }
 

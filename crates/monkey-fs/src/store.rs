@@ -4,6 +4,8 @@
 //! <state>/
 //!   bots/<id>/
 //!     bot.toml            id, name, kind, charter, engine tunables
+//!     avatar.toml         which avatar file is current, and what made it
+//!     avatar.png          the avatar's bytes, named by avatar.toml
 //!     rules.md            the bot's own rules
 //!     notes.md            the bot's notes
 //!     catch-up.md         what changed, rewritten by the daemon from facts
@@ -38,13 +40,13 @@ use monkey_app::{
     BotRules, CatchUp, Cost, ProjectStore, Root, RosterThread, StoreError, ThreadRef, Tunables,
 };
 use monkey_domain::{
-    Ask, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, SessionId,
-    Thread, Timestamp,
+    Ask, Avatar, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine,
+    SessionId, Thread, Timestamp,
 };
 
 use crate::dto::{
-    self, AnnotationDto, AskDto, BotDto, CostDto, DispatchDto, EntryDto, IssueDto, PlanDto,
-    ProjectDto, ProposalDto, RoutineDto, ThreadFile,
+    self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DispatchDto, EntryDto, IssueDto,
+    PlanDto, ProjectDto, ProposalDto, RoutineDto, ThreadFile,
 };
 
 pub struct FsStore {
@@ -96,6 +98,10 @@ impl FsStore {
 
     fn bot_dir(&self, id: &Id) -> PathBuf {
         self.bots_dir().join(id.as_str())
+    }
+
+    fn avatar_path(&self, bot: &Id) -> PathBuf {
+        self.bot_dir(bot).join("avatar.toml")
     }
 
     fn project_dir(&self, id: &Id) -> PathBuf {
@@ -515,6 +521,69 @@ impl ProjectStore for FsStore {
 
     fn save_bot(&self, bot: &Bot) -> Result<(), StoreError> {
         self.write_bot(bot, None, None)
+    }
+
+    fn avatar(&self, bot: &Id) -> Result<Option<Avatar>, StoreError> {
+        let path = self.avatar_path(bot);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let dto: AvatarDto = read_toml(&path)?;
+        Ok(Some(dto::avatar_to_domain(dto)?))
+    }
+
+    fn avatar_bytes(&self, bot: &Id, avatar: &Avatar) -> Result<Vec<u8>, StoreError> {
+        let path = self.bot_dir(bot).join(avatar.file());
+        fs::read(&path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => StoreError::Invalid {
+                what: "avatar",
+                why: format!("{} names a file that is not there", path.display()),
+            },
+            _ => failed(&path, error),
+        })
+    }
+
+    /// Writes the picture, then the record that names it — after checking the
+    /// record is still the one this generation started from.
+    fn save_avatar(
+        &self,
+        bot: &Id,
+        expected: Option<&Id>,
+        avatar: &Avatar,
+        bytes: &[u8],
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        self.bot(bot)?;
+        if self.avatar(bot)?.as_ref().map(Avatar::id) != expected {
+            return Ok(false);
+        }
+        write_bytes(&self.bot_dir(bot).join(avatar.file()), bytes)?;
+        write_toml(&self.avatar_path(bot), &dto::avatar_from_domain(avatar))?;
+        Ok(true)
+    }
+
+    /// The record goes first, so nothing ever names a file that is gone.
+    fn clear_avatar(&self, bot: &Id) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let path = self.avatar_path(bot);
+        let named = match read_text(&path)? {
+            Some(text) => toml::from_str::<AvatarDto>(&text).ok(),
+            None => None,
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(&path, error)),
+        }
+        if let Some(dto) = named {
+            let file = self.bot_dir(bot).join(dto.file);
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(&file, error)),
+            }
+        }
+        Ok(())
     }
 
     fn tunables(&self, bot: &Id) -> Result<Tunables, StoreError> {
@@ -1213,11 +1282,20 @@ fn write(path: &Path, text: &str) -> Result<(), StoreError> {
     write_atomic(path, text)
 }
 
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    write_bytes_atomic(path, bytes)
+}
+
 /// Writes beside the file and renames, so a reader never sees half a transcript.
 fn write_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
+    write_bytes_atomic(path, text.as_bytes())
+}
+
+/// The same, for bytes that are not text: an avatar's picture.
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let temporary = path.with_extension("tmp");
     let mut file = File::create(&temporary).map_err(|error| failed(&temporary, error))?;
-    file.write_all(text.as_bytes())
+    file.write_all(bytes)
         .map_err(|error| failed(&temporary, error))?;
     file.sync_all().map_err(|error| failed(&temporary, error))?;
     fs::rename(&temporary, path).map_err(|error| failed(path, error))
