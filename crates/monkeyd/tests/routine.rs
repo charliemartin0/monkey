@@ -40,7 +40,7 @@ fn wait_for_routine_entry(daemon: &Daemon, project: &Value) -> Vec<Value> {
 }
 
 #[test]
-fn a_routine_wakes_the_captain_with_no_model_call() {
+fn a_routine_wakes_the_bot_with_no_model_call() {
     let tmp = TempDir::new().unwrap();
     let mock = MockModel::start("never called");
     let state = tmp.path().join("state");

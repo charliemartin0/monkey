@@ -1,27 +1,33 @@
-//! Monkey's model and its invariants: projects, captains, threads, plans,
-//! annotations, gates, routines and issues.
+//! Monkey's model and its invariants: bots, projects, threads, plans,
+//! annotations, gates, routines, issues, dispatches and proposals.
 //!
 //! Nothing outside the standard library and `thiserror` lives here: no serde, no
 //! files, no clock, no HTTP. Persistence maps into these types; it does not
 //! define them.
 
+mod ask;
+mod bot;
+mod dispatch;
 mod error;
 mod id;
 mod issue;
 mod plan;
 mod project;
+mod proposal;
 mod routine;
-mod ask;
 mod session;
 mod thread;
 mod time;
 
-pub use error::DomainError;
 pub use ask::{Ask, AskResolution};
+pub use bot::{Bot, BotKind, CHARTER_LIMIT};
+pub use dispatch::{Dispatch, DispatchState};
+pub use error::DomainError;
 pub use id::Id;
 pub use issue::{Issue, IssueStatus};
 pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
-pub use project::{Captain, Project};
+pub use project::Project;
+pub use proposal::{EVIDENCE_FLOOR, Evidence, EvidenceSource, Proposal, ProposalState};
 pub use routine::Routine;
 pub use session::SessionId;
 pub use thread::{Entry, Part, Point, Role, Series, Thread};

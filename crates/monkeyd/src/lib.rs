@@ -2,6 +2,7 @@
 //! adapter and the clock behind a unix socket. No rule lives here.
 
 pub mod api;
+pub mod bots;
 pub mod client;
 pub mod clock;
 pub mod config;

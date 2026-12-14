@@ -81,11 +81,16 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         eprintln!("monkeyd: filed {filed} interrupted turn(s)");
     }
     if let Some(omp) = &started.omp {
+        // One record, two projections: every bot's agent definition is rewritten
+        // from its record before anything can spawn it.
+        let written = crate::bots::project(&*store_port, omp);
+        eprintln!("monkeyd: projected {written} bot definition(s)");
         crate::scheduler::supervise(Arc::clone(omp), monkey_omp::EngineConfig::IDLE);
     }
     crate::scheduler::spawn(Arc::clone(&store_port), Arc::clone(&clock), crate::scheduler::TICK);
     let api = Arc::new(Api {
         engine: started.engine,
+        omp: started.omp.clone(),
         clock,
         store,
         live: Arc::new(monkey_app::Live::new()),

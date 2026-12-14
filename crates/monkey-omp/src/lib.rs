@@ -61,6 +61,8 @@ pub struct EngineConfig {
     pub overlay: Option<PathBuf>,
     /// The 0600 file holding the model credential.
     pub key_file: PathBuf,
+    /// Where a thread with no project works: the state root, beside the bots.
+    pub work_dir: PathBuf,
     /// `always-ask` for the person's session; a headless crew runs `yolo`.
     pub approval_mode: String,
     pub request_timeout: Duration,
@@ -80,6 +82,7 @@ impl Default for EngineConfig {
             agent_dir: PathBuf::new(),
             overlay: None,
             key_file: PathBuf::new(),
+            work_dir: PathBuf::new(),
             approval_mode: "always-ask".to_string(),
             request_timeout: Duration::from_secs(120),
             ready_timeout: Duration::from_secs(60),
@@ -94,6 +97,52 @@ struct Prepared {
     bin: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
+}
+
+/// One bot as an omp agent definition: the projection the daemon writes, never a
+/// second record anyone edits by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDefinition {
+    /// The name a `task` item spawns, and the file's stem. A bot's id.
+    pub name: String,
+    /// One line: what the bot is for.
+    pub description: String,
+    /// The omp model role (`@review`) the agent asks for, when it pins one.
+    pub model: Option<String>,
+    /// The tools it may use. Empty leaves the engine's default.
+    pub tools: Vec<String>,
+    /// The MCP scope: `none`, `*`, or names. `None` inherits.
+    pub mcp: Option<String>,
+    /// The body: charter and rules, as the subagent reads them.
+    pub body: String,
+}
+
+impl AgentDefinition {
+    /// The definition as omp discovers it: frontmatter, then the body.
+    pub fn markdown(&self) -> String {
+        let mut out = String::from("---\n");
+        out.push_str(&format!("name: {}\n", self.name));
+        out.push_str(&format!("description: {}\n", one_line(&self.description)));
+        if let Some(model) = &self.model {
+            out.push_str(&format!("model: {model}\n"));
+        }
+        if !self.tools.is_empty() {
+            out.push_str(&format!("tools: {}\n", self.tools.join(",")));
+        }
+        if let Some(mcp) = &self.mcp {
+            out.push_str(&format!("mcp: {mcp}\n"));
+        }
+        out.push_str("---\n\n");
+        out.push_str(self.body.trim());
+        out.push('\n');
+        out
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    let line = if line.is_empty() { "A bot." } else { line };
+    line.replace('\n', " ")
 }
 
 /// The engine behind the port.
@@ -136,6 +185,20 @@ impl OmpEngine {
         parked
     }
 
+    /// Writes one bot's agent definition where omp discovers it, under the
+    /// engine's own agent directory. Rewritten from the record; never read back.
+    pub fn project_agent(&self, definition: &AgentDefinition) -> Result<PathBuf, EngineError> {
+        let dir = self.config.agent_dir.join("agents");
+        fs::create_dir_all(&dir).map_err(|error| {
+            EngineError::Unconfigured(format!("cannot make {}: {error}", dir.display()))
+        })?;
+        let path = dir.join(format!("{}.md", definition.name));
+        fs::write(&path, definition.markdown()).map_err(|error| {
+            EngineError::Unconfigured(format!("cannot write {}: {error}", path.display()))
+        })?;
+        Ok(path)
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions.lock().expect("engine lock poisoned").len()
     }
@@ -149,12 +212,22 @@ impl Engine for OmpEngine {
             session.touch();
             return Ok(session.clone());
         }
-        let root = project_root(request.project.roots()).ok_or_else(|| {
-            EngineError::Unconfigured(format!(
-                "project {} has no folder to work in",
-                request.project.id()
-            ))
-        })?;
+        let root = match request.project {
+            Some(project) => project_root(project.roots()).ok_or_else(|| {
+                EngineError::Unconfigured(format!(
+                    "project {} has no folder to work in",
+                    project.id()
+                ))
+            })?,
+            // The root bot's own thread is about no folder: it works in the state
+            // root, which is the daemon's own directory rather than a guess.
+            None => self.config.work_dir.clone(),
+        };
+        if root.as_os_str().is_empty() {
+            return Err(EngineError::Unconfigured(
+                "no folder to work in: the engine needs a state root or a project".to_string(),
+            ));
+        }
         let session = Arc::new(OmpSession::new(
             Arc::clone(&self.config),
             self.prepared.clone(),

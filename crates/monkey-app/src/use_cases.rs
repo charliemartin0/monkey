@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan,
-    Project, Role, Routine, SessionId, Thread, Timestamp,
+    Annotation, AnnotationKind, Ask, Bot, BotKind, Dispatch, DomainError, Entry, Gate, Id, Issue,
+    IssueStatus, Part, Plan, Project, Proposal, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::tail;
 use crate::ports::{
-    Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError, UseCaseError,
+    BotRules, Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError,
+    UseCaseError,
 };
 use crate::prompt;
 
@@ -42,7 +43,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// An id from the clock and a counter: sortable, unique within a millisecond,
 /// and never something a model gets to choose.
-fn new_id(clock: &dyn Clock) -> Result<Id, DomainError> {
+pub(crate) fn new_id(clock: &dyn Clock) -> Result<Id, DomainError> {
     let millis = clock.now().millis();
     let count = COUNTER.fetch_add(1, Ordering::Relaxed) & 0xfff;
     let mut bytes = Vec::with_capacity(12);
@@ -59,11 +60,28 @@ fn new_id(clock: &dyn Clock) -> Result<Id, DomainError> {
 
 /// The session a new thread speaks through. Minted here, once, and never from
 /// anything the model says.
-fn new_session() -> Result<SessionId, DomainError> {
+pub(crate) fn new_session() -> Result<SessionId, DomainError> {
     SessionId::parse(uuid::Uuid::new_v4().to_string())
 }
 
-/// Creates a project from a folder, and its captain with it.
+/// The charter a project's own bot starts with: the folder it keeps.
+pub fn project_charter(name: &str, root: &str) -> String {
+    format!(
+        "You are {name}, the bot for the {name} project at {root}. You keep this folder's \
+         notes, issues and plans, answer the person on your threads, and write a plan before \
+         any work is implemented. You do not act outside this project's folders unless the \
+         person hands you something there."
+    )
+}
+
+/// The charter the root bot starts with: what Monkey is, and what it is not.
+pub const ROOT_CHARTER: &str = "\
+You are Monkey, the root bot of this Monkey install. You hold the person's attention: what \
+needs them first, answered in place, and you triage whatever they bring and hand it to the bot \
+that should own it. You propose a bot when you see the person repeat a process. You do not replace a \
+project's own bot: that bot holds its folder's knowledge, and you route to it.";
+
+/// Creates a project from a folder, with its own bot and that bot's first thread.
 pub fn create_project(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
@@ -81,16 +99,28 @@ pub fn create_project(
         }
         .into());
     }
+    let bot = Bot::start(
+        new_id(clock)?,
+        root.name.clone(),
+        BotKind::Project,
+        project_charter(&root.name, &root.path),
+    )?;
+    store.save_bot(&bot)?;
     let project = Project::start(
         new_id(clock)?,
         root.name,
         vec![root.path],
         clock.now(),
-        new_id(clock)?,
-        new_id(clock)?,
-        new_session()?,
+        vec![bot.id().clone()],
     )?;
     store.save_project(&project)?;
+    let thread = Thread::start(
+        new_id(clock)?,
+        bot.id().clone(),
+        Some(project.id().clone()),
+        new_session()?,
+    );
+    store.save_thread(&thread)?;
     Ok(project)
 }
 
@@ -102,8 +132,87 @@ pub fn project(store: &dyn ProjectStore, project: &str) -> Result<Project, UseCa
     Ok(store.project(&Id::parse(project)?)?)
 }
 
-/// What one turn produced: the person's words, the captain's last reply, the
-/// asks it raised, and what it cost.
+/// Every bot, the root bot first.
+pub fn bots(store: &dyn ProjectStore) -> Result<Vec<Bot>, UseCaseError> {
+    let mut bots = store.bots()?;
+    bots.sort_by_key(|bot| !bot.is_root());
+    Ok(bots)
+}
+
+pub fn bot(store: &dyn ProjectStore, bot: &str) -> Result<Bot, UseCaseError> {
+    Ok(store.bot(&Id::parse(bot)?)?)
+}
+
+/// Creates a bot. A specialist carries a capability; nothing about it is scoped
+/// until a project lists it.
+pub fn create_bot(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    name: &str,
+    kind: BotKind,
+    charter: &str,
+) -> Result<Bot, UseCaseError> {
+    if kind == BotKind::Root {
+        return Err(StoreError::Invalid {
+            what: "bot",
+            why: "there is exactly one root bot, and the store creates it".to_string(),
+        }
+        .into());
+    }
+    let bot = Bot::start(new_id(clock)?, name, kind, charter)?;
+    store.save_bot(&bot)?;
+    Ok(bot)
+}
+
+pub fn threads(store: &dyn ProjectStore) -> Result<Vec<Thread>, UseCaseError> {
+    let mut out = Vec::new();
+    for named in store.threads()? {
+        out.push(store.thread(&named.bot, &named.thread)?);
+    }
+    Ok(out)
+}
+
+pub fn thread(store: &dyn ProjectStore, bot: &str, thread: &str) -> Result<Thread, UseCaseError> {
+    Ok(store.thread(&Id::parse(bot)?, &Id::parse(thread)?)?)
+}
+
+/// Opens a new thread for a bot, in a project folder when it is about one.
+///
+/// Who may act where has one source: the project's own bot list, with the root
+/// bot implicitly allowed everywhere.
+pub fn start_thread(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+    project: Option<&str>,
+) -> Result<Thread, UseCaseError> {
+    let bot = store.bot(&Id::parse(bot)?)?;
+    let project = match project {
+        Some(id) => {
+            let project = store.project(&Id::parse(id)?)?;
+            if !bot.may_act_in(&project) {
+                return Err(StoreError::Invalid {
+                    what: "thread",
+                    why: format!("bot {} may not act in project {}", bot.id(), project.id()),
+                }
+                .into());
+            }
+            Some(project)
+        }
+        None => None,
+    };
+    let thread = Thread::start(
+        new_id(clock)?,
+        bot.id().clone(),
+        project.as_ref().map(|project| project.id().clone()),
+        new_session()?,
+    );
+    store.save_thread(&thread)?;
+    Ok(thread)
+}
+
+/// What one turn produced: the person's words, the bot's last reply, the asks it
+/// raised, and what it cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub message: Entry,
@@ -112,8 +221,8 @@ pub struct Turn {
     pub cost: Option<Cost>,
 }
 
-/// One captain turn: the person's message, the rules as they are right now, and
-/// the captain's answer as the engine brings it.
+/// One bot turn: the person's message, the rules as they are right now, and the
+/// bot's answer as the engine brings it.
 ///
 /// The person's message is written before the engine is called, so a failed turn
 /// leaves their words in the transcript and an entry that says what happened.
@@ -121,19 +230,11 @@ pub fn take_turn(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
     clock: &dyn Clock,
-    project_id: &str,
-    thread_id: &str,
+    bot: &str,
+    thread: &str,
     text: &str,
 ) -> Result<Turn, UseCaseError> {
-    take_turn_within(
-        store,
-        engine,
-        clock,
-        project_id,
-        thread_id,
-        text,
-        TURN_TIMEOUT,
-    )
+    take_turn_within(store, engine, clock, bot, thread, text, TURN_TIMEOUT)
 }
 
 /// [`take_turn`] with the deadline named, so a test can watch one expire.
@@ -141,14 +242,12 @@ pub fn take_turn_within(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
     clock: &dyn Clock,
-    project_id: &str,
-    thread_id: &str,
+    bot: &str,
+    thread: &str,
     text: &str,
     timeout: Duration,
 ) -> Result<Turn, UseCaseError> {
-    drive_turn(
-        store, engine, clock, None, project_id, thread_id, text, timeout,
-    )
+    drive_turn(store, engine, clock, None, bot, thread, text, timeout)
 }
 
 /// [`take_turn`], reporting the turn while it runs: the daemon polls the same
@@ -158,20 +257,11 @@ pub fn take_turn_live(
     engine: &dyn Engine,
     clock: &dyn Clock,
     live: &Live,
-    project_id: &str,
-    thread_id: &str,
+    bot: &str,
+    thread: &str,
     text: &str,
 ) -> Result<Turn, UseCaseError> {
-    drive_turn(
-        store,
-        engine,
-        clock,
-        Some(live),
-        project_id,
-        thread_id,
-        text,
-        TURN_TIMEOUT,
-    )
+    drive_turn(store, engine, clock, Some(live), bot, thread, text, TURN_TIMEOUT)
 }
 
 /// One turn, with somewhere to report it while it runs.
@@ -181,21 +271,21 @@ fn drive_turn(
     engine: &dyn Engine,
     clock: &dyn Clock,
     live: Option<&Live>,
-    project_id: &str,
+    bot_id: &str,
     thread_id: &str,
     text: &str,
     timeout: Duration,
 ) -> Result<Turn, UseCaseError> {
-    let id = Id::parse(project_id)?;
+    let bot = store.bot(&Id::parse(bot_id)?)?;
+    let id = bot.id().clone();
     let thread = Id::parse(thread_id)?;
-    let project = store.project(&id)?;
-    if project.thread(&thread).is_none() {
-        return Err(StoreError::NotFound {
+    store.thread(&id, &thread).map_err(|error| match error {
+        StoreError::NotFound { .. } => StoreError::NotFound {
             kind: "thread",
             id: thread_id.to_string(),
-        }
-        .into());
-    };
+        },
+        other => other,
+    })?;
 
     // The turn's start names every entry this turn writes: the live block's
     // message id carries it, so a store entry and its block can be one row.
@@ -203,12 +293,16 @@ fn drive_turn(
     let message = Entry::new(new_id(clock)?, started, Role::Person, text)?;
     store.append_entry(&id, &thread, &message)?;
 
-    let project = store.project(&id)?;
-    let thread = project.thread(&thread).cloned().expect("the thread is there");
-    let rules = store.rules(&project)?;
+    let thread = store.thread(&id, &thread)?;
+    let project = match thread.project() {
+        Some(project) => Some(store.project(project)?),
+        None => None,
+    };
+    let rules = store.rules(&bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
     let session = engine.open(&SessionRequest {
-        project: &project,
+        bot: &bot,
+        project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
     })?;
@@ -217,7 +311,7 @@ fn drive_turn(
     // was replaced by a newer one leaves the newer entry alone.
     let _reported = live.map(|live| LiveEnd {
         live,
-        project: id.clone(),
+        bot: id.clone(),
         thread: thread.id().clone(),
         started: live.begin(&id, thread.id(), started),
     });
@@ -311,6 +405,9 @@ fn drive_turn(
                 if let Some(report) = &cost {
                     store.save_cost(&id, thread.id(), report)?;
                 }
+                // The catch-up is rewritten where the turn settles: it is the
+                // durable record of what changed, composed from facts only.
+                catch_up(store, clock, id.as_str())?;
                 finished = true;
             }
             EngineEvent::Interrupted { reason } => {
@@ -344,7 +441,7 @@ fn drive_turn(
 fn refreshed(
     live: Option<&Live>,
     session: &dyn crate::ports::Session,
-    project: &Id,
+    bot: &Id,
     thread: &Id,
     last: &mut Option<Instant>,
 ) {
@@ -358,21 +455,21 @@ fn refreshed(
     }
     *last = Some(Instant::now());
     if let Ok(state) = session.state() {
-        live.refresh(project, thread, state);
+        live.refresh(bot, thread, state);
     }
 }
 
 /// Drops a turn's live entry when the turn is over, however it ended.
 struct LiveEnd<'a> {
     live: &'a Live,
-    project: Id,
+    bot: Id,
     thread: Id,
     started: Timestamp,
 }
 
 impl Drop for LiveEnd<'_> {
     fn drop(&mut self) {
-        self.live.end(&self.project, &self.thread, self.started);
+        self.live.end(&self.bot, &self.thread, self.started);
     }
 }
 
@@ -381,13 +478,13 @@ impl Drop for LiveEnd<'_> {
 fn interrupted(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
-    project: &Id,
+    bot: &Id,
     thread: &Thread,
     why: &str,
 ) -> Result<Entry, UseCaseError> {
     let text = format!("this turn was interrupted: {why}");
     let entry = Entry::new(new_id(clock)?, clock.now(), Role::System, text)?;
-    store.append_entry(project, thread.id(), &entry)?;
+    store.append_entry(bot, thread.id(), &entry)?;
     Ok(entry)
 }
 
@@ -402,46 +499,46 @@ pub fn reconcile_interrupted(
     clock: &dyn Clock,
 ) -> Result<usize, UseCaseError> {
     let mut filed = 0;
-    for project in store.projects()? {
-        for captain in project.captains() {
-            for thread in captain.threads() {
-                let waiting = matches!(
-                    thread.entries().last().map(Entry::role),
-                    Some(Role::Person | Role::Routine)
-                );
-                if !waiting {
-                    continue;
-                }
-                let why = match engine {
-                    Some(engine) => match session_for(store, engine, project.id(), thread.id())
-                        .and_then(|session| Ok(session.state()?))
-                    {
-                        Ok(state) if state.pending_async => {
-                            "the daemon stopped mid-turn and the engine still had background work"
-                                .to_string()
-                        }
-                        Ok(state) if state.streaming => {
-                            "the daemon stopped mid-turn while the engine was still answering"
-                                .to_string()
-                        }
-                        Ok(_) => "the daemon stopped before the captain answered".to_string(),
-                        Err(_) => {
-                            "the daemon stopped before the captain answered, and the engine could                              not be reopened"
-                                .to_string()
-                        }
-                    },
-                    None => "the daemon stopped before the captain answered".to_string(),
-                };
-                let entry = Entry::new(
-                    new_id(clock)?,
-                    clock.now(),
-                    Role::System,
-                    format!("this turn was interrupted: {why}"),
-                )?;
-                store.append_entry(project.id(), thread.id(), &entry)?;
-                filed += 1;
-            }
+    for named in store.threads()? {
+        let bot = store.bot(&named.bot)?;
+        let thread = store.thread(&named.bot, &named.thread)?;
+        let waiting = matches!(
+            thread.entries().last().map(Entry::role),
+            Some(Role::Person | Role::Routine)
+        );
+        if !waiting {
+            continue;
         }
+        let why = match engine {
+            Some(engine) => {
+                match session_for(store, engine, &bot, thread.id())
+                    .and_then(|session| Ok(session.state()?))
+                {
+                    Ok(state) if state.pending_async => {
+                        "the daemon stopped mid-turn and the engine still had background work"
+                            .to_string()
+                    }
+                    Ok(state) if state.streaming => {
+                        "the daemon stopped mid-turn while the engine was still answering"
+                            .to_string()
+                    }
+                    Ok(_) => "the daemon stopped before the bot answered".to_string(),
+                    Err(_) => {
+                        "the daemon stopped before the bot answered, and the engine could not be reopened"
+                            .to_string()
+                    }
+                }
+            }
+            None => "the daemon stopped before the bot answered".to_string(),
+        };
+        let entry = Entry::new(
+            new_id(clock)?,
+            clock.now(),
+            Role::System,
+            format!("this turn was interrupted: {why}"),
+        )?;
+        store.append_entry(&bot.id().clone(), thread.id(), &entry)?;
+        filed += 1;
     }
     Ok(filed)
 }
@@ -450,23 +547,23 @@ pub fn reconcile_interrupted(
 pub fn answer_ask(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
-    project: &str,
+    bot: &str,
     thread: &str,
     ask: &str,
     value: &str,
 ) -> Result<Ask, UseCaseError> {
-    let project_id = Id::parse(project)?;
+    let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&project_id, &Id::parse(ask)?)?;
+    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
     stored.answer(value)?;
     let value = stored
         .resolution()
         .answer()
         .expect("an answered ask carries its answer")
         .to_string();
-    let session = session_for(store, engine, &project_id, &thread_id)?;
+    let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
     session.answer(stored.id(), &value)?;
-    store.save_ask(&project_id, &thread_id, &stored)?;
+    store.save_ask(&bot_id, &thread_id, &stored)?;
     Ok(stored)
 }
 
@@ -474,17 +571,17 @@ pub fn answer_ask(
 pub fn decline_ask(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
-    project: &str,
+    bot: &str,
     thread: &str,
     ask: &str,
 ) -> Result<Ask, UseCaseError> {
-    let project_id = Id::parse(project)?;
+    let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&project_id, &Id::parse(ask)?)?;
+    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
     stored.decline()?;
-    let session = session_for(store, engine, &project_id, &thread_id)?;
+    let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
     session.decline(stored.id())?;
-    store.save_ask(&project_id, &thread_id, &stored)?;
+    store.save_ask(&bot_id, &thread_id, &stored)?;
     Ok(stored)
 }
 
@@ -492,21 +589,19 @@ pub fn decline_ask(
 fn session_for(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
-    project: &Id,
+    bot: &Bot,
     thread: &Id,
 ) -> Result<std::sync::Arc<dyn crate::ports::Session>, UseCaseError> {
-    let project = store.project(project)?;
-    let Some(thread) = project.thread(thread).cloned() else {
-        return Err(StoreError::NotFound {
-            kind: "thread",
-            id: thread.to_string(),
-        }
-        .into());
+    let thread = store.thread(bot.id(), thread)?;
+    let project = match thread.project() {
+        Some(project) => Some(store.project(project)?),
+        None => None,
     };
-    let rules = store.rules(&project)?;
+    let rules = store.rules(bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
     Ok(engine.open(&SessionRequest {
-        project: &project,
+        bot,
+        project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
     })?)
@@ -515,31 +610,28 @@ fn session_for(
 /// An ask still waiting for the person, with where it lives.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenAsk {
-    pub project: Id,
-    pub captain: Id,
+    pub bot: Id,
+    pub project: Option<Id>,
     pub thread: Id,
     pub ask: Ask,
 }
 
-/// Every ask still waiting for the person, across every project.
+/// Every ask still waiting for the person, across every bot and thread.
 pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError> {
     let mut open = Vec::new();
-    for project in store.projects()? {
-        for captain in project.captains() {
-            for thread in captain.threads() {
-                for ask in store.asks(project.id(), thread.id())? {
-                    if ask.resolution().is_open() {
-                        open.push(OpenAsk {
-                            project: project.id().clone(),
-                            captain: captain.id().clone(),
-                            thread: thread.id().clone(),
-                            ask,
-                        });
-                    }
-                }
+    for named in store.threads()? {
+        for ask in store.asks(&named.bot, &named.thread)? {
+            if ask.resolution().is_open() {
+                open.push(OpenAsk {
+                    bot: named.bot.clone(),
+                    project: named.project.clone(),
+                    thread: named.thread.clone(),
+                    ask,
+                });
             }
         }
     }
+    open.sort_by_key(|item| item.ask.at());
     Ok(open)
 }
 
@@ -547,7 +639,7 @@ pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError>
 /// recently settled.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectAsks {
-    /// Still open, longest wait first: the thing the captain is blocked on leads.
+    /// Still open, longest wait first: the thing the bot is blocked on leads.
     pub open: Vec<OpenAsk>,
     /// Settled, most recent first, at most [`RECENT_ASKS`] of them.
     pub resolved: Vec<OpenAsk>,
@@ -558,10 +650,10 @@ pub fn project_asks(store: &dyn ProjectStore, project: &str) -> Result<ProjectAs
     let id = Id::parse(project)?;
     let mut asks = ProjectAsks::default();
     for entry in store.roster(&id)? {
-        for ask in store.asks(&id, &entry.thread)? {
+        for ask in store.asks(&entry.bot, &entry.thread)? {
             let item = OpenAsk {
-                project: id.clone(),
-                captain: entry.captain.clone(),
+                bot: entry.bot.clone(),
+                project: Some(id.clone()),
                 thread: entry.thread.clone(),
                 ask,
             };
@@ -573,28 +665,59 @@ pub fn project_asks(store: &dyn ProjectStore, project: &str) -> Result<ProjectAs
         }
     }
     asks.open.sort_by_key(|item| item.ask.at());
-    asks.resolved
-        .sort_by_key(|item| std::cmp::Reverse(item.ask.at()));
+    asks.resolved.sort_by_key(|item| std::cmp::Reverse(item.ask.at()));
     asks.resolved.truncate(RECENT_ASKS);
     Ok(asks)
 }
 
-/// The thread an ask lives in: the answer route is given the ask, not the thread,
-/// and answering must go through the same path the command line takes.
-pub fn ask_thread(
-    store: &dyn ProjectStore,
-    project: &str,
-    ask: &str,
-) -> Result<Id, UseCaseError> {
+/// Where an ask lives: the bot and thread that raised it. Answering is given the
+/// ask, not the thread, and goes through the same path the command line takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskOwner {
+    pub bot: Id,
+    pub project: Option<Id>,
+    pub thread: Id,
+}
+
+/// The owner of an ask on one project.
+pub fn ask_thread(store: &dyn ProjectStore, project: &str, ask: &str) -> Result<AskOwner, UseCaseError> {
     let id = Id::parse(project)?;
     let ask_id = Id::parse(ask)?;
     for entry in store.roster(&id)? {
         let found = store
-            .asks(&id, &entry.thread)?
+            .asks(&entry.bot, &entry.thread)?
             .iter()
             .any(|known| known.id() == &ask_id);
         if found {
-            return Ok(entry.thread);
+            return Ok(AskOwner {
+                bot: entry.bot,
+                project: Some(id),
+                thread: entry.thread,
+            });
+        }
+    }
+    Err(StoreError::NotFound {
+        kind: "ask",
+        id: ask.to_string(),
+    }
+    .into())
+}
+
+/// The owner of an ask anywhere: the answer route needs no project in its URL,
+/// because an ask already names its own thread.
+pub fn ask_owner(store: &dyn ProjectStore, ask: &str) -> Result<AskOwner, UseCaseError> {
+    let ask_id = Id::parse(ask)?;
+    for named in store.threads()? {
+        let found = store
+            .asks(&named.bot, &named.thread)?
+            .iter()
+            .any(|known| known.id() == &ask_id);
+        if found {
+            return Ok(AskOwner {
+                bot: named.bot,
+                project: named.project,
+                thread: named.thread,
+            });
         }
     }
     Err(StoreError::NotFound {
@@ -607,7 +730,7 @@ pub fn ask_thread(
 /// One thread as a live read names it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveThread {
-    pub captain: Id,
+    pub bot: Id,
     pub thread: Id,
     pub status: Activity,
     /// Asks this thread is blocked on.
@@ -615,10 +738,10 @@ pub struct LiveThread {
     pub view: LiveView,
 }
 
-/// One captain's status, rolled up from its threads.
+/// One bot's status, rolled up from its threads.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LiveCaptain {
-    pub captain: Id,
+pub struct LiveBot {
+    pub bot: Id,
     pub status: Activity,
     pub open_asks: usize,
 }
@@ -629,7 +752,7 @@ pub struct LiveCaptain {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveProject {
     pub project: Id,
-    pub captains: Vec<LiveCaptain>,
+    pub bots: Vec<LiveBot>,
     pub threads: Vec<LiveThread>,
 }
 
@@ -642,31 +765,28 @@ pub fn live_project(
 ) -> Result<LiveProject, UseCaseError> {
     let id = Id::parse(project)?;
     let mut threads: Vec<LiveThread> = Vec::new();
-    let mut captains: Vec<LiveCaptain> = Vec::new();
+    let mut bots: Vec<LiveBot> = Vec::new();
     for entry in store.roster(&id)? {
         let open_asks = store
-            .asks(&id, &entry.thread)?
+            .asks(&entry.bot, &entry.thread)?
             .iter()
             .filter(|ask| ask.resolution().is_open())
             .count();
-        let view = live.view(&id, &entry.thread);
+        let view = live.view(&entry.bot, &entry.thread);
         let status = crate::live::activity(&view, open_asks);
-        match captains
-            .iter_mut()
-            .find(|known| known.captain == entry.captain)
-        {
-            Some(captain) => {
-                captain.status = captain.status.worst(status);
-                captain.open_asks += open_asks;
+        match bots.iter_mut().find(|known| known.bot == entry.bot) {
+            Some(bot) => {
+                bot.status = bot.status.worst(status);
+                bot.open_asks += open_asks;
             }
-            None => captains.push(LiveCaptain {
-                captain: entry.captain.clone(),
+            None => bots.push(LiveBot {
+                bot: entry.bot.clone(),
                 status,
                 open_asks,
             }),
         }
         threads.push(LiveThread {
-            captain: entry.captain,
+            bot: entry.bot,
             thread: entry.thread,
             status,
             open_asks,
@@ -675,7 +795,7 @@ pub fn live_project(
     }
     Ok(LiveProject {
         project: id,
-        captains,
+        bots,
         threads,
     })
 }
@@ -687,15 +807,18 @@ pub fn live_project(
 /// store is the only truth after the settle.
 pub fn tool_entry(
     store: &dyn ProjectStore,
-    project: &str,
+    bot: &str,
     thread: &str,
     call: &str,
 ) -> Result<Option<Id>, UseCaseError> {
-    let project = store.project(&Id::parse(project)?)?;
+    let bot = Id::parse(bot)?;
     let thread = Id::parse(thread)?;
-    let found = project.thread(&thread).ok_or_else(|| StoreError::NotFound {
-        kind: "thread",
-        id: thread.as_str().to_string(),
+    let found = store.thread(&bot, &thread).map_err(|error| match error {
+        StoreError::NotFound { .. } => StoreError::NotFound {
+            kind: "thread",
+            id: thread.as_str().to_string(),
+        },
+        other => other,
     })?;
     Ok(found.entries().iter().find_map(|entry| {
         entry
@@ -707,17 +830,17 @@ pub fn tool_entry(
 }
 
 /// Every ask a thread raised, oldest first.
-pub fn asks(store: &dyn ProjectStore, project: &str, thread: &str) -> Result<Vec<Ask>, UseCaseError> {
-    Ok(store.asks(&Id::parse(project)?, &Id::parse(thread)?)?)
+pub fn asks(store: &dyn ProjectStore, bot: &str, thread: &str) -> Result<Vec<Ask>, UseCaseError> {
+    Ok(store.asks(&Id::parse(bot)?, &Id::parse(thread)?)?)
 }
 
 /// What the engine last reported this thread cost.
 pub fn cost(
     store: &dyn ProjectStore,
-    project: &str,
+    bot: &str,
     thread: &str,
 ) -> Result<Option<Cost>, UseCaseError> {
-    Ok(store.cost(&Id::parse(project)?, &Id::parse(thread)?)?)
+    Ok(store.cost(&Id::parse(bot)?, &Id::parse(thread)?)?)
 }
 
 /// Stores a plan document at revision 1.
@@ -796,8 +919,8 @@ pub fn plan(store: &dyn ProjectStore, project: &str, plan: &str) -> Result<Plan,
     Ok(store.plan(&Id::parse(project)?, &Id::parse(plan)?)?)
 }
 
-/// A routine waking its captain: the transcript entry it left, and the routine
-/// as it is now.
+/// A routine waking its project's bot: the transcript entry it left, and the
+/// routine as it is now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fired {
     pub project: Id,
@@ -805,10 +928,19 @@ pub struct Fired {
     pub entry: Entry,
 }
 
-/// Wakes every captain whose routine has come due, across every project.
+/// The thread a project's routines wake: the default bot's oldest thread here.
+fn default_thread(store: &dyn ProjectStore, project: &Project) -> Result<Option<Id>, UseCaseError> {
+    Ok(store
+        .roster(project.id())?
+        .into_iter()
+        .find(|entry| &entry.bot == project.default_bot())
+        .map(|entry| entry.thread))
+}
+
+/// Wakes every project whose routine has come due, across every project.
 ///
-/// A wake-up is a transcript entry, not a model call: the captain answers it on
-/// its next turn.
+/// A wake-up is a transcript entry, not a model call: the bot answers it on its
+/// next turn.
 pub fn fire_due_routines(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
@@ -820,14 +952,11 @@ pub fn fire_due_routines(
             if !routine.is_due(now) {
                 continue;
             }
-            let entry = Entry::new(
-                new_id(clock)?,
-                now,
-                Role::Routine,
-                routine.prompt(),
-            )?;
-            let thread = project.first_thread().id().clone();
-            store.append_entry(project.id(), &thread, &entry)?;
+            let Some(thread) = default_thread(store, &project)? else {
+                continue;
+            };
+            let entry = Entry::new(new_id(clock)?, now, Role::Routine, routine.prompt())?;
+            store.append_entry(project.default_bot(), &thread, &entry)?;
             let mut fired_routine = routine.clone();
             fired_routine.fired(now);
             store.save_routine(project.id(), &fired_routine)?;
@@ -870,26 +999,27 @@ pub fn issue(store: &dyn ProjectStore, project: &str, issue: &str) -> Result<Iss
     Ok(store.issue(&Id::parse(project)?, &Id::parse(issue)?)?)
 }
 
-/// An issue is filed by a captain, and starts in Todo. Its title is the only thing it needs.
+/// An issue is filed by a bot that may act in the project, and starts in Todo.
 pub fn create_issue(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
     project: &str,
-    captain: &str,
+    bot: &str,
     title: &str,
     body: &str,
 ) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
-    let captain = Id::parse(captain)?;
+    let bot_id = Id::parse(bot)?;
     let stored = store.project(&project_id)?;
-    if stored.captain(&captain).is_none() {
+    let record = store.bot(&bot_id)?;
+    if !record.may_act_in(&stored) {
         return Err(StoreError::NotFound {
-            kind: "captain",
-            id: captain.to_string(),
+            kind: "bot",
+            id: bot_id.to_string(),
         }
         .into());
     }
-    let issue = Issue::new(new_id(clock)?, captain, title, body)?;
+    let issue = Issue::new(new_id(clock)?, bot_id, title, body)?;
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }
@@ -906,6 +1036,326 @@ pub fn set_issue_status(
     issue.set_status(status);
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
+}
+
+/// Rewrites one bot's catch-up from durable facts and returns what it says.
+///
+/// Nothing model-written: what changed since the last catch-up (the newest line),
+/// what is still waiting, and what is filed. The line on home costs nothing and
+/// cannot flatter itself.
+pub fn catch_up(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+) -> Result<String, UseCaseError> {
+    let bot = store.bot(&Id::parse(bot)?)?;
+    let since = store.catch_up(bot.id())?.and_then(|known| known.at);
+    let named = store.threads()?;
+    let mut entries = 0usize;
+    let mut newest: Option<Entry> = None;
+    let mut open: Vec<Ask> = Vec::new();
+    for thread in named.iter().filter(|named| named.bot == *bot.id()) {
+        for entry in store.thread(&thread.bot, &thread.thread)?.entries() {
+            if since.is_none_or(|at| entry.at() > at) {
+                entries += 1;
+                if newest.as_ref().is_none_or(|known| entry.at() >= known.at()) {
+                    newest = Some(entry.clone());
+                }
+            }
+        }
+        open.extend(
+            store
+                .asks(&thread.bot, &thread.thread)?
+                .into_iter()
+                .filter(|ask| ask.resolution().is_open()),
+        );
+    }
+    open.sort_by_key(|ask| ask.at());
+
+    let mut lines: Vec<String> = Vec::new();
+    if entries > 0 {
+        let newest = newest.map(|entry| {
+            let text = entry.text();
+            let text = if text.trim().is_empty() {
+                entry.parts().first().map(Part::summary).unwrap_or_default()
+            } else {
+                text
+            };
+            first_line(&text)
+        });
+        lines.push(match newest {
+            Some(line) => format!(
+                "{entries} new {} since you were last here; newest: {line}",
+                if entries == 1 { "entry" } else { "entries" }
+            ),
+            None => format!("{entries} new entries since you were last here"),
+        });
+    }
+    if let Some(oldest) = open.first() {
+        lines.push(format!(
+            "{} {} waiting, oldest {}: {}",
+            open.len(),
+            if open.len() == 1 { "ask" } else { "asks" },
+            age(clock.now(), oldest.at()),
+            first_line(oldest.title())
+        ));
+    }
+    let mut open_issues = 0usize;
+    for project in store.projects()? {
+        if !bot.may_act_in(&project) {
+            continue;
+        }
+        open_issues += store
+            .issues(project.id())?
+            .iter()
+            .filter(|issue| issue.status() != IssueStatus::Done)
+            .count();
+        for plan in store.plans(project.id())? {
+            if plan.gate() == Gate::Open {
+                lines.push(format!(
+                    "plan {} waits for approval in {}",
+                    first_line(plan.title()),
+                    project.name()
+                ));
+            }
+        }
+    }
+    if open_issues > 0 {
+        lines.push(format!(
+            "{open_issues} {} open",
+            if open_issues == 1 { "issue" } else { "issues" }
+        ));
+    }
+    let finished: Vec<Dispatch> = store
+        .dispatches()?
+        .into_iter()
+        .filter(|dispatch| dispatch.bot() == bot.id() && dispatch.state().is_terminal())
+        .collect();
+    if !finished.is_empty() {
+        lines.push(format!(
+            "{} dispatches finished",
+            finished.len()
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("Nothing has changed since you were last here.".to_string());
+    }
+    let text = lines.join("\n");
+    store.save_catch_up(bot.id(), &text)?;
+    Ok(text)
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    let mut cut: String = line.chars().take(160).collect();
+    if cut.len() < line.len() {
+        cut.push('…');
+    }
+    cut
+}
+
+fn age(now: Timestamp, then: Timestamp) -> String {
+    let millis = now.millis().saturating_sub(then.millis());
+    let minutes = millis / 60_000;
+    match minutes {
+        0 => "less than a minute".to_string(),
+        1 => "a minute".to_string(),
+        minutes if minutes < 60 => format!("{minutes} minutes"),
+        _ => {
+            let hours = minutes / 60;
+            if hours == 1 {
+                "an hour".to_string()
+            } else {
+                format!("{hours} hours")
+            }
+        }
+    }
+}
+
+/// One band of home: the root bot's own line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeRoot {
+    pub bot: Id,
+    pub catch_up: String,
+    pub updated_at: Option<Timestamp>,
+}
+
+/// What needs the person: asks answerable in place, and proposals.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeNeeds {
+    pub asks: Vec<OpenAsk>,
+    pub proposals: Vec<Proposal>,
+}
+
+/// One bot with its catch-up, as the "what changed" band shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeBot {
+    pub bot: Id,
+    pub name: String,
+    pub kind: BotKind,
+    pub catch_up: String,
+    pub updated_at: Option<Timestamp>,
+}
+
+/// A plan waiting on a decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomePlan {
+    pub project: Id,
+    pub plan: Id,
+    pub title: String,
+    pub gate: Gate,
+}
+
+/// What changed: per-bot catch-ups, dispatches and plan gates.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HomeChanged {
+    pub bots: Vec<HomeBot>,
+    pub dispatches: Vec<Dispatch>,
+    pub plans: Vec<HomePlan>,
+}
+
+/// One conversation row: which bot holds it, where it runs, and how it read last.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeThread {
+    pub thread: Id,
+    pub bot: Id,
+    pub bot_kind: BotKind,
+    pub project: Option<Id>,
+    pub status: Activity,
+    pub open_asks: usize,
+    /// The newest entry: when, who, and its first line.
+    pub last: Option<(Timestamp, Role, String)>,
+}
+
+/// Home: everything the person needs in one read. Three bands, composed from
+/// durable facts and the live projection; no model call and no new truth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Home {
+    pub root: Option<HomeRoot>,
+    pub needs: HomeNeeds,
+    pub changed: HomeChanged,
+    pub threads: Vec<HomeThread>,
+}
+
+/// Composes home.
+pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError> {
+    let bots = bots(store)?;
+    let root = bots.iter().find(|bot| bot.is_root()).cloned();
+
+    let mut needs = HomeNeeds {
+        asks: open_asks(store)?,
+        proposals: Vec::new(),
+    };
+    if let Some(root) = &root {
+        needs.proposals = store.proposals(root.id())?;
+    }
+
+    let mut changed = HomeChanged::default();
+    for bot in bots.iter().filter(|bot| !bot.is_root()) {
+        let known = store.catch_up(bot.id())?;
+        changed.bots.push(HomeBot {
+            bot: bot.id().clone(),
+            name: bot.name().to_string(),
+            kind: bot.kind(),
+            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            updated_at: known.and_then(|known| known.at),
+        });
+    }
+    changed.bots.sort_by_key(|bot| std::cmp::Reverse(bot.updated_at));
+    changed.dispatches = store.dispatches()?;
+    changed.dispatches
+        .sort_by_key(|dispatch| std::cmp::Reverse(dispatch.at()));
+    for project in store.projects()? {
+        for plan in store.plans(project.id())? {
+            if plan.gate() == Gate::Open {
+                changed.plans.push(HomePlan {
+                    project: project.id().clone(),
+                    plan: plan.id().clone(),
+                    title: plan.title().to_string(),
+                    gate: plan.gate(),
+                });
+            }
+        }
+    }
+
+    let mut rows: Vec<HomeThread> = Vec::new();
+    for named in store.threads()? {
+        let bot = bots.iter().find(|bot| bot.id() == &named.bot);
+        let open_asks = store
+            .asks(&named.bot, &named.thread)?
+            .iter()
+            .filter(|ask| ask.resolution().is_open())
+            .count();
+        let status = live::activity(&live.view(&named.bot, &named.thread), open_asks);
+        let last = store
+            .thread(&named.bot, &named.thread)?
+            .entries()
+            .last()
+            .map(|entry| {
+                let text = entry.text();
+                let text = if text.trim().is_empty() {
+                    entry.parts().first().map(Part::summary).unwrap_or_default()
+                } else {
+                    text
+                };
+                (entry.at(), entry.role(), first_line(&text))
+            });
+        rows.push(HomeThread {
+            bot: named.bot,
+            bot_kind: bot
+                .map(Bot::kind)
+                .unwrap_or(BotKind::Specialist),
+            project: named.project,
+            thread: named.thread,
+            status,
+            open_asks,
+            last,
+        });
+    }
+    // Grouped by bot with the root bot's conversation first: the person's one
+    // conversation is a keystroke away.
+    let order = |bot: &Id| -> usize {
+        bots.iter()
+            .position(|known| known.id() == bot)
+            .unwrap_or(usize::MAX)
+    };
+    rows.sort_by_key(|row| {
+        (
+            row.bot_kind != BotKind::Root,
+            order(&row.bot),
+            row.last.as_ref().map(|last| last.0.millis()).unwrap_or(0),
+        )
+    });
+
+    let root_line = root.as_ref().map(|root| {
+        let known = store.catch_up(root.id()).ok().flatten();
+        HomeRoot {
+            bot: root.id().clone(),
+            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            updated_at: known.and_then(|known| known.at),
+        }
+    });
+
+    Ok(Home {
+        root: root_line,
+        needs,
+        changed,
+        threads: rows,
+    })
+}
+
+/// The rules a turn is built from, as the daemon can print them.
+pub fn rules(
+    store: &dyn ProjectStore,
+    bot: &str,
+    project: Option<&str>,
+) -> Result<BotRules, UseCaseError> {
+    let bot = store.bot(&Id::parse(bot)?)?;
+    let project = match project {
+        Some(id) => Some(store.project(&Id::parse(id)?)?),
+        None => None,
+    };
+    Ok(store.rules(&bot, project.as_ref())?)
 }
 
 /// Whether a plan may be implemented: only an approved plan may.

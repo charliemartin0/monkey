@@ -1,5 +1,5 @@
 //! The filesystem adapter: what lands on disk, and what reads back after the
-//! store is reopened.
+//! store is reopened. Includes the in-place upgrade of a version 1 project.
 
 use std::fs;
 use std::path::Path;
@@ -14,8 +14,8 @@ use monkey_app::ports::{
 };
 use monkey_app::use_cases;
 use monkey_domain::{
-    AnnotationKind, Ask, Entry, Gate, IssueStatus, Part, Point, Role, Routine, Series, SessionId,
-    Timestamp,
+    AnnotationKind, Ask, BotKind, Entry, Gate, Id, IssueStatus, Part, Point, Role, Routine, Series,
+    SessionId, Timestamp,
 };
 use monkey_fs::FsStore;
 use tempfile::TempDir;
@@ -72,11 +72,11 @@ impl Session for EchoTurn {
         Ok(self.events.lock().unwrap().pop_front())
     }
 
-    fn answer(&self, _ask: &monkey_domain::Id, _value: &str) -> Result<(), EngineError> {
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
         Err(EngineError::Unconfigured("no dialogs here".into()))
     }
 
-    fn decline(&self, _ask: &monkey_domain::Id) -> Result<(), EngineError> {
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
         Err(EngineError::Unconfigured("no dialogs here".into()))
     }
 
@@ -101,83 +101,118 @@ fn session(tail: char) -> SessionId {
     SessionId::parse(format!("23557197-b940-4ce3-9c74-aa101cb9e43{tail}")).unwrap()
 }
 
+fn id(value: &str) -> Id {
+    Id::parse(value).unwrap()
+}
+
 fn folder(root: &Path, name: &str) -> std::path::PathBuf {
     let folder = root.join(name);
     fs::create_dir_all(&folder).unwrap();
     folder
 }
 
+/// A project with its own bot, and that bot's thread.
+struct Made {
+    project: Id,
+    bot: Id,
+    thread: Id,
+}
+
+fn created(store: &FsStore, tmp: &TempDir, name: &str) -> Made {
+    let folder = folder(tmp.path(), name);
+    let project = use_cases::create_project(store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let roster = store.roster(project.id()).unwrap();
+    let first = roster.first().expect("a project starts with a thread");
+    Made {
+        project: project.id().clone(),
+        bot: first.bot.clone(),
+        thread: first.thread.clone(),
+    }
+}
+
 #[test]
-fn creating_a_project_writes_its_captain_and_keeps_agents_md_out_of_kit_state() {
+fn creating_a_project_writes_its_bot_and_keeps_agents_md_out_of_kit_state() {
     let tmp = TempDir::new().unwrap();
     let folder = folder(tmp.path(), "demo");
     fs::write(folder.join("AGENTS.md"), "Run the tests first.\n").unwrap();
     let store = FsStore::open(tmp.path().join("state")).unwrap();
 
-    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let made = created(&store, &tmp, "demo");
 
-    let dir = store.root().join("projects").join(project.id().as_str());
-    for file in ["project.toml", "captain.md", "notes.md", "crew.md"] {
-        assert!(dir.join(file).is_file(), "{file} should exist");
-    }
+    let dir = store.root().join("projects").join(made.project.as_str());
+    assert!(dir.join("project.toml").is_file());
+    assert!(dir.join("crew.md").is_file());
     assert!(!dir.join("AGENTS.md").exists(), "AGENTS.md stays with the code");
     assert!(
         dir.join("threads")
-            .join(project.first_thread().id().as_str())
+            .join(made.thread.as_str())
+            .join("thread.toml")
+            .is_file(),
+        "a thread has its own file"
+    );
+    assert!(
+        dir.join("threads")
+            .join(made.thread.as_str())
             .join("transcript.jsonl")
             .is_file()
     );
     assert!(dir.join("routines").is_dir());
     assert!(dir.join("plans").is_dir());
 
-    let captain = fs::read_to_string(dir.join("captain.md")).unwrap();
-    assert!(captain.contains("Captain for demo"), "{captain}");
+    let bot_dir = store.root().join("bots").join(made.bot.as_str());
+    for file in ["bot.toml", "rules.md", "notes.md", "catch-up.md"] {
+        assert!(bot_dir.join(file).is_file(), "{file} should exist");
+    }
+    let record = fs::read_to_string(bot_dir.join("bot.toml")).unwrap();
+    assert!(record.contains("kind = \"project\""), "{record}");
+    assert!(record.contains("You are demo, the bot for the demo project"), "{record}");
+
     let manifest = fs::read_to_string(dir.join("project.toml")).unwrap();
-    assert!(manifest.contains("[[captains]]"), "{manifest}");
-    assert!(manifest.contains(project.first_thread().id().as_str()), "{manifest}");
+    assert!(manifest.contains("version = 2"), "{manifest}");
+    assert!(manifest.contains(&format!("bots = [\"{}\"]", made.bot)), "{manifest}");
+    assert!(!manifest.contains("[[captains]]"), "{manifest}");
     assert!(manifest.contains("demo"), "{manifest}");
 }
 
 #[test]
 fn a_project_and_its_conversation_read_back_after_reopening() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "talk");
     let root = tmp.path().join("state");
-    let project = {
+    let made = {
         let store = FsStore::open(&root).unwrap();
-        let project =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        let made = created(&store, &tmp, "talk");
         use_cases::take_turn(
             &store,
             &EchoEngine,
             &FixedClock,
-            project.id().as_str(),
-            project.first_thread().id().as_str(),
+            made.bot.as_str(),
+            made.thread.as_str(),
             "hello",
         )
         .unwrap();
-        project
+        made
     };
 
     let store = FsStore::open(&root).unwrap();
     let listed = store.projects().unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id(), project.id());
-    let transcript = &listed[0].first_thread().entries();
+    assert_eq!(listed[0].id(), &made.project);
+    let thread = store.thread(&made.bot, &made.thread).unwrap();
+    let transcript = thread.entries();
     assert_eq!(transcript.len(), 2);
     assert_eq!(transcript[0].text(), "hello");
     assert_eq!(transcript[1].text(), "you said: hello");
-    assert_eq!(transcript[1].role(), monkey_domain::Role::Captain);
+    assert_eq!(transcript[1].role(), Role::Captain);
+    assert_eq!(thread.project(), Some(&made.project), "the folder is where it lives");
+    assert_eq!(thread.bot(), &made.bot);
 }
 
 #[test]
 fn a_multi_part_entry_round_trips_through_the_store() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "parts");
     let root = tmp.path().join("state");
     let store = FsStore::open(&root).unwrap();
-    let project =
-        use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let made = created(&store, &tmp, "parts");
 
     let parts = vec![
         Part::text("Numbers for the week."),
@@ -199,20 +234,12 @@ fn a_multi_part_entry_round_trips_through_the_store() {
         .unwrap(),
         Part::report("Write-up", "Quiet Monday.").unwrap(),
     ];
-    let entry = Entry::from_parts(
-        monkey_domain::Id::parse("e1").unwrap(),
-        FixedClock.now(),
-        Role::Captain,
-        parts.clone(),
-    )
-    .unwrap();
-    store
-        .append_entry(project.id(), project.first_thread().id(), &entry)
-        .unwrap();
+    let entry = Entry::from_parts(id("e1"), FixedClock.now(), Role::Captain, parts.clone()).unwrap();
+    store.append_entry(&made.bot, &made.thread, &entry).unwrap();
 
     let reopened = FsStore::open(&root).unwrap();
-    let stored = reopened.project(project.id()).unwrap();
-    let read = &stored.first_thread().entries()[0];
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
+    let read = &stored.entries()[0];
     assert_eq!(read.parts(), parts.as_slice());
     assert_eq!(read.role(), Role::Captain);
 }
@@ -223,37 +250,39 @@ fn rules_are_read_fresh_every_time() {
     let folder = folder(tmp.path(), "rules");
     fs::write(folder.join("AGENTS.md"), "Old rule.\n").unwrap();
     let store = FsStore::open(tmp.path().join("state")).unwrap();
-    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let made = created(&store, &tmp, "rules");
 
-    let rules = store.rules(&project).unwrap();
+    let bot = store.bot(&made.bot).unwrap();
+    let project = store.project(&made.project).unwrap();
+    let rules = store.rules(&bot, Some(&project)).unwrap();
     assert_eq!(rules.agents[0].1, "Old rule.\n");
-    assert!(rules.captain.contains("Captain for rules"));
+    assert!(rules.charter.contains("the bot for the rules project"), "{rules:?}");
+    assert!(rules.crew.contains("Crew"), "the project's crew rules travel");
 
     fs::write(
-        store.root().join("projects").join(project.id().as_str()).join("captain.md"),
+        store.root().join("bots").join(made.bot.as_str()).join("rules.md"),
         "Answer in one line.\n",
     )
     .unwrap();
     fs::write(folder.join("AGENTS.md"), "New rule.\n").unwrap();
 
-    let rules = store.rules(&store.project(project.id()).unwrap()).unwrap();
-    assert_eq!(rules.captain, "Answer in one line.\n");
+    let rules = store.rules(&bot, Some(&project)).unwrap();
+    assert_eq!(rules.rules, "Answer in one line.\n");
     assert_eq!(rules.agents[0].1, "New rule.\n");
 }
 
 #[test]
 fn a_plan_and_its_markup_round_trip() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "plans");
     let root = tmp.path().join("state");
-    let (project, plan) = {
+    let (made, plan) = {
         let store = FsStore::open(&root).unwrap();
-        let project =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        let made = created(&store, &tmp, "plans");
+        let project = made.project.as_str();
         let plan = use_cases::save_plan(
             &store,
             &FixedClock,
-            project.id().as_str(),
+            project,
             "Ship the loop",
             "# Plan\n\nOne step.\n",
         )
@@ -261,7 +290,7 @@ fn a_plan_and_its_markup_round_trip() {
         use_cases::annotate_plan(
             &store,
             &FixedClock,
-            project.id().as_str(),
+            project,
             plan.id().as_str(),
             "One step.",
             AnnotationKind::Replace,
@@ -271,16 +300,16 @@ fn a_plan_and_its_markup_round_trip() {
         .unwrap();
         use_cases::revise_plan(
             &store,
-            project.id().as_str(),
+            project,
             plan.id().as_str(),
             "# Plan\n\nOne concrete step.\n",
         )
         .unwrap();
-        (project, plan)
+        (made, plan)
     };
 
     let store = FsStore::open(&root).unwrap();
-    let read = store.plan(project.id(), plan.id()).unwrap();
+    let read = store.plan(&made.project, plan.id()).unwrap();
     assert_eq!(read.title(), "Ship the loop");
     assert_eq!(read.versions().len(), 2);
     assert_eq!(read.latest().number(), 2);
@@ -293,14 +322,19 @@ fn a_plan_and_its_markup_round_trip() {
     assert!(annotation.addressed(), "the second revision answered it");
     assert_eq!(read.gate(), Gate::Open);
 
-    use_cases::approve_plan(&store, project.id().as_str(), plan.id().as_str()).unwrap();
+    use_cases::approve_plan(&store, made.project.as_str(), plan.id().as_str()).unwrap();
     let approved = FsStore::open(&root)
         .unwrap()
-        .plan(project.id(), plan.id())
+        .plan(&made.project, plan.id())
         .unwrap();
     assert_eq!(approved.gate(), Gate::Approved);
 
-    let dir = store.root().join("projects").join(project.id().as_str()).join("plans").join(plan.id().as_str());
+    let dir = store
+        .root()
+        .join("projects")
+        .join(made.project.as_str())
+        .join("plans")
+        .join(plan.id().as_str());
     assert!(dir.join("v1.md").is_file(), "revision files are plain markdown");
     assert!(dir.join("v2.md").is_file());
     assert!(dir.join("annotations.jsonl").is_file());
@@ -309,17 +343,16 @@ fn a_plan_and_its_markup_round_trip() {
 #[test]
 fn a_routine_round_trips_and_keeps_its_last_run() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "routines");
     let store = FsStore::open(tmp.path().join("state")).unwrap();
-    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let made = created(&store, &tmp, "routines");
     let mut routine =
         Routine::new("morning", "read the notes", std::time::Duration::from_secs(60)).unwrap();
     routine.fired(FixedClock.now());
-    store.save_routine(project.id(), &routine).unwrap();
+    store.save_routine(&made.project, &routine).unwrap();
 
     let read = FsStore::open(store.root())
         .unwrap()
-        .routines(project.id())
+        .routines(&made.project)
         .unwrap();
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].name(), "morning");
@@ -333,43 +366,44 @@ fn a_routine_round_trips_and_keeps_its_last_run() {
 fn a_project_that_is_not_there_is_not_found() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path().join("state")).unwrap();
-    let error = store
-        .project(&monkey_domain::Id::parse("missing").unwrap())
-        .unwrap_err();
+    let error = store.project(&id("missing")).unwrap_err();
     assert!(error.to_string().contains("not found"), "{error}");
 }
 
 #[test]
 fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "demo");
     let state = tmp.path().join("state");
     let store = FsStore::open(&state).unwrap();
-    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-    let id = project.id().to_string();
+    let made = created(&store, &tmp, "demo");
 
-    let captain = project.first_captain().id().to_string();
     let issue = use_cases::create_issue(
         &store,
         &FixedClock,
-        &id,
-        &captain,
+        made.project.as_str(),
+        made.bot.as_str(),
         "Draw the parts",
         "A table, a graph.",
     )
     .unwrap();
     let path = state
         .join("projects")
-        .join(&id)
+        .join(made.project.as_str())
         .join("issues")
         .join(format!("{}.toml", issue.id()));
     assert!(path.is_file(), "an issue is one file: {}", path.display());
 
-    use_cases::set_issue_status(&store, &id, issue.id().as_str(), IssueStatus::InProgress).unwrap();
+    use_cases::set_issue_status(
+        &store,
+        made.project.as_str(),
+        issue.id().as_str(),
+        IssueStatus::InProgress,
+    )
+    .unwrap();
     drop(store);
 
     let reopened = FsStore::open(&state).unwrap();
-    let issues = use_cases::issues(&reopened, &id).unwrap();
+    let issues = use_cases::issues(&reopened, made.project.as_str()).unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].title(), "Draw the parts");
     assert_eq!(issues[0].body(), "A table, a graph.");
@@ -377,124 +411,259 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
 }
 
 #[test]
-fn a_captain_and_its_threads_read_back_after_reopening() {
+fn a_bot_that_may_act_in_a_project_keeps_its_threads_across_a_restart() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "crew");
     let root = tmp.path().join("state");
-    let id = {
+    let (made, reviewer, second) = {
         let store = FsStore::open(&root).unwrap();
-        let created =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        let mut project = store.project(created.id()).unwrap();
-        project
-            .start_captain(
-                monkey_domain::Id::parse("c2").unwrap(),
-                "reviewer",
-                monkey_domain::Id::parse("t2").unwrap(),
-                session('2'),
-            )
-            .unwrap();
-        project
-            .start_thread(
-                &monkey_domain::Id::parse("c2").unwrap(),
-                monkey_domain::Id::parse("t3").unwrap(),
-                session('3'),
-            )
-            .unwrap();
+        let made = created(&store, &tmp, "crew");
+        let reviewer = use_cases::create_bot(
+            &store,
+            &FixedClock,
+            "reviewer",
+            BotKind::Specialist,
+            "Reviews changes and reports findings.",
+        )
+        .unwrap();
+        let mut project = store.project(&made.project).unwrap();
+        project.add_bot(reviewer.id().clone()).unwrap();
         store.save_project(&project).unwrap();
-        created.id().clone()
+        let second = use_cases::start_thread(
+            &store,
+            &FixedClock,
+            reviewer.id().as_str(),
+            Some(made.project.as_str()),
+        )
+        .unwrap();
+        (made, reviewer, second)
     };
 
     let reopened = FsStore::open(&root).unwrap();
-    let project = reopened.project(&id).unwrap();
-    let names: Vec<&str> = project.captains().iter().map(|c| c.name()).collect();
-    assert_eq!(names.len(), 2, "{names:?}");
-    assert_eq!(names[1], "reviewer");
-    let threads: Vec<&str> = project
-        .captain(&monkey_domain::Id::parse("c2").unwrap())
-        .unwrap()
-        .threads()
+    let project = reopened.project(&made.project).unwrap();
+    assert_eq!(project.bots(), [made.bot.clone(), reviewer.id().clone()]);
+    assert_eq!(project.default_bot(), &made.bot, "the resident stays first");
+
+    let threads = reopened.threads().unwrap();
+    let mine: Vec<_> = threads
         .iter()
-        .map(|thread| thread.id().as_str())
+        .filter(|named| &named.bot == reviewer.id())
         .collect();
-    assert_eq!(threads, ["t2", "t3"]);
+    assert_eq!(mine.len(), 1);
+    assert_eq!(&mine[0].thread, second.id());
+    assert_eq!(mine[0].project, Some(made.project.clone()));
+    assert_eq!(reopened.thread(reviewer.id(), second.id()).unwrap().bot(), reviewer.id());
 }
 
 #[test]
-fn a_threads_session_is_written_and_reads_back_unchanged() {
+fn a_threads_session_is_written_in_its_own_file_and_reads_back_unchanged() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "sessions");
     let root = tmp.path().join("state");
-    let (id, thread, minted) = {
+    let made = {
         let store = FsStore::open(&root).unwrap();
-        let project =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        (
-            project.id().clone(),
-            project.first_thread().id().clone(),
-            project.first_thread().session_id().clone(),
-        )
+        created(&store, &tmp, "sessions")
     };
 
     let reopened = FsStore::open(&root).unwrap();
-    let project = reopened.project(&id).unwrap();
-    let stored = project.thread(&thread).unwrap();
-    assert_eq!(stored.session_id(), &minted, "the session is immutable");
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
     let manifest = fs::read_to_string(
         reopened
             .root()
             .join("projects")
-            .join(id.as_str())
-            .join("project.toml"),
+            .join(made.project.as_str())
+            .join("threads")
+            .join(made.thread.as_str())
+            .join("thread.toml"),
     )
     .unwrap();
-    assert!(manifest.contains(minted.as_str()), "{manifest}");
+    assert!(
+        manifest.contains(stored.session_id().as_str()),
+        "{manifest}"
+    );
+    assert!(manifest.contains(&format!("bot = \"{}\"", made.bot)), "{manifest}");
+}
+
+/// A version 1 project exactly as the demo state root holds one: captains with
+/// plain-id threads, a transcript, an ask, kit prose, and no version key.
+fn version_one(root: &Path) -> String {
+    let project_dir = root.join("projects").join("01m9jp43f1000");
+    let thread_dir = project_dir.join("threads").join("01m9jp43f1002");
+    fs::create_dir_all(&thread_dir).unwrap();
+    fs::create_dir_all(project_dir.join("asks")).unwrap();
+    fs::write(
+        project_dir.join("project.toml"),
+        "id = \"01m9jp43f1000\"\nname = \"monkey\"\nroots = [\"/home/otter/Projects/monkey\"]\ncreated = \"2026-12-11T13:54:14.625Z\"\n\n[[captains]]\nid = \"01m9jp43f1001\"\nname = \"monkey\"\nthreads = [\"01m9jp43f1002\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("captain.md"),
+        "# Captain for monkey\n\nYou keep this project's notes and answer the person.\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("notes.md"), "The notes.\n").unwrap();
+    fs::write(project_dir.join("crew.md"), "The crew rules.\n").unwrap();
+    let transcript = "{\"id\":\"01m9jp43f1003\",\"at\":\"2026-12-11T13:54:20.000Z\",\"role\":\"person\",\"parts\":[{\"kind\":\"text\",\"text\":\"hello\"}]}\n";
+    fs::write(thread_dir.join("transcript.jsonl"), transcript).unwrap();
+    fs::write(
+        project_dir.join("asks").join("a1.toml"),
+        "id = \"a1\"\nthread = \"01m9jp43f1002\"\nat = \"2026-12-11T13:54:21.000Z\"\ntitle = \"Allow tool: bash\"\nresolution = \"answered\"\nanswer = \"Approve\"\napproval = true\noptions = [\"Approve\"]\n",
+    )
+    .unwrap();
+    transcript.to_string()
+}
+
+#[test]
+fn a_version_one_project_upgrades_in_place_and_nothing_else_moves() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let transcript = version_one(&root);
+    let raw = fs::read_to_string(root.join("projects/01m9jp43f1000/project.toml")).unwrap();
+
+    let store = FsStore::open(&root).unwrap();
+
+    // The old file is kept, byte for byte, beside the new one.
+    let backup =
+        fs::read_to_string(root.join("projects/01m9jp43f1000/project.toml.v1")).unwrap();
+    assert_eq!(backup, raw);
+    let manifest =
+        fs::read_to_string(root.join("projects/01m9jp43f1000/project.toml")).unwrap();
+    assert!(manifest.contains("version = 2"), "{manifest}");
+    assert!(manifest.contains("bots = [\"01m9jp43f1001\"]"), "{manifest}");
+    assert!(!manifest.contains("captains"), "{manifest}");
+
+    // The captain is a bot now, with the kit prose as its own rules.
+    let project = store.project(&id("01m9jp43f1000")).unwrap();
+    assert_eq!(project.bots(), [id("01m9jp43f1001")]);
+    let bot = store.bot(&id("01m9jp43f1001")).unwrap();
+    assert_eq!(bot.kind(), BotKind::Project);
+    assert_eq!(bot.name(), "monkey");
+    assert!(
+        bot.charter().contains("You are monkey, the bot for the monkey project"),
+        "{bot:?}"
+    );
+    let rules = fs::read_to_string(root.join("bots/01m9jp43f1001/rules.md")).unwrap();
+    assert!(rules.contains("You keep this project's notes"), "{rules}");
+    assert_eq!(
+        fs::read_to_string(root.join("bots/01m9jp43f1001/notes.md")).unwrap(),
+        "The notes.\n"
+    );
+
+    // The thread has its own file, the transcript is byte-identical, the ask is
+    // where it was and still answers.
+    let thread = store.thread(&id("01m9jp43f1001"), &id("01m9jp43f1002")).unwrap();
+    assert_eq!(thread.project(), Some(&id("01m9jp43f1000")));
+    assert_eq!(
+        fs::read_to_string(root.join("projects/01m9jp43f1000/threads/01m9jp43f1002/transcript.jsonl"))
+            .unwrap(),
+        transcript
+    );
+    let asks = store
+        .asks(&id("01m9jp43f1001"), &id("01m9jp43f1002"))
+        .unwrap();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].resolution().answer(), Some("Approve"));
+    let session = thread.session_id().clone();
+    assert_eq!(session.as_str().len(), 36, "a session is derived for an old thread");
+
+    // The old kit files are left for the rollback window.
+    assert!(root.join("projects/01m9jp43f1000/captain.md").is_file());
+    assert!(root.join("projects/01m9jp43f1000/crew.md").is_file());
+
+    // A second open is a no-op: a version 2 file is never upgraded again.
+    drop(store);
+    let opened = FsStore::open(&root).unwrap();
+    let again = fs::read_to_string(root.join("projects/01m9jp43f1000/project.toml")).unwrap();
+    assert_eq!(again, manifest);
+    assert_eq!(
+        opened.thread(&id("01m9jp43f1001"), &id("01m9jp43f1002")).unwrap().session_id(),
+        &session,
+        "the same session on every read"
+    );
 }
 
 #[test]
 fn a_thread_written_before_sessions_derives_one_and_keeps_it() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("state");
-    let project_dir = root.join("projects").join("old");
-    fs::create_dir_all(project_dir.join("threads").join("t1")).unwrap();
-    fs::write(
-        project_dir.join("project.toml"),
-        "id = \"old\"\nname = \"old\"\nroots = [\"/tmp/old\"]\ncreated = \"2026-01-01T00:00:00.000Z\"\nthread = \"t1\"\n",
-    )
-    .unwrap();
+    version_one(&root);
 
     let store = FsStore::open(&root).unwrap();
-    let project = store.project(&monkey_domain::Id::parse("old").unwrap()).unwrap();
-    let derived = project.first_thread().session_id().clone();
+    let derived = store
+        .thread(&id("01m9jp43f1001"), &id("01m9jp43f1002"))
+        .unwrap()
+        .session_id()
+        .clone();
     assert_eq!(derived.as_str().len(), 36, "{}", derived.as_str());
     drop(store);
 
     let reopened = FsStore::open(&root).unwrap();
-    let project = reopened
-        .project(&monkey_domain::Id::parse("old").unwrap())
-        .unwrap();
     assert_eq!(
-        project.first_thread().session_id(),
+        reopened
+            .thread(&id("01m9jp43f1001"), &id("01m9jp43f1002"))
+            .unwrap()
+            .session_id(),
         &derived,
         "an old thread names the same session on every read"
     );
 }
 
 #[test]
+fn the_store_makes_one_root_bot_with_a_thread_and_never_a_second() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let (bot, thread) = {
+        let store = FsStore::open(&root).unwrap();
+        let root_bot = store
+            .bots()
+            .unwrap()
+            .into_iter()
+            .find(|bot| bot.is_root())
+            .expect("the store creates the root bot");
+        assert_eq!(root_bot.name(), "Monkey");
+        let named = store
+            .threads()
+            .unwrap()
+            .into_iter()
+            .find(|named| &named.bot == root_bot.id())
+            .expect("the root bot has a thread of its own");
+        (root_bot.id().clone(), named.thread)
+    };
+
+    let reopened = FsStore::open(&root).unwrap();
+    let roots: Vec<_> = reopened
+        .bots()
+        .unwrap()
+        .into_iter()
+        .filter(|bot| bot.is_root())
+        .collect();
+    assert_eq!(roots.len(), 1, "exactly one root bot, on every open");
+    assert_eq!(roots[0].id(), &bot);
+    assert_eq!(
+        reopened.threads().unwrap().iter().filter(|named| named.bot == bot).count(),
+        1
+    );
+    assert_eq!(
+        reopened.thread(&bot, &thread).unwrap().project(),
+        None,
+        "the root bot's thread is about no folder"
+    );
+    assert!(
+        reopened.catch_up(&bot).unwrap().is_some(),
+        "the root bot starts with a catch-up"
+    );
+}
+
+#[test]
 fn an_ask_and_its_answer_read_back_after_reopening() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "asks");
     let root = tmp.path().join("state");
-    let (id, thread) = {
+    let made = {
         let store = FsStore::open(&root).unwrap();
-        let project =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        (project.id().clone(), project.first_thread().id().clone())
+        created(&store, &tmp, "asks")
     };
 
     let store = FsStore::open(&root).unwrap();
     let mut ask = Ask::new(
-        monkey_domain::Id::parse("a1").unwrap(),
+        id("a1"),
         FixedClock.now(),
         "Allow tool: bash",
         Some("Command: echo hi".into()),
@@ -503,27 +672,28 @@ fn an_ask_and_its_answer_read_back_after_reopening() {
     )
     .unwrap();
     ask.answer("Approve").unwrap();
-    store.save_ask(&id, &thread, &ask).unwrap();
+    store.save_ask(&made.bot, &made.thread, &ask).unwrap();
     drop(store);
 
     let reopened = FsStore::open(&root).unwrap();
-    let asks = reopened.asks(&id, &thread).unwrap();
+    let asks = reopened.asks(&made.bot, &made.thread).unwrap();
     assert_eq!(asks.len(), 1);
     assert!(asks[0].is_approval());
     assert_eq!(asks[0].title(), "Allow tool: bash");
     assert_eq!(asks[0].resolution().answer(), Some("Approve"));
+    assert_eq!(
+        reopened.ask(&made.bot, &made.thread, &id("a1")).unwrap().id(),
+        &id("a1")
+    );
 }
 
 #[test]
 fn the_cost_the_engine_reported_reads_back_after_reopening() {
     let tmp = TempDir::new().unwrap();
-    let folder = folder(tmp.path(), "cost");
     let root = tmp.path().join("state");
-    let (id, thread) = {
+    let made = {
         let store = FsStore::open(&root).unwrap();
-        let project =
-            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
-        (project.id().clone(), project.first_thread().id().clone())
+        created(&store, &tmp, "cost")
     };
     let cost = monkey_app::Cost {
         usd: 0.003_850_96,
@@ -532,12 +702,31 @@ fn the_cost_the_engine_reported_reads_back_after_reopening() {
     };
     {
         let store = FsStore::open(&root).unwrap();
-        store.save_cost(&id, &thread, &cost).unwrap();
+        store.save_cost(&made.bot, &made.thread, &cost).unwrap();
     }
 
     let reopened = FsStore::open(&root).unwrap();
-    let stored = reopened.cost(&id, &thread).unwrap().expect("a cost file");
+    let stored = reopened.cost(&made.bot, &made.thread).unwrap().expect("a cost file");
     assert_eq!(stored.tokens, 93_917);
     assert!((stored.usd - cost.usd).abs() < 1e-12);
     assert_eq!(stored.context_percent, Some(9.85));
+}
+
+#[test]
+fn a_project_thread_is_only_reachable_through_the_bot_that_owns_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "owned");
+    let other = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "other",
+        BotKind::Specialist,
+        "Acts elsewhere.",
+    )
+    .unwrap();
+    let error = store.thread(other.id(), &made.thread).unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+    assert!(session('1').as_str().len() == 36);
 }

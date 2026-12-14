@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use monkey_app::ports::{
     AskDraft, AskKind, Cost, Engine, EngineError, EngineEvent, EngineState, Session, SessionRequest,
 };
-use monkey_app::{Live, use_cases};
+use monkey_app::{Live, ProjectStore, use_cases};
 use monkey_domain::Id;
 use monkey_fs::FsStore;
 use monkeyd::SystemClock;
@@ -47,17 +47,20 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         release: Arc::clone(&release),
         answered: Arc::clone(&answered),
     });
+    let roster = store.roster(project.id()).unwrap();
+    let first = roster.first().expect("a project starts with a thread");
     let api = Arc::new(Api {
         store,
         engine,
+        omp: None,
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
     });
     Fixture {
         api,
         project: project.id().as_str().to_string(),
-        thread: project.first_thread().id().as_str().to_string(),
-        captain: project.first_captain().id().as_str().to_string(),
+        thread: first.thread.as_str().to_string(),
+        captain: first.bot.as_str().to_string(),
         release,
         answered,
     }

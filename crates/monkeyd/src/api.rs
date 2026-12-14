@@ -1,12 +1,17 @@
 //! Routes: the JSON the window and the CLI speak. Every rule lives behind a use
 //! case; this file only translates.
+//!
+//! The bot routes are the new axis (`/bots`, `/home`, a global answer). The
+//! project routes keep every key they had, populated from bots, so a window built
+//! against them keeps working while the vocabulary moves.
 
 use std::sync::Arc;
 
 use monkey_app::ports::{EngineError, ModelError, StoreError};
-use monkey_app::{Clock, Engine, Live, ProjectStore, UseCaseError, use_cases};
+use monkey_app::{BotRules, Clock, Engine, Live, ProjectStore, UseCaseError, use_cases};
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, Entry, Id, Issue, IssueStatus, Plan, Project,
+    Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssueStatus, Plan, Project,
+    Thread,
 };
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
@@ -17,6 +22,9 @@ use crate::http::{Request, Response};
 pub struct Api {
     pub store: Arc<FsStore>,
     pub engine: Arc<dyn Engine>,
+    /// The omp supervisor, when the engine is omp: the daemon projects bots into
+    /// agent definitions through it.
+    pub omp: Option<Arc<monkey_omp::OmpEngine>>,
     pub clock: Arc<dyn Clock>,
     /// The turns in flight, written by every turn and read by every live poll.
     pub live: Arc<Live>,
@@ -42,154 +50,173 @@ impl Api {
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
             }))),
-            ("GET", ["projects"]) => {
-                let projects = use_cases::projects(self.store())?;
+
+            // --- home: the person's one read -----------------------------
+            ("GET", ["home"]) => {
+                let home = use_cases::home(self.store(), &self.live)?;
+                Ok(Response::ok(&home_json(&home)))
+            }
+
+            // --- bots -----------------------------------------------------
+            ("GET", ["bots"]) => {
+                let bots = use_cases::bots(self.store())?;
                 Ok(Response::ok(&json!({
-                    "projects": projects.iter().map(project_json).collect::<Vec<_>>(),
+                    "bots": bots.iter().map(|bot| self.bot_summary_json(bot)).collect::<Vec<_>>(),
                 })))
             }
-            ("POST", ["projects"]) => {
-                let folder = field(&request.body, "folder")?;
-                let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
-                Ok(Response::json(201, &project_json(&project)))
-            }
-            ("GET", ["projects", id]) => {
-                let project = use_cases::project(self.store(), id)?;
-                Ok(Response::ok(&project_json(&project)))
-            }
-            ("GET", ["projects", id, "threads", thread]) => {
-                let project = use_cases::project(self.store(), id)?;
-                let found = Id::parse(*thread)
-                    .ok()
-                    .and_then(|thread| project.thread(&thread).cloned());
-                let Some(found) = found else {
-                    return Err(StoreError::NotFound {
-                        kind: "thread",
-                        id: thread.to_string(),
-                    }
-                    .into());
+            ("POST", ["bots"]) => {
+                let name = field(&request.body, "name")?;
+                let charter = field(&request.body, "charter")?;
+                let kind = match field_or_empty(&request.body, "kind")? {
+                    named if named.is_empty() => BotKind::Specialist,
+                    named => BotKind::parse(&named).ok_or_else(|| {
+                        invalid(format!("kind must be root, project or specialist, not {named:?}"))
+                    })?,
                 };
-                let asks = use_cases::asks(self.store(), id, thread)?;
+                let bot = use_cases::create_bot(self.store(), &*self.clock, &name, kind, &charter)?;
+                if let Some(omp) = &self.omp {
+                    crate::bots::project(self.store(), omp);
+                }
+                Ok(Response::json(201, &self.bot_json(&bot)?))
+            }
+            ("GET", ["bots", bot]) => {
+                let bot = use_cases::bot(self.store(), bot)?;
+                Ok(Response::ok(&self.bot_json(&bot)?))
+            }
+            ("GET", ["bots", bot, "threads"]) => {
+                let bot = use_cases::bot(self.store(), bot)?;
                 Ok(Response::ok(&json!({
-                    "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
+                    "threads": self.threads_json(&bot)?.iter().map(|(thread, _)| json!({
+                        "id": thread.id().as_str(),
+                        "project": thread.project().map(|project| project.as_str()),
+                        "session": thread.session_id().as_str(),
+                    })).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["bots", bot, "threads"]) => {
+                let project = field_or_empty(&request.body, "project")?;
+                let project = if project.trim().is_empty() {
+                    None
+                } else {
+                    Some(project)
+                };
+                let thread = use_cases::start_thread(
+                    self.store(),
+                    &*self.clock,
+                    bot,
+                    project.as_deref(),
+                )?;
+                Ok(Response::json(
+                    201,
+                    &json!({
+                        "id": thread.id().as_str(),
+                        "bot": thread.bot().as_str(),
+                        "project": thread.project().map(|project| project.as_str()),
+                        "session": thread.session_id().as_str(),
+                    }),
+                ))
+            }
+            ("GET", ["bots", bot, "threads", thread]) => {
+                let bot = use_cases::bot(self.store(), bot)?;
+                let found = use_cases::thread(self.store(), bot.id().as_str(), thread)?;
+                let asks = use_cases::asks(self.store(), bot.id().as_str(), thread)?;
+                Ok(Response::ok(&json!({
+                    "id": found.id().as_str(),
+                    "bot": found.bot().as_str(),
+                    "project": found.project().map(|project| project.as_str()),
                     "session": found.session_id().as_str(),
-                    "cost": use_cases::cost(self.store(), id, thread)?
-                        .map(|cost| json!({
-                            "usd": cost.usd,
-                            "tokens": cost.tokens,
-                            "context_percent": cost.context_percent,
-                        })),
+                    "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
+                    "cost": use_cases::cost(self.store(), bot.id().as_str(), thread)?
+                        .map(cost_json),
                     "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
                 })))
             }
-            ("POST", ["projects", id, "threads", thread, "messages"]) => {
+            ("POST", ["bots", bot, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
                 let turn = use_cases::take_turn_live(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
                     &self.live,
-                    id,
+                    bot,
                     thread,
                     &text,
                 )?;
-                Ok(Response::json(
-                    201,
-                    &json!({
-                        "entries": [entry_json(&turn.message), entry_json(&turn.answer)],
-                        "asks": turn.asks.iter().map(ask_json).collect::<Vec<_>>(),
-                        "cost": turn.cost.map(|cost| json!({
-                            "usd": cost.usd,
-                            "tokens": cost.tokens,
-                            "context_percent": cost.context_percent,
-                        })),
-                    }),
-                ))
+                Ok(Response::json(201, &turn_json(&turn)))
             }
-            ("GET", ["asks"]) => {
-                let open = use_cases::open_asks(self.store())?;
-                Ok(Response::ok(&json!({
-                    "asks": open
-                        .iter()
-                        .map(|open| {
-                            let mut ask = ask_json(&open.ask);
-                            ask["project"] = json!(open.project.as_str());
-                            ask["thread"] = json!(open.thread.as_str());
-                            ask
-                        })
-                        .collect::<Vec<_>>(),
-                })))
-            }
-            ("GET", ["projects", id, "asks"]) => {
-                let asks = use_cases::project_asks(self.store(), id)?;
-                Ok(Response::ok(&json!({
-                    "open": asks.open.len(),
-                    "asks": asks
-                        .open
-                        .iter()
-                        .chain(&asks.resolved)
-                        .map(project_ask_json)
-                        .collect::<Vec<_>>(),
-                })))
-            }
-            ("POST", ["projects", id, "asks", ask, "answer"]) => {
-                let body: Value = serde_json::from_str(&request.body)
-                    .map_err(|_| invalid("body must be JSON"))?;
-                // The ask names its own thread: answering takes the same path the
-                // command line takes, whether it was addressed by thread or not.
-                let thread = use_cases::ask_thread(self.store(), id, ask)?;
-                let answered = if body
-                    .get("decline")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    use_cases::decline_ask(
-                        self.store(),
-                        &*self.engine,
-                        id,
-                        thread.as_str(),
-                        ask,
-                    )?
-                } else {
-                    let value = body
-                        .get("answer")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            invalid("body must include \"answer\" or \"decline\"")
-                        })?;
-                    use_cases::answer_ask(
-                        self.store(),
-                        &*self.engine,
-                        id,
-                        thread.as_str(),
-                        ask,
-                        value,
-                    )?
-                };
-                Ok(Response::ok(&ask_json(&answered)))
-            }
-            ("GET", ["projects", id, "live"]) => {
-                let live = use_cases::live_project(self.store(), &self.live, id)?;
-                Ok(Response::ok(&live_project_json(&live)))
-            }
-            // A tool's output as it prints, for the one tile that expands: while
-            // the turn is live the projection has it; after the settle the
-            // transcript does, and the answer says which row.
-            ("GET", ["projects", id, "threads", thread, "tools", call]) => {
-                let project = use_cases::project(self.store(), id)?;
-                let project_id = Id::parse(*id)?;
+            ("GET", ["bots", bot, "threads", thread, "tools", call]) => {
+                let bot_id = Id::parse(*bot)?;
                 let thread_id = Id::parse(*thread)?;
-                if project.thread(&thread_id).is_none() {
-                    return Err(StoreError::NotFound {
-                        kind: "thread",
-                        id: thread.to_string(),
-                    }
-                    .into());
-                }
-                if let Some(output) = self.live.tool_output(&project_id, &thread_id, call) {
+                if let Some(output) = self.live.tool_output(&bot_id, &thread_id, call) {
                     return Ok(Response::text(200, output));
                 }
-                match use_cases::tool_entry(self.store(), id, thread, call)? {
+                match use_cases::tool_entry(self.store(), bot, thread, call)? {
+                    Some(entry) => Ok(Response::json(
+                        410,
+                        &json!({
+                            "error": "the turn settled: the store holds this call's output",
+                            "settled": true,
+                            "entry": entry.as_str(),
+                            "transcript": format!("/bots/{bot}/threads/{thread}"),
+                        }),
+                    )),
+                    None => Err(StoreError::NotFound {
+                        kind: "tool call",
+                        id: call.to_string(),
+                    }
+                    .into()),
+                }
+            }
+
+            // --- projects (every key kept) --------------------------------
+            ("GET", ["projects"]) => {
+                let projects = use_cases::projects(self.store())?;
+                Ok(Response::ok(&json!({
+                    "projects": self.projects_json(&projects)?,
+                })))
+            }
+            ("POST", ["projects"]) => {
+                let folder = field(&request.body, "folder")?;
+                let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
+                Ok(Response::json(201, &self.project_json(&project)?))
+            }
+            ("GET", ["projects", id]) => {
+                let project = use_cases::project(self.store(), id)?;
+                Ok(Response::ok(&self.project_json(&project)?))
+            }
+            ("GET", ["projects", id, "threads", thread]) => {
+                let bot = self.owner_in(id, thread)?;
+                let found = use_cases::thread(self.store(), bot.as_str(), thread)?;
+                let asks = use_cases::asks(self.store(), bot.as_str(), thread)?;
+                Ok(Response::ok(&json!({
+                    "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
+                    "session": found.session_id().as_str(),
+                    "cost": use_cases::cost(self.store(), bot.as_str(), thread)?.map(cost_json),
+                    "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "threads", thread, "messages"]) => {
+                let text = field(&request.body, "text")?;
+                let bot = self.owner_in(id, thread)?;
+                let turn = use_cases::take_turn_live(
+                    self.store(),
+                    &*self.engine,
+                    &*self.clock,
+                    &self.live,
+                    bot.as_str(),
+                    thread,
+                    &text,
+                )?;
+                Ok(Response::json(201, &turn_json(&turn)))
+            }
+            ("GET", ["projects", id, "threads", thread, "tools", call]) => {
+                let bot = self.owner_in(id, thread)?;
+                let bot_id = bot.clone();
+                let thread_id = Id::parse(*thread)?;
+                if let Some(output) = self.live.tool_output(&bot_id, &thread_id, call) {
+                    return Ok(Response::text(200, output));
+                }
+                match use_cases::tool_entry(self.store(), bot.as_str(), thread, call)? {
                     Some(entry) => Ok(Response::json(
                         410,
                         &json!({
@@ -207,31 +234,54 @@ impl Api {
                 }
             }
             ("GET", ["projects", id, "threads", thread, "asks"]) => {
-                let asks = use_cases::asks(self.store(), id, thread)?;
+                let bot = self.owner_in(id, thread)?;
+                let asks = use_cases::asks(self.store(), bot.as_str(), thread)?;
                 Ok(Response::ok(&json!({
                     "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
                 })))
             }
             ("POST", ["projects", id, "threads", thread, "asks", ask]) => {
-                let body: Value = serde_json::from_str(&request.body)
-                    .map_err(|_| invalid("body must be JSON"))?;
-                let answered = if body
-                    .get("decline")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    use_cases::decline_ask(self.store(), &*self.engine, id, thread, ask)?
-                } else {
-                    let value = body
-                        .get("answer")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            invalid("body must include \"answer\" or \"decline\"")
-                        })?;
-                    use_cases::answer_ask(self.store(), &*self.engine, id, thread, ask, value)?
-                };
-                Ok(Response::ok(&ask_json(&answered)))
+                let bot = self.owner_in(id, thread)?;
+                self.answer_with(&request.body, bot.as_str(), thread, ask)
             }
+
+            // --- asks -----------------------------------------------------
+            ("GET", ["asks"]) => {
+                let open = use_cases::open_asks(self.store())?;
+                Ok(Response::ok(&json!({
+                    "asks": open.iter().map(open_ask_json).collect::<Vec<_>>(),
+                })))
+            }
+            // The ask names its own thread, so an answer needs no project in the
+            // URL: home answers asks in place.
+            ("POST", ["asks", ask, "answer"]) => {
+                let owner = use_cases::ask_owner(self.store(), ask)?;
+                self.answer_with(&request.body, owner.bot.as_str(), owner.thread.as_str(), ask)
+            }
+            ("GET", ["projects", id, "asks"]) => {
+                let asks = use_cases::project_asks(self.store(), id)?;
+                Ok(Response::ok(&json!({
+                    "open": asks.open.len(),
+                    "asks": asks
+                        .open
+                        .iter()
+                        .chain(&asks.resolved)
+                        .map(project_ask_json)
+                        .collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "asks", ask, "answer"]) => {
+                let owner = use_cases::ask_thread(self.store(), id, ask)?;
+                self.answer_with(&request.body, owner.bot.as_str(), owner.thread.as_str(), ask)
+            }
+
+            // --- live -----------------------------------------------------
+            ("GET", ["projects", id, "live"]) => {
+                let live = use_cases::live_project(self.store(), &self.live, id)?;
+                Ok(Response::ok(&live_project_json(&live)))
+            }
+
+            // --- issues ---------------------------------------------------
             ("GET", ["projects", id, "issues"]) => {
                 let issues = use_cases::issues(self.store(), id)?;
                 Ok(Response::ok(&json!({
@@ -242,25 +292,19 @@ impl Api {
                 let title = field(&request.body, "title")?;
                 let body = field_or_empty(&request.body, "body")?;
                 let project = use_cases::project(self.store(), id)?;
-                let captain = match field_or_empty(&request.body, "captain")? {
-                    named if named.is_empty() => project.first_captain().id().to_string(),
+                let bot = match field_or_empty(&request.body, "bot")? {
+                    named if named.is_empty() => project.default_bot().to_string(),
                     named => named,
                 };
-                let issue = use_cases::create_issue(
-                    self.store(),
-                    &*self.clock,
-                    id,
-                    &captain,
-                    &title,
-                    &body,
-                )?;
+                let issue =
+                    use_cases::create_issue(self.store(), &*self.clock, id, &bot, &title, &body)?;
                 Ok(Response::json(201, &issue_json(&issue)))
             }
-            ("GET", ["projects", id, "captains", captain, "issues"]) => {
+            ("GET", ["projects", id, "captains", bot, "issues"]) => {
                 let issues = use_cases::issues(self.store(), id)?;
                 let issues: Vec<_> = issues
                     .into_iter()
-                    .filter(|issue| issue.captain().as_str() == *captain)
+                    .filter(|issue| issue.captain().as_str() == *bot)
                     .collect();
                 Ok(Response::ok(&json!({
                     "issues": issues.iter().map(issue_json).collect::<Vec<_>>(),
@@ -276,7 +320,10 @@ impl Api {
                 let issue = use_cases::set_issue_status(self.store(), id, issue, status)?;
                 Ok(Response::ok(&issue_json(&issue)))
             }
+
             ("GET", ["config"]) => Ok(Response::ok(&self.config_json())),
+
+            // --- routines and plans --------------------------------------
             ("GET", ["projects", id, "routines"]) => {
                 let routines = use_cases::routines(self.store(), id)?;
                 Ok(Response::ok(&json!({
@@ -363,11 +410,148 @@ impl Api {
                 )?;
                 Ok(Response::json(201, &annotation_json(&annotation)))
             }
+            // The rules a turn is built from, for the CLI and for a person who
+            // wants to see exactly what the model reads.
+            ("POST", ["bots", bot, "rules"]) => {
+                let project = field_or_empty(&request.body, "project")?;
+                let project = (!project.trim().is_empty()).then_some(project);
+                let rules = use_cases::rules(self.store(), bot, project.as_deref())?;
+                Ok(Response::ok(&rules_json(&rules)))
+            }
             _ => Ok(Response::error(
                 404,
                 format!("{method} {} is not a route", request.path),
             )),
         }
+    }
+
+    /// Answers or declines an ask, the same path the command line takes.
+    fn answer_with(
+        &self,
+        body: &str,
+        bot: &str,
+        thread: &str,
+        ask: &str,
+    ) -> Result<Response, UseCaseError> {
+        let value: Value = serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))?;
+        let answered = if value
+            .get("decline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            use_cases::decline_ask(self.store(), &*self.engine, bot, thread, ask)?
+        } else {
+            let answer = value
+                .get("answer")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("body must include \"answer\" or \"decline\""))?;
+            use_cases::answer_ask(self.store(), &*self.engine, bot, thread, ask, answer)?
+        };
+        Ok(Response::ok(&ask_json(&answered)))
+    }
+
+    /// The bot that owns one thread of a project.
+    fn owner_in(&self, project: &str, thread: &str) -> Result<Id, UseCaseError> {
+        let id = Id::parse(project)?;
+        let thread = Id::parse(thread)?;
+        for entry in self.store.roster(&id)? {
+            if entry.thread == thread {
+                return Ok(entry.bot);
+            }
+        }
+        Err(StoreError::NotFound {
+            kind: "thread",
+            id: thread.to_string(),
+        }
+        .into())
+    }
+
+    fn projects_json(&self, projects: &[Project]) -> Result<Vec<Value>, UseCaseError> {
+        projects
+            .iter()
+            .map(|project| self.project_json(project))
+            .collect()
+    }
+
+    /// A project as the window reads it: the keys it has always had, filled from
+    /// the bots that act here now.
+    fn project_json(&self, project: &Project) -> Result<Value, UseCaseError> {
+        let first = self
+            .store
+            .roster(project.id())?
+            .into_iter()
+            .find(|entry| &entry.bot == project.default_bot())
+            .map(|entry| entry.thread.to_string())
+            .unwrap_or_default();
+        let mut captains = Vec::new();
+        for bot in project.bots() {
+            let record = use_cases::bot(self.store(), bot.as_str())?;
+            let mut threads = Vec::new();
+            for entry in self.store.roster(project.id())? {
+                if &entry.bot != bot {
+                    continue;
+                }
+                let thread = use_cases::thread(self.store(), bot.as_str(), entry.thread.as_str())?;
+                threads.push(thread_json(&thread));
+            }
+            captains.push(json!({
+                "id": record.id().as_str(),
+                "name": record.name(),
+                "kind": record.kind().as_str(),
+                "threads": threads,
+            }));
+        }
+        Ok(json!({
+            "id": project.id().as_str(),
+            "name": project.name(),
+            "roots": project.roots(),
+            "created": stamp_to_string(project.created()),
+            "thread": first,
+            "captains": captains,
+            "bots": project.bots().iter().map(|bot| bot.as_str()).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn bot_summary_json(&self, bot: &Bot) -> Value {
+        let catch_up = self.store.catch_up(bot.id()).ok().flatten();
+        json!({
+            "id": bot.id().as_str(),
+            "name": bot.name(),
+            "kind": bot.kind().as_str(),
+            "charter": bot.charter(),
+            "catch_up": catch_up.as_ref().map(|known| known.text.clone()),
+            "updated_at": catch_up.and_then(|known| known.at).map(stamp_to_string),
+        })
+    }
+
+    fn bot_json(&self, bot: &Bot) -> Result<Value, UseCaseError> {
+        let threads = self.threads_json(bot)?;
+        let mut value = self.bot_summary_json(bot);
+        value["threads"] = json!(
+            threads
+                .iter()
+                .map(|(thread, _)| thread_json(thread))
+                .collect::<Vec<_>>()
+        );
+        value["rules"] = json!(rules_json(&self.store.rules(bot, None)?));
+        Ok(value)
+    }
+
+    /// Every thread a bot owns, with the project it runs in.
+    fn threads_json(&self, bot: &Bot) -> Result<Vec<(Thread, Option<Project>)>, UseCaseError> {
+        let mut out = Vec::new();
+        for named in self.store.threads()? {
+            if &named.bot != bot.id() {
+                continue;
+            }
+            let thread = self.store.thread(bot.id(), &named.thread)?;
+            let project = match thread.project() {
+                Some(project) => Some(self.store.project(project)?),
+                None => None,
+            };
+            out.push((thread, project));
+        }
+        Ok(out)
     }
 
     fn config_json(&self) -> Value {
@@ -418,13 +602,14 @@ fn failure(error: UseCaseError) -> Response {
     Response::error(status, error.to_string())
 }
 
+/// A request the daemon could not read: the caller's mistake, answered as 400,
+/// not a fault in the store.
 fn invalid(message: impl Into<String>) -> UseCaseError {
     UseCaseError::Domain(monkey_domain::DomainError::Invalid(message.into()))
 }
 
 fn field(body: &str, name: &str) -> Result<String, UseCaseError> {
-    let value: Value =
-        serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))?;
     value
         .get(name)
         .and_then(Value::as_str)
@@ -452,36 +637,46 @@ fn kind_of(value: &str) -> Result<AnnotationKind, UseCaseError> {
     }
 }
 
-fn project_json(project: &Project) -> Value {
+fn rules_json(rules: &BotRules) -> Value {
     json!({
-        "id": project.id().as_str(),
-        "name": project.name(),
-        "roots": project.roots(),
-        "created": stamp_to_string(project.created()),
-        "thread": project.first_thread().id().as_str(),
-        "captains": project
-            .captains()
+        "name": rules.name,
+        "charter": rules.charter,
+        "rules": rules.rules,
+        "crew": rules.crew,
+        "notes": rules.notes,
+        "agents": rules
+            .agents
             .iter()
-            .map(captain_json)
+            .map(|(path, text)| json!({ "path": path, "text": text }))
             .collect::<Vec<_>>(),
     })
 }
 
-/// A captain with its threads, each thread carrying its own entries: the window draws
-/// whichever thread is chosen without a second call.
-fn captain_json(captain: &monkey_domain::Captain) -> Value {
+/// A thread with its entries: the window draws whichever thread is chosen
+/// without a second call.
+fn thread_json(thread: &Thread) -> Value {
     json!({
-        "id": captain.id().as_str(),
-        "name": captain.name(),
-        "threads": captain
-            .threads()
-            .iter()
-            .map(|thread| json!({
-                "id": thread.id().as_str(),
-                "session": thread.session_id().as_str(),
-                "entries": thread.entries().iter().map(entry_json).collect::<Vec<_>>(),
-            }))
-            .collect::<Vec<_>>(),
+        "id": thread.id().as_str(),
+        "bot": thread.bot().as_str(),
+        "project": thread.project().map(|project| project.as_str()),
+        "session": thread.session_id().as_str(),
+        "entries": thread.entries().iter().map(entry_json).collect::<Vec<_>>(),
+    })
+}
+
+fn turn_json(turn: &use_cases::Turn) -> Value {
+    json!({
+        "entries": [entry_json(&turn.message), entry_json(&turn.answer)],
+        "asks": turn.asks.iter().map(ask_json).collect::<Vec<_>>(),
+        "cost": turn.cost.map(cost_json),
+    })
+}
+
+fn cost_json(cost: monkey_app::Cost) -> Value {
+    json!({
+        "usd": cost.usd,
+        "tokens": cost.tokens,
+        "context_percent": cost.context_percent,
     })
 }
 
@@ -499,26 +694,153 @@ fn ask_json(ask: &Ask) -> Value {
 }
 
 /// An ask with where it lives: a person answers it without naming a thread.
-fn project_ask_json(open: &use_cases::OpenAsk) -> Value {
+fn open_ask_json(open: &use_cases::OpenAsk) -> Value {
     let mut ask = ask_json(&open.ask);
-    ask["project"] = json!(open.project.as_str());
-    ask["captain"] = json!(open.captain.as_str());
+    ask["bot"] = json!(open.bot.as_str());
+    ask["captain"] = json!(open.bot.as_str());
+    ask["project"] = json!(open.project.as_ref().map(|project| project.as_str()));
     ask["thread"] = json!(open.thread.as_str());
     ask
 }
 
-/// What is happening right now, per thread and per captain: the live projection
-/// plus the two durable facts it is read against.
+fn project_ask_json(open: &use_cases::OpenAsk) -> Value {
+    let mut ask = open_ask_json(open);
+    ask["project"] = json!(open.project.as_ref().map(|project| project.as_str()));
+    ask
+}
+
+fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
+    json!({
+        "id": proposal.id().as_str(),
+        "pattern": proposal.pattern(),
+        "charter_draft": proposal.charter(),
+        "ask": proposal.ask().as_str(),
+        "state": proposal.state().as_str(),
+        "evidence": proposal
+            .evidence()
+            .iter()
+            .map(|evidence| json!({
+                "at": stamp_to_string(evidence.at),
+                "line": evidence.line,
+                "thread": match &evidence.source {
+                    monkey_domain::EvidenceSource::Thread { thread, .. } => Some(thread.as_str()),
+                    _ => None,
+                },
+                "entry": match &evidence.source {
+                    monkey_domain::EvidenceSource::Thread { entry, .. } => Some(entry.as_str()),
+                    _ => None,
+                },
+                "dispatch": match &evidence.source {
+                    monkey_domain::EvidenceSource::Dispatch(id) => Some(id.as_str()),
+                    _ => None,
+                },
+                "routine": match &evidence.source {
+                    monkey_domain::EvidenceSource::Routine { name, .. } => Some(name.as_str()),
+                    _ => None,
+                },
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
+    json!({
+        "id": dispatch.id().as_str(),
+        "bot": dispatch.bot().as_str(),
+        "thread": dispatch.thread().map(|thread| thread.as_str()),
+        "project": dispatch.project().map(|project| project.as_str()),
+        "assignment": dispatch.assignment(),
+        "state": dispatch.state().as_str(),
+        "at": stamp_to_string(dispatch.at()),
+        "cost": dispatch.cost(),
+        "result": dispatch.result(),
+    })
+}
+
+/// Home: the three bands, as the window draws them.
+fn home_json(home: &use_cases::Home) -> Value {
+    json!({
+        "root": home.root.as_ref().map(|root| json!({
+            "bot": root.bot.as_str(),
+            "catch_up": root.catch_up,
+            "updated_at": root.updated_at.map(stamp_to_string),
+        })),
+        "needs": {
+            "asks": home.needs.asks.iter().map(open_ask_json).collect::<Vec<_>>(),
+            "proposals": home.needs.proposals.iter().map(proposal_json).collect::<Vec<_>>(),
+        },
+        "changed": {
+            "bots": home
+                .changed
+                .bots
+                .iter()
+                .map(|bot| json!({
+                    "bot": bot.bot.as_str(),
+                    "name": bot.name,
+                    "kind": bot.kind.as_str(),
+                    "catch_up": bot.catch_up,
+                    "updated_at": bot.updated_at.map(stamp_to_string),
+                }))
+                .collect::<Vec<_>>(),
+            "dispatches": home
+                .changed
+                .dispatches
+                .iter()
+                .map(dispatch_json)
+                .collect::<Vec<_>>(),
+            "plans": home
+                .changed
+                .plans
+                .iter()
+                .map(|plan| json!({
+                    "project": plan.project.as_str(),
+                    "plan": plan.plan.as_str(),
+                    "title": plan.title,
+                    "gate": match plan.gate {
+                        monkey_domain::Gate::Open => "open",
+                        monkey_domain::Gate::Approved => "approved",
+                    },
+                }))
+                .collect::<Vec<_>>(),
+        },
+        "threads": home
+            .threads
+            .iter()
+            .map(|thread| json!({
+                "id": thread.thread.as_str(),
+                "bot": thread.bot.as_str(),
+                "bot_kind": thread.bot_kind.as_str(),
+                "project": thread.project.as_ref().map(|project| project.as_str()),
+                "status": thread.status.as_str(),
+                "open_asks": thread.open_asks,
+                "last": thread.last.as_ref().map(|(at, role, text)| json!({
+                    "at": stamp_to_string(*at),
+                    "role": match role {
+                        monkey_domain::Role::Person => "person",
+                        monkey_domain::Role::Captain => "captain",
+                        monkey_domain::Role::Routine => "routine",
+                        monkey_domain::Role::System => "system",
+                    },
+                    "text": text,
+                })),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// What is happening right now, per thread and per bot: the live projection plus
+/// the two durable facts it is read against. The `captains` keys stay for the
+/// window in flight; the values are bots.
 fn live_project_json(live: &use_cases::LiveProject) -> Value {
     json!({
         "project": live.project.as_str(),
         "captains": live
-            .captains
+            .bots
             .iter()
-            .map(|captain| json!({
-                "id": captain.captain.as_str(),
-                "status": captain.status.as_str(),
-                "open_asks": captain.open_asks,
+            .map(|bot| json!({
+                "id": bot.bot.as_str(),
+                "status": bot.status.as_str(),
+                "open_asks": bot.open_asks,
             }))
             .collect::<Vec<_>>(),
         "threads": live
@@ -526,7 +848,8 @@ fn live_project_json(live: &use_cases::LiveProject) -> Value {
             .iter()
             .map(|thread| json!({
                 "id": thread.thread.as_str(),
-                "captain": thread.captain.as_str(),
+                "captain": thread.bot.as_str(),
+                "bot": thread.bot.as_str(),
                 "status": thread.status.as_str(),
                 "open_asks": thread.open_asks,
                 "live": live_view_json(&thread.view),
@@ -614,10 +937,12 @@ fn part_json(part: &monkey_domain::Part) -> Value {
     }
 }
 
-/// An issue travels with the captain that filed it: the rail hangs it under that captain.
+/// An issue travels with the bot that filed it. `captain` is the key the window
+/// already reads; `bot` is the same id under the new name.
 fn issue_json(issue: &Issue) -> Value {
     json!({
         "id": issue.id().as_str(),
+        "bot": issue.captain().as_str(),
         "captain": issue.captain().as_str(),
         "title": issue.title(),
         "status": issue.status().as_str(),

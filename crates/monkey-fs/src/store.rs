@@ -1,18 +1,30 @@
-//! The filesystem adapter: kit state under one root.
+//! The filesystem adapter: bots and projects under one state root.
 //!
 //! ```text
 //! <state>/
+//!   bots/<id>/
+//!     bot.toml            id, name, kind, charter, engine tunables
+//!     rules.md            the bot's own rules
+//!     notes.md            the bot's notes
+//!     catch-up.md         what changed, rewritten by the daemon from facts
+//!     threads/<id>/thread.toml, transcript.jsonl, cost.toml
+//!     asks/<id>.toml      a projectless thread's questions
+//!     proposals/<id>.toml the root bot's suggestions
 //!   projects/<id>/
-//!     project.toml        id, name, roots, created, thread
-//!     captain.md          the captain's own rules
-//!     notes.md            the captain's notes
+//!     project.toml        version 2: id, name, roots, created, bots
+//!     project.toml.v1     the old file, kept beside itself by the upgrade
 //!     crew.md             rules every crew thread reads
-//!     threads/<id>/transcript.jsonl, cost.toml
+//!     threads/<id>/thread.toml, transcript.jsonl, cost.toml
 //!     asks/<id>.toml      one per question the engine asked, with its answer
 //!     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
 //!     routines/<name>.toml
 //!     issues/<id>.toml
+//!   dispatches/<id>.toml  background work, at the root
 //! ```
+//!
+//! A project's threads live in its folder; a bot's own threads, the ones about no
+//! folder, live in the bot's folder. A thread's project is where its file lives,
+//! so there is no second place for it to drift.
 //!
 //! `AGENTS.md` is never written here: it stays in the folder it belongs to.
 
@@ -20,12 +32,19 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
-use monkey_app::{Cost, ProjectRules, ProjectStore, Root, RosterThread, StoreError};
-use monkey_domain::{Ask, Entry, Id, Issue, Plan, Project, Routine, Thread};
+use monkey_app::{
+    BotRules, CatchUp, Cost, ProjectStore, Root, RosterThread, StoreError, ThreadRef, Tunables,
+};
+use monkey_domain::{
+    Ask, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, SessionId,
+    Thread, Timestamp,
+};
 
 use crate::dto::{
-    self, AnnotationDto, AskDto, CostDto, EntryDto, IssueDto, PlanDto, ProjectDto, RoutineDto,
+    self, AnnotationDto, AskDto, BotDto, CostDto, DispatchDto, EntryDto, IssueDto, PlanDto,
+    ProjectDto, ProposalDto, RoutineDto, ThreadFile,
 };
 
 pub struct FsStore {
@@ -35,14 +54,21 @@ pub struct FsStore {
 }
 
 impl FsStore {
+    /// Opens a state root: creates what is missing, upgrades a version 1 project
+    /// in place, and makes sure the root bot exists.
     pub fn open(root: impl Into<PathBuf>) -> Result<FsStore, StoreError> {
         let root = root.into();
-        fs::create_dir_all(root.join("projects")).map_err(|e| failed(&root, e))?;
+        for dir in ["projects", "bots", "dispatches"] {
+            fs::create_dir_all(root.join(dir)).map_err(|e| failed(&root, e))?;
+        }
         set_mode(&root, 0o700);
-        Ok(FsStore {
+        let store = FsStore {
             root,
             write_lock: Mutex::new(()),
-        })
+        };
+        store.upgrade_projects()?;
+        store.ensure_root_bot()?;
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -52,6 +78,14 @@ impl FsStore {
     /// The daemon's socket, inside the state root.
     pub fn socket_path(&self) -> PathBuf {
         self.root.join("monkey.sock")
+    }
+
+    fn bots_dir(&self) -> PathBuf {
+        self.root.join("bots")
+    }
+
+    fn bot_dir(&self, id: &Id) -> PathBuf {
+        self.bots_dir().join(id.as_str())
     }
 
     fn project_dir(&self, id: &Id) -> PathBuf {
@@ -66,19 +100,263 @@ impl FsStore {
         self.project_dir(project).join("plans").join(plan.as_str())
     }
 
-    fn ensure_kit_files(&self, project: &Project) -> Result<(), StoreError> {
-        let dir = self.project_dir(project.id());
-        for (name, template) in [
-            ("captain.md", captain_template(project)),
-            ("crew.md", CREW_TEMPLATE.to_string()),
-            ("notes.md", NOTES_TEMPLATE.to_string()),
+    fn project_dirs(&self) -> Result<Vec<PathBuf>, StoreError> {
+        dirs(&self.root.join("projects"))
+    }
+
+    fn bot_dirs(&self) -> Result<Vec<PathBuf>, StoreError> {
+        dirs(&self.bots_dir())
+    }
+
+    /// The folder a thread lives in: with its project when it has one, with its
+    /// bot when it does not.
+    fn thread_dir(&self, bot: &Id, thread: &Id) -> Result<PathBuf, StoreError> {
+        let under_bot = self.bot_dir(bot).join("threads").join(thread.as_str());
+        if under_bot.join("thread.toml").exists() {
+            return Ok(under_bot);
+        }
+        for project in self.project_dirs()? {
+            let candidate = project.join("threads").join(thread.as_str());
+            if candidate.join("thread.toml").exists() {
+                return Ok(candidate);
+            }
+        }
+        Err(StoreError::NotFound {
+            kind: "thread",
+            id: thread.to_string(),
+        })
+    }
+
+    /// The project a thread folder belongs to, from where it lives.
+    fn project_of(&self, dir: &Path) -> Option<Id> {
+        let project_dir = dir.parent()?.parent()?;
+        if project_dir.parent()? != self.root.join("projects").as_path() {
+            return None;
+        }
+        Id::parse(project_dir.file_name()?.to_str()?).ok()
+    }
+
+    /// Where a thread's asks live: beside the threads folder, with the project or
+    /// the bot the thread belongs to.
+    fn ask_dir(&self, dir: &Path) -> Result<PathBuf, StoreError> {
+        let holder = dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| StoreError::Invalid {
+                what: "thread",
+                why: format!("{} has no folder above it", dir.display()),
+            })?;
+        Ok(holder.join("asks"))
+    }
+
+    /// Writes a bot's record and its companion prose. Prose that is already there
+    /// is never overwritten: it is the person's to edit.
+    fn write_bot(
+        &self,
+        bot: &Bot,
+        rules: Option<&str>,
+        notes: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let dir = self.bot_dir(bot.id());
+        for sub in ["threads", "proposals", "asks"] {
+            fs::create_dir_all(dir.join(sub)).map_err(|e| failed(&dir, e))?;
+        }
+        let tunables = self.tunables(bot.id()).unwrap_or_default();
+        write_toml(
+            &dir.join("bot.toml"),
+            &BotDto {
+                id: bot.id().to_string(),
+                name: bot.name().to_string(),
+                kind: bot.kind().as_str().to_string(),
+                charter: bot.charter().to_string(),
+                model_role: tunables.model_role.clone(),
+                tools: tunables.tools.clone(),
+                mcp: tunables.mcp.clone(),
+            },
+        )?;
+        for (name, text) in [
+            ("rules.md", rules.map(str::to_string)),
+            ("notes.md", notes.map(str::to_string)),
         ] {
             let path = dir.join(name);
             if !path.exists() {
-                write(&path, &template)?;
+                write(
+                    &path,
+                    &text.unwrap_or_else(|| match name {
+                        "rules.md" => rules_template(bot),
+                        _ => NOTES_TEMPLATE.to_string(),
+                    }),
+                )?;
             }
         }
+        let catch_up = dir.join("catch-up.md");
+        if !catch_up.exists() {
+            write(&catch_up, INITIAL_CATCH_UP)?;
+        }
         Ok(())
+    }
+
+    /// The root bot: exactly one, created when the store is first opened. It is
+    /// never deleted, and it always has a thread of its own.
+    fn ensure_root_bot(&self) -> Result<(), StoreError> {
+        let root = self.bots()?.into_iter().find(Bot::is_root);
+        let root = match root {
+            Some(root) => root,
+            None => {
+                let bot = Bot::start(
+                    mint(),
+                    "Monkey",
+                    BotKind::Root,
+                    monkey_app::use_cases::ROOT_CHARTER,
+                )
+                .map_err(|error| StoreError::Invalid {
+                    what: "bot",
+                    why: error.to_string(),
+                })?;
+                self.write_bot(&bot, None, None)?;
+                bot
+            }
+        };
+        let has_thread = self
+            .threads()?
+            .iter()
+            .any(|named| &named.bot == root.id());
+        if !has_thread {
+            let session = SessionId::parse(uuid::Uuid::new_v4().to_string()).map_err(|error| {
+                StoreError::Invalid {
+                    what: "thread",
+                    why: error.to_string(),
+                }
+            })?;
+            let thread = Thread::start(mint(), root.id().clone(), None, session);
+            self.save_thread(&thread)?;
+        }
+        Ok(())
+    }
+
+    /// Upgrades every version 1 project in place: captains become bots, each
+    /// thread gets its own file, and the old project file is kept beside itself.
+    /// Transcripts, sessions and asks are not touched.
+    fn upgrade_projects(&self) -> Result<(), StoreError> {
+        for dir in self.project_dirs()? {
+            let manifest = dir.join("project.toml");
+            if !manifest.exists() {
+                continue;
+            }
+            let raw = fs::read_to_string(&manifest).map_err(|e| failed(&manifest, e))?;
+            let dto: ProjectDto = toml::from_str(&raw).map_err(|error| StoreError::Invalid {
+                what: "project.toml",
+                why: format!("{}: {error}", manifest.display()),
+            })?;
+            if dto.version >= 2 && !dto.bots.is_empty() {
+                continue;
+            }
+            self.upgrade_project(&dir, &manifest, dto, &raw)?;
+        }
+        Ok(())
+    }
+
+    fn upgrade_project(
+        &self,
+        dir: &Path,
+        manifest: &Path,
+        dto: ProjectDto,
+        raw: &str,
+    ) -> Result<(), StoreError> {
+        let captains = dto.captains();
+        if captains.is_empty() {
+            return Err(StoreError::Invalid {
+                what: "project.toml",
+                why: format!("{} has no captains to upgrade", manifest.display()),
+            });
+        }
+        let backup = dir.join("project.toml.v1");
+        if !backup.exists() {
+            write(&backup, raw)?;
+        }
+        let captain_md = read_text(&dir.join("captain.md"))?.unwrap_or_default();
+        let notes_md = read_text(&dir.join("notes.md"))?.unwrap_or_default();
+        // The charter is new prose, so the bot starts with the record's own: the
+        // old kit file becomes its rules, and its stale words stay where the
+        // person can read and edit them.
+        let root = dto.roots.first().cloned().unwrap_or_default();
+        let charter = monkey_app::use_cases::project_charter(&dto.name, &root);
+
+        let mut bots = Vec::new();
+        for (index, captain) in captains.iter().enumerate() {
+            let id = Id::parse(captain.id.clone()).map_err(|error| StoreError::Invalid {
+                what: "project.toml",
+                why: error.to_string(),
+            })?;
+            let kind = if index == 0 {
+                BotKind::Project
+            } else {
+                BotKind::Specialist
+            };
+            let bot = Bot::start(id.clone(), captain.name.clone(), kind, charter.clone()).map_err(
+                |error| StoreError::Invalid {
+                    what: "project.toml",
+                    why: error.to_string(),
+                },
+            )?;
+            let first = index == 0;
+            self.write_bot(
+                &bot,
+                if first && !captain_md.trim().is_empty() {
+                    Some(&captain_md)
+                } else {
+                    None
+                },
+                if first && !notes_md.trim().is_empty() {
+                    Some(&notes_md)
+                } else {
+                    None
+                },
+            )?;
+            for thread in &captain.threads {
+                let thread_id =
+                    Id::parse(thread.id()).map_err(|error| StoreError::Invalid {
+                        what: "project.toml",
+                        why: error.to_string(),
+                    })?;
+                let thread_dir = dir.join("threads").join(thread_id.as_str());
+                if !thread_dir.join("thread.toml").exists() {
+                    fs::create_dir_all(&thread_dir).map_err(|e| failed(&thread_dir, e))?;
+                    write_toml(
+                        &thread_dir.join("thread.toml"),
+                        &ThreadFile {
+                            id: thread_id.to_string(),
+                            session: thread.session(),
+                            bot: id.to_string(),
+                        },
+                    )?;
+                    let transcript = thread_dir.join("transcript.jsonl");
+                    if !transcript.exists() {
+                        OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&transcript)
+                            .map_err(|error| failed(&transcript, error))?;
+                    }
+                }
+            }
+            bots.push(id);
+        }
+        let id = Id::parse(dto.id).map_err(|error| StoreError::Invalid {
+            what: "project.toml",
+            why: error.to_string(),
+        })?;
+        let created = dto::stamp_from_string(&dto.created).ok_or_else(|| StoreError::Invalid {
+            what: "project.toml",
+            why: format!("unknown time {:?}", dto.created),
+        })?;
+        let project = Project::restore(id, dto.name, dto.roots, created, bots).map_err(|error| {
+            StoreError::Invalid {
+                what: "project.toml",
+                why: error.to_string(),
+            }
+        })?;
+        write_toml(manifest, &dto::project_from_domain(&project))
     }
 
     fn load_plan(&self, project: &Id, plan: &Id) -> Result<Plan, StoreError> {
@@ -99,11 +377,12 @@ impl FsStore {
             };
             let markdown = read_text(&path)?.unwrap_or_default();
             versions.push(
-                monkey_domain::PlanVersion::restore(number, markdown)
-                    .map_err(|error| StoreError::Invalid {
+                monkey_domain::PlanVersion::restore(number, markdown).map_err(|error| {
+                    StoreError::Invalid {
                         what: "plan revision",
                         why: error.to_string(),
-                    })?,
+                    }
+                })?,
             );
         }
         versions.sort_by_key(|version| version.number());
@@ -122,6 +401,18 @@ impl FsStore {
                 why: error.to_string(),
             }
         })
+    }
+
+    /// The default bot of a project: the first one in its list.
+    fn default_bot(&self, project: &Id) -> Result<Id, StoreError> {
+        let dto: ProjectDto = read_toml(&self.project_dir(project).join("project.toml"))?;
+        dto.bots
+            .first()
+            .and_then(|bot| Id::parse(bot.clone()).ok())
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "bot",
+                id: project.to_string(),
+            })
     }
 }
 
@@ -149,30 +440,21 @@ impl ProjectStore for FsStore {
     }
 
     fn projects(&self) -> Result<Vec<Project>, StoreError> {
-        let dir = self.root.join("projects");
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(failed(&dir, error)),
-        };
         let mut projects = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(|e| failed(&dir, e))?.path();
-            let manifest = path.join("project.toml");
+        for dir in self.project_dirs()? {
+            let manifest = dir.join("project.toml");
             if !manifest.exists() {
                 continue;
             }
             let dto: ProjectDto = read_toml(&manifest)?;
-            let captains = self.load_captains(&path, &dto)?;
-            projects.push(dto::project_to_domain(dto, captains)?);
+            projects.push(dto::project_to_domain(dto)?);
         }
         projects.sort_by_key(|project| project.created());
         Ok(projects)
     }
 
     fn project(&self, id: &Id) -> Result<Project, StoreError> {
-        let dir = self.project_dir(id);
-        let manifest = dir.join("project.toml");
+        let manifest = self.project_dir(id).join("project.toml");
         if !manifest.exists() {
             return Err(StoreError::NotFound {
                 kind: "project",
@@ -180,64 +462,169 @@ impl ProjectStore for FsStore {
             });
         }
         let dto: ProjectDto = read_toml(&manifest)?;
-        let captains = self.load_captains(&dir, &dto)?;
-        dto::project_to_domain(dto, captains)
-    }
-
-    fn roster(&self, id: &Id) -> Result<Vec<RosterThread>, StoreError> {
-        let dir = self.project_dir(id);
-        let manifest = dir.join("project.toml");
-        if !manifest.exists() {
-            return Err(StoreError::NotFound {
-                kind: "project",
-                id: id.to_string(),
-            });
-        }
-        let dto: ProjectDto = read_toml(&manifest)?;
-        let mut roster = Vec::new();
-        for captain in dto.captains() {
-            let owner = captain_id(&captain.id)?;
-            for thread in &captain.threads {
-                roster.push(RosterThread {
-                    captain: owner.clone(),
-                    thread: thread_id(thread.id())?,
-                });
-            }
-        }
-        Ok(roster)
+        dto::project_to_domain(dto)
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
         let dir = self.project_dir(project.id());
-        for thread in project
-            .captains()
-            .iter()
-            .flat_map(|captain| captain.threads())
-        {
-            let transcript = dir
-                .join("threads")
-                .join(thread.id().as_str())
-                .join("transcript.jsonl");
-            fs::create_dir_all(transcript.parent().expect("a transcript has a folder"))
-                .map_err(|e| failed(&dir, e))?;
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&transcript)
-                .map_err(|error| failed(&transcript, error))?;
-        }
         fs::create_dir_all(dir.join("plans")).map_err(|e| failed(&dir, e))?;
         fs::create_dir_all(dir.join("routines")).map_err(|e| failed(&dir, e))?;
-        self.ensure_kit_files(project)?;
+        fs::create_dir_all(dir.join("threads")).map_err(|e| failed(&dir, e))?;
+        let crew = dir.join("crew.md");
+        if !crew.exists() {
+            write(&crew, CREW_TEMPLATE)?;
+        }
         write_toml(&dir.join("project.toml"), &dto::project_from_domain(project))
     }
 
-    fn append_entry(&self, project: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError> {
-        let path = self
-            .project_dir(project)
-            .join("threads")
-            .join(thread.as_str())
-            .join("transcript.jsonl");
+    fn bots(&self) -> Result<Vec<Bot>, StoreError> {
+        let mut bots = Vec::new();
+        for dir in self.bot_dirs()? {
+            let manifest = dir.join("bot.toml");
+            if !manifest.exists() {
+                continue;
+            }
+            let dto: BotDto = read_toml(&manifest)?;
+            bots.push(bot_from_dto(dto)?);
+        }
+        bots.sort_by_key(|bot| (!bot.is_root(), bot.name().to_string()));
+        Ok(bots)
+    }
+
+    fn bot(&self, id: &Id) -> Result<Bot, StoreError> {
+        let manifest = self.bot_dir(id).join("bot.toml");
+        if !manifest.exists() {
+            return Err(StoreError::NotFound {
+                kind: "bot",
+                id: id.to_string(),
+            });
+        }
+        let dto: BotDto = read_toml(&manifest)?;
+        bot_from_dto(dto)
+    }
+
+    fn save_bot(&self, bot: &Bot) -> Result<(), StoreError> {
+        self.write_bot(bot, None, None)
+    }
+
+    fn tunables(&self, bot: &Id) -> Result<Tunables, StoreError> {
+        let manifest = self.bot_dir(bot).join("bot.toml");
+        if !manifest.exists() {
+            return Err(StoreError::NotFound {
+                kind: "bot",
+                id: bot.to_string(),
+            });
+        }
+        let dto: BotDto = read_toml(&manifest)?;
+        Ok(Tunables {
+            model_role: dto.model_role,
+            tools: dto.tools,
+            mcp: dto.mcp,
+        })
+    }
+
+    fn threads(&self) -> Result<Vec<ThreadRef>, StoreError> {
+        let mut out = Vec::new();
+        for project in self.project_dirs()? {
+            let Some(project_id) = Id::parse(
+                project
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default(),
+            )
+            .ok() else {
+                continue;
+            };
+            for entry in self.roster(&project_id)? {
+                out.push(ThreadRef {
+                    thread: entry.thread,
+                    bot: entry.bot,
+                    project: Some(project_id.clone()),
+                });
+            }
+        }
+        for dir in self.bot_dirs()? {
+            for (thread, bot) in thread_files(&dir.join("threads"))? {
+                out.push(ThreadRef {
+                    thread,
+                    bot,
+                    project: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn thread(&self, bot: &Id, thread: &Id) -> Result<Thread, StoreError> {
+        let dir = self.thread_dir(bot, thread)?;
+        let file: ThreadFile = read_toml(&dir.join("thread.toml"))?;
+        let owner = Id::parse(file.bot.clone()).map_err(|error| StoreError::Invalid {
+            what: "thread.toml",
+            why: error.to_string(),
+        })?;
+        if &owner != bot {
+            return Err(StoreError::NotFound {
+                kind: "thread",
+                id: thread.to_string(),
+            });
+        }
+        let session = dto::session_from(&file.session)?;
+        let entries = read_entries(&dir.join("transcript.jsonl"))?;
+        let project = self.project_of(&dir);
+        Ok(Thread::restore(thread.clone(), owner, project, session, entries))
+    }
+
+    fn save_thread(&self, thread: &Thread) -> Result<(), StoreError> {
+        let dir = match thread.project() {
+            Some(project) => {
+                let holder = self.project_dir(project);
+                if !holder.join("project.toml").exists() {
+                    return Err(StoreError::NotFound {
+                        kind: "project",
+                        id: project.to_string(),
+                    });
+                }
+                holder.join("threads").join(thread.id().as_str())
+            }
+            None => self
+                .bot_dir(thread.bot())
+                .join("threads")
+                .join(thread.id().as_str()),
+        };
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join("thread.toml"),
+            &ThreadFile {
+                id: thread.id().to_string(),
+                session: thread.session_id().to_string(),
+                bot: thread.bot().to_string(),
+            },
+        )?;
+        let transcript = dir.join("transcript.jsonl");
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+            .map_err(|error| failed(&transcript, error))?;
+        Ok(())
+    }
+
+    fn roster(&self, id: &Id) -> Result<Vec<RosterThread>, StoreError> {
+        if !self.project_dir(id).join("project.toml").exists() {
+            return Err(StoreError::NotFound {
+                kind: "project",
+                id: id.to_string(),
+            });
+        }
+        let mut roster = Vec::new();
+        for (thread, bot) in thread_files(&self.project_dir(id).join("threads"))? {
+            roster.push(RosterThread { bot, thread });
+        }
+        Ok(roster)
+    }
+
+    fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError> {
+        let path = self.thread_dir(bot, thread)?.join("transcript.jsonl");
         let _guard = self.write_lock.lock().expect("store lock poisoned");
         let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
             StoreError::Invalid {
@@ -254,8 +641,8 @@ impl ProjectStore for FsStore {
             .map_err(|error| failed(&path, error))
     }
 
-    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
-        let dir = self.project_dir(project).join("asks");
+    fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
+        let dir = self.ask_dir(&self.thread_dir(bot, thread)?)?;
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
         write_toml(
             &dir.join(format!("{}.toml", ask.id())),
@@ -263,8 +650,10 @@ impl ProjectStore for FsStore {
         )
     }
 
-    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError> {
-        let path = self.project_dir(project).join("asks").join(format!("{ask}.toml"));
+    fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError> {
+        let path = self
+            .ask_dir(&self.thread_dir(bot, thread)?)?
+            .join(format!("{ask}.toml"));
         if !path.exists() {
             return Err(StoreError::NotFound {
                 kind: "ask",
@@ -275,8 +664,8 @@ impl ProjectStore for FsStore {
         file.to_domain()
     }
 
-    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
-        let dir = self.project_dir(project).join("asks");
+    fn asks(&self, bot: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
+        let dir = self.ask_dir(&self.thread_dir(bot, thread)?)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -297,21 +686,13 @@ impl ProjectStore for FsStore {
         Ok(asks)
     }
 
-    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
-        let path = self
-            .project_dir(project)
-            .join("threads")
-            .join(thread.as_str())
-            .join("cost.toml");
+    fn save_cost(&self, bot: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
+        let path = self.thread_dir(bot, thread)?.join("cost.toml");
         write_toml(&path, &CostDto::from_domain(cost))
     }
 
-    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
-        let path = self
-            .project_dir(project)
-            .join("threads")
-            .join(thread.as_str())
-            .join("cost.toml");
+    fn cost(&self, bot: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
+        let path = self.thread_dir(bot, thread)?.join("cost.toml");
         if !path.exists() {
             return Ok(None);
         }
@@ -319,21 +700,47 @@ impl ProjectStore for FsStore {
         Ok(Some(file.to_domain()))
     }
 
-    fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError> {
-        let dir = self.project_dir(project.id());
+    fn rules(&self, bot: &Bot, project: Option<&Project>) -> Result<BotRules, StoreError> {
+        let dir = self.bot_dir(bot.id());
         let mut agents = Vec::new();
-        for root in project.roots() {
-            let path = Path::new(root).join("AGENTS.md");
-            if let Some(text) = read_text(&path)? {
-                agents.push((path.to_string_lossy().to_string(), text));
+        let mut crew = String::new();
+        if let Some(project) = project {
+            for root in project.roots() {
+                let path = Path::new(root).join("AGENTS.md");
+                if let Some(text) = read_text(&path)? {
+                    agents.push((path.to_string_lossy().to_string(), text));
+                }
             }
+            crew = read_text(&self.project_dir(project.id()).join("crew.md"))?.unwrap_or_default();
         }
-        Ok(ProjectRules {
-            captain: read_text(&dir.join("captain.md"))?.unwrap_or_default(),
-            crew: read_text(&dir.join("crew.md"))?.unwrap_or_default(),
+        Ok(BotRules {
+            name: bot.name().to_string(),
+            charter: bot.charter().to_string(),
+            rules: read_text(&dir.join("rules.md"))?.unwrap_or_default(),
+            crew,
             notes: read_text(&dir.join("notes.md"))?.unwrap_or_default(),
             agents,
         })
+    }
+
+    fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError> {
+        let path = self.bot_dir(bot).join("catch-up.md");
+        let Some(text) = read_text(&path)? else {
+            return Ok(None);
+        };
+        let at = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .map(millis_of)
+            .map(Timestamp::from_millis)
+            .filter(|at| at.millis() > 0);
+        Ok(Some(CatchUp { text, at }))
+    }
+
+    fn save_catch_up(&self, bot: &Id, text: &str) -> Result<(), StoreError> {
+        let dir = self.bot_dir(bot);
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write(&dir.join("catch-up.md"), text)
     }
 
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError> {
@@ -389,11 +796,12 @@ impl ProjectStore for FsStore {
         )?;
         let mut journal = String::new();
         for annotation in plan.annotations() {
-            let line = serde_json::to_string(&dto::annotation_from_domain(annotation))
-                .map_err(|error| StoreError::Invalid {
+            let line = serde_json::to_string(&dto::annotation_from_domain(annotation)).map_err(
+                |error| StoreError::Invalid {
                     what: "annotation",
                     why: error.to_string(),
-                })?;
+                },
+            )?;
             journal.push_str(&line);
             journal.push('\n');
         }
@@ -419,7 +827,7 @@ impl ProjectStore for FsStore {
                     file.name,
                     file.prompt,
                     std::time::Duration::from_secs(file.every_secs),
-                    file.last_run_ms.map(monkey_domain::Timestamp::from_millis),
+                    file.last_run_ms.map(Timestamp::from_millis),
                     file.enabled,
                 )
                 .map_err(|error| StoreError::Invalid {
@@ -433,7 +841,7 @@ impl ProjectStore for FsStore {
     }
 
     fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError> {
-        let captain = self.first_captain(project)?;
+        let bot = self.default_bot(project)?;
         let dir = self.issue_dir(project);
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -447,7 +855,7 @@ impl ProjectStore for FsStore {
                 continue;
             }
             let file: IssueDto = read_toml(&path)?;
-            issues.push(file.to_domain(&captain)?);
+            issues.push(file.to_domain(&bot)?);
         }
         issues.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(issues)
@@ -462,7 +870,7 @@ impl ProjectStore for FsStore {
             });
         }
         let file: IssueDto = read_toml(&path)?;
-        file.to_domain(&self.first_captain(project)?)
+        file.to_domain(&self.default_bot(project)?)
     }
 
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError> {
@@ -489,71 +897,163 @@ impl ProjectStore for FsStore {
             },
         )
     }
+
+    fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError> {
+        let dir = self.root.join("dispatches");
+        let mut out = Vec::new();
+        for path in files(&dir)? {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let dto: DispatchDto = read_toml(&path)?;
+            out.push(dispatch_from_dto(dto)?);
+        }
+        Ok(out)
+    }
+
+    fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError> {
+        let dir = self.bot_dir(bot).join("proposals");
+        let mut out = Vec::new();
+        for path in files(&dir)? {
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let dto: ProposalDto = read_toml(&path)?;
+            out.push(dto.to_domain()?);
+        }
+        out.sort_by(|a, b| a.id().cmp(b.id()));
+        Ok(out)
+    }
 }
 
-impl FsStore {
-    /// The captain a project starts with: the one an issue filed before captains falls to.
-    fn first_captain(&self, project: &Id) -> Result<Id, StoreError> {
-        let manifest = self.project_dir(project).join("project.toml");
-        let dto: ProjectDto = read_toml(&manifest)?;
-        let first = dto.captains().into_iter().next().ok_or_else(|| StoreError::NotFound {
-            kind: "captain",
-            id: project.to_string(),
+fn bot_from_dto(dto: BotDto) -> Result<Bot, StoreError> {
+    let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+        what: "bot.toml",
+        why: error.to_string(),
+    };
+    let id = Id::parse(dto.id).map_err(invalid)?;
+    let kind = BotKind::parse(&dto.kind).ok_or_else(|| StoreError::Invalid {
+        what: "bot.toml",
+        why: format!("unknown bot kind {:?}", dto.kind),
+    })?;
+    Bot::restore(id, dto.name, kind, dto.charter).map_err(invalid)
+}
+
+fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
+    let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+        what: "dispatch",
+        why: error.to_string(),
+    };
+    let id = |value: &str| Id::parse(value.to_string()).map_err(invalid);
+    let state = monkey_domain::DispatchState::parse(&dto.state).ok_or_else(|| {
+        StoreError::Invalid {
+            what: "dispatch",
+            why: format!("unknown state {:?}", dto.state),
+        }
+    })?;
+    let at = dto::stamp_from_string(&dto.at).ok_or_else(|| StoreError::Invalid {
+        what: "dispatch",
+        why: format!("unknown time {:?}", dto.at),
+    })?;
+    Dispatch::restore(
+        id(&dto.id)?,
+        id(&dto.bot)?,
+        dto.thread.as_deref().map(id).transpose()?,
+        dto.project.as_deref().map(id).transpose()?,
+        dto.assignment,
+        state,
+        at,
+        dto.cost,
+        dto.result,
+    )
+    .map_err(invalid)
+}
+
+/// The threads under one `threads/` folder: each id with the bot that owns it.
+fn thread_files(dir: &Path) -> Result<Vec<(Id, Id)>, StoreError> {
+    let mut out = Vec::new();
+    for path in dirs(dir)? {
+        let manifest = path.join("thread.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        let file: ThreadFile = read_toml(&manifest)?;
+        let thread = Id::parse(file.id).map_err(|error| StoreError::Invalid {
+            what: "thread.toml",
+            why: error.to_string(),
         })?;
-        captain_id(&first.id)
+        let bot = Id::parse(file.bot).map_err(|error| StoreError::Invalid {
+            what: "thread.toml",
+            why: error.to_string(),
+        })?;
+        out.push((thread, bot));
     }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
 
-    fn load_captains(
-        &self,
-        project_dir: &Path,
-        dto: &ProjectDto,
-    ) -> Result<Vec<monkey_domain::Captain>, StoreError> {
-        let mut captains = Vec::new();
-        for captain in dto.captains() {
-            let id = captain_id(&captain.id)?;
-            let mut threads = Vec::new();
-            for thread in &captain.threads {
-                let id = thread_id(thread.id())?;
-                let session = dto::session_from(&thread.session())?;
-                threads.push(self.load_thread(project_dir, &id, &session)?);
-            }
-            captains.push(
-                monkey_domain::Captain::restore(id, captain.name, threads)
-                    .map_err(|error| StoreError::Invalid {
-                        what: "project.toml",
-                        why: error.to_string(),
-                    })?,
-            );
+fn read_entries(path: &Path) -> Result<Vec<Entry>, StoreError> {
+    let Some(text) = read_text(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
         }
-        Ok(captains)
+        let dto: EntryDto = serde_json::from_str(line).map_err(|error| StoreError::Invalid {
+            what: "transcript",
+            why: error.to_string(),
+        })?;
+        entries.push(dto.to_domain()?);
     }
+    Ok(entries)
+}
 
-    fn load_thread(
-        &self,
-        project_dir: &Path,
-        id: &Id,
-        session: &monkey_domain::SessionId,
-    ) -> Result<Thread, StoreError> {
-        let path = project_dir
-            .join("threads")
-            .join(id.as_str())
-            .join("transcript.jsonl");
-        let mut entries = Vec::new();
-        if let Some(text) = read_text(&path)? {
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let dto: EntryDto =
-                    serde_json::from_str(line).map_err(|error| StoreError::Invalid {
-                        what: "transcript",
-                        why: error.to_string(),
-                    })?;
-                entries.push(dto.to_domain()?);
-            }
+fn millis_of(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// A fresh id for a record the store creates on its own: the root bot and its
+/// first thread. Random, never repeated, and never a folder that escapes.
+fn mint() -> Id {
+    Id::parse(uuid::Uuid::new_v4().simple().to_string()).expect("a uuid is an id")
+}
+
+fn dirs(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(dir, error)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| failed(dir, e))?.path();
+        if path.is_dir() {
+            out.push(path);
         }
-        Ok(Thread::restore(id.clone(), session.clone(), entries))
     }
+    out.sort();
+    Ok(out)
+}
+
+fn files(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(dir, error)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| failed(dir, e))?.path();
+        if path.is_file() {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 const CREW_TEMPLATE: &str = "\
@@ -568,27 +1068,25 @@ Rules every crew thread on this project reads.
 const NOTES_TEMPLATE: &str = "\
 # Notes
 
-The captain's own notes. Edit them freely; the next turn reads what is here.
+Your own notes. Edit them freely; the next turn reads what is here.
 ";
 
-fn captain_template(project: &Project) -> String {
+const INITIAL_CATCH_UP: &str = "\
+Nothing has changed since you were last here.
+";
+
+fn rules_template(bot: &Bot) -> String {
     format!(
-        "# Captain for {name}\n\n\
-         You are the captain for this Monkey project. There is one captain per project and\n\
-         every thread belongs to it. You keep the notes, answer the person, and write plans\n\
-         before any work is implemented.\n\n\
-         Project roots:\n{roots}\n\n\
+        "# {name}\n\n\
+         Your rules. Edit them freely; the next turn reads what is here.\n\n\
+         ## Charter\n\n\
+         {charter}\n\n\
          ## Rules\n\n\
          - Say what you did and what you could not do.\n\
          - A plan is not implemented until the person approves it in the window.\n\
          - Nothing here is a cloud service: if the model endpoint is missing, say so.\n",
-        name = project.name(),
-        roots = project
-            .roots()
-            .iter()
-            .map(|root| format!("- {root}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        name = bot.name(),
+        charter = bot.charter(),
     )
 }
 
@@ -636,20 +1134,6 @@ fn write_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), StoreEr
 
 fn write(path: &Path, text: &str) -> Result<(), StoreError> {
     write_atomic(path, text)
-}
-
-fn captain_id(value: &str) -> Result<Id, StoreError> {
-    Id::parse(value).map_err(|error| StoreError::Invalid {
-        what: "project.toml",
-        why: error.to_string(),
-    })
-}
-
-fn thread_id(value: &str) -> Result<Id, StoreError> {
-    Id::parse(value).map_err(|error| StoreError::Invalid {
-        what: "project.toml",
-        why: error.to_string(),
-    })
 }
 
 /// Writes beside the file and renames, so a reader never sees half a transcript.
