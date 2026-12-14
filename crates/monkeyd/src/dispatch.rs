@@ -21,6 +21,10 @@ pub struct Dispatches {
 }
 
 impl Dispatches {
+    pub fn running(&self) -> usize {
+        self.runs.lock().expect("dispatch lock poisoned").len()
+    }
+
     pub fn new(
         store: Arc<FsStore>,
         clock: Arc<dyn Clock>,

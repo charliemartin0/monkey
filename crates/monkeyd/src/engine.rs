@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use monkey_app::{
@@ -27,6 +27,82 @@ pub struct Started {
     pub dispatcher: Option<Arc<dyn Dispatcher>>,
 }
 
+/// A daemon-owned binding. Existing sessions retain their engine while future
+/// opens use the newly installed binding.
+pub struct Binding {
+    current: RwLock<Started>,
+    pub activity: RwLock<()>,
+}
+
+impl Binding {
+    pub fn new(started: Started) -> Self {
+        Self {
+            current: RwLock::new(started),
+            activity: RwLock::new(()),
+        }
+    }
+
+    pub fn replace(&self, started: Started) {
+        *self.current.write().expect("engine binding lock poisoned") = started;
+    }
+
+    pub fn omp(&self) -> Option<Arc<monkey_omp::OmpEngine>> {
+        self.current
+            .read()
+            .expect("engine binding lock poisoned")
+            .omp
+            .clone()
+    }
+}
+
+impl Engine for Binding {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        let engine = self
+            .current
+            .read()
+            .expect("engine binding lock poisoned")
+            .engine
+            .clone();
+        engine.open(request)
+    }
+}
+
+impl Dispatcher for Binding {
+    fn start(
+        &self,
+        request: &monkey_app::DispatchRequest<'_>,
+    ) -> Result<Arc<dyn monkey_app::DispatchRun>, EngineError> {
+        let dispatcher = self
+            .current
+            .read()
+            .expect("engine binding lock poisoned")
+            .dispatcher
+            .clone()
+            .ok_or_else(|| {
+                EngineError::Unconfigured("no engine configured for dispatch".to_string())
+            })?;
+        dispatcher.start(request)
+    }
+}
+
+struct Unavailable;
+
+impl Engine for Unavailable {
+    fn open(&self, _: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Err(EngineError::Unconfigured(
+            "the engine key is unavailable; open setup".to_string(),
+        ))
+    }
+}
+
+pub fn unavailable() -> Started {
+    Started {
+        engine: Arc::new(Unavailable),
+        omp: None,
+        dispatcher: None,
+    }
+}
+
 /// Reads `[engine]` and starts what it names.
 pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
     match EngineConfig::load(state).map_err(|error| error.to_string())? {
@@ -42,11 +118,10 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
                 work_dir: state.to_path_buf(),
                 ..monkey_omp::EngineConfig::default()
             };
-            let engine = Arc::new(
-                monkey_omp::OmpEngine::start(config).map_err(|error| error.to_string())?,
-            );
-            let dispatcher = monkey_omp::OmpDispatcher::new(&engine)
-                .map_err(|error| error.to_string())?;
+            let engine =
+                Arc::new(monkey_omp::OmpEngine::start(config).map_err(|error| error.to_string())?);
+            let dispatcher =
+                monkey_omp::OmpDispatcher::new(&engine).map_err(|error| error.to_string())?;
             Ok(Started {
                 engine: Arc::clone(&engine) as Arc<dyn Engine>,
                 omp: Some(engine),
@@ -62,6 +137,31 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
             })
         }
     }
+}
+
+pub fn start_managed(
+    state: &Path,
+    selector: &str,
+    key_file: &Path,
+    agent_dir: &Path,
+    overlay: Option<PathBuf>,
+) -> Result<Started, String> {
+    let config = monkey_omp::EngineConfig {
+        bin: omp_bin(),
+        model: selector.to_string(),
+        agent_dir: agent_dir.to_path_buf(),
+        key_file: key_file.to_path_buf(),
+        work_dir: state.to_path_buf(),
+        overlay,
+        ..monkey_omp::EngineConfig::default()
+    };
+    let engine = Arc::new(monkey_omp::OmpEngine::start(config).map_err(|e| e.to_string())?);
+    let dispatcher = monkey_omp::OmpDispatcher::new(&engine).map_err(|e| e.to_string())?;
+    Ok(Started {
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: Some(engine),
+        dispatcher: Some(Arc::new(dispatcher)),
+    })
 }
 
 /// The `omp` executable: `$MONKEY_OMP`, else a bun global install, else `PATH`.

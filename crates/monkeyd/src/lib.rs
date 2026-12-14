@@ -11,6 +11,7 @@ pub mod engine;
 pub mod http;
 pub mod image;
 pub mod model;
+pub mod onboarding;
 pub mod scheduler;
 pub mod server;
 

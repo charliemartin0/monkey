@@ -62,21 +62,27 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let socket = store.socket_path();
     let listener = bind(&socket)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let started = crate::engine::start(
-        state_root,
-        Arc::new(ChatCompletions::new(state_root)),
-    )
-    .map_err(ServerError::Engine)?;
+    let started = match crate::engine::start(state_root, Arc::new(ChatCompletions::new(state_root)))
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let missing_key = crate::config::EngineConfig::load(state_root)
+                .ok()
+                .flatten()
+                .is_some_and(|engine| !crate::onboarding::legacy_key_usable(&engine.key_file));
+            if missing_key {
+                crate::engine::unavailable()
+            } else {
+                return Err(ServerError::Engine(error));
+            }
+        }
+    };
 
     // A turn the previous daemon left in flight is closed before anyone can read
     // the transcript, and the engine is asked what it was doing when it stopped.
     let store_port: Arc<dyn ProjectStore> = Arc::clone(&store) as Arc<dyn ProjectStore>;
-    let filed = use_cases::reconcile_interrupted(
-        &*store_port,
-        Some(&*started.engine),
-        &*clock,
-    )
-    .map_err(|error| ServerError::Engine(error.to_string()))?;
+    let filed = use_cases::reconcile_interrupted(&*store_port, Some(&*started.engine), &*clock)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
     if filed > 0 {
         eprintln!("monkeyd: filed {filed} interrupted turn(s)");
     }
@@ -94,15 +100,21 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         eprintln!("monkeyd: projected {written} bot definition(s)");
         crate::scheduler::supervise(Arc::clone(omp), monkey_omp::EngineConfig::IDLE);
     }
-    crate::scheduler::spawn(Arc::clone(&store_port), Arc::clone(&clock), crate::scheduler::TICK);
+    crate::scheduler::spawn(
+        Arc::clone(&store_port),
+        Arc::clone(&clock),
+        crate::scheduler::TICK,
+    );
+    let binding = Arc::new(crate::engine::Binding::new(started));
     let dispatches = Arc::new(crate::dispatch::Dispatches::new(
         Arc::clone(&store),
         Arc::clone(&clock),
-        started.dispatcher.clone(),
+        Some(Arc::clone(&binding) as Arc<dyn monkey_app::Dispatcher>),
     ));
     let api = Arc::new(Api {
-        engine: started.engine,
-        omp: started.omp.clone(),
+        engine: Arc::clone(&binding) as Arc<dyn monkey_app::Engine>,
+        omp: None,
+        binding: Some(binding),
         clock,
         store,
         live: Arc::new(monkey_app::Live::new()),

@@ -248,7 +248,10 @@ struct Wire {
 }
 
 impl Run {
-    fn start(dispatcher: &OmpDispatcher, request: &DispatchRequest<'_>) -> Result<Run, EngineError> {
+    fn start(
+        dispatcher: &OmpDispatcher,
+        request: &DispatchRequest<'_>,
+    ) -> Result<Run, EngineError> {
         let root = worktree_root(request)?;
         let session = uuid::Uuid::new_v4().to_string();
         let (outbox, inbox) = mpsc::channel();
@@ -272,9 +275,9 @@ impl Run {
             .arg(&session)
             .arg("--append-system-prompt")
             .arg(HARNESS);
-        let mut child = command
-            .spawn()
-            .map_err(|error| EngineError::Spawn(format!("{}: {error}", run.prepared.bin.display())))?;
+        let mut child = command.spawn().map_err(|error| {
+            EngineError::Spawn(format!("{}: {error}", run.prepared.bin.display()))
+        })?;
         let stdin = child
             .stdin
             .take()
@@ -357,11 +360,9 @@ impl Run {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env_clear();
         for (name, value) in &self.prepared.env {
             command.env(name, value);
-        }
-        for name in crate::STRIPPED_ENV {
-            command.env_remove(name);
         }
         grouped(&mut command);
         command
@@ -499,7 +500,11 @@ struct Reader {
 }
 
 impl Reader {
-    fn run(self, stdout: impl std::io::Read + Send + 'static, ready: mpsc::Sender<Result<(), EngineError>>) {
+    fn run(
+        self,
+        stdout: impl std::io::Read + Send + 'static,
+        ready: mpsc::Sender<Result<(), EngineError>>,
+    ) {
         let mut decoder = codec::Decoder::new();
         let mut told = Told::default();
         let mut buffer = Vec::new();
@@ -516,8 +521,10 @@ impl Reader {
                 Ok(Some(frame)) => frame,
                 Ok(None) => continue,
                 Err(error) => {
-                    self.frames
-                        .fail(&mut told, format!("the engine sent a frame we cannot read: {error}"));
+                    self.frames.fail(
+                        &mut told,
+                        format!("the engine sent a frame we cannot read: {error}"),
+                    );
                     break;
                 }
             };
@@ -593,7 +600,10 @@ impl Frames {
         if told.done {
             return;
         }
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match kind {
             "tool_execution_start" if tool(value) == "task" => {
                 let call = value
@@ -634,7 +644,10 @@ impl Frames {
             }
             "subagent_lifecycle" => {
                 let payload = value.get("payload").unwrap_or(&Value::Null);
-                let id = payload.get("id").and_then(Value::as_str).unwrap_or_default();
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if id.is_empty() {
                     return;
                 }

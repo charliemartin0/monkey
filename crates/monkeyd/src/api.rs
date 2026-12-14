@@ -28,6 +28,7 @@ pub struct Api {
     /// The omp supervisor, when the engine is omp: the daemon projects bots into
     /// agent definitions through it.
     pub omp: Option<Arc<monkey_omp::OmpEngine>>,
+    pub binding: Option<Arc<crate::engine::Binding>>,
     pub clock: Arc<dyn Clock>,
     /// The turns in flight, written by every turn and read by every live poll.
     pub live: Arc<Live>,
@@ -47,10 +48,31 @@ impl Api {
 
     pub fn handle(&self, request: &Request) -> Response {
         let segments: Vec<&str> = request.path.split('/').filter(|s| !s.is_empty()).collect();
+        let is_turn = request.method == "POST"
+            && matches!(
+                segments.as_slice(),
+                ["bots", _, "threads", _, "messages"]
+                    | ["projects", _, "threads", _, "messages"]
+                    | ["dispatches"]
+            );
+        let _activity = if is_turn {
+            self.binding
+                .as_ref()
+                .map(|binding| binding.activity.read().expect("activity lock poisoned"))
+        } else {
+            None
+        };
         match self.route(request, &segments) {
             Ok(response) => response,
             Err(error) => failure(error),
         }
+    }
+
+    fn current_omp(&self) -> Option<Arc<monkey_omp::OmpEngine>> {
+        self.binding
+            .as_ref()
+            .and_then(|binding| binding.omp())
+            .or_else(|| self.omp.clone())
     }
 
     fn route(&self, request: &Request, segments: &[&str]) -> Result<Response, UseCaseError> {
@@ -60,6 +82,33 @@ impl Api {
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
             }))),
+            ("GET", ["bootstrap"]) => Ok(crate::onboarding::bootstrap(self)),
+            ("POST", ["bootstrap", "restart"]) => {
+                let response = crate::onboarding::config(self);
+                if response.status != 200 {
+                    return Ok(response);
+                }
+                let config: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+                Ok(Response::ok(
+                    &json!({"state":"rerun", "step":"engine", "config":config}),
+                ))
+            }
+            ("POST", ["bootstrap", "engine"]) | ("POST", ["config", "engine"]) => Ok(
+                crate::onboarding::save_endpoint(self, "engine", &request.body),
+            ),
+            ("POST", ["bootstrap", "image"]) | ("POST", ["config", "image"]) => Ok(
+                crate::onboarding::save_endpoint(self, "image", &request.body),
+            ),
+            ("POST", ["bootstrap", "engine", "probe"]) => {
+                Ok(crate::onboarding::probe(self, &request.body, "engine"))
+            }
+            ("POST", ["bootstrap", "image", "probe"]) => {
+                Ok(crate::onboarding::probe(self, &request.body, "image"))
+            }
+            ("POST", ["bootstrap", "image", "skip"]) => Ok(crate::onboarding::skip_image(self)),
+            ("POST", ["bootstrap", "project"]) => {
+                Ok(crate::onboarding::project(self, &request.body))
+            }
 
             // --- home: the person's one read -----------------------------
             ("GET", ["home"]) => {
@@ -87,15 +136,12 @@ impl Api {
                 // A dispatch names the bot as an engine agent, so the
                 // definition is rewritten from the record first. Cheap, and it
                 // cannot go stale behind a bot created after boot.
-                if let Some(omp) = &self.omp {
-                    crate::bots::project(self.store(), omp);
+                if let Some(omp) = self.current_omp() {
+                    crate::bots::project(self.store(), &omp);
                 }
-                let dispatch = self.dispatches.start(
-                    &bot,
-                    &project,
-                    &instruction,
-                    thread.as_deref(),
-                )?;
+                let dispatch =
+                    self.dispatches
+                        .start(&bot, &project, &instruction, thread.as_deref())?;
                 Ok(Response::json(201, &dispatch_json(&dispatch)))
             }
             ("GET", ["dispatches", dispatch]) => {
@@ -129,12 +175,14 @@ impl Api {
                 let kind = match field_or_empty(&request.body, "kind")? {
                     named if named.is_empty() => BotKind::Specialist,
                     named => BotKind::parse(&named).ok_or_else(|| {
-                        invalid(format!("kind must be root, project or specialist, not {named:?}"))
+                        invalid(format!(
+                            "kind must be root, project or specialist, not {named:?}"
+                        ))
                     })?,
                 };
                 let bot = use_cases::create_bot(self.store(), &*self.clock, &name, kind, &charter)?;
-                if let Some(omp) = &self.omp {
-                    crate::bots::project(self.store(), omp);
+                if let Some(omp) = self.current_omp() {
+                    crate::bots::project(self.store(), &omp);
                 }
                 // The bot exists now; the picture lands when it lands. A slow
                 // generation can never overwrite a newer avatar (the store
@@ -154,21 +202,18 @@ impl Api {
                     avatar_content_type(current.0.file()),
                 ))
             }
-            ("POST", ["bots", bot, "avatar"]) => match avatar::generate_avatar(
-                self.store(),
-                &*self.clock,
-                &*self.image,
-                bot,
-            )? {
-                avatar::AvatarGeneration::Written(record) => Ok(Response::json(
-                    201,
-                    &json!({ "avatar": avatar_json(bot, &record) }),
-                )),
-                avatar::AvatarGeneration::Superseded => Ok(Response::error(
-                    409,
-                    "the bot's avatar changed while this one was being drawn; nothing was written",
-                )),
-            },
+            ("POST", ["bots", bot, "avatar"]) => {
+                match avatar::generate_avatar(self.store(), &*self.clock, &*self.image, bot)? {
+                    avatar::AvatarGeneration::Written(record) => Ok(Response::json(
+                        201,
+                        &json!({ "avatar": avatar_json(bot, &record) }),
+                    )),
+                    avatar::AvatarGeneration::Superseded => Ok(Response::error(
+                        409,
+                        "the bot's avatar changed while this one was being drawn; nothing was written",
+                    )),
+                }
+            }
             ("DELETE", ["bots", bot, "avatar"]) => {
                 avatar::clear_avatar(self.store(), bot)?;
                 Ok(Response::ok(&json!({ "avatar": Value::Null })))
@@ -190,12 +235,8 @@ impl Api {
                 } else {
                     Some(project)
                 };
-                let thread = use_cases::start_thread(
-                    self.store(),
-                    &*self.clock,
-                    bot,
-                    project.as_deref(),
-                )?;
+                let thread =
+                    use_cases::start_thread(self.store(), &*self.clock, bot, project.as_deref())?;
                 Ok(Response::json(
                     201,
                     &json!({
@@ -270,8 +311,8 @@ impl Api {
                 let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
                 // The project's bot exists now, so its agent definition does
                 // too: a dispatch must never name a bot the engine cannot find.
-                if let Some(omp) = &self.omp {
-                    crate::bots::project(self.store(), omp);
+                if let Some(omp) = self.current_omp() {
+                    crate::bots::project(self.store(), &omp);
                 }
                 // A project's own bot is created with it, so it is a new bot and
                 // gets its picture the same way any other new bot does.
@@ -354,7 +395,12 @@ impl Api {
             // URL: home answers asks in place.
             ("POST", ["asks", ask, "answer"]) => {
                 let owner = use_cases::ask_owner(self.store(), ask)?;
-                self.answer_with(&request.body, owner.bot.as_str(), owner.thread.as_str(), ask)
+                self.answer_with(
+                    &request.body,
+                    owner.bot.as_str(),
+                    owner.thread.as_str(),
+                    ask,
+                )
             }
             ("GET", ["projects", id, "asks"]) => {
                 let asks = use_cases::project_asks(self.store(), id)?;
@@ -370,7 +416,12 @@ impl Api {
             }
             ("POST", ["projects", id, "asks", ask, "answer"]) => {
                 let owner = use_cases::ask_thread(self.store(), id, ask)?;
-                self.answer_with(&request.body, owner.bot.as_str(), owner.thread.as_str(), ask)
+                self.answer_with(
+                    &request.body,
+                    owner.bot.as_str(),
+                    owner.thread.as_str(),
+                    ask,
+                )
             }
 
             // --- live -----------------------------------------------------
@@ -419,7 +470,7 @@ impl Api {
                 Ok(Response::ok(&issue_json(&issue)))
             }
 
-            ("GET", ["config"]) => Ok(Response::ok(&self.config_json())),
+            ("GET", ["config"]) => Ok(crate::onboarding::config(self)),
 
             // --- routines and plans --------------------------------------
             ("GET", ["projects", id, "routines"]) => {
@@ -443,8 +494,7 @@ impl Api {
                     .get("prompt")
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("body must include \"prompt\""))?;
-                let routine =
-                    use_cases::add_routine(self.store(), id, name, every_secs, prompt)?;
+                let routine = use_cases::add_routine(self.store(), id, name, every_secs, prompt)?;
                 Ok(Response::json(201, &routine_json(&routine)))
             }
             ("GET", ["projects", id, "plans"]) => {
@@ -456,8 +506,7 @@ impl Api {
             ("POST", ["projects", id, "plans"]) => {
                 let title = field(&request.body, "title")?;
                 let markdown = field(&request.body, "markdown")?;
-                let plan =
-                    use_cases::save_plan(self.store(), &*self.clock, id, &title, &markdown)?;
+                let plan = use_cases::save_plan(self.store(), &*self.clock, id, &title, &markdown)?;
                 Ok(Response::json(201, &plan_json(&plan)))
             }
             ("GET", ["projects", id, "plans", plan]) => {
@@ -686,38 +735,10 @@ impl Api {
         let image = Arc::clone(&self.image);
         thread::spawn(move || {
             let store = &*store as &dyn ProjectStore;
-            if let Err(error) =
-                avatar::generate_avatar(store, &*clock, &*image, bot.as_str())
-            {
+            if let Err(error) = avatar::generate_avatar(store, &*clock, &*image, bot.as_str()) {
                 eprintln!("monkeyd: the avatar for {bot} was not drawn: {error}");
             }
         });
-    }
-
-    fn config_json(&self) -> Value {
-        match crate::config::ModelConfig::load(self.store.root()) {
-            Ok(config) => match config.read_key() {
-                Ok(_) => json!({
-                    "base_url": config.base_url,
-                    "model": config.model,
-                    "key_file": config.key_file,
-                    "key": "present",
-                }),
-                Err(error) => json!({
-                    "base_url": config.base_url,
-                    "model": config.model,
-                    "key_file": config.key_file,
-                    "key": "missing",
-                    "error": error.to_string(),
-                }),
-            },
-            Err(error) => json!({
-                "base_url": Value::Null,
-                "model": Value::Null,
-                "key": "missing",
-                "error": error.to_string(),
-            }),
-        }
     }
 }
 

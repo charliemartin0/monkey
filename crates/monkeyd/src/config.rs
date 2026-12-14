@@ -140,9 +140,7 @@ impl ModelConfig {
     pub fn read_key(&self) -> Result<String, ConfigError> {
         read_key_at(&self.key_file).map_err(|problem| match problem {
             KeyProblem::Missing => ConfigError::KeyMissing(self.key_file.clone()),
-            KeyProblem::Insecure(mode) => {
-                ConfigError::KeyInsecure(self.key_file.clone(), mode)
-            }
+            KeyProblem::Insecure(mode) => ConfigError::KeyInsecure(self.key_file.clone(), mode),
             KeyProblem::Empty => ConfigError::KeyEmpty(self.key_file.clone()),
             KeyProblem::Io(source) => ConfigError::Io {
                 path: self.key_file.clone(),
@@ -258,9 +256,7 @@ impl EngineConfig {
             return Err(ConfigError::MissingField("engine.model", path));
         }
         let key_file = match engine.key_file.as_deref() {
-            Some(relative) if !relative.trim().is_empty() => {
-                resolve(state_root, relative)
-            }
+            Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
             _ => match file.model.key_file.as_deref() {
                 Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
                 _ => state_root.join("model.key"),
@@ -339,6 +335,10 @@ struct ImageSection {
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_file: Option<String>,
+    #[serde(default)]
+    skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probed: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -351,6 +351,12 @@ struct EngineSection {
     key_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_agent_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -412,6 +418,9 @@ pub fn save_engine(
         overlay: overlay.map(str::to_string),
         key_file: key_file.map(str::to_string),
         agent_dir: agent_dir.map(str::to_string),
+        base_url: None,
+        probed: None,
+        legacy_agent_dir: None,
     });
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -440,6 +449,8 @@ pub fn save_image(
         base_url: base_url.trim().to_string(),
         model: model.trim().to_string(),
         key_file: key_file.map(str::to_string),
+        skipped: false,
+        probed: None,
     });
     write_config(state_root, &path, &file)
 }
@@ -455,11 +466,7 @@ pub fn clear_image(state_root: &Path) -> Result<(), ConfigError> {
     write_config(state_root, &path, &file)
 }
 
-fn write_config(
-    state_root: &Path,
-    path: &Path,
-    file: &ConfigFile,
-) -> Result<(), ConfigError> {
+fn write_config(state_root: &Path, path: &Path, file: &ConfigFile) -> Result<(), ConfigError> {
     let text = toml::to_string(file).map_err(|source| ConfigError::TomlEncode {
         path: path.to_path_buf(),
         source,
@@ -516,7 +523,9 @@ fn mode_of(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).ok().map(|meta| meta.permissions().mode() & 0o777)
+        fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
     }
     #[cfg(not(unix))]
     {
@@ -542,10 +551,16 @@ mod tests {
     fn an_image_section_is_optional() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
-        assert!(ImageConfig::load(root).unwrap().is_none(), "no file, no avatars");
+        assert!(
+            ImageConfig::load(root).unwrap().is_none(),
+            "no file, no avatars"
+        );
 
         save_config(root, "http://127.0.0.1:8080/v1", "a-model", None).unwrap();
-        assert!(ImageConfig::load(root).unwrap().is_none(), "no [image], no avatars");
+        assert!(
+            ImageConfig::load(root).unwrap().is_none(),
+            "no [image], no avatars"
+        );
 
         save_image(root, "", "an-image-model", None).unwrap();
         assert!(
@@ -563,13 +578,28 @@ mod tests {
     fn the_image_key_follows_the_engine_rule_and_falls_back_to_the_models_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
-        save_config(root, "http://127.0.0.1:8080/v1", "a-model", Some("model.key")).unwrap();
+        save_config(
+            root,
+            "http://127.0.0.1:8080/v1",
+            "a-model",
+            Some("model.key"),
+        )
+        .unwrap();
         save_image(root, "http://127.0.0.1:8081/v1/", "an-image-model", None).unwrap();
         let image = ImageConfig::load(root).unwrap().unwrap();
         assert_eq!(image.key_file, root.join("model.key"));
-        assert_eq!(image.images_url(), "http://127.0.0.1:8081/v1/images/generations");
+        assert_eq!(
+            image.images_url(),
+            "http://127.0.0.1:8081/v1/images/generations"
+        );
 
-        save_image(root, "http://127.0.0.1:8081/v1", "an-image-model", Some("image.key")).unwrap();
+        save_image(
+            root,
+            "http://127.0.0.1:8081/v1",
+            "an-image-model",
+            Some("image.key"),
+        )
+        .unwrap();
         let image = ImageConfig::load(root).unwrap().unwrap();
         assert_eq!(image.key_file, root.join("image.key"));
     }
@@ -582,12 +612,17 @@ mod tests {
         save_config(root, "http://127.0.0.1:8080/v1", "a-model", None).unwrap();
         save_engine(root, "synthetic/a-model", None, None, None).unwrap();
 
-        let image = ImageConfig::load(root).unwrap().expect("[image] survived both writes");
+        let image = ImageConfig::load(root)
+            .unwrap()
+            .expect("[image] survived both writes");
         assert_eq!(image.model, "an-image-model");
         clear_image(root).unwrap();
         assert!(ImageConfig::load(root).unwrap().is_none());
         // The other sections are untouched by clearing the image endpoint.
         assert_eq!(ModelConfig::load(root).unwrap().model, "a-model");
-        assert_eq!(EngineConfig::load(root).unwrap().unwrap().model, "synthetic/a-model");
+        assert_eq!(
+            EngineConfig::load(root).unwrap().unwrap().model,
+            "synthetic/a-model"
+        );
     }
 }

@@ -1,0 +1,641 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use monkey_app::ProjectStore;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::api::Api;
+use crate::http::Response;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    base_url: String,
+    model: String,
+    key_file: String,
+}
+
+fn invalid(section: &str, field: &str, reason: &str) -> Response {
+    Response::json(
+        400,
+        &json!({"section": section, "field": field, "reason": reason}),
+    )
+}
+
+fn load(root: &Path) -> Result<toml::Value, Response> {
+    match fs::read_to_string(root.join("config.toml")) {
+        Ok(text) => toml::from_str(&text).map_err(|_| Response::error(500, "invalid config.toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(toml::Value::Table(toml::map::Map::new()))
+        }
+        Err(_) => Err(Response::error(500, "cannot read config.toml")),
+    }
+}
+
+fn save(root: &Path, config: &toml::Value) -> Result<(), Response> {
+    let text = toml::to_string(config).map_err(|_| Response::error(500, "cannot encode config"))?;
+    fs::create_dir_all(root).map_err(|_| Response::error(500, "cannot create state root"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)
+        .map_err(|_| Response::error(500, "cannot write config"))?;
+    temp.write_all(text.as_bytes())
+        .map_err(|_| Response::error(500, "cannot write config"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|_| Response::error(500, "cannot sync config"))?;
+    temp.persist(root.join("config.toml"))
+        .map_err(|_| Response::error(500, "cannot commit config"))?;
+    Ok(())
+}
+
+fn key(path: &Path) -> Result<String, &'static str> {
+    let meta = fs::metadata(path).map_err(|_| "missing")?;
+    if !meta.is_file() {
+        return Err("not_file");
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err("insecure");
+    }
+    let value = fs::read_to_string(path).map_err(|_| "unreadable")?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("empty");
+    }
+    Ok(value.to_string())
+}
+
+pub(crate) fn legacy_key_usable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 == 0)
+        && fs::read_to_string(path).is_ok_and(|value| !value.trim().is_empty())
+}
+
+fn key_view(path: &Path) -> Value {
+    let reason = key(path).err();
+    json!({"path":path, "expected_mode":"0600", "set":reason != Some("missing"),
+        "usable":reason.is_none(), "reason":reason})
+}
+
+fn endpoint(body: &str, section: &str) -> Result<Endpoint, Response> {
+    let mut input: Endpoint =
+        serde_json::from_str(body).map_err(|_| invalid(section, "body", "invalid_fields"))?;
+    let parsed = Url::parse(input.base_url.trim())
+        .map_err(|_| invalid(section, "base_url", "invalid_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid(section, "base_url", "invalid_url"));
+    }
+    input.base_url = parsed.as_str().trim_end_matches('/').to_string();
+    input.model = input.model.trim().to_string();
+    if input.model.is_empty() || input.model.chars().any(char::is_whitespace) {
+        return Err(invalid(section, "model", "invalid_model"));
+    }
+    if !Path::new(&input.key_file).is_absolute() {
+        return Err(invalid(section, "key_file", "absolute_path_required"));
+    }
+    key(Path::new(&input.key_file)).map_err(|reason| invalid(section, "key_file", reason))?;
+    Ok(input)
+}
+
+fn str_at<'a>(config: &'a toml::Value, section: &str, field: &str) -> Option<&'a str> {
+    config.get(section)?.get(field)?.as_str()
+}
+
+fn safe_base_url(config: &toml::Value, section: &str) -> Option<String> {
+    let url = Url::parse(str_at(config, section, "base_url")?).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn path_for(root: &Path, path: Option<&str>, default: &str) -> PathBuf {
+    let path = PathBuf::from(path.unwrap_or(default));
+    if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    }
+}
+
+pub fn config(api: &Api) -> Response {
+    let root = api.store.root();
+    let config = match load(root) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let legacy_key = str_at(&config, "model", "key_file");
+    let engine_key = path_for(
+        root,
+        str_at(&config, "engine", "key_file").or(legacy_key),
+        "model.key",
+    );
+    let image_key = path_for(
+        root,
+        str_at(&config, "image", "key_file").or(legacy_key),
+        "model.key",
+    );
+    let projects = match api.store.projects() {
+        Ok(projects) => projects,
+        Err(_) => return Response::error(500, "cannot read projects"),
+    };
+    let engine_model = str_at(&config, "engine", "model");
+    let managed = str_at(&config, "engine", "base_url").is_some();
+    let image_set = str_at(&config, "image", "base_url").is_some_and(|v| !v.is_empty())
+        && str_at(&config, "image", "model").is_some_and(|v| !v.is_empty());
+    let image_skipped = config
+        .get("image")
+        .and_then(|v| v.get("skipped"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let legacy_ready = if managed {
+        key(&engine_key).is_ok()
+            && (str_at(&config, "engine", "legacy_agent_dir").is_some()
+                || crate::config::ModelConfig::load(root)
+                    .is_ok_and(|model| model.read_key().is_ok()))
+    } else {
+        match engine_model {
+            Some(model) => !model.is_empty() && legacy_key_usable(&engine_key),
+            None => {
+                crate::config::ModelConfig::load(root).is_ok_and(|model| model.read_key().is_ok())
+            }
+        }
+    };
+    let step = if legacy_ready {
+        None
+    } else if engine_model.is_none_or(str::is_empty) || key(&engine_key).is_err() {
+        Some("engine")
+    } else if (!image_set || key(&image_key).is_err()) && !image_skipped {
+        Some("image")
+    } else if projects.is_empty() {
+        Some("project")
+    } else {
+        None
+    };
+    Response::ok(&json!({
+        "config_version": 1,
+        "base_url":safe_base_url(&config,"model"),
+        "model":str_at(&config,"model","model"),
+        "key_file":path_for(root, legacy_key, "model.key"),
+        "key": if legacy_key_usable(&path_for(root, legacy_key, "model.key")) {"present"} else {"missing"},
+        "bootstrap": if let Some(step) = step { json!({"state":"unconfigured", "step":step}) } else {json!({"state":"configured", "step":null})},
+        "engine": {"model":engine_model, "base_url":safe_base_url(&config,"engine"),
+            "key":key_view(&engine_key), "probed":config.get("engine").and_then(|v|v.get("probed")).and_then(toml::Value::as_bool).unwrap_or(false),
+            "operator_only":{"overlay":str_at(&config,"engine","overlay").is_some()}},
+        "image": {"model":str_at(&config,"image","model"), "base_url":safe_base_url(&config,"image"),
+            "key":key_view(&image_key), "set":image_set, "skipped":image_skipped,
+            "probed":config.get("image").and_then(|v|v.get("probed")).and_then(toml::Value::as_bool).unwrap_or(false)}
+    }))
+}
+
+pub fn bootstrap(api: &Api) -> Response {
+    let response = config(api);
+    if response.status != 200 {
+        return response;
+    }
+    let value: Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(_) => return Response::error(500, "cannot read bootstrap"),
+    };
+    Response::ok(&value["bootstrap"])
+}
+
+pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
+    let input = match endpoint(body, section) {
+        Ok(input) => input,
+        Err(e) => return e,
+    };
+    let Some(binding) = &api.binding else {
+        return Response::error(503, "configuration unavailable");
+    };
+    let Ok(_guard) = binding.activity.try_write() else {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    };
+    if api.live.running() != 0 || api.dispatches.running() != 0 {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    }
+    let root = api.store.root();
+    let mut config = match load(root) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let was_managed = str_at(&config, "engine", "base_url").is_some();
+    let Some(table) = config.as_table_mut() else {
+        return Response::error(500, "invalid config.toml");
+    };
+    let mut section_value = table
+        .get(section)
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    section_value.insert("base_url".into(), input.base_url.clone().into());
+    section_value.insert("key_file".into(), input.key_file.clone().into());
+    let mut replacement = None;
+    if section == "engine" {
+        let dir_root = root.join("engine").join("managed");
+        if fs::create_dir_all(&dir_root).is_err() {
+            return Response::error(500, "cannot create engine projection");
+        }
+        let dir = match tempfile::Builder::new()
+            .prefix("provider-")
+            .tempdir_in(dir_root)
+        {
+            Ok(dir) => dir.keep(),
+            Err(_) => return Response::error(500, "cannot create engine projection"),
+        };
+        let previous = crate::config::EngineConfig::load(root)
+            .ok()
+            .flatten()
+            .map(|engine| engine.agent_dir);
+        if !was_managed && let Some(previous) = &previous {
+            section_value.insert(
+                "legacy_agent_dir".into(),
+                previous.to_string_lossy().to_string().into(),
+            );
+        }
+        let sessions = previous
+            .as_ref()
+            .map(|path| path.join("sessions"))
+            .unwrap_or_else(|| root.join("engine").join("sessions"));
+        if fs::create_dir_all(&sessions).is_err() {
+            return Response::error(500, "cannot preserve engine sessions");
+        }
+        let sessions = match sessions.canonicalize() {
+            Ok(path) => path,
+            Err(_) => return Response::error(500, "cannot preserve engine sessions"),
+        };
+        if std::os::unix::fs::symlink(sessions, dir.join("sessions")).is_err() {
+            return Response::error(500, "cannot preserve engine sessions");
+        }
+        if let Some(previous) = previous {
+            for name in ["config.yml", "config.yaml", "mcp.json", "skills"] {
+                let path = previous.join(name);
+                if path.exists() {
+                    let source = match path.canonicalize() {
+                        Ok(source) => source,
+                        Err(_) => return Response::error(500, "cannot preserve engine settings"),
+                    };
+                    if std::os::unix::fs::symlink(source, dir.join(name)).is_err() {
+                        return Response::error(500, "cannot preserve engine settings");
+                    }
+                }
+            }
+        }
+        let model = format!("monkey/{}", input.model);
+        let document = format!(
+            "providers:\n  monkey:\n    baseUrl: {}\n    apiKey: MONKEY_MODEL_API_KEY\n    models:\n      - id: {}\n        name: {}\n        api: openai-completions\n        reasoning: false\n        input: [text]\n        contextWindow: 128000\n        maxTokens: 16384\n        cost: {{input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}\n",
+            json!(input.base_url),
+            json!(input.model),
+            json!(input.model),
+        );
+        if fs::write(dir.join("models.yml"), document).is_err() {
+            return Response::error(500, "cannot write engine projection");
+        }
+        let overlay = section_value
+            .get("overlay")
+            .and_then(toml::Value::as_str)
+            .map(|value| path_for(root, Some(value), ""));
+        let started = match crate::engine::start_managed(
+            root,
+            &model,
+            Path::new(&input.key_file),
+            &dir,
+            overlay,
+        ) {
+            Ok(started) => started,
+            Err(_) => return Response::error(500, "cannot prepare engine"),
+        };
+        if let Some(omp) = &started.omp {
+            crate::bots::project(api.store.as_ref(), omp);
+        }
+        section_value.insert("model".into(), model.into());
+        section_value.insert("agent_dir".into(), dir.to_string_lossy().to_string().into());
+        section_value.insert("probed".into(), false.into());
+        replacement = Some(started);
+    } else {
+        section_value.insert("model".into(), input.model.into());
+        section_value.insert("skipped".into(), false.into());
+        section_value.insert("probed".into(), false.into());
+    }
+    table.insert(section.into(), toml::Value::Table(section_value));
+    if let Err(e) = save(root, &config) {
+        return e;
+    }
+    if let Some(started) = replacement {
+        if let Some(omp) = &started.omp {
+            crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+        }
+        binding.replace(started);
+    }
+    config_response(api)
+}
+
+fn config_response(api: &Api) -> Response {
+    config(api)
+}
+
+pub fn skip_image(api: &Api) -> Response {
+    let Some(binding) = &api.binding else {
+        return Response::error(503, "configuration unavailable");
+    };
+    let Ok(_guard) = binding.activity.try_write() else {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    };
+    let root = api.store.root();
+    let mut config = match load(root) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let legacy_image_key = str_at(&config, "model", "key_file").map(str::to_owned);
+    let Some(table) = config.as_table_mut() else {
+        return Response::error(500, "invalid config.toml");
+    };
+    let mut image = table
+        .get("image")
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    if image
+        .get("model")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|v| !v.is_empty())
+        && image
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+        && key(&path_for(
+            root,
+            image
+                .get("key_file")
+                .and_then(toml::Value::as_str)
+                .or(legacy_image_key.as_deref()),
+            "model.key",
+        ))
+        .is_ok()
+    {
+        return config_response(api);
+    }
+    image.insert("skipped".into(), true.into());
+    table.insert("image".into(), toml::Value::Table(image));
+    if let Err(e) = save(root, &config) {
+        return e;
+    }
+    config_response(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectInput {
+    folder: String,
+}
+
+pub fn project(api: &Api, body: &str) -> Response {
+    let input: ProjectInput = match serde_json::from_str(body) {
+        Ok(input) => input,
+        Err(_) => return invalid("project", "body", "invalid_fields"),
+    };
+    let path = Path::new(&input.folder);
+    if !path.is_absolute() {
+        return invalid("project", "folder", "absolute_path_required");
+    }
+    let path = match path.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        _ => return invalid("project", "folder", "not_directory"),
+    };
+    let root = match api.store.root().canonicalize() {
+        Ok(root) => root,
+        Err(_) => return Response::error(500, "cannot read state root"),
+    };
+    if path.starts_with(&root) || root.starts_with(&path) {
+        return invalid("project", "folder", "overlaps_state");
+    }
+    if tempfile::Builder::new()
+        .prefix(".monkey-check-")
+        .tempfile_in(&path)
+        .is_err()
+    {
+        return invalid("project", "folder", "not_writable");
+    }
+    let bots = match api.store.bots() {
+        Ok(bots) => bots,
+        Err(_) => return Response::error(500, "cannot read bots"),
+    };
+    for bot in bots {
+        if path
+            .join(".omp")
+            .join("agents")
+            .join(format!("{}.md", bot.id().as_str()))
+            .exists()
+        {
+            return invalid("project", "folder", "agent_shadow");
+        }
+    }
+    let projects = match api.store.projects() {
+        Ok(projects) => projects,
+        Err(_) => return Response::error(500, "cannot read projects"),
+    };
+    for project in projects {
+        for known in project.roots() {
+            let known = fs::canonicalize(known).unwrap_or_else(|_| PathBuf::from(known));
+            if known == path {
+                return Response::ok(
+                    &json!({"project":project.id().as_str(),"default_bot":project.default_bot().as_str()}),
+                );
+            }
+            if path.starts_with(&known) || known.starts_with(&path) {
+                return Response::json(
+                    409,
+                    &json!({"section":"project","field":"folder","reason":"overlap","project":project.id().as_str()}),
+                );
+            }
+        }
+    }
+    let project = match monkey_app::use_cases::create_project(
+        api.store.as_ref(),
+        api.clock.as_ref(),
+        &path.to_string_lossy(),
+    ) {
+        Ok(project) => project,
+        Err(_) => return Response::error(400, "cannot create project"),
+    };
+    if let Some(omp) = api.binding.as_ref().and_then(|binding| binding.omp()) {
+        crate::bots::project(api.store.as_ref(), &omp);
+    }
+    Response::json(
+        201,
+        &json!({"project":project.id().as_str(),"default_bot":project.default_bot().as_str()}),
+    )
+}
+
+pub fn probe(api: &Api, body: &str, section: &str) -> Response {
+    let response = probe_request(body, section);
+    let result: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    if result["state"] == "ok"
+        && let Ok(input) = endpoint(body, section)
+        && let Some(binding) = &api.binding
+        && let Ok(_guard) = binding.activity.try_write()
+        && let Ok(mut config) = load(api.store.root())
+    {
+        let expected_model = if section == "engine" {
+            format!("monkey/{}", input.model)
+        } else {
+            input.model
+        };
+        let matches = str_at(&config, section, "base_url") == Some(input.base_url.as_str())
+            && str_at(&config, section, "model") == Some(expected_model.as_str())
+            && str_at(&config, section, "key_file") == Some(input.key_file.as_str());
+        if matches && let Some(table) = config.get_mut(section).and_then(toml::Value::as_table_mut)
+        {
+            table.insert("probed".into(), true.into());
+            let _ = save(api.store.root(), &config);
+        }
+    }
+    response
+}
+
+fn probe_request(body: &str, section: &str) -> Response {
+    let input = match endpoint(body, section) {
+        Ok(input) => input,
+        Err(e) => return e,
+    };
+    let credential = match key(Path::new(&input.key_file)) {
+        Ok(key) => key,
+        Err(reason) => return invalid(section, "key_file", reason),
+    };
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_secs(8))
+        .build();
+    let start = Instant::now();
+    let models = agent
+        .get(&format!("{}/models", input.base_url))
+        .set("Authorization", &format!("Bearer {credential}"))
+        .call();
+    let result = if section == "engine"
+        && matches!(models, Ok(_) | Err(ureq::Error::Status(404 | 405, _)))
+    {
+        agent.post(&format!("{}/chat/completions", input.base_url))
+            .set("Authorization", &format!("Bearer {credential}"))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({"model":input.model,"messages":[{"role":"user","content":"Hi"}],"max_tokens":1}).to_string())
+    } else {
+        models
+    };
+    let (state, status) = match result {
+        Ok(response) => ("ok", Some(response.status())),
+        Err(ureq::Error::Status(status, response)) => {
+            let mut body = Vec::new();
+            let _ = response.into_reader().take(65536).read_to_end(&mut body);
+            let missing = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .is_some_and(|value| {
+                    value.pointer("/error/code").and_then(Value::as_str) == Some("model_not_found")
+                });
+            (
+                match status {
+                    401 | 403 => "refused_key",
+                    404 => "model_missing",
+                    429 => "rate_limited",
+                    _ if missing => "model_missing",
+                    _ => "probe_failed",
+                },
+                Some(status),
+            )
+        }
+        Err(ureq::Error::Transport(error)) => {
+            let detail = error.to_string().to_ascii_lowercase();
+            if detail.contains("certificate") || detail.contains("tls") {
+                ("tls", None)
+            } else {
+                ("unreachable", None)
+            }
+        }
+    };
+    Response::ok(&json!({"state":state,"status":status,"latency_ms":start.elapsed().as_millis()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn probe_uses_only_local_endpoint_and_never_echoes_the_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        fs::write(&path, "credential-for-local-test").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let n = stream.read(&mut buffer).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        let input = json!({"base_url":format!("http://{addr}/v1"),"model":"test","key_file":path});
+        let response = probe_request(&input.to_string(), "engine");
+        let result: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(result["state"], "ok");
+        assert!(!response.text_of().contains("credential-for-local-test"));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /v1/models "));
+        assert!(requests[1].starts_with("POST /v1/chat/completions "));
+        assert!(requests[1].contains("\"max_tokens\":1"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.contains("credential-for-local-test"))
+        );
+    }
+}
