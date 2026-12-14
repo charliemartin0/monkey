@@ -11,6 +11,8 @@ pub struct UnixBackend {
     socket: PathBuf,
     project: Option<String>,
     resolved: Mutex<Option<(String, String)>>,
+    /// Every project's id and the name the person reads, read once with the target.
+    names: Mutex<Vec<(String, String)>>,
 }
 
 impl UnixBackend {
@@ -19,6 +21,7 @@ impl UnixBackend {
             socket: socket.into(),
             project,
             resolved: Mutex::new(None),
+            names: Mutex::new(Vec::new()),
         }
     }
 
@@ -44,6 +47,15 @@ impl UnixBackend {
                     .ok_or_else(|| "no projects".to_string())?,
             },
         };
+        *self.names.lock().expect("names lock") = projects
+            .iter()
+            .map(|project| {
+                (
+                    project["id"].as_str().unwrap_or_default().to_string(),
+                    project["name"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
         let project = chosen["id"].as_str().unwrap_or_default().to_string();
         let thread = chosen["thread"].as_str().unwrap_or_default().to_string();
         *self.resolved.lock().expect("target lock") = Some((project.clone(), thread.clone()));
@@ -76,6 +88,54 @@ impl UnixBackend {
             return Err(message.to_string());
         }
         Ok(value)
+    }
+
+    /// The bots, and the owner rows the rest of the window already speaks: one per bot, in
+    /// `/bots`'s order, each with the threads its own record carries. `None` when the daemon
+    /// has no such route — a window against an older daemon keeps the conversations it can
+    /// read and draws no rail of bots.
+    fn bot_surface(&self) -> Option<(Vec<crate::state::BotView>, Vec<crate::state::CaptainView>)> {
+        let listed = self.get("/bots").ok()?;
+        let summaries = listed["bots"].as_array()?.clone();
+        let mut bots = Vec::new();
+        let mut owners = Vec::new();
+        for summary in &summaries {
+            let id = summary["id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let detail = self.get(&format!("/bots/{id}")).ok();
+            let threads: Vec<crate::state::ThreadView> = detail
+                .as_ref()
+                .and_then(|detail| detail["threads"].as_array().cloned())
+                .map(|threads| threads.iter().map(thread_view).collect())
+                .unwrap_or_default();
+            let project = detail
+                .as_ref()
+                .and_then(|detail| detail["threads"].as_array())
+                .and_then(|threads| threads.first())
+                .and_then(|thread| thread["project"].as_str().map(str::to_string));
+            let name = summary["name"].as_str().unwrap_or("bot").to_string();
+            bots.push(crate::state::BotView {
+                id: id.clone(),
+                name: name.clone(),
+                kind: crate::state::BotKind::parse(
+                    summary["kind"].as_str().unwrap_or("specialist"),
+                ),
+                charter: summary["charter"].as_str().unwrap_or_default().to_string(),
+                project,
+                thread: threads.first().map(|thread| thread.id.clone()),
+                catch_up: summary["catch_up"].as_str().unwrap_or_default().to_string(),
+                updated_at: summary["updated_at"].as_str().unwrap_or_default().to_string(),
+            });
+            owners.push(crate::state::CaptainView {
+                id,
+                name,
+                threads,
+                turn: crate::state::TurnState::Idle,
+            });
+        }
+        Some((bots, owners))
     }
 }
 
@@ -131,11 +191,32 @@ impl Backend for UnixBackend {
                     })
                     .unwrap_or_default(),
             }),
+            bots: Vec::new(),
+            home: Default::default(),
+            proposals: Vec::new(),
+            project_names: self.names.lock().expect("names lock").clone(),
             captains,
             plan,
             issues,
             asks: Vec::new(),
         };
+
+        // The bots are the window's owners now: one row per bot, in the route's order, and
+        // each bot's threads read from its own record. The project JSON's `captains` is the
+        // same list under its old name and is not read twice.
+        if let Some((bots, owners)) = self.bot_surface() {
+            snapshot.bots = bots;
+            snapshot.captains = owners;
+        }
+        // Home's three bands, in the order the route sequences them.
+        if let Ok(home) = self.get("/home") {
+            let (bands, proposals, asks) = home_view(&home);
+            snapshot.home = bands;
+            snapshot.proposals = proposals;
+            if !asks.is_empty() {
+                snapshot.asks = asks;
+            }
+        }
 
         // The engine's turn state and its asks. Both routes are newer than the daemon this
         // window first learned from, so a route that does not exist yet is a quiet default
@@ -338,6 +419,173 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
         // the engine runs, and a thread the route never names is a resting one.
         live: crate::state::LiveView::default(),
     }
+}
+
+/// `GET /home` as the window's bands: needs (asks then proposals, in the route's order),
+/// changed (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when
+/// the route carries one, is the same rows the project route answers with — this one has the
+/// bot's name on each.
+fn home_view(
+    home: &Value,
+) -> (
+    crate::state::HomeView,
+    Vec<crate::state::ProposalView>,
+    Vec<crate::state::AskView>,
+) {
+    let asks: Vec<crate::state::AskView> = home["needs"]["asks"]
+        .as_array()
+        .map(|asks| asks.iter().map(ask_view).collect())
+        .unwrap_or_default();
+    let mut proposals = Vec::new();
+    let mut needs_proposals = Vec::new();
+    for value in home["needs"]["proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let id = value["id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let ask = value["ask"].as_str().unwrap_or_default().to_string();
+        // The draft's name is the ask's own title, when the route still lists it.
+        let name = asks
+            .iter()
+            .find(|known| known.id == ask)
+            .map(|known| known.question.clone())
+            .unwrap_or_else(|| {
+                value["charter_draft"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            });
+        needs_proposals.push(id.clone());
+        proposals.push(crate::state::ProposalView {
+            id,
+            pattern: value["pattern"].as_str().unwrap_or_default().to_string(),
+            charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
+            name,
+            ask,
+            evidence: value["evidence"]
+                .as_array()
+                .map(|evidence| {
+                    evidence
+                        .iter()
+                        .filter_map(|row| {
+                            let line = row["line"].as_str().unwrap_or_default().trim();
+                            if line.is_empty() {
+                                return None;
+                            }
+                            let at = row["at"].as_str().unwrap_or_default();
+                            Some(if at.is_empty() {
+                                line.to_string()
+                            } else {
+                                format!("{} · {line}", clock_of(at))
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            state: match value["state"].as_str().unwrap_or("open") {
+                "accepted" => crate::state::ProposalState::Accepted {
+                    at: String::new(),
+                },
+                "dismissed" => crate::state::ProposalState::Dismissed {
+                    at: String::new(),
+                },
+                _ => crate::state::ProposalState::Open,
+            },
+        });
+    }
+    let bands = crate::state::HomeView {
+        root_bot: home["root"]["bot"].as_str().unwrap_or_default().to_string(),
+        root_catch_up: home["root"]["catch_up"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        root_updated: home["root"]["updated_at"]
+            .as_str()
+            .map(clock_of)
+            .unwrap_or_default(),
+        needs_asks: asks.iter().map(|ask| ask.id.clone()).collect(),
+        needs_proposals,
+        changed_bots: home["changed"]["bots"]
+            .as_array()
+            .map(|bots| bots.iter().map(catch_up_view).collect())
+            .unwrap_or_default(),
+        changed_dispatches: home["changed"]["dispatches"]
+            .as_array()
+            .map(|dispatches| dispatches.iter().map(dispatch_view).collect())
+            .unwrap_or_default(),
+        changed_plans: home["changed"]["plans"]
+            .as_array()
+            .map(|plans| plans.iter().map(plan_gate_view).collect())
+            .unwrap_or_default(),
+        threads: home["threads"]
+            .as_array()
+            .map(|threads| threads.iter().map(thread_brief).collect())
+            .unwrap_or_default(),
+    };
+    (bands, proposals, asks)
+}
+
+fn catch_up_view(value: &Value) -> crate::state::BotCatchUp {
+    crate::state::BotCatchUp {
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        name: value["name"].as_str().unwrap_or("bot").to_string(),
+        kind: crate::state::BotKind::parse(value["kind"].as_str().unwrap_or("specialist")),
+        catch_up: value["catch_up"].as_str().unwrap_or_default().to_string(),
+        updated_at: value["updated_at"].as_str().map(clock_of).unwrap_or_default(),
+    }
+}
+
+fn dispatch_view(value: &Value) -> crate::state::DispatchView {
+    crate::state::DispatchView {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        assignment: value["assignment"].as_str().unwrap_or_default().to_string(),
+        state: value["state"].as_str().unwrap_or_default().to_string(),
+        at: value["at"].as_str().map(clock_of).unwrap_or_default(),
+        cost: value["cost"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+fn plan_gate_view(value: &Value) -> crate::state::PlanGateView {
+    crate::state::PlanGateView {
+        project: value["project"].as_str().unwrap_or_default().to_string(),
+        plan: value["plan"].as_str().unwrap_or_default().to_string(),
+        title: value["title"].as_str().unwrap_or("Plan").to_string(),
+        gate: value["gate"].as_str().unwrap_or("open").to_string(),
+    }
+}
+
+fn thread_brief(value: &Value) -> crate::state::ThreadBrief {
+    crate::state::ThreadBrief {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        bot_kind: crate::state::BotKind::parse(value["bot_kind"].as_str().unwrap_or("specialist")),
+        project: value["project"].as_str().map(str::to_string),
+        status: crate::state::TurnState::parse(value["status"].as_str().unwrap_or("idle")),
+        open_asks: value["open_asks"].as_u64().unwrap_or(0) as usize,
+        last_at: value["last"]["at"].as_str().map(clock_of).unwrap_or_default(),
+        last_text: value["last"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+/// An ISO stamp as the clock a person reads: "14:41".
+fn clock_of(stamp: &str) -> String {
+    stamp
+        .split('T')
+        .nth(1)
+        .map(|rest| rest.chars().take(5).collect())
+        .unwrap_or_else(|| stamp.to_string())
 }
 
 /// Text as lines: what a tool route answers with, kept whole.

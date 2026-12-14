@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    AskResolution, Backend, CaptainView, EntryView, IssueView, Link, LiveReply, LiveToolView,
-    Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State, Status, ThreadLive,
-    ThreadView, ToolOutput, TurnState,
+    AskResolution, Backend, BotCatchUp, BotKind, BotView, CaptainView, DispatchView, EntryView,
+    HomeView, IssueView, Link, LiveReply, LiveToolView, Page, PartView, PlanGateView, PlanView,
+    ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status, ThreadBrief,
+    ThreadLive, ThreadView, ToolOutput, TurnState,
 };
 use monkey::theme;
 use monkey::view::view;
@@ -32,6 +33,10 @@ impl Fake {
     fn filled() -> Fake {
         Fake {
             snapshot: Mutex::new(Ok(Snapshot {
+                bots: Vec::new(),
+                home: Default::default(),
+                proposals: Vec::new(),
+                project_names: Vec::new(),
                 project: Some(ProjectView {
                     id: "p1".into(),
                     name: "demo".into(),
@@ -130,6 +135,118 @@ impl Fake {
             outputs: Mutex::new(std::collections::BTreeMap::new()),
             asked: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The fixture with bots on the rail and the three bands behind home: the daemon after
+    /// `GET /bots` and `GET /home` answered.
+    fn railed() -> Fake {
+        let fake = Fake::filled();
+        {
+            let mut guard = fake.snapshot.lock().unwrap();
+            let snapshot = guard.as_mut().expect("the fixture reads");
+            snapshot.project_names = vec![("p1".to_string(), "demo".to_string())];
+            snapshot.bots = vec![
+                BotView {
+                    id: "c1".to_string(),
+                    name: "Monkey".to_string(),
+                    kind: BotKind::Root,
+                    charter: "The root bot, and the one conversation.".to_string(),
+                    project: None,
+                    thread: Some("t1".to_string()),
+                    catch_up: "the answer landed".to_string(),
+                    updated_at: "14:31".to_string(),
+                },
+                BotView {
+                    id: "c2".to_string(),
+                    name: "reviewer".to_string(),
+                    kind: BotKind::Specialist,
+                    charter: "A second pair of eyes.".to_string(),
+                    project: Some("p1".to_string()),
+                    thread: Some("t2".to_string()),
+                    catch_up: String::new(),
+                    updated_at: String::new(),
+                },
+                // Created, never spoken to.
+                BotView {
+                    id: "c3".to_string(),
+                    name: "release notes writer".to_string(),
+                    kind: BotKind::Specialist,
+                    charter: "Writes the release note from what landed, not from what was \
+                              planned. It reads the merged pull requests, then drafts one \
+                              paragraph a person would actually read."
+                        .to_string(),
+                    project: None,
+                    thread: None,
+                    catch_up: String::new(),
+                    updated_at: String::new(),
+                },
+            ];
+            snapshot.home = HomeView {
+                root_bot: "c1".to_string(),
+                root_catch_up: "the answer landed".to_string(),
+                root_updated: "14:31".to_string(),
+                needs_asks: Vec::new(),
+                needs_proposals: vec!["prop-1".to_string()],
+                changed_bots: vec![BotCatchUp {
+                    bot: "c2".to_string(),
+                    name: "reviewer".to_string(),
+                    kind: BotKind::Specialist,
+                    catch_up: "read the log, found the backoff".to_string(),
+                    updated_at: "14:12".to_string(),
+                }],
+                changed_dispatches: vec![DispatchView {
+                    id: "d1".to_string(),
+                    bot: "c2".to_string(),
+                    assignment: "ground the backoff".to_string(),
+                    state: "running".to_string(),
+                    at: "14:26".to_string(),
+                    cost: "$0.41".to_string(),
+                }],
+                changed_plans: vec![PlanGateView {
+                    project: "p1".to_string(),
+                    plan: "pl1".to_string(),
+                    title: "Ship it".to_string(),
+                    gate: "open".to_string(),
+                }],
+                threads: vec![
+                    ThreadBrief {
+                        id: "t1".to_string(),
+                        bot: "c1".to_string(),
+                        bot_kind: BotKind::Root,
+                        project: None,
+                        status: TurnState::Idle,
+                        open_asks: 0,
+                        last_at: "14:31".to_string(),
+                        last_text: "the answer".to_string(),
+                    },
+                    ThreadBrief {
+                        id: "t2".to_string(),
+                        bot: "c2".to_string(),
+                        bot_kind: BotKind::Specialist,
+                        project: Some("p1".to_string()),
+                        status: TurnState::Working,
+                        open_asks: 0,
+                        last_at: "14:12".to_string(),
+                        last_text: "reading the log".to_string(),
+                    },
+                ],
+            };
+            snapshot.proposals = vec![ProposalView {
+                id: "prop-1".to_string(),
+                pattern: "release-notes-every-friday".to_string(),
+                charter: "Writes the release note from what landed. It reads the merged pull \
+                          requests."
+                    .to_string(),
+                name: "release-notes writer".to_string(),
+                ask: "ask-prop-1".to_string(),
+                evidence: vec![
+                    "14:02 · wrote the release note by hand".to_string(),
+                    "11:48 · asked for the line count".to_string(),
+                ],
+                state: ProposalState::Open,
+            }];
+        }
+        fake
     }
 
     fn broken(message: &str) -> Fake {
@@ -244,13 +361,29 @@ impl Backend for Fake {
             answer.map(str::to_string),
             decline,
         ));
-        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
-            && let Some(found) = snapshot.asks.iter_mut().find(|known| known.id == ask)
-        {
-            found.resolution = AskResolution::Answered {
-                answer: answer.unwrap_or(if decline { "Decline" } else { "" }).to_string(),
-                at: "10:14".to_string(),
-            };
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
+            if let Some(found) = snapshot.asks.iter_mut().find(|known| known.id == ask) {
+                found.resolution = AskResolution::Answered {
+                    answer: answer.unwrap_or(if decline { "Decline" } else { "" }).to_string(),
+                    at: "10:14".to_string(),
+                };
+            }
+            // A proposal resolves through the ask it carries: the same route, the same record.
+            if let Some(proposal) = snapshot
+                .proposals
+                .iter_mut()
+                .find(|proposal| proposal.ask == ask)
+            {
+                proposal.state = if decline {
+                    ProposalState::Dismissed {
+                        at: "10:14".to_string(),
+                    }
+                } else {
+                    ProposalState::Accepted {
+                        at: "10:14".to_string(),
+                    }
+                };
+            }
         }
         Ok(())
     }
@@ -1513,5 +1646,246 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
         texts(&runtime).iter().any(|line| line == "stored 1"),
         "the settled call's output comes from the store's tool part: {:?}",
         texts(&runtime)
+    );
+}
+
+/// The rail is bots: the route's order, a name, a caret, a glyph — and never a thread title.
+#[test]
+fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
+    let fake = Arc::new(Fake::railed());
+    let runtime = runtime_with(Arc::clone(&fake));
+
+    let names: Vec<(f32, String)> = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| {
+            !element.exiting
+                && element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("bot-") && key.ends_with("-name"))
+        })
+        .filter_map(|element| Some((element.rect[1], element.text?)))
+        .collect();
+    let words: Vec<&str> = names.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(
+        words,
+        ["Monkey", "reviewer", "release notes writer"],
+        "root first, then the rest in the order `/bots` gave them"
+    );
+    let tops: Vec<f32> = names.iter().map(|(top, _)| *top).collect();
+    assert!(
+        tops.windows(2).all(|pair| pair[0] < pair[1]),
+        "one row under the next: {tops:?}"
+    );
+    // The row of a bot with no thread is a row like any other: same key, same height.
+    let rail: Vec<f32> = ["bot-c1", "bot-c2", "bot-c3"]
+        .iter()
+        .map(|key| boxed(&runtime, key)[3])
+        .collect();
+    assert!(rail.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5), "{rail:?}");
+    let shown = texts(&runtime);
+    for title in ["hello captain", "a second thread"] {
+        assert!(
+            !shown.iter().any(|line| line == title),
+            "no thread title in the rail: {title:?} in {shown:?}"
+        );
+    }
+}
+
+/// A bot created and never spoken to opens its charter: the page teaches who it is, rather
+/// than apologising for being empty.
+#[test]
+fn a_bot_with_no_thread_opens_its_charter_not_an_apology() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    click(&mut runtime, "bot-c3");
+
+    assert!(runtime.state.page == Page::Bot("c3".to_string()), "{:?}", runtime.state.page);
+    let name = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("bot-page-name"))
+        .expect("the bot's name leads its page");
+    assert_eq!(name.text.as_deref(), Some("release notes writer"));
+    let kind = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("bot-page-kind"))
+        .expect("and the kind under it");
+    assert_eq!(kind.text.as_deref(), Some("specialist bot"));
+    let charter = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("bot-page-charter"))
+        .expect("the charter is the content");
+    assert!(
+        charter.text.as_deref().is_some_and(|text| text.starts_with("Writes the release note")),
+        "{:?}",
+        charter.text
+    );
+    assert!(
+        boxed(&runtime, "composer")[3] > 0.0,
+        "and the composer waits under it"
+    );
+    let shown = texts(&runtime);
+    assert!(
+        !shown.iter().any(|line| line.contains("Nothing said yet")),
+        "no apology where a charter belongs: {shown:?}"
+    );
+
+    // Opening it a second way — from home's threads band — still lands on the charter when
+    // the bot has no conversation to open.
+    runtime.update(|state, tx| {
+        state.page = Page::Home;
+        tx.instant();
+    });
+    runtime.frame(0.05);
+    runtime.update(|state, tx| {
+        state.open_bot("c3");
+        tx.instant();
+    });
+    runtime.frame(0.05);
+    assert_eq!(runtime.state.page, Page::Bot("c3".to_string()));
+}
+
+/// A proposal is the ask's own grammar with two verbs, and answering leaves the record where
+/// the question was.
+#[test]
+fn a_proposal_reads_as_an_ask_and_keeps_its_record() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+
+    let question = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("proposal-prop-1-question"))
+        .expect("the proposal reads in home's needs band");
+    assert_eq!(
+        question.text.as_deref(),
+        Some("Create a bot: release-notes writer"),
+        "one question line"
+    );
+    assert_eq!(
+        question.text_size.expect("type")[1],
+        22.0,
+        "at the same body size as an ask"
+    );
+    let shown = texts(&runtime);
+    assert!(
+        shown.iter().any(|line| line == "14:02 · wrote the release note by hand"),
+        "the evidence, one row each: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|line| line.starts_with("Writes the release note")),
+        "and what the bot would be: {shown:?}"
+    );
+
+    let before = boxed(&runtime, "proposal-prop-1");
+    click(&mut runtime, "proposal-prop-1-opt-0");
+    let after = boxed(&runtime, "proposal-prop-1");
+    assert_eq!(after[0], before[0], "the row keeps its left edge");
+    assert!(
+        (after[1] - before[1]).abs() < 0.5,
+        "and its place: {} → {}",
+        before[1],
+        after[1]
+    );
+    assert_eq!(
+        runtime.state.snapshot.proposals[0].state,
+        ProposalState::Accepted {
+            at: "10:14".to_string()
+        }
+    );
+    let record = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("proposal-prop-1-record"))
+        .expect("the record takes the verbs' place");
+    assert_eq!(
+        record.text.as_deref(),
+        Some("Accepted · release-notes writer · 10:14")
+    );
+
+    // Dismissing is the other verb, and it records itself the same way.
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        guard.as_mut().expect("the fixture reads").proposals[0].state = ProposalState::Open;
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.snapshot.proposals[0].state == ProposalState::Open
+    });
+    click(&mut runtime, "proposal-prop-1-opt-1");
+    let record = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("proposal-prop-1-record"))
+        .expect("a dismissal records itself too");
+    assert_eq!(
+        record.text.as_deref(),
+        Some("Dismissed · release-notes writer · 10:14")
+    );
+}
+
+/// Home's three bands, in the route's order, each caption said once — and no repeated caption
+/// under every row.
+#[test]
+fn home_has_three_bands_in_order_and_says_each_caption_once() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.update(|state, tx| {
+        state.page = Page::Home;
+        tx.instant();
+    });
+    runtime.frame(0.05);
+
+    let top = |key: &str| boxed(&runtime, key)[1];
+    let needs = top("home-waiting-caption");
+    let changed = top("home-changed-caption");
+    let threads = top("home-threads-caption");
+    assert!(needs < changed, "needs before changed: {needs} → {changed}");
+    assert!(changed < threads, "changed before threads: {changed} → {threads}");
+    assert_eq!(
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("home-waiting-caption"))
+            .and_then(|element| element.text),
+        Some("NEEDS YOU".to_string())
+    );
+
+    // The one line the band's rows share, drawn once.
+    let notes = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| element.key.as_deref() == Some("home-waiting-note"))
+        .count();
+    assert_eq!(notes, 1, "the caption every row shares is said once");
+    let shown = texts(&runtime);
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.contains("reply to rule on it") || line.contains("filed by your")),
+        "and never again under each row: {shown:?}"
+    );
+
+    // Every row that differs says what differs.
+    for key in [
+        "changed-bot-c2-meta",
+        "changed-dispatch-d1-meta",
+        "changed-plan-pl1-meta",
+        "home-thread-t1-name",
+        "home-thread-t2-last",
+    ] {
+        assert!(boxed(&runtime, key)[3] > 0.0, "{key} is drawn");
+    }
+    assert!(
+        shown.iter().any(|line| line == "reviewer · 14:12"),
+        "a catch-up names its bot and its clock: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == "running · 14:26 · $0.41"),
+        "a dispatch says how it stands: {shown:?}"
     );
 }

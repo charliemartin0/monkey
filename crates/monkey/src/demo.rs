@@ -8,9 +8,10 @@
 use std::sync::Mutex;
 
 use crate::state::{
-    Act, AskResolution, AskView, Backend, CaptainView, Cue, Cues, EntryView, IssueView, LiveView,
-    Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State, Status, ThreadView,
-    TurnState,
+    Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, Cue, Cues,
+    DispatchView, EntryView, HomeView, IssueView, LiveView, Page, PartView, PlanGateView, PlanView,
+    ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status, ThreadBrief,
+    ThreadView, TurnState,
 };
 
 /// The id of the thread whose turn the fixture drives, and of the entry the stream writes
@@ -26,6 +27,165 @@ pub fn snapshot() -> Snapshot {
             name: "Aleksandra Wiśniewska-Kowalczyk".to_string(),
             roots: vec!["/home/otter/Projects/queue-processor".to_string()],
         }),
+        bots: vec![
+            BotView {
+                id: "monkey".to_string(),
+                name: "Monkey".to_string(),
+                kind: BotKind::Root,
+                charter: "The root bot. It keeps the notes, answers the person, and says what \
+                          it could not do."
+                    .to_string(),
+                project: None,
+                thread: Some("monkey-thread".to_string()),
+                catch_up: "Jo finished the throughput review; the release gate is open.".to_string(),
+                updated_at: "14:31".to_string(),
+            },
+            BotView {
+                id: "quality-lead".to_string(),
+                name: "Performance Reviews Quarterly Insights".to_string(),
+                kind: BotKind::Project,
+                charter: "Reads the queue processor's numbers and writes them down.".to_string(),
+                project: Some("brk1".to_string()),
+                thread: Some("worst-thread".to_string()),
+                catch_up: "Thirty filings, most of them the same one.".to_string(),
+                updated_at: "12:02".to_string(),
+            },
+            BotView {
+                id: "jo".to_string(),
+                name: "Jo".to_string(),
+                kind: BotKind::Specialist,
+                charter: "A second pair of eyes on the numbers.".to_string(),
+                project: Some("brk1".to_string()),
+                thread: Some("empty-thread".to_string()),
+                catch_up: String::new(),
+                updated_at: String::new(),
+            },
+            BotView {
+                id: "py-lines".to_string(),
+                name: "PyLines".to_string(),
+                kind: BotKind::Specialist,
+                charter: "Counts what a diff touches before anyone reads it.".to_string(),
+                project: Some("brk1".to_string()),
+                thread: Some("py-thread".to_string()),
+                catch_up: "12,401 lines grounded in one parked run.".to_string(),
+                updated_at: "11:48".to_string(),
+            },
+            BotView {
+                id: "long-charter".to_string(),
+                name: "Release notes writer, second attempt".to_string(),
+                kind: BotKind::Specialist,
+                charter: LONG_CHARTER.split_whitespace().collect::<Vec<_>>().join(" "),
+                project: None,
+                thread: None,
+                catch_up: String::new(),
+                updated_at: String::new(),
+            },
+            // Created, never spoken to: the row is drawn like any other, and its page is its
+            // charter.
+            BotView {
+                id: "release-notes".to_string(),
+                name: "Release notes writer".to_string(),
+                kind: BotKind::Specialist,
+                charter: "Writes the release note from what landed, not from what was planned. \
+                          It reads the merged pull requests and the issues they closed, then \
+                          drafts one paragraph a person would actually read: what changed, who \
+                          it is for, and what to do about it. It never invents a fix, never \
+                          repeats a changelog, and never writes more than a screen."
+                    .to_string(),
+                project: None,
+                thread: None,
+                catch_up: String::new(),
+                updated_at: String::new(),
+            },
+        ],
+        home: HomeView {
+            root_bot: "monkey".to_string(),
+            root_catch_up: "Jo finished the throughput review; the release gate is open."
+                .to_string(),
+            root_updated: "14:31".to_string(),
+            needs_asks: vec!["15f4503e91d50e6e".to_string()],
+            needs_proposals: vec!["prop-1".to_string()],
+            changed_bots: vec![
+                BotCatchUp {
+                    bot: "jo".to_string(),
+                    name: "Jo".to_string(),
+                    kind: BotKind::Specialist,
+                    catch_up: "Read the soak log and found the retry backoff.".to_string(),
+                    updated_at: "14:12".to_string(),
+                },
+                BotCatchUp {
+                    bot: "py-lines".to_string(),
+                    name: "PyLines".to_string(),
+                    kind: BotKind::Specialist,
+                    catch_up: "12,401 lines grounded in one parked run.".to_string(),
+                    updated_at: "11:48".to_string(),
+                },
+            ],
+            changed_dispatches: vec![DispatchView {
+                id: "d-1".to_string(),
+                bot: "quality-lead".to_string(),
+                assignment: "Ground the retry backoff against the soak log".to_string(),
+                state: "running".to_string(),
+                at: "14:26".to_string(),
+                cost: "$0.41".to_string(),
+            }],
+            changed_plans: vec![PlanGateView {
+                project: "brk1".to_string(),
+                plan: "pl1".to_string(),
+                title: "Ship the throughput work".to_string(),
+                gate: "open".to_string(),
+            }],
+            threads: vec![
+                ThreadBrief {
+                    id: "monkey-thread".to_string(),
+                    bot: "monkey".to_string(),
+                    bot_kind: BotKind::Root,
+                    project: None,
+                    status: TurnState::Idle,
+                    open_asks: 0,
+                    last_at: "14:31".to_string(),
+                    last_text: "The release gate is open; Jo's numbers are in.".to_string(),
+                },
+                ThreadBrief {
+                    id: "worst-thread".to_string(),
+                    bot: "quality-lead".to_string(),
+                    bot_kind: BotKind::Project,
+                    project: Some("brk1".to_string()),
+                    status: TurnState::Waiting,
+                    open_asks: 3,
+                    last_at: "12:02".to_string(),
+                    last_text: "Thirty filings, most of them the same one.".to_string(),
+                },
+                ThreadBrief {
+                    id: "py-thread".to_string(),
+                    bot: "py-lines".to_string(),
+                    bot_kind: BotKind::Specialist,
+                    project: Some("brk1".to_string()),
+                    status: TurnState::Working,
+                    open_asks: 0,
+                    last_at: "11:48".to_string(),
+                    last_text: "Parked at 04:12 — 12,401 lines grounded.".to_string(),
+                },
+            ],
+        },
+        proposals: vec![ProposalView {
+            id: "prop-1".to_string(),
+            pattern: "release-notes-every-friday".to_string(),
+            charter: "Writes the release note from what landed, not from what was planned. It \
+                      reads the merged pull requests and the issues they closed."
+                .to_string(),
+            name: "release-notes writer".to_string(),
+            ask: "ask-prop-1".to_string(),
+            evidence: vec![
+                "14:02 · wrote the release note by hand in the root thread".to_string(),
+                "11:48 · asked PyLines for the line count to put in it".to_string(),
+            ],
+            state: ProposalState::Open,
+        }],
+        project_names: vec![(
+            "brk1".to_string(),
+            "Aleksandra Wiśniewska-Kowalczyk".to_string(),
+        )],
         captains: vec![
             CaptainView {
                 id: "quality-lead".to_string(),
@@ -722,6 +882,54 @@ pub fn thread_scene(state: &mut State) {
 pub fn home_scene(state: &mut State) {
     state.thread = "worst-thread".to_string();
     state.page = Page::Home;
+}
+
+/// The rail of bots: the root bot first, a bot per project, specialists beside them — and one
+/// specialist that was created and never spoken to, drawn like any other row.
+pub fn bots_scene(state: &mut State) {
+    state.thread = "monkey-thread".to_string();
+    state.page = Page::Thread;
+    state.expanded.clear();
+}
+
+/// A bot that has never been spoken to: its own page, and its charter is the content.
+pub fn charter_scene(state: &mut State) {
+    state.page = Page::Bot("release-notes".to_string());
+}
+
+/// The other end of the same page: a charter long enough to need the scroll. A page that only
+/// reads well at three lines is a page that reads badly.
+pub fn charter_long_scene(state: &mut State) {
+    state.page = Page::Bot("long-charter".to_string());
+}
+
+/// A thousand characters of the same voice: what a real charter looks like once someone has
+/// written down what they actually want.
+const LONG_CHARTER: &str = "Writes the release note from what landed, not from what was planned. It \
+reads the merged pull requests and the issues they closed, then drafts one paragraph a person \
+would actually read: what changed, who it is for, and what to do about it. It never invents a \
+fix, never repeats a changelog, and never writes more than a screen. When a change has no \
+person-facing consequence it says so in one sentence instead of padding the note, and when it \
+cannot tell whether a change is user-visible it names the question in the note rather than \
+guessing. It keeps its own vocabulary: the words the product uses in its interface, never the \
+words the code uses in its pull requests, so a note lifted out of the window still sounds like \
+the thing it describes. It starts from the last note and asks what a person who read that one \
+would want to know next, which is usually not the same list as what merged. If a release has \
+nothing worth saying it says nothing and closes the loop with one line to the person who asked, \
+because a note nobody needed is a small cost and a note nobody trusted is a large one. It will \
+ask for the diff when the summary is ambiguous, ask for a name when a change has none yet, and \
+ask which audience a change is for when the answer changes the sentence, but it will not ask \
+twice about the same thing and it will not ask for anything it can read for itself.";
+
+/// Home with a proposal in the needs band, among the asks.
+pub fn proposal_scene(state: &mut State) {
+    state.page = Page::Home;
+}
+
+/// The proposal answered: it keeps its place and shows its record.
+pub fn proposal_answered_scene(state: &mut State) {
+    state.page = Page::Home;
+    state.answer_proposal("prop-1", true);
 }
 
 /// One issue, opened from its captain: the emoji title, with a body and no body to spare.
