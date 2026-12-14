@@ -614,6 +614,9 @@ fn transcript(s: &State) -> El {
     for entry in said {
         entries = entries.child(entry_block(s, shown, entry, author.as_deref()));
     }
+    if let Some(row) = s.live_row() {
+        entries = entries.child(live_block(s, &row));
+    }
     col()
         .key("transcript")
         .grow(1.0)
@@ -689,14 +692,21 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
 /// the line's own height, so mounting it moves nothing above or below it, holding it still
 /// moves nothing either, and the line's left edge never travels.
 fn attribution(entry: &EntryView, author: Option<&str>, live: bool, running: bool) -> El {
+    activity_line(&format!("entry-{}", entry.id), author, live, running)
+}
+
+/// An attribution line under a stable key: who is speaking, and — when the block is a live
+/// one — the activity mark at the line's right end. Shared by the scene path (a hand-built
+/// entry with an id) and the wired path (the daemon's stream, which has no entry id yet).
+fn activity_line(key: &str, author: Option<&str>, live: bool, running: bool) -> El {
     let mut line = row()
-        .key(format!("entry-{}-attribution", entry.id))
+        .key(format!("{key}-attribution"))
         .w_full()
         .gap(7.0)
         .center_y()
         .child(
             text(author.unwrap_or("the captain"))
-                .key(format!("entry-{}-author", entry.id))
+                .key(format!("{key}-author"))
                 .font(theme::SMALL)
                 .color(theme::muted())
                 .grow(1.0)
@@ -709,7 +719,7 @@ fn attribution(entry: &EntryView, author: Option<&str>, live: bool, running: boo
             let radius = width.min(height) * 0.5;
             Shape::new().fill(disc(width * 0.5, height * 0.5, radius), theme::muted())
         })
-        .key(format!("entry-{}-mark", entry.id))
+        .key(format!("{key}-mark"))
         .w(5.0)
         .h(5.0)
         .shrink();
@@ -721,6 +731,48 @@ fn attribution(entry: &EntryView, author: Option<&str>, live: bool, running: boo
         line = line.child(mark);
     }
     line
+}
+
+/// The block the engine is writing, from `/live`: the captain's attribution with the
+/// breathing mark, the words so far, and the tool calls in flight as one mono line each.
+///
+/// This is the wired path, so it is drawn under keys of its own rather than an entry's —
+/// the wire does not yet carry the id that joins the streamed block to the entry the store
+/// will write (the named follow-up). Text grows downward at a fixed top and a fixed left;
+/// the block keeps its place for a moment across a settle, then yields to the store's row.
+fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
+    let author = s.shown_captain().map(|captain| captain.name.clone());
+    let mut block = col()
+        .key("live-row")
+        .w_full()
+        .gap(theme::PART_GAP)
+        .child(activity_line("live-row", author.as_deref(), true, row.running));
+    if !row.text.trim().is_empty() {
+        block = block.child(
+            text(row.text.clone())
+                .key("live-row-text")
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+    }
+    for (index, tool) in row.tools.iter().enumerate() {
+        let line = if tool.name.is_empty() {
+            tool.summary.clone()
+        } else {
+            format!("{} · {}", tool.name, tool.summary)
+        };
+        block = block.child(
+            text(line)
+                .key(format!("live-tool-{index}"))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    block
 }
 
 /// A stored plan: a side panel on the same edge, holding the plan as the document #14 reads

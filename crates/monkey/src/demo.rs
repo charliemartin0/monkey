@@ -59,6 +59,7 @@ pub fn snapshot() -> Snapshot {
                         state: TurnState::Waiting,
                         context_percent: None,
                         queued: 0,
+                        ..LiveView::default()
                     },
                 }],
             },
@@ -483,6 +484,7 @@ fn live_thread() -> ThreadView {
             state: TurnState::Idle,
             context_percent: Some(94),
             queued: 3,
+            ..LiveView::default()
         },
     }
 }
@@ -790,6 +792,40 @@ impl Backend for DemoBackend {
             .ok_or_else(|| format!("no issue {issue}"))?;
         found.status = Status::parse(status);
         Ok(())
+    }
+
+    fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
+        let snapshot = self.snapshot.lock().expect("demo snapshot").clone();
+        let mut threads = Vec::new();
+        let mut captains = Vec::new();
+        for captain in &snapshot.captains {
+            captains.push((captain.id.clone(), captain.turn));
+            for thread in &captain.threads {
+                threads.push(crate::state::ThreadLive {
+                    thread: thread.id.clone(),
+                    status: thread.live.state,
+                    open_asks: snapshot
+                        .asks
+                        .iter()
+                        .filter(|ask| {
+                            ask.thread == thread.id
+                                && ask.resolution == AskResolution::Open
+                        })
+                        .count(),
+                    streaming: thread.live.streaming,
+                    settled: thread.live.settled,
+                    text: thread.live.text.clone(),
+                    tools: thread.live.tools.clone(),
+                    context_percent: thread.live.context_percent,
+                    queued: thread.live.queued,
+                });
+            }
+        }
+        Ok(crate::state::LiveReply {
+            threads,
+            captains,
+            asks: fetch_asks.then_some(snapshot.asks),
+        })
     }
 
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {

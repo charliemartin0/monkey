@@ -141,7 +141,7 @@ impl Backend for UnixBackend {
         // window first learned from, so a route that does not exist yet is a quiet default
         // — settled, nothing waiting — never a failed window.
         if let Ok(live) = self.get(&format!("/projects/{project}/live")) {
-            merge_live(&mut snapshot, &live);
+            snapshot.apply_live(&live_reply(&live));
         }
         if let Ok(asks) = self.get(&format!("/projects/{project}/asks")) {
             snapshot.asks = asks["asks"]
@@ -150,6 +150,22 @@ impl Backend for UnixBackend {
                 .unwrap_or_default();
         }
         Ok(snapshot)
+    }
+
+    fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
+        let (project, _) = self.target()?;
+        let live = self.get(&format!("/projects/{project}/live"))?;
+        let mut reply = live_reply(&live);
+        if fetch_asks {
+            let asks = self.get(&format!("/projects/{project}/asks"))?;
+            reply.asks = Some(
+                asks["asks"]
+                    .as_array()
+                    .map(|asks| asks.iter().map(ask_view).collect())
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(reply)
     }
 
     fn send(&self, text: &str) -> Result<(), String> {
@@ -183,49 +199,67 @@ impl Backend for UnixBackend {
 
 /// `GET /projects/:id/live` answers one poll: per thread, the `status` the wire names and
 /// the `live` object (context, queue, and the stream itself); per captain, the rollup the
-/// rail reads. Whatever the window does not understand in it leaves the settled default
-/// standing.
-fn merge_live(snapshot: &mut Snapshot, live: &Value) {
-    for thread_live in live["threads"].as_array().into_iter().flatten() {
-        let Some(id) = thread_live
-            .get("thread")
-            .and_then(Value::as_str)
-            .or_else(|| thread_live.get("id").and_then(Value::as_str))
-        else {
-            continue;
-        };
-        for thread in snapshot
-            .captains
-            .iter_mut()
-            .flat_map(|captain| captain.threads.iter_mut())
-            .filter(|thread| thread.id == id)
-        {
-            let entry = &thread_live["live"];
-            thread.live.state = crate::state::TurnState::parse(
-                thread_live["status"].as_str().unwrap_or("idle"),
-            );
-            thread.live.context_percent =
-                entry["context_percent"].as_u64().map(|percent| percent as u8);
-            thread.live.queued = entry["queued"].as_u64().unwrap_or(0) as usize;
-        }
-    }
-    for captain in snapshot.captains.iter_mut() {
-        let rollup = live["captains"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|rollup| {
-                rollup
-                    .get("captain")
-                    .and_then(Value::as_str)
-                    .or_else(|| rollup.get("id").and_then(Value::as_str))
-                    == Some(captain.id.as_str())
-            });
-        if let Some(status) = rollup.and_then(|rollup| rollup["status"].as_str()) {
-            captain.turn = crate::state::TurnState::parse(status);
-        }
+/// rail reads. The window copies it and decides nothing.
+fn live_reply(live: &Value) -> crate::state::LiveReply {
+    let threads = live["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| {
+            let id = thread
+                .get("thread")
+                .and_then(Value::as_str)
+                .or_else(|| thread.get("id").and_then(Value::as_str))?;
+            let view = &thread["live"];
+            Some(crate::state::ThreadLive {
+                thread: id.to_string(),
+                status: crate::state::TurnState::parse(
+                    thread["status"].as_str().unwrap_or("idle"),
+                ),
+                open_asks: thread["open_asks"].as_u64().unwrap_or(0) as usize,
+                streaming: view["streaming"].as_bool().unwrap_or(false),
+                settled: view["settled"].as_bool().unwrap_or(false),
+                text: view["text"].as_str().unwrap_or_default().to_string(),
+                tools: view["tools"]
+                    .as_array()
+                    .map(|tools| {
+                        tools
+                            .iter()
+                            .map(|tool| crate::state::LiveToolView {
+                                call: tool["call"].as_str().unwrap_or_default().to_string(),
+                                name: tool["name"].as_str().unwrap_or_default().to_string(),
+                                summary: tool["summary"].as_str().unwrap_or_default().to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                context_percent: view["context_percent"].as_u64().map(|p| p as u8),
+                queued: view["queued"].as_u64().unwrap_or(0) as usize,
+            })
+        })
+        .collect();
+    let captains = live["captains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|rollup| {
+            let id = rollup
+                .get("captain")
+                .and_then(Value::as_str)
+                .or_else(|| rollup.get("id").and_then(Value::as_str))?;
+            Some((
+                id.to_string(),
+                crate::state::TurnState::parse(rollup["status"].as_str().unwrap_or("idle")),
+            ))
+        })
+        .collect();
+    crate::state::LiveReply {
+        threads,
+        captains,
+        asks: None,
     }
 }
+
 
 fn issue_view(issue: &Value) -> crate::state::IssueView {
     crate::state::IssueView {

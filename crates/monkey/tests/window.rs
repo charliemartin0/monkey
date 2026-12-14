@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    AskResolution, Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView,
-    ProjectView, SeriesView, Snapshot, State, Status, ThreadView, TurnState,
+    AskResolution, Backend, CaptainView, EntryView, IssueView, Link, LiveReply, LiveToolView,
+    Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State, Status, ThreadLive,
+    ThreadView, TurnState,
 };
 use monkey::theme;
 use monkey::view::view;
@@ -15,6 +16,13 @@ struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
     statuses: Mutex<Vec<(String, String)>>,
+    /// The answer route's calls, as (ask, answer, decline).
+    answers: Mutex<Vec<(String, Option<String>, bool)>>,
+    /// How long a send takes to be answered, and how many have finished: the daemon holds a
+    /// turn's own connection open while the captain writes.
+    send_hold: Mutex<Option<Duration>>,
+    sends_finished: Mutex<usize>,
+    polls: Mutex<usize>,
 }
 
 impl Fake {
@@ -112,6 +120,10 @@ impl Fake {
             })),
             sent: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
+            answers: Mutex::new(Vec::new()),
+            send_hold: Mutex::new(None),
+            sends_finished: Mutex::new(0),
+            polls: Mutex::new(0),
         }
     }
 
@@ -120,6 +132,10 @@ impl Fake {
             snapshot: Mutex::new(Err(message.to_string())),
             sent: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
+            answers: Mutex::new(Vec::new()),
+            send_hold: Mutex::new(None),
+            sends_finished: Mutex::new(0),
+            polls: Mutex::new(0),
         }
     }
 }
@@ -129,8 +145,49 @@ impl Backend for Fake {
         self.snapshot.lock().unwrap().clone()
     }
 
+    /// The live half of a poll: whatever the test put in the snapshot's `live` fields, so a
+    /// test drives the wire path exactly as the daemon would.
+    fn poll_live(&self, fetch_asks: bool) -> Result<LiveReply, String> {
+        *self.polls.lock().unwrap() += 1;
+        let snapshot = self.snapshot.lock().unwrap().clone()?;
+        let mut threads = Vec::new();
+        let mut captains = Vec::new();
+        for captain in &snapshot.captains {
+            captains.push((captain.id.clone(), captain.turn));
+            for thread in &captain.threads {
+                threads.push(ThreadLive {
+                    thread: thread.id.clone(),
+                    status: thread.live.state,
+                    open_asks: snapshot
+                        .asks
+                        .iter()
+                        .filter(|ask| {
+                            ask.thread == thread.id
+                                && ask.resolution == AskResolution::Open
+                        })
+                        .count(),
+                    streaming: thread.live.streaming,
+                    settled: thread.live.settled,
+                    text: thread.live.text.clone(),
+                    tools: thread.live.tools.clone(),
+                    context_percent: thread.live.context_percent,
+                    queued: thread.live.queued,
+                });
+            }
+        }
+        Ok(LiveReply {
+            threads,
+            captains,
+            asks: fetch_asks.then_some(snapshot.asks),
+        })
+    }
+
     fn send(&self, text: &str) -> Result<(), String> {
         self.sent.lock().unwrap().push(text.to_string());
+        if let Some(hold) = *self.send_hold.lock().unwrap() {
+            std::thread::sleep(hold);
+        }
+        *self.sends_finished.lock().unwrap() += 1;
         if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
             && let Some(thread) = snapshot
                 .captains
@@ -161,6 +218,11 @@ impl Backend for Fake {
     }
 
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
+        self.answers.lock().unwrap().push((
+            ask.to_string(),
+            answer.map(str::to_string),
+            decline,
+        ));
         if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
             && let Some(found) = snapshot.asks.iter_mut().find(|known| known.id == ask)
         {
@@ -949,4 +1011,293 @@ fn the_window_offers_no_account_no_cloud_and_no_upgrade() {
     for banned in ["upgrade", "subscribe", "cloud", "sign in", "sign up", "account", "pro plan"] {
         assert!(!shown.contains(banned), "{banned:?} has no place in this window: {shown}");
     }
+}
+
+/// One ask the engine put to the person, as the ask route carries it.
+fn an_ask() -> monkey::state::AskView {
+    monkey::state::AskView {
+        id: "a1".into(),
+        captain: "c1".into(),
+        thread: "t1".into(),
+        question: "Allow tool: bash".into(),
+        detail: Some("Command: echo monkey-ask-ok".into()),
+        options: vec![
+            "Approve".into(),
+            "Approve bash for this session".into(),
+            "Deny".into(),
+        ],
+        approval: true,
+        opened_at: "10:14".into(),
+        resolution: AskResolution::Open,
+    }
+}
+
+/// Puts a live reading into the fake daemon: the thread streams what the engine is writing.
+fn stream(fake: &Fake, text: &str) {
+    let mut held = fake.snapshot.lock().unwrap();
+    let snapshot = held.as_mut().expect("the fixture reads");
+    snapshot.asks = vec![an_ask()];
+    let thread = snapshot
+        .captains
+        .first_mut()
+        .and_then(|captain| captain.threads.first_mut())
+        .expect("the fixture's thread");
+    thread.live.state = TurnState::Working;
+    thread.live.streaming = true;
+    thread.live.settled = false;
+    thread.live.text = text.to_string();
+    thread.live.tools = vec![LiveToolView {
+        call: "call-1".into(),
+        name: "bash".into(),
+        summary: "tail -n 200 /var/log/queue/soak.err".into(),
+    }];
+    thread.live.context_percent = Some(94);
+    thread.live.queued = 3;
+    snapshot.captains[0].turn = TurnState::Working;
+}
+
+/// Ends the turn: the daemon's own words, and its rollup back to what the open ask says.
+fn settle_for(fake: &Fake) {
+    let mut held = fake.snapshot.lock().unwrap();
+    let snapshot = held.as_mut().expect("the fixture reads");
+    let thread = snapshot
+        .captains
+        .first_mut()
+        .and_then(|captain| captain.threads.first_mut())
+        .expect("the fixture's thread");
+    thread.live.streaming = false;
+    thread.live.settled = true;
+    thread.live.text = String::new();
+    thread.live.tools = Vec::new();
+    snapshot.captains[0].turn = TurnState::Waiting;
+}
+
+/// Runs the window the way the app does: frames on the clock, with whatever the worker has
+/// read applied between them, until `ready` holds.
+fn pump(runtime: &mut Runtime<State>, ready: impl Fn(&State) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        runtime.update(|state, tx| {
+            state.apply();
+            tx.instant();
+        });
+        runtime.frame(0.05);
+        if ready(&runtime.state) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the window never reached the state the test waits for");
+}
+
+#[test]
+fn a_streaming_turn_is_one_block_that_grows_at_a_fixed_top() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "Holding the soak at 12,000 connections");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+
+    let top = |runtime: &Runtime<State>| {
+        boxed(runtime, "live-row")[1] - boxed(runtime, "transcript-column")[1]
+    };
+    let first = boxed(&runtime, "live-row");
+    let first_top = top(&runtime);
+    assert!(texts(&runtime).iter().any(|line| line.contains("Holding the soak")), "{:?}", texts(&runtime));
+    assert!(texts(&runtime).iter().any(|line| line == "bash · tail -n 200 /var/log/queue/soak.err"),
+        "the tool in flight is one line: {:?}", texts(&runtime));
+    assert!(boxed(&runtime, "composer-meta")[3] > 0.0, "context and queue ride the composer");
+    assert!(texts(&runtime).iter().any(|line| line == "Context 94% · 3 queued"), "{:?}", texts(&runtime));
+
+    stream(&fake, "Holding the soak at 12,000 connections, p99 climbed from 190 ms to 3.8 s within nine minutes, all of it inside the enqueue path — the retry backoff is converging with jitter, but the connection table says the eviction pool saturates first");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.live_row().is_some_and(|row| row.text.contains("p99"))
+    });
+
+    let second = boxed(&runtime, "live-row");
+    let second_top = top(&runtime);
+    assert_eq!(second[0], first[0], "the block's left edge never moves");
+    assert!(
+        (second_top - first_top).abs() < 0.5,
+        "nor its top, in the content's own space: {first_top} → {second_top}"
+    );
+    assert!(
+        second[3] > first[3] + 10.0,
+        "and it grew downward: {} → {}",
+        first[3],
+        second[3]
+    );
+}
+
+#[test]
+fn a_settle_holds_the_streamed_block_until_the_store_carries_it() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "Three measurements, one break");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+
+    settle_for(&fake);
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.snapshot.captains[0].turn == TurnState::Waiting
+    });
+
+    let held = runtime.state.live_row().expect("the block is held across the settle");
+    assert_eq!(held.text, "Three measurements, one break", "the same words, not a redraw");
+    assert!(!held.running, "and its mark has stopped");
+    assert!(texts(&runtime).iter().any(|line| line.contains("Three measurements")), "{:?}", texts(&runtime));
+
+    // The store catches up: the same words arrive as an entry, and the held block yields.
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().expect("the fixture reads");
+        snapshot
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .expect("the fixture's thread")
+            .entries
+            .push(EntryView {
+                id: "e77".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text("Three measurements, one break".into())],
+            });
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_none());
+    assert!(
+        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("live-row")),
+        "the store's own row is the only one left"
+    );
+}
+
+#[test]
+fn a_held_block_expires_rather_than_sticking_forever() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "The words the engine had written");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+    settle_for(&fake);
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.snapshot.captains[0].turn == TurnState::Waiting
+    });
+    assert!(runtime.state.live_row().is_some(), "held at first");
+
+    // Frames past the hold's window: the block is gone even though the store never carried
+    // it. Pumped the way the app runs, because the hold expires on the clock the frames move.
+    pump(&mut runtime, |state| state.live_row().is_none());
+}
+
+#[test]
+fn the_ask_row_answers_through_the_route_it_names() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    stream(&fake, "reading the log");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+    runtime.update(|state, tx| {
+        state.page = Page::Home;
+        tx.instant();
+    });
+    runtime.frame(0.05);
+
+    let question = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("ask-a1-question") && !element.exiting)
+        .expect("the ask reads on home");
+    assert_eq!(question.text.as_deref(), Some("Allow tool: bash"));
+    assert_eq!(question.text_size.expect("type")[1], 22.0, "the question is body size");
+
+    click(&mut runtime, "ask-a1-opt-0");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && fake.answers.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fake.answers.lock().unwrap().as_slice(),
+        [("a1".to_string(), Some("Approve".to_string()), false)],
+        "the option's own words, through POST …/asks/:id/answer"
+    );
+
+    // A denial is the route's decline, not a word the window invents.
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        guard.as_mut().expect("the fixture reads").asks = vec![an_ask()];
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.snapshot.asks.first().is_some_and(|ask| ask.resolution == AskResolution::Open)
+    });
+    click(&mut runtime, "ask-a1-opt-2");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && fake.answers.lock().unwrap().len() < 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let answers = fake.answers.lock().unwrap().clone();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(answers[1], ("a1".to_string(), None, true), "Deny is a decline on the wire");
+}
+
+#[test]
+fn a_send_never_stops_the_window_reading_the_stream() {
+    // The daemon answers a turn only when it is over, so a send holds its connection open for
+    // the whole turn. The poll must keep running beside it, or the person watches a still
+    // window while the words arrive.
+    let fake = Arc::new(Fake::filled());
+    *fake.send_hold.lock().unwrap() = Some(Duration::from_millis(1200));
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    stream(&fake, "Holding the soak at 12,000 connections");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+
+    runtime.update(|state, tx| {
+        state.draft = rune::TextEdit::new("keep going");
+        tx.instant();
+    });
+    runtime.frame(0.05);
+    click(&mut runtime, "send");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && fake.sent.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fake.sent.lock().unwrap().as_slice(), ["keep going"], "the send reached the daemon");
+
+    stream(&fake, "Holding the soak at 12,000 connections, p99 rising");
+    pump(&mut runtime, |state| {
+        state.live_row().is_some_and(|row| row.text.contains("rising"))
+    });
+    assert!(
+        runtime.state.live_row().is_some_and(|row| row.text.contains("rising")),
+        "the poll kept reading the stream: {:?}",
+        runtime.state.live_row().map(|row| row.text)
+    );
+    assert_eq!(
+        *fake.sends_finished.lock().unwrap(),
+        0,
+        "the window drew the stream while the send's own connection was still open"
+    );
+}
+
+#[test]
+fn the_wired_ask_list_is_read_and_an_answer_reaches_the_route() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    stream(&fake, "a first turn");
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| state.live_row().is_some());
+    assert_eq!(runtime.state.snapshot.asks.len(), 1, "the ask route's row is in the window");
 }
