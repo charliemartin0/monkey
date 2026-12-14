@@ -332,20 +332,72 @@ fn a_tap_outside_the_status_menu_closes_it() {
     assert_eq!(runtime.state.page, Page::Issue("01m9scn0001".into()), "and leaves the page");
 }
 
+fn unique_keys(runtime: &Runtime<State>, where_: &str) {
+    let mut seen = std::collections::HashSet::new();
+    for element in runtime.elements() {
+        if element.exiting {
+            continue;
+        }
+        if let Some(key) = element.key.as_deref() {
+            assert!(seen.insert(key.to_string()), "{where_}: {key} appears twice");
+        }
+    }
+}
+
+fn rich_plan() -> PlanView {
+    PlanView {
+        id: "pl1".into(),
+        title: "Retry cap before Friday".into(),
+        gate: "open".into(),
+        markdown: "\
+# Retry cap before Friday
+
+The queue processor needs a retry cap before Friday. **The catch-up.** Three things are in flight.
+
+1. Ingest holds 1.28 M requests a minute
+2. Retry backoff now decays with jitter
+3. The dead-letter sweep still needs an owner
+
+## Decision
+
+Cap retries at `three` attempts, *not* five; the p99 stays under 1.8 s.
+
+- Ingest: no change
+- Queue: cap at three
+
+| Surface | Cap | Owner |
+| --- | --- | --- |
+| Queue | 3 | Jo |
+"
+        .into(),
+    }
+}
+
+#[test]
+fn a_plan_reads_as_a_document_in_its_pane() {
+    let fake = Fake::filled();
+    {
+        let mut held = fake.snapshot.lock().unwrap();
+        let snapshot = held.as_mut().expect("the fixture reads");
+        snapshot.plan = Some(rich_plan());
+    }
+    let runtime = runtime_with(Arc::new(fake));
+    let shown = shown(&runtime);
+
+    assert!(!shown.contains("**"), "no literal bold markers: {shown}");
+    assert!(!shown.contains('|'), "no table pipes: {shown}");
+    assert!(shown.contains("The catch-up."), "{shown}");
+    assert!(shown.contains("1."), "the ordered list keeps its numbers: {shown}");
+    assert!(shown.contains("3."), "{shown}");
+    assert!(shown.contains("Surface"), "the table's header: {shown}");
+    assert!(shown.contains("Jo"), "the table's rows: {shown}");
+    unique_keys(&runtime, "the plan pane");
+}
+
 #[test]
 fn every_element_key_in_the_tree_is_unique() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
-    let unique = |runtime: &Runtime<State>, where_: &str| {
-        let mut seen = std::collections::HashSet::new();
-        for element in runtime.elements() {
-            if element.exiting {
-                continue;
-            }
-            if let Some(key) = element.key.as_deref() {
-                assert!(seen.insert(key.to_string()), "{where_}: {key} appears twice");
-            }
-        }
-    };
+    let unique = |runtime: &Runtime<State>, where_: &str| unique_keys(runtime, where_);
 
     unique(&runtime, "the thread");
     click(&mut runtime, "captain-c1-caret");

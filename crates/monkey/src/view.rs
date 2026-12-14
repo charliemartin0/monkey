@@ -596,47 +596,15 @@ fn entry_block(entry: &EntryView) -> El {
     block
 }
 
-/// A stored plan: the same panel an issue's properties use, on the same edge.
+/// A stored plan: the same panel an issue's properties use, on the same edge, holding the plan
+/// as the document it is.
 fn plan_panel(plan: &PlanView) -> El {
-    let mut plan_lines = crate::markdown::lines(&plan.markdown);
-    if matches!(plan_lines.first(), Some((crate::markdown::LineKind::Heading, heading)) if heading == &plan.title) {
-        plan_lines.remove(0);
-    }
-    let mut lines = col().key("plan-lines").w_full().gap(6.0);
-    for (index, (kind, line)) in plan_lines.into_iter().enumerate() {
-        let key = format!("plan-line-{index}");
-        lines = lines.child(match kind {
-            crate::markdown::LineKind::Heading => text(line)
-                .key(key)
-                .font(theme::HEADING)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
-            crate::markdown::LineKind::Subheading => text(line)
-                .key(key)
-                .font(theme::LABEL)
-                .color(theme::text())
-                .w_full()
-                .wrap(),
-            crate::markdown::LineKind::Bullet => text(format!("• {line}"))
-                .key(key)
-                .font(theme::BODY)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-            crate::markdown::LineKind::Code => text(line)
-                .key(key)
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-            crate::markdown::LineKind::Body => text(line)
-                .key(key)
-                .font(theme::BODY)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        });
+    let mut document = crate::markdown::document(&plan.markdown);
+    if document
+        .first()
+        .is_some_and(|block| block.plain() == plan.title)
+    {
+        document.remove(0);
     }
 
     col()
@@ -670,7 +638,7 @@ fn plan_panel(plan: &PlanView) -> El {
                 ),
         )
         .child(
-            lines
+            crate::markdown::document_view(&document, "plan-lines")
                 .scroll(ScrollSpec { stick_bottom: false })
                 .shrink()
                 .min_h(0.0),
