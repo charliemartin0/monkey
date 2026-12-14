@@ -187,7 +187,11 @@ impl Backend for UnixBackend {
 /// standing.
 fn merge_live(snapshot: &mut Snapshot, live: &Value) {
     for thread_live in live["threads"].as_array().into_iter().flatten() {
-        let Some(id) = thread_live["thread"].as_str() else {
+        let Some(id) = thread_live
+            .get("thread")
+            .and_then(Value::as_str)
+            .or_else(|| thread_live.get("id").and_then(Value::as_str))
+        else {
             continue;
         };
         for thread in snapshot
@@ -210,7 +214,13 @@ fn merge_live(snapshot: &mut Snapshot, live: &Value) {
             .as_array()
             .into_iter()
             .flatten()
-            .find(|rollup| rollup["captain"].as_str() == Some(captain.id.as_str()));
+            .find(|rollup| {
+                rollup
+                    .get("captain")
+                    .and_then(Value::as_str)
+                    .or_else(|| rollup.get("id").and_then(Value::as_str))
+                    == Some(captain.id.as_str())
+            });
         if let Some(status) = rollup.and_then(|rollup| rollup["status"].as_str()) {
             captain.turn = crate::state::TurnState::parse(status);
         }
@@ -380,20 +390,25 @@ fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
 /// no clock reading, so an answered ask's line shows how it went without a time rather than
 /// invent one — the spec flags the gap.
 fn ask_view(ask: &Value) -> crate::state::AskView {
-    let question = ask["question"].as_str().unwrap_or_default().to_string();
-    let answered = !matches!(ask["resolution"].as_str(), None | Some("open"));
-    let resolution = if answered {
-        crate::state::AskResolution::Answered {
+    // The route's word for the question is `title` (MONK-15's ask record); `question` is
+    // accepted so the shape the spec names and the shape the wire ships stay one.
+    let question = ask
+        .get("question")
+        .and_then(Value::as_str)
+        .or_else(|| ask.get("title").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let resolution = match ask["resolution"].as_str() {
+        // The window holds no rule about which words mean no: the wire says `declined`.
+        Some("declined") => crate::state::AskResolution::Answered {
+            answer: "Decline".to_string(),
+            at: asked_at(ask),
+        },
+        Some("answered") => crate::state::AskResolution::Answered {
             answer: ask["answer"].as_str().unwrap_or_default().to_string(),
-            at: ask
-                .get("at")
-                .or_else(|| ask.get("answered_at"))
-                .and_then(Value::as_str)
-                .map(crate::state::hhmm)
-                .unwrap_or_default(),
-        }
-    } else {
-        crate::state::AskResolution::Open
+            at: asked_at(ask),
+        },
+        _ => crate::state::AskResolution::Open,
     };
     crate::state::AskView {
         id: ask["id"].as_str().unwrap_or_default().to_string(),
@@ -402,12 +417,19 @@ fn ask_view(ask: &Value) -> crate::state::AskView {
         detail: ask["detail"].as_str().map(str::to_string),
         options: strings(&ask["options"]),
         approval: ask["approval"].as_bool().unwrap_or(false),
-        opened_at: ask
-            .get("opened_at")
-            .and_then(Value::as_str)
-            .map(crate::state::hhmm)
-            .unwrap_or_default(),
+        opened_at: asked_at(ask),
         resolution,
         question,
     }
+}
+
+/// The clock reading a person says: "10:14" out of the wire's ISO moment. Until the route
+/// grows an answered-at, the record's time is the moment the ask was put.
+fn asked_at(ask: &Value) -> String {
+    ask.get("at")
+        .or_else(|| ask.get("answered_at"))
+        .or_else(|| ask.get("opened_at"))
+        .and_then(Value::as_str)
+        .map(crate::state::hhmm)
+        .unwrap_or_default()
 }
