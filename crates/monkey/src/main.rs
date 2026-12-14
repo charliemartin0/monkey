@@ -16,6 +16,9 @@ struct Launch {
     state_root: PathBuf,
     project: Option<String>,
     scene: Option<String>,
+    /// Whether rune's headless driver was given a `--script` too: a scene run with a script
+    /// drives its cues on the clock, and a plain render holds the scene's still frame.
+    script: bool,
 }
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -25,12 +28,17 @@ monkey - the Monkey window
 
 Usage:
   monkey [--state DIR] [--project ID]
-  monkey --scene captains|captains-open|thread|issue|palette --snap OUT.png
+  monkey --scene NAME --snap OUT.png
+  monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png
+
+Scenes: captains, captains-open, thread, home, issue, palette — and the live
+ones: live, live-out, settled, ask, answered.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
 first. Without --project it shows the only project there is. --scene renders a
-named state of the window itself (no daemon, no model), and every other flag
+named state of the window itself (no daemon, no model); a scene driven with a
+--script runs its own hand-built engine on the clock, and every other flag
 belongs to Rune: --snap writes a PNG, --size sets the window, --tree writes the
 element tree.
 ";
@@ -68,18 +76,25 @@ const SCENES: &[Scene] = &[
     ("captains", monkey::demo::captains_closed_scene),
     ("captains-open", monkey::demo::captains_open_scene),
     ("palette", monkey::demo::palette_scene),
+    ("live", monkey::demo::live_scene),
+    ("live-out", monkey::demo::live_out_scene),
+    ("settled", monkey::demo::settled_scene),
+    ("ask", monkey::demo::ask_scene),
+    ("answered", monkey::demo::answered_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
     let mut state_root = None;
     let mut project = None;
     let mut scene = None;
+    let mut script = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--state" => state_root = Some(PathBuf::from(args.next().ok_or("--state needs a folder")?)),
             "--project" => project = Some(args.next().ok_or("--project needs an id")?),
             "--scene" => scene = Some(args.next().ok_or("--scene needs a name")?),
+            "--script" => script = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(None);
@@ -96,7 +111,7 @@ fn launch() -> Result<Option<Launch>, String> {
                     scene = Some(name.to_string());
                 }
                 // Everything else belongs to Rune's own headless flags
-                // (`--snap`, `--tree`, `--scene`, ...), which it reads itself.
+                // (`--snap`, `--tree`, `--script`, `--at`, ...), which it reads itself.
             }
         }
     }
@@ -104,6 +119,7 @@ fn launch() -> Result<Option<Launch>, String> {
         state_root: state_root.unwrap_or_else(default_state_root),
         project,
         scene,
+        script,
     }))
 }
 
@@ -125,6 +141,7 @@ fn init() -> State {
     if launch.scene.is_some() {
         let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
         state.snapshot = monkey::demo::snapshot();
+        state.scripted = launch.script;
         return state;
     }
     let backend = Arc::new(UnixBackend::new(
@@ -149,8 +166,9 @@ fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     consumed
 }
 
-fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
-    let changed = state.apply();
+fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let arrived = state.advance(t);
+    let changed = arrived || state.apply();
     if changed {
         tx.instant();
     }

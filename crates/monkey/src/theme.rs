@@ -113,8 +113,11 @@ pub const PART_GAP: f32 = 10.0;
 /// How many running rows home shows before its rest is said in one line.
 pub const HOME_ROWS: usize = 5;
 /// How many waiting rows home holds on the first fold. The waiting rows are taller than
-/// the running ones, so the first fold carries fewer of them.
-pub const HOME_WAITING: usize = 4;
+/// the running ones, and the engine's asks have joined them, so the first fold carries
+/// five: one ask reading in the company of the plan and the filings.
+pub const HOME_WAITING: usize = 5;
+/// How many lines of a tool's output stay visible before the rest is said in one count.
+pub const TOOL_TAIL: usize = 3;
 
 /// The composer field's corners.
 pub const RADIUS_FIELD: f32 = 12.0;

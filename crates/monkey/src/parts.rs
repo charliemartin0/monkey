@@ -11,7 +11,7 @@ use rune::tok::motion;
 
 use crate::markdown::{self, Block};
 use crate::mermaid;
-use crate::state::{PartView, SeriesView};
+use crate::state::{PartView, SeriesView, State};
 use crate::theme;
 
 /// One part of an entry, drawn.
@@ -27,6 +27,108 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
+        PartView::Tool { command, output, done } => {
+            tool(key, command, output, *done, false, false)
+        }
+        PartView::Crew { name, line } => crew_line(key, name, line),
+    }
+}
+
+/// One named crew member on the roster: its life in one quiet mono line, the same grammar
+/// as a tool call.
+fn crew_line(key: &str, name: &str, line: &str) -> El {
+    text(format!("{name} · {line}"))
+        .key(key)
+        .font(theme::CODE)
+        .color(theme::muted())
+        .w_full()
+        .wrap()
+}
+
+/// A tool call: the command as one mono line, then what it printed under it. The shape is
+/// the same in flight as it is ended — the command line never moves, and the output settles
+/// in beside it. Past the tail the window keeps, the newest lines stay and the rest is one
+/// count with a way to see it all: the block keeps its height while output streams, and
+/// expanding it grows it in place. Never a card, never a jump.
+pub fn tool(
+    key: &str,
+    command: &str,
+    output: &[String],
+    done: bool,
+    expanded: bool,
+    interactive: bool,
+) -> El {
+    let _ = done;
+    let (hidden, shown) = tail(output, expanded);
+    let block = col()
+        .key(key)
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(command.to_string())
+                .key(format!("{key}-command"))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    if output.is_empty() {
+        return block;
+    }
+    let mut lines = col()
+        .key(format!("{key}-lines"))
+        .w_full()
+        .fill(theme::raised())
+        .radius(8.0)
+        .py(10.0)
+        .px(14.0)
+        .gap(2.0);
+    let clamp_words = match (hidden, expanded) {
+        (Some(hidden), _) => format!("… {hidden} lines above · Show all {}", output.len()),
+        (None, true) => "Show less".to_string(),
+        (None, false) => String::new(),
+    };
+    if !clamp_words.is_empty() {
+        let mut clamp = text(clamp_words)
+            .key(format!("{key}-clamp"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pb(6.0)
+            .w_full()
+            .wrap();
+        if interactive {
+            let part_key = key.to_string();
+            clamp = clamp
+                .on_press(move |s: &mut State| {
+                    s.toggle_tool(&part_key);
+                })
+                .py(2.0)
+                .pr(6.0);
+        }
+        lines = lines.child(clamp);
+    }
+    let first = output.len() - shown.len();
+    for (index, line) in shown.into_iter().enumerate() {
+        lines = lines.child(
+            text(line.clone())
+                .key(format!("{key}-out-{}", first + index))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    block.child(lines)
+}
+
+/// The lines a tool's output shows: the whole of it when it fits or the person asked for
+/// all of it, else the tail the window keeps — with how many lines sit above it.
+fn tail(output: &[String], expanded: bool) -> (Option<usize>, Vec<&String>) {
+    if expanded || output.len() <= theme::TOOL_TAIL {
+        (None, output.iter().collect())
+    } else {
+        let cut = output.len() - theme::TOOL_TAIL;
+        (Some(cut), output.iter().skip(cut).collect())
     }
 }
 
@@ -593,4 +695,20 @@ mod tests {
         assert_eq!(tick_label(2.5), "2.5");
     }
 
+
+    #[test]
+    fn a_tool_output_keeps_its_tail_and_says_what_is_hidden() {
+        let short: Vec<String> = ["one", "two"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(tail(&short, false), (None, vec![&short[0], &short[1]]));
+
+        let forty: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
+        let (hidden, shown) = tail(&forty, false);
+        assert_eq!(hidden, Some(37), "37 lines above the 3 the window keeps");
+        assert_eq!(shown.len(), theme::TOOL_TAIL);
+        assert_eq!(shown.last().map(|line| line.as_str()), Some("line 40"));
+
+        let (hidden, shown) = tail(&forty, true);
+        assert_eq!(hidden, None);
+        assert_eq!(shown.len(), 40, "the person asked for all of it");
+    }
 }

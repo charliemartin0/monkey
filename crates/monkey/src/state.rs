@@ -95,6 +95,15 @@ pub enum PartView {
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
     Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },
+    /// One tool call: the command on one line, and what it printed, kept whole. While the call
+    /// is in flight `done` is false and `output` is what has arrived so far.
+    Tool {
+        command: String,
+        output: Vec<String>,
+        done: bool,
+    },
+    /// One crew member on the roster, one line: its name and where its life stands.
+    Crew { name: String, line: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,12 +121,135 @@ pub struct PlanView {
     pub markdown: String,
 }
 
-/// One thread a captain owns: its id, the line it is known by, and what was said on it.
+/// Where a conversation stands with the engine, in the wire's own words: `waiting` when an
+/// open ask outranks everything, `working` while a turn runs, `idle` otherwise.
+///
+/// The glyph order is loudness: `Waiting` draws the most ink of the three because it is the
+/// only state the machine cannot finish by itself — an open ask outranks a running turn, so
+/// the rollup says `waiting` even while work streams; `Working` draws half because work is
+/// underway and the person need only watch; `Idle` draws nothing — a resting conversation
+/// stays as quiet as it was before the engine ever ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnState {
+    #[default]
+    Idle,
+    Working,
+    Waiting,
+}
+
+impl TurnState {
+    /// The wire's word for it, the `/live` route's `status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnState::Idle => "idle",
+            TurnState::Working => "working",
+            TurnState::Waiting => "waiting",
+        }
+    }
+
+    /// The wire's word, read back.
+    pub fn parse(value: &str) -> TurnState {
+        match value {
+            "working" | "running" => TurnState::Working,
+            "waiting" => TurnState::Waiting,
+            _ => TurnState::Idle,
+        }
+    }
+}
+
+/// The engine's last word on one thread's turn: which entry is in flight (the id joins the
+/// streaming block to the entry the daemon later stores under it), the state the rail reads,
+/// and how much of the session's window and inbox are in use.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LiveView {
+    /// The entry the stream is writing into. It stays set after the turn settles — the
+    /// block keeps its keys through the settling — and clears when the next turn opens.
+    pub entry: String,
+    pub state: TurnState,
+    /// `contextUsage.percent`, when the engine has said it: shown beside the composer.
+    pub context_percent: Option<u8>,
+    /// Messages waiting to be delivered to the captain on the next turn.
+    pub queued: usize,
+}
+
+/// What became of an ask. MONK-15's record: an answered ask remembers its answer and a
+/// time, and refuses a second one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum AskResolution {
+    #[default]
+    Open,
+    Answered { answer: String, at: String },
+}
+
+/// One ask the engine put to the person: a question at body size, its detail a line of code,
+/// its options quiet text actions. The record outlives the answer — what the person allowed
+/// is their own memory, so an answered ask keeps its place instead of vanishing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskView {
+    pub id: String,
+    pub captain: String,
+    pub thread: String,
+    /// The question itself: "Allow tool: bash".
+    pub question: String,
+    /// The line under the question when one belongs there: "Command: echo monkey-ask-ok".
+    pub detail: Option<String>,
+    pub options: Vec<String>,
+    /// An approval dialog (`extension_ui_request` with `approval: true`), the kind that
+    /// resolves to "Approved · <tool>" or "Denied".
+    pub approval: bool,
+    /// The turn's clock as the person reads it: "10:14".
+    pub opened_at: String,
+    pub resolution: AskResolution,
+}
+
+impl AskView {
+    /// The thing an approval is about — the word after the colon in "Allow tool: bash" —
+    /// so the record can say "Approved · bash" rather than "Approved · Allow tool: bash".
+    pub fn subject(&self) -> &str {
+        self.question
+            .rsplit_once(": ")
+            .map(|(_, tool)| tool)
+            .filter(|tool| !tool.is_empty())
+            .unwrap_or("this")
+    }
+
+    /// How the ask went, in the person's words when the answer carries a time: "Approved ·
+    /// bash · 10:14", "Denied · 10:14", or a typed answer in quotes with its time. `None`
+    /// while it is still open. When the wire has not said when (today's asks route carries
+    /// no clock reading), the record stands without one rather than inventing it.
+    pub fn resolution_line(&self) -> Option<String> {
+        match &self.resolution {
+            AskResolution::Open => None,
+            AskResolution::Answered { answer, at } => {
+                let when = if at.is_empty() { String::new() } else { format!(" · {at}") };
+                Some(match (self.approval, answer.as_str()) {
+                    (true, answer) if answer.eq_ignore_ascii_case("Deny") => {
+                        format!("Denied{when}")
+                    }
+                    (true, _) => format!("Approved · {}{when}", self.subject()),
+                    (false, typed) => format!("“{typed}”{when}"),
+                })
+            }
+        }
+    }
+}
+
+/// A clock reading as the person says it: "10:14" out of the wire's ISO moment.
+pub fn hhmm(iso: &str) -> String {
+    let Some((_, time)) = iso.split_once('T') else {
+        return iso.to_string();
+    };
+    time.chars().take(5).collect()
+}
+
+/// One thread a captain owns: its id, the line it is known by, what was said on it, and
+/// where its turn stands with the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadView {
     pub id: String,
     pub title: String,
     pub entries: Vec<EntryView>,
+    pub live: LiveView,
 }
 
 impl ThreadView {
@@ -142,22 +274,27 @@ impl ThreadView {
     }
 }
 
-/// A persistent agent, as the window draws it: its name and its threads.
+/// A persistent agent, as the window draws it: its name and its threads, and the rollup the
+/// `/live` route answers one poll with — the rail reads this and nothing else.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptainView {
     pub id: String,
     pub name: String,
     pub threads: Vec<ThreadView>,
+    /// The per-captain rollup of `GET /projects/:id/live`: `waiting` when an open ask
+    /// outranks everything, else `working` while any turn runs, else `idle`.
+    pub turn: TurnState,
 }
 
 /// One reading of the project: who it is, its captains and their threads, the plan on file,
-/// and its issues.
+/// its issues, and the asks the engine has put to the person.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub project: Option<ProjectView>,
     pub captains: Vec<CaptainView>,
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
+    pub asks: Vec<AskView>,
 }
 
 /// The page the window is on: what needs the person first, or a captain's conversation, or
@@ -224,17 +361,20 @@ pub trait Backend: Send + Sync {
     fn snapshot(&self) -> Result<Snapshot, String>;
     fn send(&self, text: &str) -> Result<(), String>;
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
+    /// Answers one ask the engine put to the person — its chosen answer, or a decline.
+    fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
 }
 
 enum Command {
     Send(String),
     Refresh,
     SetStatus(String, String),
+    AnswerAsk(String, Option<String>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
-    Snapshot(Snapshot),
+    Snapshot(Box<Snapshot>),
     Failed(String),
 }
 
@@ -278,6 +418,10 @@ impl Link {
         let _ = self.commands.send(Command::SetStatus(issue, status));
     }
 
+    pub fn answer_ask(&self, ask: String, answer: Option<String>, decline: bool) {
+        let _ = self.commands.send(Command::AnswerAsk(ask, answer, decline));
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").take()
@@ -297,13 +441,19 @@ impl Link {
                     Ok(Command::SetStatus(issue, status)) => {
                         branch(&*backend, || backend.set_issue_status(&issue, &status))
                     }
+                    Ok(Command::AnswerAsk(ask, answer, decline)) => {
+                        branch(&*backend, || backend.answer_ask(&ask, answer.as_deref(), decline))
+                    }
                     Ok(Command::Refresh) | Err(RecvTimeoutError::Timeout) => read(&*backend),
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 let Some(message) = message else { continue };
-                let unchanged = matches!((&message, &last), (Message::Snapshot(now), Some(previous)) if now == previous);
+                let unchanged = match (&message, &last) {
+                    (Message::Snapshot(now), Some(previous)) => **now == *previous,
+                    _ => false,
+                };
                 last = match &message {
-                    Message::Snapshot(snapshot) => Some(snapshot.clone()),
+                    Message::Snapshot(snapshot) => Some((**snapshot).clone()),
                     Message::Failed(_) => None,
                 };
                 if unchanged {
@@ -331,7 +481,7 @@ fn branch(
 
 fn read(backend: &dyn Backend) -> Option<Message> {
     Some(match backend.snapshot() {
-        Ok(snapshot) => Message::Snapshot(snapshot),
+        Ok(snapshot) => Message::Snapshot(Box::new(snapshot)),
         Err(error) => Message::Failed(error),
     })
 }
@@ -407,6 +557,55 @@ fn catchup_of(whole: &str) -> String {
     held
 }
 
+/// One step of a scene's turn: at run-clock `at`, the fixture's engine does `act`. The step
+/// times are the same clock `--at` names, so a cue fires exactly when a script reaches it.
+/// This is hand-built fixture data: the real daemon sends the same arrivals as snapshot
+/// updates over the wire instead.
+#[derive(Debug, Clone)]
+pub struct Cue {
+    pub at: f64,
+    pub act: Act,
+}
+
+/// What the fixture's engine does at a cue: open the turn with its first words, stream a
+/// chunk, start a tool run, print more of its output, end the run, or settle the turn.
+/// Everything writes into the thread's live entry, whose id is the join key the wire will
+/// carry — the same id survives the settling.
+#[derive(Debug, Clone)]
+pub enum Act {
+    Open(&'static str),
+    Stream(&'static str),
+    Tool(&'static str),
+    Out(&'static [&'static str]),
+    EndTool,
+    Settle,
+}
+
+/// The fixture's engine for one thread: the cues not yet consumed, the thread they write
+/// into, the live entry's id, and the clock they are timed from.
+#[derive(Debug, Clone)]
+pub struct Cues {
+    pub thread: String,
+    pub entry: String,
+    pub steps: Vec<Cue>,
+    pub next: usize,
+    pub offset: f64,
+}
+
+impl Cues {
+    /// Cues timed from the run's own zero, so a scripted `--at` reaches them where it
+    /// expects. The thread and entry ids already have to exist in the snapshot.
+    pub fn new(thread: &str, entry: &str, steps: Vec<Cue>) -> Cues {
+        Cues {
+            thread: thread.to_string(),
+            entry: entry.to_string(),
+            steps,
+            next: 0,
+            offset: 0.0,
+        }
+    }
+}
+
 /// The window state.
 pub struct State {
     pub link: Link,
@@ -421,6 +620,16 @@ pub struct State {
     /// The thread on screen, and the captains whose threads are showing in the rail.
     pub thread: String,
     pub expanded: Vec<String>,
+    /// The fixture we are driving: in a scene run this is the engine's script (its cues
+    /// advance on the frame clock); against a real daemon it is `None` and the link drives
+    /// everything. The window does not know which — it only sees arrivals arrive.
+    pub cues: Option<Cues>,
+    /// Tool-output parts the person has expanded to their whole tail, by part key.
+    pub expanded_tools: Vec<String>,
+    /// True in a `--scene` run, where the fixture (not the link) owns the state.
+    pub scripted: bool,
+    /// The run's clock as the last poll saw it. Cues armed by the person are timed from it.
+    pub clock: f64,
 }
 
 impl State {
@@ -435,7 +644,242 @@ impl State {
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
+            cues: None,
+            expanded_tools: Vec::new(),
+            scripted: false,
+            clock: 0.0,
         }
+    }
+
+    /// Advances the fixture's engine to `clock`, consuming every cue whose time has come.
+    /// True when anything arrived — the frame draws again. Only a scripted run drives the
+    /// clock this way; a plain `--snap` holds the scene's still frame, and in a real run the
+    /// link's snapshot refresh plays this exact role instead.
+    pub fn advance(&mut self, clock: f64) -> bool {
+        self.clock = clock.max(self.clock);
+        if !self.scripted {
+            return false;
+        }
+        let Some(mut cues) = self.cues.take() else {
+            return false;
+        };
+        let mut changed = false;
+        while let Some(step) = cues.steps.get(cues.next) {
+            if clock < cues.offset + step.at {
+                break;
+            }
+            cues.next += 1;
+            self.act(&cues, &step.act);
+            changed = true;
+        }
+        self.cues = Some(cues);
+        changed
+    }
+
+    /// The scripted scenes' way to build a mid-flight state without waiting on a clock: run
+    /// every cue up to `until` at once. Cues beyond it stay held, so a scripted run can drive
+    /// the remainder from where the scene leaves off.
+    pub fn run_cues_until(&mut self, until: f64) {
+        let Some(mut cues) = self.cues.take() else {
+            return;
+        };
+        while let Some(step) = cues.steps.get(cues.next) {
+            if until < step.at {
+                break;
+            }
+            cues.next += 1;
+            self.act(&cues, &step.act);
+        }
+        self.cues = Some(cues);
+    }
+
+    /// One cue's arrival, written the way the daemon will write it over the wire: into the
+    /// thread's live entry, growing downward, never touching what is above it.
+    /// One cue's arrival, written the way the daemon will write it over the wire: into the
+    /// thread's live entry, growing downward, never touching what is above it. The captain's
+    /// rollup rides along, the way `GET /live` will answer it one poll with.
+    fn act(&mut self, cues: &Cues, act: &Act) {
+        let mut found = None;
+        for (captain_at, captain) in self.snapshot.captains.iter_mut().enumerate() {
+            for (thread_at, thread) in captain.threads.iter_mut().enumerate() {
+                if thread.id == cues.thread {
+                    found = Some((captain_at, thread_at));
+                    break;
+                }
+            }
+        }
+        let Some((captain_at, thread_at)) = found else {
+            return;
+        };
+        let thread = &mut self.snapshot.captains[captain_at].threads[thread_at];
+        match act {
+            Act::Open(words) => {
+                thread.live.state = TurnState::Working;
+                thread.live.entry = cues.entry.clone();
+                thread.entries.push(EntryView {
+                    id: cues.entry.clone(),
+                    role: "captain".to_string(),
+                    parts: vec![PartView::Text(words.to_string())],
+                });
+                self.snapshot.captains[captain_at].turn = TurnState::Working;
+            }
+            Act::Stream(chunk) => {
+                if let Some(part) = thread.entries
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.id == cues.entry)
+                    .and_then(|entry| entry.parts.last_mut())
+                {
+                    if let PartView::Text(held) = part {
+                        held.push(' ');
+                        held.push_str(chunk);
+                    } else {
+                        thread
+                            .entries
+                            .last_mut()
+                            .expect("the live entry exists")
+                            .parts
+                            .push(PartView::Text(chunk.to_string()));
+                    }
+                }
+            }
+            Act::Tool(command) => {
+                thread
+                    .entries
+                    .last_mut()
+                    .expect("the live entry exists")
+                    .parts
+                    .push(PartView::Tool {
+                        command: command.to_string(),
+                        output: Vec::new(),
+                        done: false,
+                    });
+            }
+            Act::Out(lines) => {
+                let last = thread
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.id == cues.entry);
+                let tool = last
+                    .expect("the live entry exists")
+                    .parts
+                    .iter_mut()
+                    .rev()
+                    .find(|part| matches!(part, PartView::Tool { .. }));
+                if let Some(PartView::Tool { output, .. }) = tool {
+                    output.extend(lines.iter().map(|line| line.to_string()));
+                }
+            }
+            Act::EndTool => {
+                let tool = thread
+                    .entries
+                    .last_mut()
+                    .expect("the live entry exists")
+                    .parts
+                    .iter_mut()
+                    .rev()
+                    .find(|part| matches!(part, PartView::Tool { .. }));
+                if let Some(PartView::Tool { done, .. }) = tool {
+                    *done = true;
+                }
+            }
+            Act::Settle => {
+                thread.live.state = TurnState::Idle;
+                self.snapshot.captains[captain_at].turn = TurnState::Idle;
+                // The live entry stays bound: its keys, width and place survive the settling
+                // and its activity mark simply stops.
+            }
+        }
+    }
+
+    /// The id of the thread on screen (the working one when the script drives it).
+    fn shown_thread_id(&self) -> String {
+        self.shown_thread().map(|thread| thread.id.clone()).unwrap_or_default()
+    }
+
+    /// Answers an ask in place: the row keeps its place and records how it went — the
+    /// person's answer, or a decline. Against the real daemon the record is written back
+    /// through the answer route too; in a scene the fixture plays it.
+    pub fn answer_ask(&mut self, id: &str, answer: &str) {
+        let at = self.their_now();
+        let decline = answer.eq_ignore_ascii_case("Deny") || answer.eq_ignore_ascii_case("Decline");
+        let Some(ask) = self
+            .snapshot
+            .asks
+            .iter_mut()
+            .find(|ask| ask.id == id && ask.resolution == AskResolution::Open)
+        else {
+            return;
+        };
+        ask.resolution = AskResolution::Answered {
+            answer: answer.to_string(),
+            at,
+        };
+        let thread = ask.thread.clone();
+        for captain in self.snapshot.captains.iter_mut() {
+            if captain.threads.iter().any(|known| known.id == thread) {
+                captain.turn = TurnState::Idle;
+                if let Some(known) = captain.threads.iter_mut().find(|known| known.id == thread) {
+                    known.live.state = TurnState::Idle;
+                }
+            }
+        }
+        if !self.scripted {
+            self.link.answer_ask(
+                id.to_string(),
+                (!decline).then(|| answer.to_string()),
+                decline,
+            );
+        }
+    }
+
+    /// The clock the person reads when they answer now: the fixture's own clock, which is the
+    /// same for every run of a scene, so trees and renders stay comparable.
+    fn their_now(&self) -> String {
+        let minutes = 14 + (self.clock / 60.0).floor() as i64;
+        format!("10:{minutes:02}")
+    }
+
+    /// Expands or folds one tool output in place, by its part key.
+    pub fn toggle_tool(&mut self, key: &str) {
+        if self.expanded_tools.iter().any(|known| known == key) {
+            self.expanded_tools.retain(|known| known != key);
+        } else {
+            self.expanded_tools.push(key.to_string());
+        }
+    }
+
+    /// Whether a part of the shown entries is expanded to its whole tail.
+    pub fn tool_expanded(&self, key: &str) -> bool {
+        self.expanded_tools.iter().any(|known| known == key)
+    }
+
+    /// The open asks, in arrival order.
+    pub fn open_asks(&self) -> Vec<&AskView> {
+        self.snapshot
+            .asks
+            .iter()
+            .filter(|ask| ask.resolution == AskResolution::Open)
+            .collect()
+    }
+
+    /// The answered asks, in arrival order: the record of what the person allowed.
+    pub fn answered_asks(&self) -> Vec<&AskView> {
+        self.snapshot
+            .asks
+            .iter()
+            .filter(|ask| ask.resolution != AskResolution::Open)
+            .collect()
+    }
+
+    /// The thread an ask belongs to.
+    pub fn ask_thread(&self, ask: &AskView) -> Option<&ThreadView> {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|thread| thread.id == ask.thread)
     }
 
     /// The thread on screen, once the daemon has named its captains.
@@ -500,10 +944,22 @@ impl State {
         }
     }
 
-    /// Everything the shown captain is waiting on the person for: the stored plan at its gate,
-    /// then every filing that still needs the person's eyes.
+    /// Everything the captain is waiting on the person for: the engine's asks first — open
+    /// ones and answered ones, in arrival order, because a row that has been answered keeps
+    /// its place — then the stored plan at its gate, then every filing that still needs the
+    /// person's eyes. An ask's row is its id; every other row's is its own words.
     pub fn waiting(&self) -> Vec<(&'static str, String)> {
         let mut rows = Vec::new();
+        for ask in &self.snapshot.asks {
+            rows.push((
+                if ask.resolution == AskResolution::Open {
+                    "ask"
+                } else {
+                    "ask-answered"
+                },
+                ask.id.clone(),
+            ));
+        }
         if let Some(plan) = &self.snapshot.plan
             && !plan.gate.trim().is_empty()
         {
@@ -520,15 +976,32 @@ impl State {
         rows
     }
 
-    /// Everything still running under the shown captain: its filings in progress.
-    pub fn running(&self) -> Vec<(String, Status)> {
+    /// Everything still running under the shown captain: the crew its conversations have on
+    /// the roster first — live machinery is closer to the moment than any filing — then its
+    /// filings in progress. One line each.
+    pub fn running(&self) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
         let Some(captain) = self.shown_captain() else {
-            return Vec::new();
+            return rows;
         };
-        self.issues_of(&captain.id)
-            .filter(|issue| issue.status == Status::InProgress)
-            .map(|issue| (issue.title.clone(), issue.status))
-            .collect()
+        for thread in &captain.threads {
+            for entry in &thread.entries {
+                for part in &entry.parts {
+                    if let PartView::Crew { name, line } = part {
+                        let row = format!("{name} · {line}");
+                        if !rows.contains(&row) {
+                            rows.push(row);
+                        }
+                    }
+                }
+            }
+        }
+        rows.extend(
+            self.issues_of(&captain.id)
+                .filter(|issue| issue.status == Status::InProgress)
+                .map(|issue| issue.title.clone()),
+        );
+        rows
     }
 
     /// Answers a waiting row in place: the row's own words quoted into the composer, on the
@@ -540,6 +1013,16 @@ impl State {
             let id = captain.id.clone();
             self.open_captain(&id);
         }
+    }
+
+    /// Answers an ask by typing: the ask's own words quoted into the composer on the
+    /// conversation the ask belongs to, ready to send. The wired route resolves the ask
+    /// when that message arrives.
+    pub fn answer_in_thread(&mut self, what: &str, thread: &str) {
+        let quote: String = what.chars().take(64).collect();
+        self.draft = TextEdit::new(format!("On “{quote}” — "));
+        self.thread = thread.to_string();
+        self.goto(Page::Thread);
     }
 
     /// Opens the conversation with a captain: its oldest thread is the page.
@@ -599,10 +1082,15 @@ impl State {
         self.snapshot.issues.iter().find(|issue| &issue.id == id)
     }
 
-    /// Applies whatever the daemon last said. True when anything changed.
+    /// Applies whatever the daemon last said. True when anything changed. In a scene run the
+    /// fixture owns the state and the link is quiescent, so there is nothing to apply.
     pub fn apply(&mut self) -> bool {
+        if self.scripted {
+            return false;
+        }
         match self.link.take() {
             Some(Message::Snapshot(snapshot)) => {
+                let snapshot = *snapshot;
                 let changed = snapshot != self.snapshot;
                 let known = snapshot
                     .captains
@@ -630,14 +1118,90 @@ impl State {
         }
     }
 
-    /// Sends what is in the box, if anything is.
+    /// Sends what is in the box, if anything is. In a scene run the fixture plays the
+    /// engine: a message to a streaming captain is held for its next turn (engine steers it,
+    /// the composer counts it), a message on a thread waiting at one of its own answers
+    /// resolves that ask and takes its place on the record, and any other message starts a
+    /// turn. Against a real daemon the link does all of this and the window only reads what
+    /// comes back.
     pub fn submit(&mut self) {
         let text = self.draft.text.trim().to_string();
         if text.is_empty() {
             return;
         }
         self.draft = TextEdit::default();
+        if self.scripted {
+            self.submit_scripted(&text);
+            return;
+        }
         self.link.send(text);
+    }
+
+    /// The fixture's message route. Exact about the case the wire must one day carry.
+    fn submit_scripted(&mut self, text: &str) {
+        let thread = self.shown_thread_id();
+        let state = self
+            .snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|known| known.id == thread)
+            .map(|known| known.live.state)
+            .unwrap_or(TurnState::Idle);
+        let open_ask = self
+            .snapshot
+            .asks
+            .iter()
+            .find(|ask| ask.thread == thread && ask.resolution == AskResolution::Open)
+            .cloned();
+        match state {
+            TurnState::Working => self.hold_queued(&thread),
+            TurnState::Waiting => {
+                if let Some(ask) = open_ask {
+                    self.answer_ask(&ask.id, text);
+                }
+                self.say_on(&thread, text);
+            }
+            TurnState::Idle => {
+                self.say_on(&thread, text);
+                if let Some((entry, steps)) = crate::demo::turn(&thread) {
+                    let mut cues = Cues::new(&thread, entry, steps);
+                    cues.offset = self.clock;
+                    self.cues = Some(cues);
+                }
+            }
+        }
+    }
+
+    /// Holds one message for the streaming captain's next turn: the engine steers it, the
+    /// composer counts it.
+    fn hold_queued(&mut self, thread: &str) {
+        if let Some(shown) = self
+            .snapshot
+            .captains
+            .iter_mut()
+            .flat_map(|captain| captain.threads.iter_mut())
+            .find(|known| known.id == thread)
+        {
+            shown.live.queued += 1;
+        }
+    }
+
+    /// The person's words take their place on a thread's record.
+    fn say_on(&mut self, thread: &str, text: &str) {
+        if let Some(shown) = self
+            .snapshot
+            .captains
+            .iter_mut()
+            .flat_map(|captain| captain.threads.iter_mut())
+            .find(|known| known.id == thread)
+        {
+            shown.entries.push(EntryView {
+                id: format!("p{}", shown.entries.len() + 1),
+                role: "person".to_string(),
+                parts: vec![PartView::Text(text.to_string())],
+            });
+        }
     }
 
     /// Opens the palette over whatever page is showing.
@@ -731,11 +1295,13 @@ mod tests {
                 id: "c1".to_string(),
                 name: "monkey".to_string(),
                 threads: Vec::new(),
+                turn: TurnState::Idle,
             },
             CaptainView {
                 id: "c2".to_string(),
                 name: "reviewer".to_string(),
                 threads: Vec::new(),
+                turn: TurnState::Idle,
             },
         ];
         let labels: Vec<String> = matching("", &captains)

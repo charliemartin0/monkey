@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView, ProjectView,
-    SeriesView, Snapshot, State, Status, ThreadView,
+    AskResolution, Backend, CaptainView, EntryView, IssueView, Link, Page, PartView, PlanView,
+    ProjectView, SeriesView, Snapshot, State, Status, ThreadView, TurnState,
 };
 use monkey::theme;
 use monkey::view::view;
@@ -30,9 +30,11 @@ impl Fake {
                     CaptainView {
                         id: "c1".into(),
                         name: "monkey".into(),
+                        turn: TurnState::Idle,
                         threads: vec![ThreadView {
                             id: "t1".into(),
                             title: "hello captain".into(),
+                            live: Default::default(),
                             entries: vec![
                     EntryView {
                         id: "e1".into(),
@@ -75,9 +77,11 @@ impl Fake {
                     CaptainView {
                         id: "c2".into(),
                         name: "reviewer".into(),
+                        turn: TurnState::Idle,
                         threads: vec![ThreadView {
                             id: "t2".into(),
                             title: "a second thread".into(),
+                            live: Default::default(),
                             entries: vec![],
                         }],
                     },
@@ -88,6 +92,7 @@ impl Fake {
                     gate: "open".into(),
                     markdown: "# Plan\n\nDo the thing.\n- and this\n".into(),
                 }),
+                asks: Vec::new(),
                 issues: vec![
                     IssueView {
                         id: "01m9scn0001".into(),
@@ -151,6 +156,18 @@ impl Backend for Fake {
             && let Some(found) = snapshot.issues.iter_mut().find(|known| known.id == issue)
         {
             found.status = Status::parse(status);
+        }
+        Ok(())
+    }
+
+    fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
+            && let Some(found) = snapshot.asks.iter_mut().find(|known| known.id == ask)
+        {
+            found.resolution = AskResolution::Answered {
+                answer: answer.unwrap_or(if decline { "Decline" } else { "" }).to_string(),
+                at: "10:14".to_string(),
+            };
         }
         Ok(())
     }
