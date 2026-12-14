@@ -172,6 +172,40 @@ impl Api {
                 let live = use_cases::live_project(self.store(), &self.live, id)?;
                 Ok(Response::ok(&live_project_json(&live)))
             }
+            // A tool's output as it prints, for the one tile that expands: while
+            // the turn is live the projection has it; after the settle the
+            // transcript does, and the answer says which row.
+            ("GET", ["projects", id, "threads", thread, "tools", call]) => {
+                let project = use_cases::project(self.store(), id)?;
+                let project_id = Id::parse(*id)?;
+                let thread_id = Id::parse(*thread)?;
+                if project.thread(&thread_id).is_none() {
+                    return Err(StoreError::NotFound {
+                        kind: "thread",
+                        id: thread.to_string(),
+                    }
+                    .into());
+                }
+                if let Some(output) = self.live.tool_output(&project_id, &thread_id, call) {
+                    return Ok(Response::text(200, output));
+                }
+                match use_cases::tool_entry(self.store(), id, thread, call)? {
+                    Some(entry) => Ok(Response::json(
+                        410,
+                        &json!({
+                            "error": "the turn settled: the store holds this call's output",
+                            "settled": true,
+                            "entry": entry.as_str(),
+                            "transcript": format!("/projects/{id}/threads/{thread}"),
+                        }),
+                    )),
+                    None => Err(StoreError::NotFound {
+                        kind: "tool call",
+                        id: call.to_string(),
+                    }
+                    .into()),
+                }
+            }
             ("GET", ["projects", id, "threads", thread, "asks"]) => {
                 let asks = use_cases::asks(self.store(), id, thread)?;
                 Ok(Response::ok(&json!({
@@ -505,6 +539,7 @@ fn live_project_json(live: &use_cases::LiveProject) -> Value {
 /// reads as settled and empty, so a 100 ms poll binds the same fields either way.
 fn live_view_json(view: &monkey_app::LiveView) -> Value {
     json!({
+        "message_id": view.message_id.as_ref().map(|id| id.as_str()),
         "streaming": view.streaming,
         "settled": view.settled,
         "has_pending_async_work": view.pending_async,
@@ -516,8 +551,12 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
             .iter()
             .map(|tool| json!({
                 "call": tool.call,
+                "call_id": tool.call,
                 "name": tool.name,
                 "summary": tool.summary,
+                "tail": tool.tail.text(),
+                "lines": tool.tail.lines(),
+                "done": tool.done,
                 "at": stamp_to_string(tool.started_at),
             }))
             .collect::<Vec<_>>(),
@@ -559,6 +598,19 @@ fn part_json(part: &monkey_domain::Part) -> Value {
         monkey_domain::Part::Report { title, body } => {
             json!({ "kind": "report", "title": title, "body": body })
         }
+        monkey_domain::Part::Tool {
+            call,
+            name,
+            command,
+            output,
+        } => json!({
+            "kind": "tool",
+            "call": call,
+            "name": name,
+            "command": command,
+            "output": output,
+            "done": true,
+        }),
     }
 }
 

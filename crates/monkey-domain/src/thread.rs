@@ -78,6 +78,15 @@ pub enum Part {
     Graph { title: String, series: Vec<Series> },
     /// A written report: a title and its body.
     Report { title: String, body: String },
+    /// One tool call the captain made: which call it was, what ran, and every
+    /// line it printed. A tool part is written when the call ends, so it is
+    /// always finished.
+    Tool {
+        call: String,
+        name: String,
+        command: String,
+        output: Vec<String>,
+    },
 }
 
 impl Part {
@@ -137,6 +146,9 @@ impl Part {
                 format!("[graph: {title}, {} series]", series.len())
             }
             Part::Report { title, .. } => format!("[report: {title}]"),
+            Part::Tool { name, output, .. } => {
+                format!("[tool: {name}, {} lines]", output.len())
+            }
         }
     }
 
@@ -144,6 +156,7 @@ impl Part {
         match self {
             Part::Text { text } => text.trim().is_empty(),
             Part::Table { rows, .. } => rows.is_empty(),
+            Part::Tool { .. } => false,
             _ => false,
         }
     }

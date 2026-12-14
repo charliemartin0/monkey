@@ -177,6 +177,22 @@ fn an_entry_can_carry_a_table_a_graph_and_a_report_beside_its_text() {
 }
 
 #[test]
+fn a_tool_part_is_a_row_of_its_own_with_every_line_it_printed() {
+    // A call that printed nothing is still a call: an empty output does not make
+    // the entry blank.
+    let part = Part::Tool {
+        call: "call_1".into(),
+        name: "bash".into(),
+        command: "true".into(),
+        output: Vec::new(),
+    };
+    let entry = Entry::from_parts(id("e1"), Timestamp::from_millis(2), Role::Captain, vec![part])
+        .expect("a finished call is never a blank part");
+    assert_eq!(entry.text(), "", "a tool prints no prose");
+    assert_eq!(entry.parts()[0].summary(), "[tool: bash, 0 lines]");
+}
+
+#[test]
 fn a_table_row_that_does_not_fit_its_columns_is_refused() {
     let error = Part::table(
         vec!["a".into(), "b".into()],

@@ -104,7 +104,10 @@ impl Session for ModelSession {
     fn prompt(&self, _text: &str) -> Result<(), EngineError> {
         let reply = self.model.reply(&self.prompt).map_err(from_model)?;
         let mut events = self.events.lock().expect("session lock poisoned");
-        events.push_back(EngineEvent::Text { text: reply });
+        events.push_back(EngineEvent::Text {
+            id: String::new(),
+            text: reply,
+        });
         events.push_back(EngineEvent::Settled);
         Ok(())
     }

@@ -146,6 +146,7 @@ route keeps answering while the captain works.
 | `GET /projects/:id/asks` | open asks first, then the recent settled ones |
 | `POST /projects/:id/asks/:ask/answer` | `{"answer": "..."}`, or `{"decline": true}` |
 | `GET /projects/:id/live` | what is happening **now**, per thread and per captain |
+| `GET /projects/:id/threads/:thread/tools/:call_id` | one tool call's whole output while the turn is live; 410 with the transcript row after it settles |
 | `GET /projects/:id/issues`, `POST …`, `POST …/status` | issues |
 | `GET /projects/:id/plans`, `POST …`, `…/versions`, `…/approve`, `…/annotations` | plans |
 | `GET /projects/:id/routines`, `POST …` | routines |
@@ -165,13 +166,23 @@ empty rather than missing.
     "status": "working",
     "open_asks": 0,
     "live": {
+      "message_id": "msg-4-0p1x2k3q",
       "streaming": true,
       "settled": false,
       "has_pending_async_work": false,
       "context_percent": 8.1,
       "queued": 0,
       "text": "the answer as it streams",
-      "tools": [{ "call": "toolu_1", "name": "bash", "summary": "ls -la", "at": "2026-12-14T10:00:00.000Z" }],
+      "tools": [{
+        "call": "toolu_1",
+        "call_id": "toolu_1",
+        "name": "bash",
+        "summary": "seq 1 40",
+        "tail": "21\n22\n…\n40",
+        "lines": 40,
+        "done": false,
+        "at": "2026-12-14T10:00:00.000Z"
+      }],
       "started_at": "2026-12-14T09:59:59.500Z"
     }
   }]
@@ -182,6 +193,26 @@ empty rather than missing.
 turn is in flight, and `idle` otherwise; a captain's status is the worst of its
 threads'. `text` is the message being streamed — a finished message is cleared,
 because by then it is in the transcript.
+
+`message_id` is the id the streaming message will be stored under: the block the
+window is drawing and the entry that replaces it are one row, by key, so a turn
+settles without a redraw. It is derived from the engine's own `messageId` and the
+turn's start, because omp counts message ids per session and two wakes of one
+thread would otherwise name the same entry twice.
+
+`tools[]` is every call the turn has made, finished ones included, each with its
+output cut to a tail — the last 20 lines, at most 4 KiB, whole lines, never half
+a character — and `lines`, the count of the whole output. `tail` is what a poll may
+draw; the whole thing is one fetch away:
+
+```text
+GET /projects/:id/threads/:thread/tools/:call_id   ->  200 text/plain, every line
+```
+
+Once the turn settles that fetch answers `410` with `{ "settled": true, "entry":
+"<row>", "transcript": "/projects/:id/threads/:thread" }`: the store is the truth,
+and the row it names carries the call as a `tool` part (`call`, `name`, `command`,
+`output[]`, `done`). An unknown call is `404` either way.
 
 ## State
 

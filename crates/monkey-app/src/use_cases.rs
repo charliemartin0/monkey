@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, DomainError, Entry, Gate, Id, Issue, IssueStatus, Plan,
+    Annotation, AnnotationKind, Ask, DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan,
     Project, Role, Routine, SessionId, Thread, Timestamp,
 };
 
-use crate::live::{Activity, Live, LiveView};
+use crate::live::{self, Activity, Live, LiveView};
+use crate::tail;
 use crate::ports::{
     Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError, UseCaseError,
 };
@@ -196,7 +197,10 @@ fn drive_turn(
         .into());
     };
 
-    let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, text)?;
+    // The turn's start names every entry this turn writes: the live block's
+    // message id carries it, so a store entry and its block can be one row.
+    let started = clock.now();
+    let message = Entry::new(new_id(clock)?, started, Role::Person, text)?;
     store.append_entry(&id, &thread, &message)?;
 
     let project = store.project(&id)?;
@@ -215,7 +219,7 @@ fn drive_turn(
         live,
         project: id.clone(),
         thread: thread.id().clone(),
-        started: live.begin(&id, thread.id(), clock.now()),
+        started: live.begin(&id, thread.id(), started),
     });
     session.prompt(text)?;
 
@@ -260,15 +264,35 @@ fn drive_turn(
             EngineEvent::Started
             | EngineEvent::TextDelta { .. }
             | EngineEvent::ToolStarted { .. }
-            | EngineEvent::Tool { .. } => {}
+            | EngineEvent::ToolUpdate { .. } => {}
             EngineEvent::Subagents(_) => {}
-            EngineEvent::Text { text } => {
+            EngineEvent::Text { id: engine_id, text } => {
                 if text.trim().is_empty() {
                     continue;
                 }
-                let entry = Entry::new(new_id(clock)?, clock.now(), Role::Captain, text)?;
+                // The entry takes the id the live block carried for this
+                // message, so settling re-keys nothing.
+                let entry_id = live::message_id(&engine_id, started).unwrap_or(new_id(clock)?);
+                let entry = Entry::new(entry_id, clock.now(), Role::Captain, text)?;
                 store.append_entry(&id, thread.id(), &entry)?;
                 answer = Some(entry);
+            }
+            EngineEvent::Tool {
+                call,
+                name,
+                command,
+                output,
+                ..
+            } => {
+                let part = Part::Tool {
+                    call: call.clone(),
+                    name: name.clone(),
+                    command: command.clone(),
+                    output: tail::lines(&output),
+                };
+                let entry =
+                    Entry::from_parts(new_id(clock)?, clock.now(), Role::Captain, vec![part])?;
+                store.append_entry(&id, thread.id(), &entry)?;
             }
             EngineEvent::Ask(draft) => {
                 let ask = Ask::new(
@@ -654,6 +678,32 @@ pub fn live_project(
         captains,
         threads,
     })
+}
+
+/// The transcript row that holds one tool call's output.
+///
+/// Once a turn settles the live projection is gone, so a fetch of a call's
+/// output is answered with where it now lives rather than with the output: the
+/// store is the only truth after the settle.
+pub fn tool_entry(
+    store: &dyn ProjectStore,
+    project: &str,
+    thread: &str,
+    call: &str,
+) -> Result<Option<Id>, UseCaseError> {
+    let project = store.project(&Id::parse(project)?)?;
+    let thread = Id::parse(thread)?;
+    let found = project.thread(&thread).ok_or_else(|| StoreError::NotFound {
+        kind: "thread",
+        id: thread.as_str().to_string(),
+    })?;
+    Ok(found.entries().iter().find_map(|entry| {
+        entry
+            .parts()
+            .iter()
+            .any(|part| matches!(part, Part::Tool { call: named, .. } if named == call))
+            .then(|| entry.id().clone())
+    }))
 }
 
 /// Every ask a thread raised, oldest first.
