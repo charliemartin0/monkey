@@ -871,6 +871,11 @@ pub fn answered_scene(state: &mut State) {
     }
 }
 
+/// The mark's plate: the lockup, every size, both surfaces, the wordmark.
+pub fn mark_scene(state: &mut State) {
+    state.page = Page::Mark;
+}
+
 /// The thread page: the worst conversation, the filings open under it, and the stored plan.
 pub fn thread_scene(state: &mut State) {
     state.thread = "worst-thread".to_string();
