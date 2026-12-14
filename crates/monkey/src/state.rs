@@ -540,6 +540,9 @@ pub enum Page {
     Home,
     Thread,
     Issue(String),
+    /// The mark's own page: the lockup the empty state draws, and the plate every size and
+    /// both surfaces are proven on. Nothing a person reaches by clicking.
+    Mark,
     /// One bot's own page: its conversation when it has one, its charter when it has not.
     Bot(String),
 }
