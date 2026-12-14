@@ -36,3 +36,21 @@ pub fn run(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) 
 pub fn spawn(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) {
     thread::spawn(move || run(store, clock, tick));
 }
+
+/// How often the supervisor looks for sessions to park.
+pub const SUPERVISE_TICK: Duration = Duration::from_secs(60);
+
+/// Runs the supervisor forever: it parks every engine session that has been
+/// quiet for `idle`. Parking is a kill, not a loss: the conversation is on disk
+/// and the next prompt resumes it.
+pub fn supervise(engine: std::sync::Arc<monkey_omp::OmpEngine>, idle: Duration) {
+    thread::spawn(move || {
+        loop {
+            let parked = engine.reap(idle);
+            if parked > 0 {
+                eprintln!("monkeyd: parked {parked} engine session(s)");
+            }
+            thread::sleep(SUPERVISE_TICK);
+        }
+    });
+}

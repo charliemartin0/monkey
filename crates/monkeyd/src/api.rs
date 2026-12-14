@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use monkey_app::ports::{ModelError, StoreError};
-use monkey_app::{Clock, Model, ProjectStore, UseCaseError, use_cases};
-use monkey_domain::{Annotation, AnnotationKind, Entry, Id, Issue, IssueStatus, Plan, Project};
+use monkey_app::ports::{EngineError, ModelError, StoreError};
+use monkey_app::{Clock, Engine, ProjectStore, UseCaseError, use_cases};
+use monkey_domain::{
+    Annotation, AnnotationKind, Ask, Entry, Id, Issue, IssueStatus, Plan, Project,
+};
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
 use serde_json::{Value, json};
@@ -14,7 +16,7 @@ use crate::http::{Request, Response};
 
 pub struct Api {
     pub store: Arc<FsStore>,
-    pub model: Arc<dyn Model>,
+    pub engine: Arc<dyn Engine>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -65,15 +67,24 @@ impl Api {
                     }
                     .into());
                 };
+                let asks = use_cases::asks(self.store(), id, thread)?;
                 Ok(Response::ok(&json!({
                     "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
+                    "session": found.session_id().as_str(),
+                    "cost": use_cases::cost(self.store(), id, thread)?
+                        .map(|cost| json!({
+                            "usd": cost.usd,
+                            "tokens": cost.tokens,
+                            "context_percent": cost.context_percent,
+                        })),
+                    "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
                 })))
             }
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
-                let (message, answer) = use_cases::take_turn(
+                let turn = use_cases::take_turn(
                     self.store(),
-                    &*self.model,
+                    &*self.engine,
                     &*self.clock,
                     id,
                     thread,
@@ -81,8 +92,56 @@ impl Api {
                 )?;
                 Ok(Response::json(
                     201,
-                    &json!({ "entries": [entry_json(&message), entry_json(&answer)] }),
+                    &json!({
+                        "entries": [entry_json(&turn.message), entry_json(&turn.answer)],
+                        "asks": turn.asks.iter().map(ask_json).collect::<Vec<_>>(),
+                        "cost": turn.cost.map(|cost| json!({
+                            "usd": cost.usd,
+                            "tokens": cost.tokens,
+                            "context_percent": cost.context_percent,
+                        })),
+                    }),
                 ))
+            }
+            ("GET", ["asks"]) => {
+                let open = use_cases::open_asks(self.store())?;
+                Ok(Response::ok(&json!({
+                    "asks": open
+                        .iter()
+                        .map(|open| {
+                            let mut ask = ask_json(&open.ask);
+                            ask["project"] = json!(open.project.as_str());
+                            ask["thread"] = json!(open.thread.as_str());
+                            ask
+                        })
+                        .collect::<Vec<_>>(),
+                })))
+            }
+            ("GET", ["projects", id, "threads", thread, "asks"]) => {
+                let asks = use_cases::asks(self.store(), id, thread)?;
+                Ok(Response::ok(&json!({
+                    "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "threads", thread, "asks", ask]) => {
+                let body: Value = serde_json::from_str(&request.body)
+                    .map_err(|_| invalid("body must be JSON"))?;
+                let answered = if body
+                    .get("decline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    use_cases::decline_ask(self.store(), &*self.engine, id, thread, ask)?
+                } else {
+                    let value = body
+                        .get("answer")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            invalid("body must include \"answer\" or \"decline\"")
+                        })?;
+                    use_cases::answer_ask(self.store(), &*self.engine, id, thread, ask, value)?
+                };
+                Ok(Response::ok(&ask_json(&answered)))
             }
             ("GET", ["projects", id, "issues"]) => {
                 let issues = use_cases::issues(self.store(), id)?;
@@ -262,6 +321,10 @@ fn failure(error: UseCaseError) -> Response {
             ModelError::Unconfigured(_) => 503,
             _ => 502,
         },
+        UseCaseError::Engine(engine) => match engine {
+            EngineError::Unconfigured(_) => 503,
+            _ => 502,
+        },
     };
     Response::error(status, error.to_string())
 }
@@ -326,9 +389,23 @@ fn captain_json(captain: &monkey_domain::Captain) -> Value {
             .iter()
             .map(|thread| json!({
                 "id": thread.id().as_str(),
+                "session": thread.session_id().as_str(),
                 "entries": thread.entries().iter().map(entry_json).collect::<Vec<_>>(),
             }))
             .collect::<Vec<_>>(),
+    })
+}
+
+fn ask_json(ask: &Ask) -> Value {
+    json!({
+        "id": ask.id().as_str(),
+        "at": stamp_to_string(ask.at()),
+        "title": ask.title(),
+        "detail": ask.detail(),
+        "options": ask.options(),
+        "approval": ask.is_approval(),
+        "resolution": ask.resolution().as_str(),
+        "answer": ask.resolution().answer(),
     })
 }
 

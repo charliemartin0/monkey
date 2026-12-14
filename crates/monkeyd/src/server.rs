@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use monkey_app::{Clock, ProjectStore};
+use monkey_app::{Clock, ProjectStore, use_cases};
 use monkey_fs::FsStore;
 
 use crate::api::Api;
-use crate::http;
 use crate::clock::SystemClock;
+use crate::http;
 use crate::model::ChatCompletions;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +28,8 @@ pub enum ServerError {
         #[source]
         source: io::Error,
     },
+    #[error("the engine cannot start: {0}")]
+    Engine(String),
 }
 
 /// Binds the socket, refusing when a live daemon already holds it. A socket file
@@ -60,9 +62,30 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let socket = store.socket_path();
     let listener = bind(&socket)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    crate::scheduler::spawn(Arc::clone(&store) as Arc<dyn ProjectStore>, Arc::clone(&clock), crate::scheduler::TICK);
+    let started = crate::engine::start(
+        state_root,
+        Arc::new(ChatCompletions::new(state_root)),
+    )
+    .map_err(ServerError::Engine)?;
+
+    // A turn the previous daemon left in flight is closed before anyone can read
+    // the transcript, and the engine is asked what it was doing when it stopped.
+    let store_port: Arc<dyn ProjectStore> = Arc::clone(&store) as Arc<dyn ProjectStore>;
+    let filed = use_cases::reconcile_interrupted(
+        &*store_port,
+        Some(&*started.engine),
+        &*clock,
+    )
+    .map_err(|error| ServerError::Engine(error.to_string()))?;
+    if filed > 0 {
+        eprintln!("monkeyd: filed {filed} interrupted turn(s)");
+    }
+    if let Some(omp) = &started.omp {
+        crate::scheduler::supervise(Arc::clone(omp), monkey_omp::EngineConfig::IDLE);
+    }
+    crate::scheduler::spawn(Arc::clone(&store_port), Arc::clone(&clock), crate::scheduler::TICK);
     let api = Arc::new(Api {
-        model: Arc::new(ChatCompletions::new(state_root)),
+        engine: started.engine,
         clock,
         store,
     });

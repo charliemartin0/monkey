@@ -1,0 +1,43 @@
+# A provider entry for omp, for the monkey daemon.
+#
+# Copy this next to the agent directory's models.yml (the smoke script does it for
+# you):
+#
+#   <state>/engine/omp/models.yml
+#
+# `apiKey` names an environment variable, never a key: the daemon reads the 0600
+# key file and exports it under exactly the name written here. A literal key would
+# put the secret on disk in a file nobody chmods.
+#
+# The provider id and the model id must match `[engine] model` in config.toml:
+# `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017` is provider `synthetic`,
+# model `hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+providers:
+   synthetic:
+      baseUrl: https://api.synthetic.new/openai/v1
+      apiKey: SYNTHETIC_API_KEY
+      models:
+         - id: hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
+           name: DeepSeek V4.1 Flash
+           api: openai-completions
+           reasoning: false
+           input: [text]
+           contextWindow: 128000
+           maxTokens: 16384
+           cost:
+              input: 0.20
+              output: 0.80
+              cacheRead: 0.02
+              cacheWrite: 0
+         - id: hf:zai-org/GLM-4.7-Flash
+           name: GLM 4.7 Flash
+           api: openai-completions
+           reasoning: false
+           input: [text]
+           contextWindow: 128000
+           maxTokens: 16384
+           cost:
+              input: 0.10
+              output: 0.40
+              cacheRead: 0.01
+              cacheWrite: 0

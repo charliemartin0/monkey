@@ -4,10 +4,10 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use monkey_app::StoreError;
+use monkey_app::{Cost, StoreError};
 use monkey_domain::{
-    Annotation, AnnotationKind, Entry, Gate, Id, Issue, IssueStatus, Part, Point, Project, Role,
-    Series, Timestamp,
+    Annotation, AnnotationKind, Ask, AskResolution, Entry, Gate, Id, Issue, IssueStatus, Part,
+    Point, Project, Role, Series, SessionId, Timestamp,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,6 +16,7 @@ pub struct ProjectDto {
     pub name: String,
     pub roots: Vec<String>,
     pub created: String,
+    #[serde(default)]
     pub captains: Vec<CaptainDto>,
     /// The shape before a captain carried threads: one captain, and one thread.
     /// Read when `captains` is empty, never written.
@@ -28,7 +29,147 @@ pub struct ProjectDto {
 pub struct CaptainDto {
     pub id: String,
     pub name: String,
-    pub threads: Vec<String>,
+    pub threads: Vec<ThreadDto>,
+}
+
+/// A thread on disk: its id and the engine session it is bound to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ThreadDto {
+    /// A thread as this build writes it.
+    Session(ThreadRecord),
+    /// A thread written before threads carried a session: one plain id.
+    Id(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadRecord {
+    pub id: String,
+    pub session: String,
+}
+
+impl ThreadDto {
+    pub fn id(&self) -> &str {
+        match self {
+            ThreadDto::Session(record) => &record.id,
+            ThreadDto::Id(id) => id,
+        }
+    }
+
+    /// The session id, stored with the thread or derived once from its id for a
+    /// thread written before sessions existed. The derivation is a UUIDv5, so every
+    /// read of an old thread names the same session.
+    pub fn session(&self) -> String {
+        match self {
+            ThreadDto::Session(record) => record.session.clone(),
+            ThreadDto::Id(id) => {
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, id.as_bytes()).to_string()
+            }
+        }
+    }
+}
+
+/// An ask on disk, with its resolution.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AskDto {
+    pub id: String,
+    pub thread: String,
+    pub at: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub approval: bool,
+    /// `open`, `answered` or `declined`.
+    pub resolution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+impl AskDto {
+    pub fn from_domain(thread: &Id, ask: &Ask) -> AskDto {
+        AskDto {
+            id: ask.id().to_string(),
+            thread: thread.to_string(),
+            at: stamp_to_string(ask.at()),
+            title: ask.title().to_string(),
+            detail: ask.detail().map(str::to_string),
+            options: ask.options().to_vec(),
+            approval: ask.is_approval(),
+            resolution: ask.resolution().as_str().to_string(),
+            answer: ask.resolution().answer().map(str::to_string),
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<Ask, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "ask",
+            why: error.to_string(),
+        };
+        let id = Id::parse(self.id.clone()).map_err(invalid)?;
+        let at = stamp_from_string(&self.at).ok_or_else(|| StoreError::Invalid {
+            what: "ask",
+            why: format!("unknown time {:?}", self.at),
+        })?;
+        let resolution = match (self.resolution.as_str(), &self.answer) {
+            ("open", _) => AskResolution::Open,
+            ("declined", _) => AskResolution::Declined,
+            ("answered", Some(answer)) => AskResolution::Answered(answer.clone()),
+            _ => {
+                return Err(StoreError::Invalid {
+                    what: "ask",
+                    why: format!("unknown resolution {:?}", self.resolution),
+                });
+            }
+        };
+        Ask::restore(
+            id,
+            at,
+            self.title.clone(),
+            self.detail.clone(),
+            self.options.clone(),
+            self.approval,
+            resolution,
+        )
+        .map_err(invalid)
+    }
+}
+
+/// What a thread cost, as the engine last reported it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CostDto {
+    pub usd: f64,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<f64>,
+}
+
+impl CostDto {
+    pub fn from_domain(cost: &Cost) -> CostDto {
+        CostDto {
+            usd: cost.usd,
+            tokens: cost.tokens,
+            context_percent: cost.context_percent,
+        }
+    }
+
+    pub fn to_domain(&self) -> Cost {
+        Cost {
+            usd: self.usd,
+            tokens: self.tokens,
+            context_percent: self.context_percent,
+        }
+    }
+}
+
+/// A session id read from a project manifest, or the one an old thread derives.
+pub fn session_from(value: &str) -> Result<SessionId, StoreError> {
+    SessionId::parse(value).map_err(|error| StoreError::Invalid {
+        what: "project.toml",
+        why: error.to_string(),
+    })
 }
 
 impl ProjectDto {
@@ -49,7 +190,7 @@ impl ProjectDto {
             Some(thread) => vec![CaptainDto {
                 id: "captain".to_string(),
                 name: self.name.clone(),
-                threads: vec![thread.clone()],
+                threads: vec![ThreadDto::Id(thread.clone())],
             }],
             None => Vec::new(),
         }
@@ -280,7 +421,12 @@ pub fn project_from_domain(project: &Project) -> ProjectDto {
                 threads: captain
                     .threads()
                     .iter()
-                    .map(|thread| thread.id().to_string())
+                    .map(|thread| {
+                        ThreadDto::Session(ThreadRecord {
+                            id: thread.id().to_string(),
+                            session: thread.session_id().to_string(),
+                        })
+                    })
                     .collect(),
             })
             .collect(),

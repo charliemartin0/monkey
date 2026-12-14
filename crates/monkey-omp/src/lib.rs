@@ -1,0 +1,994 @@
+//! The engine adapter: one `omp --mode rpc` child per awake thread.
+//!
+//! `OmpEngine` owns the children, the sessions they speak for, and the idle
+//! policy that parks them. It holds no product rule: frames in, [`EngineEvent`]s
+//! out, and the laws of the daemon (a pinned model, an agent directory inside
+//! monkey's state root, a key read from a 0600 file, no extensions, telemetry and
+//! memory off) are what it refuses to start without.
+
+mod codec;
+mod project;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use monkey_app::{
+    AskKind, Cost, Engine, EngineError, EngineEvent, EngineState, Session, SessionRequest,
+};
+use monkey_domain::Id;
+use serde_json::{Value, json};
+
+use crate::codec::{Frame, UiRequest};
+use crate::project::{Projection, draft};
+
+pub use codec::{CodecError, Decoder, Frame as WireFrame, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
+pub use project::{
+    Projection as RosterProjection, ask_kind, draft as ask_draft, is_dismissed,
+};
+
+/// Provider keys that must never reach the child: a stray one silently moved a
+/// session to another provider in the spike.
+const STRIPPED_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "CEREBRAS_API_KEY",
+];
+
+/// Everything the adapter needs to start a child.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// The `omp` executable. Resolved once, because a daemon has no shell PATH.
+    pub bin: PathBuf,
+    /// `provider/model-id`, passed as `--model` and never left to a default.
+    pub model: String,
+    /// omp's agent directory, inside monkey's state root.
+    pub agent_dir: PathBuf,
+    /// An extra `--config` overlay, used after the one this adapter writes.
+    pub overlay: Option<PathBuf>,
+    /// The 0600 file holding the model credential.
+    pub key_file: PathBuf,
+    /// `always-ask` for the person's session; a headless crew runs `yolo`.
+    pub approval_mode: String,
+    pub request_timeout: Duration,
+    pub ready_timeout: Duration,
+}
+
+impl EngineConfig {
+    /// The hours a session may sit untouched before it is parked.
+    pub const IDLE: Duration = Duration::from_secs(15 * 60);
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            bin: PathBuf::from("omp"),
+            model: String::new(),
+            agent_dir: PathBuf::new(),
+            overlay: None,
+            key_file: PathBuf::new(),
+            approval_mode: "always-ask".to_string(),
+            request_timeout: Duration::from_secs(120),
+            ready_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What a config becomes once its files are read: the process line, and the
+/// environment, without the key anywhere but in memory and the child's env.
+#[derive(Debug, Clone)]
+struct Prepared {
+    bin: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+/// The engine behind the port.
+pub struct OmpEngine {
+    config: Arc<EngineConfig>,
+    prepared: Prepared,
+    sessions: Mutex<HashMap<String, Arc<OmpSession>>>,
+}
+
+impl OmpEngine {
+    /// Reads the key, checks the agent directory, writes the law overlay, and
+    /// resolves the process line. Nothing is spawned until a thread speaks.
+    pub fn start(config: EngineConfig) -> Result<OmpEngine, EngineError> {
+        let prepared = prepare(&config)?;
+        Ok(OmpEngine {
+            config: Arc::new(config),
+            prepared,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Parks every session that has been quiet for `idle` and is not working:
+    /// the conversation stays on disk, and the next prompt resumes it.
+    pub fn reap(&self, idle: Duration) -> usize {
+        let sessions = self.sessions.lock().expect("engine lock poisoned");
+        let mut parked = 0;
+        for session in sessions.values() {
+            if session.quiet_for() < idle || !session.is_awake() {
+                continue;
+            }
+            let busy = session
+                .state()
+                .map(|state| state.streaming || state.pending_async)
+                .unwrap_or(false);
+            if !busy {
+                session.park();
+                parked += 1;
+            }
+        }
+        parked
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().expect("engine lock poisoned").len()
+    }
+}
+
+impl Engine for OmpEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        let key = request.thread.session_id().to_string();
+        let mut sessions = self.sessions.lock().expect("engine lock poisoned");
+        if let Some(session) = sessions.get(&key) {
+            session.touch();
+            return Ok(session.clone());
+        }
+        let root = project_root(request.project.roots()).ok_or_else(|| {
+            EngineError::Unconfigured(format!(
+                "project {} has no folder to work in",
+                request.project.id()
+            ))
+        })?;
+        let session = Arc::new(OmpSession::new(
+            Arc::clone(&self.config),
+            self.prepared.clone(),
+            root,
+            key.clone(),
+            request.prompt.system.clone(),
+        ));
+        sessions.insert(key, Arc::clone(&session));
+        Ok(session)
+    }
+}
+
+/// The folder a session works in: the project's first root.
+fn project_root(roots: &[String]) -> Option<PathBuf> {
+    roots
+        .iter()
+        .map(PathBuf::from)
+        .find(|root| root.is_dir())
+}
+
+/// Reads the key file (refusing a file other users can read), finds the
+/// environment variable names `models.yml` gives the provider, writes the law
+/// overlay, and builds the process line.
+fn prepare(config: &EngineConfig) -> Result<Prepared, EngineError> {
+    if config.model.trim().is_empty() {
+        return Err(EngineError::Unconfigured(
+            "no engine model: write [engine] model = \"provider/model-id\" in config.toml".to_string(),
+        ));
+    }
+    if config.agent_dir.as_os_str().is_empty() {
+        return Err(EngineError::Unconfigured(
+            "no engine agent directory: write [engine] agent_dir in config.toml".to_string(),
+        ));
+    }
+    fs::create_dir_all(&config.agent_dir).map_err(|error| {
+        EngineError::Unconfigured(format!(
+            "cannot make the engine agent directory {}: {error}",
+            config.agent_dir.display()
+        ))
+    })?;
+    let key = read_key(&config.key_file)?;
+    let key_envs = key_envs(&config.agent_dir)?;
+
+    let overlay = config
+        .agent_dir
+        .join("monkey-law.yml");
+    fs::write(&overlay, LAW_OVERLAY).map_err(|error| {
+        EngineError::Unconfigured(format!("cannot write {}: {error}", overlay.display()))
+    })?;
+
+    let mut args = vec![
+        "--mode".to_string(),
+        "rpc".to_string(),
+        "--model".to_string(),
+        config.model.trim().to_string(),
+        "--approval-mode".to_string(),
+        config.approval_mode.clone(),
+        "--config".to_string(),
+        overlay.to_string_lossy().to_string(),
+        "--no-extensions".to_string(),
+    ];
+    if let Some(extra) = &config.overlay
+        && extra.exists()
+    {
+        args.push("--config".to_string());
+        args.push(extra.to_string_lossy().to_string());
+    }
+
+    let mut env = vec![
+        (
+            "PI_CODING_AGENT_DIR".to_string(),
+            config.agent_dir.to_string_lossy().to_string(),
+        ),
+        ("PI_NO_SYNC_OUTPUT".to_string(), "1".to_string()),
+        ("PI_NO_TITLE".to_string(), "1".to_string()),
+    ];
+    for name in key_envs {
+        env.push((name, key.clone()));
+    }
+    if let Some(dir) = config.bin.parent() {
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.push((
+            "PATH".to_string(),
+            format!("{}:{path}", dir.to_string_lossy()),
+        ));
+    }
+    Ok(Prepared {
+        bin: config.bin.clone(),
+        args,
+        env,
+    })
+}
+
+/// The overlay every child is started with: the daemon's laws, written fresh so
+/// a hand edit cannot quietly turn telemetry or memory back on.
+const LAW_OVERLAY: &str = "\
+# Written by monkeyd for omp. Rewritten on every start: edit monkey's config.toml
+# (or pass another overlay) instead of this file.
+telemetry:
+  otlpExportEnabled: false
+memory:
+  backend: off
+task:
+  isolation:
+    enabled: true
+    apply: true
+  structured: true
+  batch: true
+  maxConcurrency: 8
+  maxRecursionDepth: 1
+  maxRuntimeMs: 1800000
+disabledProviders:
+  - anthropic
+  - openai
+  - google
+  - gemini
+  - groq
+  - mistral
+  - xai
+  - deepseek
+  - openrouter
+  - cerebras
+  - together
+  - fireworks
+  - ollama
+  - lmstudio
+";
+
+/// The key, refusing a file other users can read. It never leaves this process
+/// except as the child's environment.
+fn read_key(path: &Path) -> Result<String, EngineError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(EngineError::Unconfigured(format!(
+                    "the engine key at {} is readable by other users ({mode:04o}); chmod 600 it",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let text = fs::read_to_string(path).map_err(|error| {
+        EngineError::Unconfigured(format!(
+            "cannot read the engine key at {}: {error} (write it with `monkeyd config key`)",
+            path.display()
+        ))
+    })?;
+    let key = text.trim().to_string();
+    if key.is_empty() {
+        return Err(EngineError::Unconfigured(format!(
+            "the engine key at {} is empty",
+            path.display()
+        )));
+    }
+    Ok(key)
+}
+
+/// The environment variable names the provider entry in `models.yml` names.
+///
+/// omp reads `apiKey: SOME_VAR` as an environment variable first, and falls back
+/// to the literal string, so the daemon must export exactly the name the file
+/// uses. It exports the key under every name the file gives a provider.
+fn key_envs(agent_dir: &Path) -> Result<Vec<String>, EngineError> {
+    let path = ["models.yml", "models.yaml"]
+        .iter()
+        .map(|name| agent_dir.join(name))
+        .find(|path| path.exists())
+        .ok_or_else(|| {
+            EngineError::Unconfigured(format!(
+                "{} has no models.yml: it names the provider, its base URL and its model \
+                 (copy scripts/omp-models.yml and fill in the provider)",
+                agent_dir.display()
+            ))
+        })?;
+    let text = fs::read_to_string(&path).map_err(|error| {
+        EngineError::Unconfigured(format!("cannot read {}: {error}", path.display()))
+    })?;
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "apiKey" {
+            continue;
+        }
+        let value = value.trim().trim_matches(['"', '\'']).trim_start_matches('$');
+        if value.is_empty() {
+            continue;
+        }
+        let valid = value
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| {
+                byte == b'_'
+                    || byte.is_ascii_alphanumeric()
+                        && !(index == 0 && byte.is_ascii_digit())
+            });
+        if !valid {
+            return Err(EngineError::Unconfigured(format!(
+                "{} names apiKey {value:?}, which is not an environment variable name; \
+                 a literal key in models.yml would write the secret to disk",
+                path.display()
+            )));
+        }
+        if !names.iter().any(|known| known == value) {
+            names.push(value.to_string());
+        }
+    }
+    if names.is_empty() {
+        return Err(EngineError::Unconfigured(format!(
+            "{} names no apiKey environment variable for its provider",
+            path.display()
+        )));
+    }
+    Ok(names)
+}
+
+/// One conversation with one child.
+pub struct OmpSession {
+    config: Arc<EngineConfig>,
+    prepared: Prepared,
+    project_dir: PathBuf,
+    session_id: String,
+    system: String,
+    wire: Arc<Wire>,
+    outbox: mpsc::Sender<EngineEvent>,
+    inbox: Mutex<mpsc::Receiver<EngineEvent>>,
+    running: Mutex<Option<Running>>,
+    /// A child has already carried this session, so the next one resumes it.
+    ever_ready: AtomicBool,
+    last_active: AtomicU64,
+    closed: Arc<AtomicBool>,
+    /// Request ids, so two commands in one millisecond do not collide.
+    requests: AtomicU64,
+}
+
+struct Running {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+#[derive(Default)]
+struct Wire {
+    /// Command responses, by the id the command carried.
+    pending: Mutex<HashMap<String, mpsc::Sender<Result<Value, String>>>>,
+    /// Asks the person is answering: our ask id, the frame's id, and its shape.
+    asks: Mutex<HashMap<String, Pending>>,
+}
+
+#[derive(Debug, Clone)]
+struct Pending {
+    request: String,
+    kind: AskKind,
+}
+
+impl OmpSession {
+    fn new(
+        config: Arc<EngineConfig>,
+        prepared: Prepared,
+        project_dir: PathBuf,
+        session_id: String,
+        system: String,
+    ) -> OmpSession {
+        let (outbox, inbox) = mpsc::channel();
+        OmpSession {
+            config,
+            prepared,
+            project_dir,
+            session_id,
+            system,
+            wire: Arc::new(Wire::default()),
+            outbox,
+            inbox: Mutex::new(inbox),
+            running: Mutex::new(None),
+            ever_ready: AtomicBool::new(false),
+            last_active: AtomicU64::new(now_ms()),
+            closed: Arc::new(AtomicBool::new(false)),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        self.last_active.store(now_ms(), Ordering::Relaxed);
+    }
+
+    fn quiet_for(&self) -> Duration {
+        Duration::from_millis(now_ms().saturating_sub(self.last_active.load(Ordering::Relaxed)))
+    }
+
+    fn is_awake(&self) -> bool {
+        self.running
+            .lock()
+            .expect("session lock poisoned")
+            .is_some()
+    }
+
+    /// Runs one child, or confirms the one already running. A session that was
+    /// parked or whose child died comes back with `--resume`, so the engine's own
+    /// history is the one it left.
+    fn ensure(&self) -> Result<(), EngineError> {
+        if self.is_awake() && !self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut running = self.running.lock().expect("session lock poisoned");
+        if let Some(mut gone) = running.take() {
+            kill_tree(&mut gone.child);
+        }
+        // A child already carried this session, or the engine has it on disk from
+        // an earlier daemon: either way the conversation is resumed, not restarted.
+        let resume = self.ever_ready.load(Ordering::SeqCst) || self.saved();
+        let child = self.spawn(resume)?;
+        *running = Some(child);
+        self.closed.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Whether omp already has this session on disk: `sessions/<cwd>/<time>_<id>.jsonl`
+    /// in the agent directory. A new daemon reads this to know it must resume.
+    fn saved(&self) -> bool {
+        let sessions = self.config.agent_dir.join("sessions");
+        let Ok(folders) = fs::read_dir(&sessions) else {
+            return false;
+        };
+        let suffix = format!("_{}.jsonl", self.session_id);
+        for folder in folders.flatten() {
+            let Ok(files) = fs::read_dir(folder.path()) else {
+                continue;
+            };
+            if files.flatten().any(|file| {
+                file.file_name()
+                    .to_str()
+                    .map(|name| name.ends_with(&suffix))
+                    .unwrap_or(false)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn spawn(&self, resume: bool) -> Result<Running, EngineError> {
+        let mut command = Command::new(&self.prepared.bin);
+        command
+            .args(&self.prepared.args)
+            .current_dir(&self.project_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if resume {
+            command.arg("--resume").arg(&self.session_id);
+        } else {
+            command.arg("--session-id").arg(&self.session_id);
+        }
+        command.arg("--append-system-prompt").arg(&self.system);
+        for (name, value) in &self.prepared.env {
+            command.env(name, value);
+        }
+        for name in STRIPPED_ENV {
+            command.env_remove(name);
+        }
+        grouped(&mut command);
+        let mut child = command.spawn().map_err(|error| {
+            EngineError::Spawn(format!("{}: {error}", self.prepared.bin.display()))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            EngineError::Spawn("the engine gave no stdin".to_string())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            EngineError::Spawn("the engine gave no stdout".to_string())
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            EngineError::Spawn("the engine gave no stderr".to_string())
+        })?;
+        let stdin = Arc::new(Mutex::new(stdin));
+        let tail = Arc::new(Mutex::new(String::new()));
+        drain(stderr, Arc::clone(&tail));
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let wire = Arc::clone(&self.wire);
+        let outbox = self.outbox.clone();
+        let closed = Arc::clone(&self.closed);
+        let writer = Arc::clone(&stdin);
+        let reader_closed = Arc::clone(&closed);
+        thread::Builder::new()
+            .name("omp-reader".to_string())
+            .spawn(move || read(stdout, wire, outbox, ready_tx, writer, reader_closed))
+            .map_err(|error| EngineError::Spawn(format!("cannot start the reader: {error}")))?;
+
+        match ready_rx.recv_timeout(self.config.ready_timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                kill_tree(&mut child);
+                return Err(error);
+            }
+            Err(_) => {
+                kill_tree(&mut child);
+                let detail = tail.lock().map(|tail| tail.clone()).unwrap_or_default();
+                return Err(EngineError::Spawn(format!(
+                    "the engine never said ready{}",
+                    if detail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", detail.trim())
+                    }
+                )));
+            }
+        }
+        self.ever_ready.store(true, Ordering::SeqCst);
+        Ok(Running {
+            child,
+            stdin,
+            stderr: tail,
+        })
+    }
+
+    /// One command, correlated by id, waiting for its response.
+    fn request(&self, kind: &str, fields: Value) -> Result<Value, EngineError> {
+        self.ensure()?;
+        let running = self.running.lock().expect("session lock poisoned");
+        let running = running.as_ref().ok_or(EngineError::Closed)?;
+        let id = format!("m{}", self.requests.fetch_add(1, Ordering::Relaxed));
+        let (sender, receiver) = mpsc::channel();
+        self.wire
+            .pending
+            .lock()
+            .expect("pending lock poisoned")
+            .insert(id.clone(), sender);
+        write_line(&running.stdin, &codec::command(&id, kind, fields))?;
+        match receiver.recv_timeout(self.config.request_timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(message)) => Err(EngineError::Failed(format!("{kind}: {message}"))),
+            Err(_) => {
+                self.wire
+                    .pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .remove(&id);
+                Err(EngineError::Failed(format!("{kind} timed out")))
+            }
+        }
+    }
+
+    fn answered(&self, ask: &Id, response: Value) -> Result<(), EngineError> {
+        let pending = self
+            .wire
+            .asks
+            .lock()
+            .expect("asks lock poisoned")
+            .remove(ask.as_str());
+        let Some(pending) = pending else {
+            return Err(EngineError::Failed(format!(
+                "ask {ask} is not waiting on the engine"
+            )));
+        };
+        let running = self.running.lock().expect("session lock poisoned");
+        let running = running.as_ref().ok_or(EngineError::Closed)?;
+        write_line(&running.stdin, &codec::ui_response(&pending.request, response))
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.running
+            .lock()
+            .expect("session lock poisoned")
+            .as_ref()
+            .and_then(|running| running.stderr.lock().ok().map(|tail| tail.clone()))
+            .unwrap_or_default()
+    }
+}
+
+impl Session for OmpSession {
+    fn prompt(&self, text: &str) -> Result<(), EngineError> {
+        self.touch();
+        self.request("prompt", json!({ "message": text })).map(|_| ())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        let inbox = self.inbox.lock().expect("inbox lock poisoned");
+        match inbox.recv_timeout(wait) {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let tail = self.stderr_tail();
+                if tail.trim().is_empty() {
+                    Err(EngineError::Closed)
+                } else {
+                    Err(EngineError::Failed(format!(
+                        "the engine exited: {}",
+                        tail.trim()
+                    )))
+                }
+            }
+        }
+    }
+
+    fn answer(&self, ask: &Id, value: &str) -> Result<(), EngineError> {
+        let kind = self
+            .wire
+            .asks
+            .lock()
+            .expect("asks lock poisoned")
+            .get(ask.as_str())
+            .map(|pending| pending.kind);
+        let Some(kind) = kind else {
+            return Err(EngineError::Failed(format!(
+                "ask {ask} is not waiting on the engine"
+            )));
+        };
+        let response = match kind {
+            AskKind::Confirm => json!({ "confirmed": affirms(value) }),
+            AskKind::Select | AskKind::Input | AskKind::Editor => json!({ "value": value }),
+        };
+        self.answered(ask, response)
+    }
+
+    fn decline(&self, ask: &Id) -> Result<(), EngineError> {
+        self.answered(ask, json!({ "cancelled": true }))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        let stats = self.request("get_session_stats", json!({}))?;
+        let usd = stats.get("cost").and_then(Value::as_f64);
+        let tokens = stats
+            .get("tokens")
+            .and_then(|tokens| tokens.get("total"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let percent = stats
+            .get("contextUsage")
+            .and_then(|usage| usage.get("percent"))
+            .and_then(Value::as_f64);
+        Ok(usd.map(|usd| Cost {
+            usd,
+            tokens,
+            context_percent: percent,
+        }))
+    }
+
+    fn state(&self) -> Result<EngineState, EngineError> {
+        let state = self.request("get_state", json!({}))?;
+        Ok(EngineState {
+            streaming: state
+                .get("isStreaming")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            settled: state
+                .get("isSettled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            pending_async: state
+                .get("hasPendingAsyncWork")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            context_percent: state
+                .get("contextUsage")
+                .and_then(|usage| usage.get("percent"))
+                .and_then(Value::as_f64),
+        })
+    }
+
+    fn park(&self) {
+        self.touch();
+        let mut running = self.running.lock().expect("session lock poisoned");
+        if let Some(mut gone) = running.take() {
+            kill_tree(&mut gone.child);
+        }
+        self.wire
+            .pending
+            .lock()
+            .expect("pending lock poisoned")
+            .clear();
+        self.wire.asks.lock().expect("asks lock poisoned").clear();
+        self.closed.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for OmpSession {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock()
+            && let Some(mut gone) = running.take()
+        {
+            kill_tree(&mut gone.child);
+        }
+    }
+}
+
+/// Whether a person's answer to a confirm reads as yes.
+fn affirms(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "true" | "ok" | "approve" | "allow" | "1"
+    )
+}
+
+fn write_line(stdin: &Arc<Mutex<ChildStdin>>, line: &str) -> Result<(), EngineError> {
+    let mut stdin = stdin.lock().map_err(|_| EngineError::Closed)?;
+    stdin
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| stdin.flush())
+        .map_err(|error| EngineError::Failed(format!("the engine's stdin is closed: {error}")))
+}
+
+/// Puts the child in its own process group, so the whole tree it spawns can be
+/// torn down at once. omp spawns bash commands and subagent processes of its own.
+fn grouped(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+/// Kills the child's whole process group and reaps the leader: a parked thread
+/// must not leave a running `bash` or a subagent's process behind it.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // The child leads its own group (see `grouped`), so `-pid` is the tree.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain(stderr: impl std::io::Read + Send + 'static, tail: Arc<Mutex<String>>) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while let Ok(read) = reader.read_line(&mut line) {
+            if read == 0 {
+                return;
+            }
+            if let Ok(mut tail) = tail.lock() {
+                tail.push_str(&line);
+                if tail.len() > 4000 {
+                    let from = tail.len() - 4000;
+                    let from = (from..tail.len())
+                        .find(|at| tail.is_char_boundary(*at))
+                        .unwrap_or(tail.len());
+                    *tail = tail[from..].to_string();
+                }
+            }
+            line.clear();
+        }
+    });
+}
+
+/// The reader: frames in, responses routed, dialogs asked, events projected.
+fn read(
+    stdout: impl std::io::Read + Send + 'static,
+    wire: Arc<Wire>,
+    outbox: mpsc::Sender<EngineEvent>,
+    ready: mpsc::Sender<Result<(), EngineError>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut decoder = codec::Decoder::new();
+    let mut projection = Projection::new();
+    let mut buffer = Vec::new();
+    let mut lines = BufReader::new(stdout);
+    let mut minted = 0usize;
+    let mut said_ready = false;
+    loop {
+        buffer.clear();
+        match lines.read_until(b'\n', &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let frame = match decoder.frame(&buffer) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(error) => {
+                let _ = outbox.send(EngineEvent::Failed {
+                    message: format!("the engine sent a frame we cannot read: {error}"),
+                });
+                break;
+            }
+        };
+        match frame {
+            Frame::Ready { .. } => {
+                said_ready = true;
+                let _ = ready.send(Ok(()));
+            }
+            Frame::Response {
+                id,
+                command,
+                success,
+                data,
+                error,
+            } => {
+                let Some(id) = id else { continue };
+                let sender = wire
+                    .pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(if success {
+                        Ok(data.unwrap_or(Value::Null))
+                    } else {
+                        Err(format!(
+                            "{command}: {}",
+                            error.unwrap_or_else(|| "no reason given".to_string())
+                        ))
+                    });
+                }
+            }
+            Frame::Ui(ui) => handle_dialog(&ui, &wire, &outbox, &stdin, &mut minted),
+            Frame::Event(value) => {
+                for event in projection.event(&value) {
+                    let _ = outbox.send(event);
+                }
+            }
+        }
+    }
+    closed.store(true, Ordering::SeqCst);
+    wire.pending.lock().expect("pending lock poisoned").clear();
+    if !said_ready {
+        let _ = ready.send(Err(EngineError::Spawn(
+            "the engine exited before saying ready".to_string(),
+        )));
+    }
+}
+
+fn handle_dialog(
+    ui: &UiRequest,
+    wire: &Wire,
+    outbox: &mpsc::Sender<EngineEvent>,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    minted: &mut usize,
+) {
+    if ui.method == "cancel" {
+        if let Some(target) = ui.target() {
+            wire.asks
+                .lock()
+                .expect("asks lock poisoned")
+                .retain(|_, pending| pending.request != target);
+        }
+        return;
+    }
+    if is_dismissed(&ui.method) {
+        if matches!(ui.method.as_str(), "form" | "ask") {
+            let _ = write_line(stdin, &codec::ui_response(&ui.id, json!({ "cancelled": true })));
+        }
+        return;
+    }
+    let Some(kind) = project::ask_kind(&ui.method) else {
+        return;
+    };
+    let ask = Id::parse(ui.id.clone()).unwrap_or_else(|_| {
+        *minted += 1;
+        Id::parse(format!("ask-{minted}")).expect("a minted ask id is valid")
+    });
+    wire.asks
+        .lock()
+        .expect("asks lock poisoned")
+        .insert(
+            ask.as_str().to_string(),
+            Pending {
+                request: ui.id.clone(),
+                kind,
+            },
+        );
+    if let Some(draft) = draft(ask, ui) {
+        let _ = outbox.send(EngineEvent::Ask(draft));
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tree_tests {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    use super::{grouped, kill_tree};
+
+    /// Whether the process is still running: a zombie has nothing left to do and
+    /// may simply not be reaped yet.
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let state = stat.rsplit(')').next().and_then(|rest| rest.trim().chars().next());
+                state != Some('Z')
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn a_childs_child_dies_with_its_group() {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 300 & echo $!; wait")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped());
+        grouped(&mut command);
+        let mut child = command.spawn().expect("a shell to hold a child");
+
+        let stdout = child.stdout.take().expect("the child's stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("the grandchild's pid");
+        let grandchild: i32 = line.trim().parse().expect("a pid");
+        assert!(alive(grandchild), "the grandchild runs");
+
+        kill_tree(&mut child);
+
+        let mut gone = false;
+        for _ in 0..150 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "the grandchild {grandchild} outlived its group: teardown only killed the leader"
+        );
+    }
+}

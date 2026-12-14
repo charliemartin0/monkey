@@ -30,6 +30,48 @@ Out of the first slice, in order: the annotation gestures and the diff viewer,
 crew threads, git and draft pull requests from the captain, then the tailnet and
 the package.
 
+## The engine
+
+The agent behind a thread is [`omp`](https://github.com/can1357/oh-my-pi), pinned to
+**19.6.1** and driven over its RPC (`omp --mode rpc`, newline-delimited JSON on
+stdio). `monkeyd` owns every child: one per awake thread, parked when quiet,
+resumed with `--resume <session-id>` when the person comes back. The window never
+talks to omp itself.
+
+A thread is bound to one engine session: the uuid is minted when the thread is
+created and never changes, and the transcript in our store is the one the window
+draws.
+
+```sh
+# omp's agent dir lives inside monkey's state root; models.yml names the provider
+mkdir -p ~/.local/share/monkey/engine/omp
+cp scripts/omp-models.yml ~/.local/share/monkey/engine/omp/models.yml   # then edit it
+
+monkeyd config engine set --model synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
+monkeyd ask list                       # what the captain is waiting on
+monkeyd ask answer <ask> Approve
+```
+
+`<state>/config.toml` grows:
+
+```toml
+[engine]
+model = "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"
+# overlay = "engine/extra.yml"   # optional extra omp overlay, relative
+# key_file = "model.key"         # defaults to the model's key
+# agent_dir = "engine/omp"       # defaults to inside the state root
+```
+
+The daemon refuses to start without the laws the spike found: the model pinned, the
+credential read from a 0600 file and exported under the name `models.yml` gives its
+provider, `--no-extensions`, telemetry off, memory off, and every built-in provider
+disabled, so a stray `ANTHROPIC_API_KEY` cannot move the session to another model.
+Without `[engine]`, the plain model endpoint answers through the same port.
+
+`scripts/smoke-engine.sh` runs the real thing (a real model, a permission ask, a
+kill mid-turn, a resumed session) and prints what it proved. It is not part of
+`cargo test`: it needs omp and a credential.
+
 ## Two binaries
 
 - `monkeyd` is the agent: projects, captains, threads, routines, and the model
@@ -95,13 +137,15 @@ the window and never in a request body: it travels as `Authorization: Bearer`.
   config.toml              the endpoint and the model id, never the key
   model.key                the key, mode 0600
   monkey.sock              the daemon's socket
-  projects/<id>/
-    project.toml           id, name, roots, created, thread
+    project.toml           id, name, roots, created, captains, their threads and sessions
     captain.md             the captain's own rules
     notes.md               the captain's notes, editable
     crew.md                rules every crew thread reads
     routines/<name>.toml   name, prompt, every_secs, last_run_ms, enabled
-    threads/<id>/transcript.jsonl
+    engine/omp/               omp's agent dir: sessions, models.yml, the law overlay
+  projects/<id>/
+    threads/<id>/transcript.jsonl, cost.toml
+    asks/<id>.toml          a question the engine asked, with its answer
     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
 ```
 
@@ -113,12 +157,17 @@ is injected into every turn from there.
 - `monkey-domain`: `Project`, `Captain`, `Thread`, `Routine`, `Plan`, `Annotation`,
   `Gate`, `Part`, and the invariants. No serde, no files, no clock, no HTTP.
 - `monkey-app`: the use cases and the ports they need — `ProjectStore`, `Model`,
-  `Clock`. No filesystem, no HTTP client.
+  `Engine`, `Clock`. No filesystem, no HTTP client, no processes.
 - `monkey-fs`: `ProjectStore` over a state root; the TOML and JSON shapes live here.
+- `monkey-omp`: the engine adapter. Spawns and supervises `omp`, speaks its NDJSON
+  RPC, projects its frames into `EngineEvent`, and holds no product rule.
 - `monkeyd`: the composition root. The socket, the chat-completions client, the
-  scheduler, the wiring.
+  scheduler, the supervisor, the wiring.
 - `monkey`: the Rune window, a driving adapter.
 
 ## Licence
 
-GPL-3.0-or-later, the same as Otter. Rune itself is MIT.
+GPL-3.0-or-later, the same as Otter. Rune itself is MIT. `omp`, the engine this
+repository drives, is MIT (© Stencil Labs; a fork of pi-mono © Mario Zechner): the
+pin and the attribution are in [`NOTICES`](NOTICES), and no omp code is copied
+here — the adapter speaks its wire protocol.

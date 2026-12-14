@@ -4,15 +4,21 @@
 //! a port.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Issue, IssueStatus, Plan, Project,
-    Role, Routine, Timestamp,
+    Annotation, AnnotationKind, Ask, DomainError, Entry, Gate, Id, Issue, IssueStatus, Plan,
+    Project, Role, Routine, SessionId, Thread, Timestamp,
 };
 
-use crate::ports::{Clock, Model, ProjectStore, StoreError, UseCaseError};
+use crate::ports::{
+    Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError, UseCaseError,
+};
 use crate::prompt;
+
+/// How long one turn may take, asks and tool calls included, before monkeyd
+/// files it as interrupted instead of leaving the person waiting forever.
+pub const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -33,6 +39,12 @@ fn new_id(clock: &dyn Clock) -> Result<Id, DomainError> {
     }
     bytes.extend_from_slice(&tail);
     Id::parse(String::from_utf8(bytes).expect("ids are ascii"))
+}
+
+/// The session a new thread speaks through. Minted here, once, and never from
+/// anything the model says.
+fn new_session() -> Result<SessionId, DomainError> {
+    SessionId::parse(uuid::Uuid::new_v4().to_string())
 }
 
 /// Creates a project from a folder, and its captain with it.
@@ -60,6 +72,7 @@ pub fn create_project(
         clock.now(),
         new_id(clock)?,
         new_id(clock)?,
+        new_session()?,
     )?;
     store.save_project(&project)?;
     Ok(project)
@@ -73,19 +86,51 @@ pub fn project(store: &dyn ProjectStore, project: &str) -> Result<Project, UseCa
     Ok(store.project(&Id::parse(project)?)?)
 }
 
+/// What one turn produced: the person's words, the captain's last reply, the
+/// asks it raised, and what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub message: Entry,
+    pub answer: Entry,
+    pub asks: Vec<Ask>,
+    pub cost: Option<Cost>,
+}
+
 /// One captain turn: the person's message, the rules as they are right now, and
-/// the captain's reply.
+/// the captain's answer as the engine brings it.
 ///
-/// The person's message is written before the model is called, so a failed call
-/// leaves their words in the transcript and an error the window can show.
+/// The person's message is written before the engine is called, so a failed turn
+/// leaves their words in the transcript and an entry that says what happened.
 pub fn take_turn(
     store: &dyn ProjectStore,
-    model: &dyn Model,
+    engine: &dyn Engine,
     clock: &dyn Clock,
     project_id: &str,
     thread_id: &str,
     text: &str,
-) -> Result<(Entry, Entry), UseCaseError> {
+) -> Result<Turn, UseCaseError> {
+    take_turn_within(
+        store,
+        engine,
+        clock,
+        project_id,
+        thread_id,
+        text,
+        TURN_TIMEOUT,
+    )
+}
+
+/// [`take_turn`] with the deadline named, so a test can watch one expire.
+#[allow(clippy::too_many_arguments)]
+pub fn take_turn_within(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    project_id: &str,
+    thread_id: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<Turn, UseCaseError> {
     let id = Id::parse(project_id)?;
     let thread = Id::parse(thread_id)?;
     let project = store.project(&id)?;
@@ -95,20 +140,282 @@ pub fn take_turn(
             id: thread_id.to_string(),
         }
         .into());
-    }
+    };
 
     let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, text)?;
     store.append_entry(&id, &thread, &message)?;
 
     let project = store.project(&id)?;
+    let thread = project.thread(&thread).cloned().expect("the thread is there");
     let rules = store.rules(&project)?;
-    let transcript = project.thread(&thread).expect("the thread is there");
-    let prompt = prompt::prompt(&rules, transcript);
-    let reply = model.reply(&prompt)?;
+    let prompt = prompt::prompt(&rules, &thread);
+    let session = engine.open(&SessionRequest {
+        project: &project,
+        thread: &thread,
+        prompt: &prompt,
+    })?;
+    session.prompt(text)?;
 
-    let answer = Entry::new(new_id(clock)?, clock.now(), Role::Captain, reply)?;
-    store.append_entry(&id, &thread, &answer)?;
-    Ok((message, answer))
+    let deadline = Instant::now() + timeout;
+    let mut asks = Vec::new();
+    let mut cost = None;
+    let mut answer: Option<Entry> = None;
+    let mut finished = false;
+
+    while !finished {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let entry = interrupted(store, clock, &id, &thread, "the turn ran past its deadline")?;
+            answer = Some(entry);
+            break;
+        }
+        let event = match session.next(remaining) {
+            Ok(Some(event)) => event,
+            Ok(None) => continue,
+            Err(error) => {
+                let entry = interrupted(
+                    store,
+                    clock,
+                    &id,
+                    &thread,
+                    &format!("the engine stopped ({error})"),
+                )?;
+                answer = Some(entry);
+                break;
+            }
+        };
+        match event {
+            EngineEvent::Started | EngineEvent::TextDelta { .. } | EngineEvent::Tool { .. } => {}
+            EngineEvent::Subagents(_) => {}
+            EngineEvent::Text { text } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let entry = Entry::new(new_id(clock)?, clock.now(), Role::Captain, text)?;
+                store.append_entry(&id, thread.id(), &entry)?;
+                answer = Some(entry);
+            }
+            EngineEvent::Ask(draft) => {
+                let ask = Ask::new(
+                    draft.id,
+                    clock.now(),
+                    draft.title,
+                    draft.detail,
+                    draft.options,
+                    draft.approval,
+                )?;
+                store.save_ask(&id, thread.id(), &ask)?;
+                asks.push(ask);
+            }
+            EngineEvent::Settled => {
+                cost = session.cost().ok().flatten();
+                if let Some(report) = &cost {
+                    store.save_cost(&id, thread.id(), report)?;
+                }
+                finished = true;
+            }
+            EngineEvent::Interrupted { reason } => {
+                let entry = interrupted(store, clock, &id, &thread, &reason)?;
+                answer = Some(entry);
+                finished = true;
+            }
+            EngineEvent::Failed { message } => {
+                let entry = interrupted(store, clock, &id, &thread, &message)?;
+                answer = Some(entry);
+                finished = true;
+            }
+        }
+    }
+
+    let answer = match answer {
+        Some(answer) => answer,
+        None => interrupted(store, clock, &id, &thread, "the engine answered nothing")?,
+    };
+    Ok(Turn {
+        message,
+        answer,
+        asks,
+        cost,
+    })
+}
+
+/// Files the entry a turn leaves when it did not finish: the person is told the
+/// turn was interrupted rather than left with silence.
+fn interrupted(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &Id,
+    thread: &Thread,
+    why: &str,
+) -> Result<Entry, UseCaseError> {
+    let text = format!("this turn was interrupted: {why}");
+    let entry = Entry::new(new_id(clock)?, clock.now(), Role::System, text)?;
+    store.append_entry(project, thread.id(), &entry)?;
+    Ok(entry)
+}
+
+/// Closes every turn a previous daemon left open: a thread whose last entry is a
+/// person or a routine still waiting for an answer was interrupted mid-turn.
+///
+/// Called once at boot. When the engine is there it is asked what it was doing,
+/// so the entry says whether work was still in flight rather than guessing.
+pub fn reconcile_interrupted(
+    store: &dyn ProjectStore,
+    engine: Option<&dyn Engine>,
+    clock: &dyn Clock,
+) -> Result<usize, UseCaseError> {
+    let mut filed = 0;
+    for project in store.projects()? {
+        for captain in project.captains() {
+            for thread in captain.threads() {
+                let waiting = matches!(
+                    thread.entries().last().map(Entry::role),
+                    Some(Role::Person | Role::Routine)
+                );
+                if !waiting {
+                    continue;
+                }
+                let why = match engine {
+                    Some(engine) => match session_for(store, engine, project.id(), thread.id())
+                        .and_then(|session| Ok(session.state()?))
+                    {
+                        Ok(state) if state.pending_async => {
+                            "the daemon stopped mid-turn and the engine still had background work"
+                                .to_string()
+                        }
+                        Ok(state) if state.streaming => {
+                            "the daemon stopped mid-turn while the engine was still answering"
+                                .to_string()
+                        }
+                        Ok(_) => "the daemon stopped before the captain answered".to_string(),
+                        Err(_) => {
+                            "the daemon stopped before the captain answered, and the engine could                              not be reopened"
+                                .to_string()
+                        }
+                    },
+                    None => "the daemon stopped before the captain answered".to_string(),
+                };
+                let entry = Entry::new(
+                    new_id(clock)?,
+                    clock.now(),
+                    Role::System,
+                    format!("this turn was interrupted: {why}"),
+                )?;
+                store.append_entry(project.id(), thread.id(), &entry)?;
+                filed += 1;
+            }
+        }
+    }
+    Ok(filed)
+}
+
+/// Answers an ask the engine is blocked on, and records the answer.
+pub fn answer_ask(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    project: &str,
+    thread: &str,
+    ask: &str,
+    value: &str,
+) -> Result<Ask, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let thread_id = Id::parse(thread)?;
+    let mut stored = store.ask(&project_id, &Id::parse(ask)?)?;
+    stored.answer(value)?;
+    let value = stored
+        .resolution()
+        .answer()
+        .expect("an answered ask carries its answer")
+        .to_string();
+    let session = session_for(store, engine, &project_id, &thread_id)?;
+    session.answer(stored.id(), &value)?;
+    store.save_ask(&project_id, &thread_id, &stored)?;
+    Ok(stored)
+}
+
+/// Turns an ask down: the engine does not run what it asked about.
+pub fn decline_ask(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    project: &str,
+    thread: &str,
+    ask: &str,
+) -> Result<Ask, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let thread_id = Id::parse(thread)?;
+    let mut stored = store.ask(&project_id, &Id::parse(ask)?)?;
+    stored.decline()?;
+    let session = session_for(store, engine, &project_id, &thread_id)?;
+    session.decline(stored.id())?;
+    store.save_ask(&project_id, &thread_id, &stored)?;
+    Ok(stored)
+}
+
+/// The session a thread already speaks through, without prompting it.
+fn session_for(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    project: &Id,
+    thread: &Id,
+) -> Result<std::sync::Arc<dyn crate::ports::Session>, UseCaseError> {
+    let project = store.project(project)?;
+    let Some(thread) = project.thread(thread).cloned() else {
+        return Err(StoreError::NotFound {
+            kind: "thread",
+            id: thread.to_string(),
+        }
+        .into());
+    };
+    let rules = store.rules(&project)?;
+    let prompt = prompt::prompt(&rules, &thread);
+    Ok(engine.open(&SessionRequest {
+        project: &project,
+        thread: &thread,
+        prompt: &prompt,
+    })?)
+}
+
+/// An ask still waiting for the person, with where it lives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenAsk {
+    pub project: Id,
+    pub thread: Id,
+    pub ask: Ask,
+}
+
+/// Every ask still waiting for the person, across every project.
+pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError> {
+    let mut open = Vec::new();
+    for project in store.projects()? {
+        for captain in project.captains() {
+            for thread in captain.threads() {
+                for ask in store.asks(project.id(), thread.id())? {
+                    if ask.resolution().is_open() {
+                        open.push(OpenAsk {
+                            project: project.id().clone(),
+                            thread: thread.id().clone(),
+                            ask,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(open)
+}
+
+/// Every ask a thread raised, oldest first.
+pub fn asks(store: &dyn ProjectStore, project: &str, thread: &str) -> Result<Vec<Ask>, UseCaseError> {
+    Ok(store.asks(&Id::parse(project)?, &Id::parse(thread)?)?)
+}
+
+/// What the engine last reported this thread cost.
+pub fn cost(
+    store: &dyn ProjectStore,
+    project: &str,
+    thread: &str,
+) -> Result<Option<Cost>, UseCaseError> {
+    Ok(store.cost(&Id::parse(project)?, &Id::parse(thread)?)?)
 }
 
 /// Stores a plan document at revision 1.

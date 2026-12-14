@@ -1,10 +1,16 @@
 //! The use cases against in-memory ports: the order of writes, the rules in the
 //! prompt, and the plan gate.
 
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use monkey_app::ports::{Clock, Model, ModelError, ProjectRules, ProjectStore, Prompt, Root};
+use monkey_app::ports::{
+    Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError, ProjectRules, ProjectStore,
+    Prompt, Root, Session, SessionRequest,
+};
 use monkey_app::{StoreError, use_cases};
+use monkey_domain::Ask;
 use monkey_domain::{
     AnnotationKind, DomainError, Gate, Id, Issue, IssueStatus, Plan, Project, Routine, Thread,
     Timestamp,
@@ -24,6 +30,8 @@ struct MemoryStore {
     plans: Mutex<Vec<(String, Plan)>>,
     routines: Mutex<Vec<(String, Routine)>>,
     issues: Mutex<Vec<(String, Issue)>>,
+    asks: Mutex<Vec<(String, Ask)>>,
+    costs: Mutex<Vec<(String, String, Cost)>>,
     rules: Mutex<ProjectRules>,
 }
 
@@ -81,6 +89,56 @@ impl ProjectStore for MemoryStore {
                 what: "thread",
                 why: error.to_string(),
             })
+    }
+
+    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
+        let mut asks = self.asks.lock().unwrap();
+        asks.retain(|(owner, known)| {
+            !(owner == &format!("{project}/{thread}") && known.id() == ask.id())
+        });
+        asks.push((format!("{project}/{thread}"), ask.clone()));
+        Ok(())
+    }
+
+    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError> {
+        self.asks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, known)| owner.starts_with(project.as_str()) && known.id() == ask)
+            .map(|(_, ask)| ask.clone())
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "ask",
+                id: ask.to_string(),
+            })
+    }
+
+    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
+        Ok(self
+            .asks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(owner, _)| owner == &format!("{project}/{thread}"))
+            .map(|(_, ask)| ask.clone())
+            .collect())
+    }
+
+    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
+        let mut costs = self.costs.lock().unwrap();
+        costs.retain(|(owner, known, _)| !(owner == project.as_str() && known == thread.as_str()));
+        costs.push((project.to_string(), thread.to_string(), *cost));
+        Ok(())
+    }
+
+    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
+        Ok(self
+            .costs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, known, _)| owner == project.as_str() && known == thread.as_str())
+            .map(|(_, _, cost)| *cost))
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
@@ -203,6 +261,74 @@ impl Model for RecordingModel {
     }
 }
 
+/// The model endpoint behind the engine port: one call per turn, as the daemon's
+/// pre-engine path answers.
+struct ModelEngine {
+    model: Arc<dyn Model>,
+}
+
+impl ModelEngine {
+    fn new(model: Arc<dyn Model>) -> ModelEngine {
+        ModelEngine { model }
+    }
+}
+
+impl Engine for ModelEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Ok(Arc::new(ModelTurn {
+            model: Arc::clone(&self.model),
+            prompt: request.prompt.clone(),
+            events: Mutex::new(VecDeque::new()),
+        }))
+    }
+}
+
+struct ModelTurn {
+    model: Arc<dyn Model>,
+    prompt: Prompt,
+    events: Mutex<VecDeque<EngineEvent>>,
+}
+
+impl Session for ModelTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        let reply = self.model.reply(&self.prompt).map_err(|error| match error {
+            ModelError::Unconfigured(message) => EngineError::Unconfigured(message),
+            other => EngineError::Failed(other.to_string()),
+        })?;
+        let mut events = self.events.lock().unwrap();
+        events.push_back(EngineEvent::Text { text: reply });
+        events.push_back(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        Ok(self.events.lock().unwrap().pop_front())
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+        })
+    }
+
+    fn park(&self) {}
+}
+
 fn rules() -> ProjectRules {
     ProjectRules {
         captain: "Answer in one line.".into(),
@@ -233,11 +359,12 @@ fn a_second_project_for_the_same_folder_is_refused() {
 #[test]
 fn a_turn_sends_the_rules_and_stores_both_halves() {
     let store = MemoryStore::with_rules(rules());
-    let model = RecordingModel::new("done");
+    let model = Arc::new(RecordingModel::new("done"));
+    let engine = ModelEngine::new(Arc::clone(&model) as Arc<dyn Model>);
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
-    let (message, answer) = use_cases::take_turn(
+    let turn = use_cases::take_turn(
         &store,
-        &model,
+        &engine,
         &FixedClock,
         project.id().as_str(),
         project.first_thread().id().as_str(),
@@ -245,8 +372,8 @@ fn a_turn_sends_the_rules_and_stores_both_halves() {
     )
     .unwrap();
 
-    assert_eq!(message.text(), "hello");
-    assert_eq!(answer.text(), "done");
+    assert_eq!(turn.message.text(), "hello");
+    assert_eq!(turn.answer.text(), "done");
 
     let prompt = &model.prompts()[0];
     assert!(prompt.system.contains("Answer in one line."));
@@ -301,9 +428,10 @@ fn the_model_reads_a_table_and_a_graph_as_named_parts() {
         .append_entry(project.id(), project.first_thread().id(), &entry)
         .unwrap();
 
+    let engine = ModelEngine::new(Arc::new(TableBackend) as Arc<dyn Model>);
     use_cases::take_turn(
         &store,
-        &TableBackend,
+        &engine,
         &FixedClock,
         project.id().as_str(),
         project.first_thread().id().as_str(),
@@ -323,9 +451,10 @@ fn a_failed_model_call_leaves_the_persons_message_stored() {
     let store = MemoryStore::with_rules(rules());
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
 
+    let engine = ModelEngine::new(Arc::new(Broken) as Arc<dyn Model>);
     let error = use_cases::take_turn(
         &store,
-        &Broken,
+        &engine,
         &FixedClock,
         project.id().as_str(),
         project.first_thread().id().as_str(),
@@ -342,11 +471,12 @@ fn a_failed_model_call_leaves_the_persons_message_stored() {
 #[test]
 fn a_turn_on_a_thread_that_is_not_the_captains_is_refused() {
     let store = MemoryStore::with_rules(rules());
-    let model = RecordingModel::new("hi");
+    let model = Arc::new(RecordingModel::new("hi"));
+    let engine = ModelEngine::new(Arc::clone(&model) as Arc<dyn Model>);
     let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
     let error = use_cases::take_turn(
         &store,
-        &model,
+        &engine,
         &FixedClock,
         project.id().as_str(),
         "someone-else",
@@ -478,7 +608,12 @@ fn a_restored_project_keeps_the_entries_of_its_thread() {
             monkey_domain::Captain::restore(
                 Id::parse("c1").unwrap(),
                 "demo",
-                vec![Thread::restore(Id::parse("t1").unwrap(), vec![])],
+                vec![Thread::restore(
+                    Id::parse("t1").unwrap(),
+                    monkey_domain::SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e432")
+                        .unwrap(),
+                    vec![],
+                )],
             )
             .unwrap(),
         ],
@@ -528,4 +663,380 @@ fn an_issue_without_a_title_is_refused_and_nothing_is_stored() {
         "only a captain of the project files an issue"
     );
     assert!(use_cases::issues(&store, &id).unwrap().is_empty());
+}
+
+// ---- the engine port, driven by a scripted engine ----
+
+/// A scripted engine: an ask the turn waits on, a failure, a stall, or a plain
+/// answer with a cost, picked per test.
+struct FakeEngine {
+    script: Arc<FakeScript>,
+}
+
+#[derive(Default)]
+struct FakeScript {
+    step: Mutex<usize>,
+    answered: Mutex<Option<String>>,
+    declined: Mutex<bool>,
+    cost: Option<Cost>,
+    fails: bool,
+    stalls: bool,
+    /// Answer straight away instead of asking first.
+    plain: bool,
+}
+
+impl FakeEngine {
+    fn new(script: FakeScript) -> FakeEngine {
+        FakeEngine {
+            script: Arc::new(script),
+        }
+    }
+}
+
+impl Engine for FakeEngine {
+    fn open(&self, _request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Ok(Arc::new(FakeTurn {
+            script: Arc::clone(&self.script),
+        }))
+    }
+}
+
+struct FakeTurn {
+    script: Arc<FakeScript>,
+}
+
+impl Session for FakeTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        if self.script.stalls {
+            std::thread::sleep(Duration::from_millis(5));
+            return Ok(None);
+        }
+        let mut step = self.script.step.lock().unwrap();
+        let event = match *step {
+            0 if self.script.plain => {
+                *step = 2;
+                EngineEvent::Text {
+                    text: "straight answer".into(),
+                }
+            }
+            0 if self.script.fails => {
+                *step = 9;
+                EngineEvent::Failed {
+                    message: "the model went away".into(),
+                }
+            }
+            0 => {
+                *step = 1;
+                EngineEvent::Ask(monkey_app::AskDraft {
+                    id: Id::parse("a1").unwrap(),
+                    kind: monkey_app::AskKind::Select,
+                    title: "Allow tool: bash".into(),
+                    detail: Some("Command: echo hi".into()),
+                    options: vec!["Approve".into(), "Deny".into()],
+                    approval: true,
+                })
+            }
+            1 => match self.script.answered.lock().unwrap().clone() {
+                Some(answer) => {
+                    *step = 2;
+                    EngineEvent::Text {
+                        text: format!("you said {answer}"),
+                    }
+                }
+                None => {
+                    drop(step);
+                    std::thread::sleep(Duration::from_millis(5));
+                    return Ok(None);
+                }
+            },
+            2 => {
+                *step = 3;
+                EngineEvent::Settled
+            }
+            _ => {
+                drop(step);
+                std::thread::sleep(Duration::from_millis(5));
+                return Ok(None);
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn answer(&self, _ask: &Id, value: &str) -> Result<(), EngineError> {
+        *self.script.answered.lock().unwrap() = Some(value.to_string());
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        *self.script.declined.lock().unwrap() = true;
+        *self.script.answered.lock().unwrap() = Some("Deny".to_string());
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(self.script.cost)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+fn ask_store() -> (Arc<MemoryStore>, Project) {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    (store, project)
+}
+
+#[test]
+fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
+    let (store, project) = ask_store();
+    let engine = Arc::new(FakeEngine::new(FakeScript::default()));
+    let project_id = project.id().as_str().to_string();
+    let thread_id = project.first_thread().id().as_str().to_string();
+
+    let turn = {
+        let store = Arc::clone(&store);
+        let engine = Arc::clone(&engine);
+        let project_id = project_id.clone();
+        let thread_id = thread_id.clone();
+        std::thread::spawn(move || {
+            use_cases::take_turn_within(
+                &*store,
+                &*engine,
+                &FixedClock,
+                &project_id,
+                &thread_id,
+                "run echo hi",
+                Duration::from_secs(10),
+            )
+        })
+    };
+
+    let mut ask = None;
+    for _ in 0..400 {
+        let raised = store
+            .asks(
+                &Id::parse(project_id.clone()).unwrap(),
+                &Id::parse(thread_id.clone()).unwrap(),
+            )
+            .unwrap();
+        if let Some(found) = raised.into_iter().next() {
+            ask = Some(found);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ask = ask.expect("the ask is stored while the turn waits");
+
+    let answered = use_cases::answer_ask(
+        &*store,
+        &*engine,
+        &project_id,
+        &thread_id,
+        ask.id().as_str(),
+        "Approve",
+    )
+    .unwrap();
+    assert_eq!(answered.resolution().answer(), Some("Approve"));
+
+    let turn = turn.join().unwrap().unwrap();
+    assert_eq!(turn.asks.len(), 1);
+    assert!(turn.asks[0].is_approval());
+    assert_eq!(turn.asks[0].options(), ["Approve", "Deny"]);
+    assert_eq!(turn.answer.text(), "you said Approve");
+
+    let stored = store.project(project.id()).unwrap();
+    assert_eq!(
+        stored.first_thread().entries().len(),
+        2,
+        "the person's words and the captain's answer"
+    );
+    assert_eq!(
+        engine.script.answered.lock().unwrap().as_deref(),
+        Some("Approve"),
+        "the answer went back to the engine"
+    );
+}
+
+#[test]
+fn an_ask_can_be_declined() {
+    let (store, project) = ask_store();
+    let engine = Arc::new(FakeEngine::new(FakeScript::default()));
+    let project_id = project.id().as_str().to_string();
+    let thread_id = project.first_thread().id().as_str().to_string();
+
+    let ask = monkey_domain::Ask::new(
+        Id::parse("a1").unwrap(),
+        FixedClock.now(),
+        "Allow tool: bash",
+        None,
+        vec!["Approve".into(), "Deny".into()],
+        true,
+    )
+    .unwrap();
+    store
+        .save_ask(project.id(), project.first_thread().id(), &ask)
+        .unwrap();
+    let declined =
+        use_cases::decline_ask(&*store, &*engine, &project_id, &thread_id, "a1").unwrap();
+    assert_eq!(
+        declined.resolution(),
+        &monkey_domain::AskResolution::Declined
+    );
+    assert!(*engine.script.declined.lock().unwrap());
+}
+
+#[test]
+fn an_engine_failure_mid_turn_leaves_an_interrupted_entry() {
+    let (store, project) = ask_store();
+    let engine = FakeEngine::new(FakeScript {
+        fails: true,
+        ..FakeScript::default()
+    });
+    let turn = use_cases::take_turn_within(
+        &*store,
+        &engine,
+        &FixedClock,
+        project.id().as_str(),
+        project.first_thread().id().as_str(),
+        "do it",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(
+        turn.answer.text().contains("this turn was interrupted"),
+        "{}",
+        turn.answer.text()
+    );
+    assert!(
+        turn.answer.text().contains("the model went away"),
+        "{}",
+        turn.answer.text()
+    );
+    assert_eq!(turn.answer.role(), monkey_domain::Role::System);
+}
+
+#[test]
+fn a_turn_past_its_deadline_is_filed_as_interrupted_rather_than_left_silent() {
+    let (store, project) = ask_store();
+    let engine = FakeEngine::new(FakeScript {
+        stalls: true,
+        ..FakeScript::default()
+    });
+    let turn = use_cases::take_turn_within(
+        &*store,
+        &engine,
+        &FixedClock,
+        project.id().as_str(),
+        project.first_thread().id().as_str(),
+        "think forever",
+        Duration::from_millis(60),
+    )
+    .unwrap();
+    assert!(
+        turn.answer.text().contains("this turn was interrupted"),
+        "{}",
+        turn.answer.text()
+    );
+    assert!(
+        turn.answer.text().contains("deadline"),
+        "{}",
+        turn.answer.text()
+    );
+}
+
+#[test]
+fn a_restart_closes_the_turn_the_daemon_left_open_once() {
+    let (store, project) = ask_store();
+    let engine = FakeEngine::new(FakeScript::default());
+    let message = monkey_domain::Entry::new(
+        Id::parse("m1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Person,
+        "are you there?",
+    )
+    .unwrap();
+    store
+        .append_entry(project.id(), project.first_thread().id(), &message)
+        .unwrap();
+
+    let filed = use_cases::reconcile_interrupted(&*store, Some(&engine), &FixedClock).unwrap();
+    assert_eq!(filed, 1);
+    let stored = store.project(project.id()).unwrap();
+    let entries = stored.first_thread().entries();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[1].text().contains("this turn was interrupted"));
+    assert!(
+        entries[1].text().contains("the daemon stopped"),
+        "{}",
+        entries[1].text()
+    );
+
+    let again = use_cases::reconcile_interrupted(&*store, Some(&engine), &FixedClock).unwrap();
+    assert_eq!(again, 0, "a closed turn is not closed twice");
+}
+
+#[test]
+fn the_cost_the_engine_reports_is_stored_with_the_thread() {
+    let (store, project) = ask_store();
+    let engine = FakeEngine::new(FakeScript {
+        cost: Some(Cost {
+            usd: 0.0038,
+            tokens: 93_917,
+            context_percent: Some(9.8),
+        }),
+        plain: true,
+        ..FakeScript::default()
+    });
+    let turn = use_cases::take_turn_within(
+        &*store,
+        &engine,
+        &FixedClock,
+        project.id().as_str(),
+        project.first_thread().id().as_str(),
+        "hi",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(turn.cost.map(|cost| cost.tokens), Some(93_917));
+    let cost = use_cases::cost(
+        &*store,
+        project.id().as_str(),
+        project.first_thread().id().as_str(),
+    )
+    .unwrap()
+    .expect("the cost is stored");
+    assert!((cost.usd - 0.0038).abs() < f64::EPSILON);
+}
+
+#[test]
+fn every_thread_carries_a_session_minted_with_it() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let first = project.first_thread().session_id().clone();
+    assert_eq!(
+        first.as_str().len(),
+        36,
+        "a lowercase uuid: {}",
+        first.as_str()
+    );
+
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/other").unwrap();
+    assert_ne!(
+        project.first_thread().session_id(),
+        &first,
+        "a second project gets a second session"
+    );
 }
