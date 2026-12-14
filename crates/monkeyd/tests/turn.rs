@@ -272,3 +272,63 @@ fn a_world_readable_key_is_refused_rather_than_used() {
     assert!(error.to_string().contains("readable by other users"), "{error}");
     assert!(mock.requests().is_empty());
 }
+
+#[test]
+fn the_daemon_answers_other_reads_while_a_turn_waits_on_the_model() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start_held("the captain answers");
+    let state = state_ready(&tmp, &mock);
+    let project_folder = folder(tmp.path(), "busy");
+    let daemon = Daemon::start(&state);
+
+    let project = daemon
+        .client()
+        .post("/projects", &json!({ "folder": project_folder }))
+        .unwrap();
+    let id = project["id"].as_str().unwrap().to_string();
+    let thread = project["thread"].as_str().unwrap().to_string();
+
+    // A turn that is genuinely in flight: the model has the request and holds it.
+    let turn = {
+        let client = daemon.client();
+        let path = format!("/projects/{id}/threads/{thread}/messages");
+        std::thread::spawn(move || client.post(&path, &json!({ "text": "hello captain" })))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mock.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the model was never asked: {}",
+            daemon.log()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Both are new connections: the socket keeps serving, and the live route says
+    // the turn is running.
+    let asked = std::time::Instant::now();
+    let live = daemon
+        .client()
+        .get(&format!("/projects/{id}/live"))
+        .unwrap();
+    let health = daemon.client().get("/health").unwrap();
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(2),
+        "a read waited on the turn: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(health["ok"], true);
+    assert_eq!(live["threads"][0]["status"], "working");
+    assert_eq!(live["threads"][0]["live"]["settled"], false);
+
+    mock.release();
+    let answer = turn.join().unwrap().unwrap();
+    assert_eq!(answer["entries"][1]["parts"][0]["text"], "the captain answers");
+
+    let live = daemon
+        .client()
+        .get(&format!("/projects/{id}/live"))
+        .unwrap();
+    assert_eq!(live["threads"][0]["status"], "idle");
+    assert_eq!(live["threads"][0]["live"]["settled"], true);
+}

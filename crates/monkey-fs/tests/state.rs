@@ -87,6 +87,7 @@ impl Session for EchoTurn {
             settled: true,
             pending_async: false,
             context_percent: None,
+            queued: 0,
         })
     }
 

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use monkey_app::ports::{EngineError, ModelError, StoreError};
-use monkey_app::{Clock, Engine, ProjectStore, UseCaseError, use_cases};
+use monkey_app::{Clock, Engine, Live, ProjectStore, UseCaseError, use_cases};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Entry, Id, Issue, IssueStatus, Plan, Project,
 };
@@ -18,6 +18,8 @@ pub struct Api {
     pub store: Arc<FsStore>,
     pub engine: Arc<dyn Engine>,
     pub clock: Arc<dyn Clock>,
+    /// The turns in flight, written by every turn and read by every live poll.
+    pub live: Arc<Live>,
 }
 
 impl Api {
@@ -82,10 +84,11 @@ impl Api {
             }
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
-                let turn = use_cases::take_turn(
+                let turn = use_cases::take_turn_live(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
+                    &self.live,
                     id,
                     thread,
                     &text,
@@ -116,6 +119,58 @@ impl Api {
                         })
                         .collect::<Vec<_>>(),
                 })))
+            }
+            ("GET", ["projects", id, "asks"]) => {
+                let asks = use_cases::project_asks(self.store(), id)?;
+                Ok(Response::ok(&json!({
+                    "open": asks.open.len(),
+                    "asks": asks
+                        .open
+                        .iter()
+                        .chain(&asks.resolved)
+                        .map(project_ask_json)
+                        .collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["projects", id, "asks", ask, "answer"]) => {
+                let body: Value = serde_json::from_str(&request.body)
+                    .map_err(|_| invalid("body must be JSON"))?;
+                // The ask names its own thread: answering takes the same path the
+                // command line takes, whether it was addressed by thread or not.
+                let thread = use_cases::ask_thread(self.store(), id, ask)?;
+                let answered = if body
+                    .get("decline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    use_cases::decline_ask(
+                        self.store(),
+                        &*self.engine,
+                        id,
+                        thread.as_str(),
+                        ask,
+                    )?
+                } else {
+                    let value = body
+                        .get("answer")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            invalid("body must include \"answer\" or \"decline\"")
+                        })?;
+                    use_cases::answer_ask(
+                        self.store(),
+                        &*self.engine,
+                        id,
+                        thread.as_str(),
+                        ask,
+                        value,
+                    )?
+                };
+                Ok(Response::ok(&ask_json(&answered)))
+            }
+            ("GET", ["projects", id, "live"]) => {
+                let live = use_cases::live_project(self.store(), &self.live, id)?;
+                Ok(Response::ok(&live_project_json(&live)))
             }
             ("GET", ["projects", id, "threads", thread, "asks"]) => {
                 let asks = use_cases::asks(self.store(), id, thread)?;
@@ -406,6 +461,67 @@ fn ask_json(ask: &Ask) -> Value {
         "approval": ask.is_approval(),
         "resolution": ask.resolution().as_str(),
         "answer": ask.resolution().answer(),
+    })
+}
+
+/// An ask with where it lives: a person answers it without naming a thread.
+fn project_ask_json(open: &use_cases::OpenAsk) -> Value {
+    let mut ask = ask_json(&open.ask);
+    ask["project"] = json!(open.project.as_str());
+    ask["captain"] = json!(open.captain.as_str());
+    ask["thread"] = json!(open.thread.as_str());
+    ask
+}
+
+/// What is happening right now, per thread and per captain: the live projection
+/// plus the two durable facts it is read against.
+fn live_project_json(live: &use_cases::LiveProject) -> Value {
+    json!({
+        "project": live.project.as_str(),
+        "captains": live
+            .captains
+            .iter()
+            .map(|captain| json!({
+                "id": captain.captain.as_str(),
+                "status": captain.status.as_str(),
+                "open_asks": captain.open_asks,
+            }))
+            .collect::<Vec<_>>(),
+        "threads": live
+            .threads
+            .iter()
+            .map(|thread| json!({
+                "id": thread.thread.as_str(),
+                "captain": thread.captain.as_str(),
+                "status": thread.status.as_str(),
+                "open_asks": thread.open_asks,
+                "live": live_view_json(&thread.view),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// One thread's live view. Always an object: a thread with no turn in flight
+/// reads as settled and empty, so a 100 ms poll binds the same fields either way.
+fn live_view_json(view: &monkey_app::LiveView) -> Value {
+    json!({
+        "streaming": view.streaming,
+        "settled": view.settled,
+        "has_pending_async_work": view.pending_async,
+        "context_percent": view.context_percent,
+        "queued": view.queued,
+        "text": view.text,
+        "tools": view
+            .tools
+            .iter()
+            .map(|tool| json!({
+                "call": tool.call,
+                "name": tool.name,
+                "summary": tool.summary,
+                "at": stamp_to_string(tool.started_at),
+            }))
+            .collect::<Vec<_>>(),
+        "started_at": view.started_at.map(stamp_to_string),
     })
 }
 

@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -102,28 +102,61 @@ pub struct MockModel {
     requests: Arc<Mutex<Vec<Recorded>>>,
     reply: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     listener: TcpListener,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Holds a model reply until a test lets it go, so a turn can be inspected while
+/// it is genuinely in flight.
+#[derive(Default)]
+pub struct Gate {
+    open: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl Gate {
+    fn pass(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.ready.wait(open).unwrap();
+        }
+    }
+
+    pub fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.ready.notify_all();
+    }
+}
+
 impl MockModel {
     pub fn start(reply: &str) -> MockModel {
+        let model = MockModel::start_held(reply);
+        model.gate.release();
+        model
+    }
+
+    /// A model that takes the request and then waits: the turn stays in flight
+    /// until [`Gate::release`].
+    pub fn start_held(reply: &str) -> MockModel {
         let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds a port");
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new(reply.to_string()));
         let stop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
 
         let thread = {
             let requests = Arc::clone(&requests);
             let reply = Arc::clone(&reply);
             let stop = Arc::clone(&stop);
+            let gate = Arc::clone(&gate);
             let listener = listener.try_clone().unwrap();
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => answer(stream, &requests, &reply),
+                        Ok((stream, _)) => answer(stream, &requests, &reply, &gate),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
                         }
@@ -138,9 +171,15 @@ impl MockModel {
             requests,
             reply,
             stop,
+            gate,
             listener,
             thread: Some(thread),
         }
+    }
+
+    /// Lets a held reply go.
+    pub fn release(&self) {
+        self.gate.release();
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -170,7 +209,7 @@ impl Drop for MockModel {
     }
 }
 
-fn answer(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, reply: &Mutex<String>) {
+fn answer(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, reply: &Mutex<String>, gate: &Gate) {
     let mut stream = stream;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
@@ -210,6 +249,7 @@ fn answer(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, reply: &Mutex<Stri
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     requests.lock().unwrap().push(Recorded { headers, body });
 
+    gate.pass();
     let reply = reply.lock().unwrap().clone();
     let payload = serde_json::json!({
         "id": "mock",

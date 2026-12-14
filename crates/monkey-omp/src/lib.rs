@@ -257,6 +257,20 @@ telemetry:
   otlpExportEnabled: false
 memory:
   backend: off
+# What the captain may run in the shell without asking first. Listing and the
+# working directory, as literal simple commands only (no pipes, redirects or
+# expansions), so the person is not asked about an `ls` inside their own project.
+# Everything else still asks: writes, any other command, anything outside the
+# roots. Never add `git` here -- git runs repo-defined aliases from .git/config,
+# which is a shell -- and never add a command that has a read-tier tool.
+bash:
+  patterns:
+    - match: ls
+      approval: allow
+    - match: ls *
+      approval: allow
+    - match: pwd
+      approval: allow
 task:
   isolation:
     enabled: true
@@ -282,6 +296,32 @@ disabledProviders:
   - ollama
   - lmstudio
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::LAW_OVERLAY;
+
+    /// The bash commands the captain runs without asking. Every entry widens what
+    /// runs unapproved in every session, so the list is pinned here: change the
+    /// law and this test together, deliberately.
+    #[test]
+    fn the_law_allows_listing_and_the_working_directory_only() {
+        let matches: Vec<&str> = LAW_OVERLAY
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- match: "))
+            .collect();
+        assert_eq!(matches, ["ls", "ls *", "pwd"]);
+        assert_eq!(
+            LAW_OVERLAY.matches("approval: allow").count(),
+            matches.len(),
+            "every bash pattern rule in the law is one of the pinned allows"
+        );
+        assert!(
+            !matches.iter().any(|rule| rule.contains("git")),
+            "git is never allow-listed: a repo alias is shell"
+        );
+    }
+}
 
 /// The key, refusing a file other users can read. It never leaves this process
 /// except as the child's environment.
@@ -715,6 +755,10 @@ impl Session for OmpSession {
                 .get("contextUsage")
                 .and_then(|usage| usage.get("percent"))
                 .and_then(Value::as_f64),
+            queued: state
+                .get("queuedMessageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
         })
     }
 

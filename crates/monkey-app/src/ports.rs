@@ -109,8 +109,16 @@ pub enum EngineEvent {
     TextDelta { text: String },
     /// One finished assistant message.
     Text { text: String },
+    /// A tool started, and is running until [`EngineEvent::Tool`] names the same
+    /// call. `summary` is what the engine said it was about to do.
+    ToolStarted {
+        call: String,
+        name: String,
+        summary: String,
+    },
     /// A tool ran.
     Tool {
+        call: String,
         name: String,
         summary: String,
         is_error: bool,
@@ -179,6 +187,16 @@ pub struct EngineState {
     /// Background work (subagents, async bash) that can still wake the session.
     pub pending_async: bool,
     pub context_percent: Option<f64>,
+    /// Messages waiting for their turn: the person typed while the captain worked.
+    pub queued: usize,
+}
+
+/// One thread as the store records it, and the captain it belongs to. A live read
+/// names every thread without reading a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterThread {
+    pub captain: Id,
+    pub thread: Id,
 }
 
 /// Persistence: projects with their captains, plans with their markup.
@@ -187,6 +205,9 @@ pub trait ProjectStore: Send + Sync {
     fn resolve_root(&self, folder: &str) -> Result<Root, StoreError>;
     fn projects(&self) -> Result<Vec<Project>, StoreError>;
     fn project(&self, id: &Id) -> Result<Project, StoreError>;
+    /// Every captain and thread a project has, without any transcript. The live
+    /// read polls this, so it stays cheap however long the conversation got.
+    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError>;
     fn save_project(&self, project: &Project) -> Result<(), StoreError>;
     /// Appends one entry to the captain's thread. Appending is its own operation,
     /// so a wake-up that lands while a turn is in flight is never overwritten by

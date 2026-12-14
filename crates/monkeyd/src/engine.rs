@@ -139,6 +139,7 @@ impl Session for ModelSession {
             settled: true,
             pending_async: false,
             context_percent: None,
+            queued: 0,
         })
     }
 

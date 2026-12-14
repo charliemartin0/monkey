@@ -11,6 +11,7 @@ use monkey_domain::{
     Project, Role, Routine, SessionId, Thread, Timestamp,
 };
 
+use crate::live::{Activity, Live, LiveView};
 use crate::ports::{
     Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError, UseCaseError,
 };
@@ -19,6 +20,20 @@ use crate::prompt;
 /// How long one turn may take, asks and tool calls included, before monkeyd
 /// files it as interrupted instead of leaving the person waiting forever.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a turn waits on the engine in one go. A wake-up with nothing to fold
+/// is what refreshes a live read during a silent stretch (a tool running, a
+/// subagent working), so it stays short enough to notice and long enough to cost
+/// nothing.
+const LIVE_TICK: Duration = Duration::from_secs(1);
+
+/// How often the engine's own state is asked for while a turn runs: the context
+/// meter and the queue change mid-turn, and a poll every 100 ms should not turn
+/// into a `get_state` every 100 ms.
+const LIVE_REFRESH: Duration = Duration::from_millis(250);
+
+/// How many resolved asks a project's ask list carries. Open asks are never cut.
+pub const RECENT_ASKS: usize = 20;
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
@@ -121,11 +136,50 @@ pub fn take_turn(
 }
 
 /// [`take_turn`] with the deadline named, so a test can watch one expire.
-#[allow(clippy::too_many_arguments)]
 pub fn take_turn_within(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
     clock: &dyn Clock,
+    project_id: &str,
+    thread_id: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<Turn, UseCaseError> {
+    drive_turn(
+        store, engine, clock, None, project_id, thread_id, text, timeout,
+    )
+}
+
+/// [`take_turn`], reporting the turn while it runs: the daemon polls the same
+/// projection this writes, and drops it when the turn is over.
+pub fn take_turn_live(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: &Live,
+    project_id: &str,
+    thread_id: &str,
+    text: &str,
+) -> Result<Turn, UseCaseError> {
+    drive_turn(
+        store,
+        engine,
+        clock,
+        Some(live),
+        project_id,
+        thread_id,
+        text,
+        TURN_TIMEOUT,
+    )
+}
+
+/// One turn, with somewhere to report it while it runs.
+#[allow(clippy::too_many_arguments)]
+fn drive_turn(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: Option<&Live>,
     project_id: &str,
     thread_id: &str,
     text: &str,
@@ -154,9 +208,19 @@ pub fn take_turn_within(
         thread: &thread,
         prompt: &prompt,
     })?;
+    // Whatever happens next, the live entry goes when this turn does: a failure
+    // must not leave a turn that looks like it is still running, and a turn that
+    // was replaced by a newer one leaves the newer entry alone.
+    let _reported = live.map(|live| LiveEnd {
+        live,
+        project: id.clone(),
+        thread: thread.id().clone(),
+        started: live.begin(&id, thread.id(), clock.now()),
+    });
     session.prompt(text)?;
 
     let deadline = Instant::now() + timeout;
+    let mut last_refresh = None;
     let mut asks = Vec::new();
     let mut cost = None;
     let mut answer: Option<Entry> = None;
@@ -169,9 +233,14 @@ pub fn take_turn_within(
             answer = Some(entry);
             break;
         }
-        let event = match session.next(remaining) {
+        let wait = remaining.min(LIVE_TICK);
+        let event = match session.next(wait) {
             Ok(Some(event)) => event,
-            Ok(None) => continue,
+            Ok(None) => {
+                // Nothing to fold: the engine is quiet but the turn is not over.
+                refreshed(live, session.as_ref(), &id, thread.id(), &mut last_refresh);
+                continue;
+            }
             Err(error) => {
                 let entry = interrupted(
                     store,
@@ -184,8 +253,14 @@ pub fn take_turn_within(
                 break;
             }
         };
+        if let Some(live) = live {
+            live.observe(&id, thread.id(), &event, clock.now());
+        }
         match event {
-            EngineEvent::Started | EngineEvent::TextDelta { .. } | EngineEvent::Tool { .. } => {}
+            EngineEvent::Started
+            | EngineEvent::TextDelta { .. }
+            | EngineEvent::ToolStarted { .. }
+            | EngineEvent::Tool { .. } => {}
             EngineEvent::Subagents(_) => {}
             EngineEvent::Text { text } => {
                 if text.trim().is_empty() {
@@ -225,6 +300,7 @@ pub fn take_turn_within(
                 finished = true;
             }
         }
+        refreshed(live, session.as_ref(), &id, thread.id(), &mut last_refresh);
     }
 
     let answer = match answer {
@@ -237,6 +313,43 @@ pub fn take_turn_within(
         asks,
         cost,
     })
+}
+
+/// Takes the engine's own state, no more often than [`LIVE_REFRESH`]. A session
+/// that cannot report it costs the live read nothing.
+fn refreshed(
+    live: Option<&Live>,
+    session: &dyn crate::ports::Session,
+    project: &Id,
+    thread: &Id,
+    last: &mut Option<Instant>,
+) {
+    let Some(live) = live else {
+        return;
+    };
+    if let Some(at) = *last
+        && at.elapsed() < LIVE_REFRESH
+    {
+        return;
+    }
+    *last = Some(Instant::now());
+    if let Ok(state) = session.state() {
+        live.refresh(project, thread, state);
+    }
+}
+
+/// Drops a turn's live entry when the turn is over, however it ended.
+struct LiveEnd<'a> {
+    live: &'a Live,
+    project: Id,
+    thread: Id,
+    started: Timestamp,
+}
+
+impl Drop for LiveEnd<'_> {
+    fn drop(&mut self) {
+        self.live.end(&self.project, &self.thread, self.started);
+    }
 }
 
 /// Files the entry a turn leaves when it did not finish: the person is told the
@@ -379,6 +492,7 @@ fn session_for(
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenAsk {
     pub project: Id,
+    pub captain: Id,
     pub thread: Id,
     pub ask: Ask,
 }
@@ -393,6 +507,7 @@ pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError>
                     if ask.resolution().is_open() {
                         open.push(OpenAsk {
                             project: project.id().clone(),
+                            captain: captain.id().clone(),
                             thread: thread.id().clone(),
                             ask,
                         });
@@ -402,6 +517,143 @@ pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError>
         }
     }
     Ok(open)
+}
+
+/// A project's asks, ready for the person: what is blocking first, then what was
+/// recently settled.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectAsks {
+    /// Still open, longest wait first: the thing the captain is blocked on leads.
+    pub open: Vec<OpenAsk>,
+    /// Settled, most recent first, at most [`RECENT_ASKS`] of them.
+    pub resolved: Vec<OpenAsk>,
+}
+
+/// Every ask one project raised, open first.
+pub fn project_asks(store: &dyn ProjectStore, project: &str) -> Result<ProjectAsks, UseCaseError> {
+    let id = Id::parse(project)?;
+    let mut asks = ProjectAsks::default();
+    for entry in store.roster(&id)? {
+        for ask in store.asks(&id, &entry.thread)? {
+            let item = OpenAsk {
+                project: id.clone(),
+                captain: entry.captain.clone(),
+                thread: entry.thread.clone(),
+                ask,
+            };
+            if item.ask.resolution().is_open() {
+                asks.open.push(item);
+            } else {
+                asks.resolved.push(item);
+            }
+        }
+    }
+    asks.open.sort_by_key(|item| item.ask.at());
+    asks.resolved
+        .sort_by_key(|item| std::cmp::Reverse(item.ask.at()));
+    asks.resolved.truncate(RECENT_ASKS);
+    Ok(asks)
+}
+
+/// The thread an ask lives in: the answer route is given the ask, not the thread,
+/// and answering must go through the same path the command line takes.
+pub fn ask_thread(
+    store: &dyn ProjectStore,
+    project: &str,
+    ask: &str,
+) -> Result<Id, UseCaseError> {
+    let id = Id::parse(project)?;
+    let ask_id = Id::parse(ask)?;
+    for entry in store.roster(&id)? {
+        let found = store
+            .asks(&id, &entry.thread)?
+            .iter()
+            .any(|known| known.id() == &ask_id);
+        if found {
+            return Ok(entry.thread);
+        }
+    }
+    Err(StoreError::NotFound {
+        kind: "ask",
+        id: ask.to_string(),
+    }
+    .into())
+}
+
+/// One thread as a live read names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveThread {
+    pub captain: Id,
+    pub thread: Id,
+    pub status: Activity,
+    /// Asks this thread is blocked on.
+    pub open_asks: usize,
+    pub view: LiveView,
+}
+
+/// One captain's status, rolled up from its threads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCaptain {
+    pub captain: Id,
+    pub status: Activity,
+    pub open_asks: usize,
+}
+
+/// Everything the window needs to draw what is happening right now: one
+/// projection of the engine, plus the two durable facts it is read against
+/// (which threads exist, which asks are open).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveProject {
+    pub project: Id,
+    pub captains: Vec<LiveCaptain>,
+    pub threads: Vec<LiveThread>,
+}
+
+/// The project's live view. A thread with no turn in flight reads as settled and
+/// empty rather than missing or failing, so one poll can draw the whole rail.
+pub fn live_project(
+    store: &dyn ProjectStore,
+    live: &Live,
+    project: &str,
+) -> Result<LiveProject, UseCaseError> {
+    let id = Id::parse(project)?;
+    let mut threads: Vec<LiveThread> = Vec::new();
+    let mut captains: Vec<LiveCaptain> = Vec::new();
+    for entry in store.roster(&id)? {
+        let open_asks = store
+            .asks(&id, &entry.thread)?
+            .iter()
+            .filter(|ask| ask.resolution().is_open())
+            .count();
+        let view = live.view(&id, &entry.thread);
+        let status = crate::live::activity(&view, open_asks);
+        match captains
+            .iter_mut()
+            .find(|known| known.captain == entry.captain)
+        {
+            Some(captain) => {
+                captain.status = captain.status.worst(status);
+                captain.open_asks += open_asks;
+            }
+            None => captains.push(LiveCaptain {
+                captain: entry.captain.clone(),
+                status,
+                open_asks,
+            }),
+        }
+        threads.push(LiveThread {
+            captain: entry.captain,
+            thread: entry.thread,
+            status,
+            open_asks,
+            view,
+        });
+    }
+    Ok(LiveProject {
+        project: id,
+        captains,
+        threads,
+    })
 }
 
 /// Every ask a thread raised, oldest first.

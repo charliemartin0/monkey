@@ -110,7 +110,25 @@ impl Projection {
                 }
                 vec![EngineEvent::Text { text }]
             }
+            "tool_execution_start" => vec![EngineEvent::ToolStarted {
+                call: value
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: value
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string(),
+                summary: tool_start_summary(value),
+            }],
             "tool_execution_end" => vec![EngineEvent::Tool {
+                call: value
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
                 name: value
                     .get("toolName")
                     .and_then(Value::as_str)
@@ -204,6 +222,19 @@ fn message_text(message: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// What a tool is about to do, short enough for a live row. The start frame
+/// carries only the arguments worth summarising (`command`, `path`); anything
+/// else is left out rather than dumped.
+fn tool_start_summary(value: &Value) -> String {
+    let args = value.get("args");
+    let text = args
+        .and_then(|args| args.get("command").and_then(Value::as_str))
+        .or_else(|| args.and_then(|args| args.get("path").and_then(Value::as_str)))
+        .or_else(|| value.get("intent").and_then(Value::as_str))
+        .unwrap_or_default();
+    shorten(text)
+}
+
 /// What a tool did, short enough for a transcript row.
 fn tool_summary(value: &Value) -> String {
     let text = value
@@ -225,6 +256,11 @@ fn tool_summary(value: &Value) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_default();
+    shorten(&text)
+}
+
+/// One line, at most 200 characters, ending in an ellipsis when cut.
+fn shorten(text: &str) -> String {
     let text = text.trim();
     let short: String = text.chars().take(200).collect();
     if text.chars().count() > 200 {
@@ -348,6 +384,70 @@ mod tests {
     }
 
     #[test]
+    fn a_started_tool_names_its_call_and_what_it_is_about_to_do() {
+        let mut projection = Projection::new();
+        let frame = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "toolu_123",
+            "toolName": "bash",
+            "startedAt": "2026-12-14T10:00:00.000Z",
+            "args": { "command": "ls -la" }
+        });
+        assert_eq!(
+            projection.event(&frame),
+            vec![EngineEvent::ToolStarted {
+                call: "toolu_123".to_string(),
+                name: "bash".to_string(),
+                summary: "ls -la".to_string(),
+            }]
+        );
+
+        // The end frame carries the same call id, so the live view can drop exactly
+        // the call that finished.
+        let end = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "toolu_123",
+            "toolName": "bash",
+            "isError": false,
+            "result": { "content": [{ "type": "text", "text": "total 0" }] }
+        });
+        match projection.event(&end).as_slice() {
+            [EngineEvent::Tool { call, summary, .. }] => {
+                assert_eq!(call, "toolu_123");
+                assert_eq!(summary, "total 0");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_with_only_a_path_or_an_intent_still_gets_a_summary() {
+        let mut projection = Projection::new();
+        let read = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "c1",
+            "toolName": "read",
+            "args": { "path": "src/main.rs" }
+        });
+        match projection.event(&read).as_slice() {
+            [EngineEvent::ToolStarted { summary, .. }] => assert_eq!(summary, "src/main.rs"),
+            other => panic!("unexpected events: {other:?}"),
+        }
+        let intent = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "c2",
+            "toolName": "task",
+            "intent": "split the file by language"
+        });
+        match projection.event(&intent).as_slice() {
+            [EngineEvent::ToolStarted { summary, .. }] => {
+                assert_eq!(summary, "split the file by language")
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_tool_result_is_shortened_for_a_row() {
         let mut projection = Projection::new();
         let long = "x".repeat(400);
@@ -362,6 +462,7 @@ mod tests {
                 name,
                 summary,
                 is_error,
+                ..
             }] => {
                 assert_eq!(name, "bash");
                 assert!(!is_error);
