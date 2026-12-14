@@ -7,7 +7,8 @@
 //!     captain.md          the captain's own rules
 //!     notes.md            the captain's notes
 //!     crew.md             rules every crew thread reads
-//!     threads/<id>/transcript.jsonl
+//!     threads/<id>/transcript.jsonl, cost.toml
+//!     asks/<id>.toml      one per question the engine asked, with its answer
 //!     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
 //!     routines/<name>.toml
 //!     issues/<id>.toml
@@ -20,11 +21,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use monkey_app::{ProjectRules, ProjectStore, Root, StoreError};
-use monkey_domain::{Entry, Id, Issue, Plan, Project, Routine, Thread};
+use monkey_app::{Cost, ProjectRules, ProjectStore, Root, StoreError};
+use monkey_domain::{Ask, Entry, Id, Issue, Plan, Project, Routine, Thread};
 
 use crate::dto::{
-    self, AnnotationDto, EntryDto, IssueDto, PlanDto, ProjectDto, RoutineDto,
+    self, AnnotationDto, AskDto, CostDto, EntryDto, IssueDto, PlanDto, ProjectDto, RoutineDto,
 };
 
 pub struct FsStore {
@@ -230,6 +231,71 @@ impl ProjectStore for FsStore {
             .map_err(|error| failed(&path, error))
     }
 
+    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
+        let dir = self.project_dir(project).join("asks");
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join(format!("{}.toml", ask.id())),
+            &AskDto::from_domain(thread, ask),
+        )
+    }
+
+    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError> {
+        let path = self.project_dir(project).join("asks").join(format!("{ask}.toml"));
+        if !path.exists() {
+            return Err(StoreError::NotFound {
+                kind: "ask",
+                id: ask.to_string(),
+            });
+        }
+        let file: AskDto = read_toml(&path)?;
+        file.to_domain()
+    }
+
+    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError> {
+        let dir = self.project_dir(project).join("asks");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(&dir, error)),
+        };
+        let mut asks = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| failed(&dir, e))?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let file: AskDto = read_toml(&path)?;
+            if file.thread == thread.as_str() {
+                asks.push(file.to_domain()?);
+            }
+        }
+        asks.sort_by_key(|ask| ask.at());
+        Ok(asks)
+    }
+
+    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError> {
+        let path = self
+            .project_dir(project)
+            .join("threads")
+            .join(thread.as_str())
+            .join("cost.toml");
+        write_toml(&path, &CostDto::from_domain(cost))
+    }
+
+    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError> {
+        let path = self
+            .project_dir(project)
+            .join("threads")
+            .join(thread.as_str())
+            .join("cost.toml");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let file: CostDto = read_toml(&path)?;
+        Ok(Some(file.to_domain()))
+    }
+
     fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError> {
         let dir = self.project_dir(project.id());
         let mut agents = Vec::new();
@@ -424,7 +490,9 @@ impl FsStore {
             let id = captain_id(&captain.id)?;
             let mut threads = Vec::new();
             for thread in &captain.threads {
-                threads.push(self.load_thread(project_dir, &thread_id(thread)?)?);
+                let id = thread_id(thread.id())?;
+                let session = dto::session_from(&thread.session())?;
+                threads.push(self.load_thread(project_dir, &id, &session)?);
             }
             captains.push(
                 monkey_domain::Captain::restore(id, captain.name, threads)
@@ -437,7 +505,12 @@ impl FsStore {
         Ok(captains)
     }
 
-    fn load_thread(&self, project_dir: &Path, id: &Id) -> Result<Thread, StoreError> {
+    fn load_thread(
+        &self,
+        project_dir: &Path,
+        id: &Id,
+        session: &monkey_domain::SessionId,
+    ) -> Result<Thread, StoreError> {
         let path = project_dir
             .join("threads")
             .join(id.as_str())
@@ -456,7 +529,7 @@ impl FsStore {
                 entries.push(dto.to_domain()?);
             }
         }
-        Ok(Thread::restore(id.clone(), entries))
+        Ok(Thread::restore(id.clone(), session.clone(), entries))
     }
 }
 

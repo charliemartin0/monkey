@@ -1,0 +1,17 @@
+[package]
+name = "monkey-omp"
+description = "The engine adapter: omp over its RPC, one child per awake thread"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+monkey-app = { path = "../monkey-app" }
+monkey-domain = { path = "../monkey-domain" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+base64 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

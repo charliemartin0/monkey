@@ -1,9 +1,13 @@
 //! The ports the use cases need, and what crossing them can fail with.
 //!
 //! Implementations live outside this crate: the filesystem under a state root,
-//! an OpenAI-compatible endpoint over HTTP, and the system clock.
+//! an OpenAI-compatible endpoint over HTTP, the agent engine over its own
+//! protocol, and the system clock.
 
-use monkey_domain::{Entry, Id, Issue, Plan, Project, Routine, Timestamp};
+use std::sync::Arc;
+use std::time::Duration;
+
+use monkey_domain::{Ask, Entry, Id, Issue, Plan, Project, Routine, Thread, Timestamp};
 
 /// Millisecond time. Tests use a clock they control.
 pub trait Clock: Send + Sync {
@@ -58,6 +62,125 @@ pub trait Model: Send + Sync {
     fn reply(&self, prompt: &Prompt) -> Result<String, ModelError>;
 }
 
+/// What one thread asks the engine to open: the project it works on, the thread
+/// with its session, and the rules the captain answers by.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionRequest<'a> {
+    pub project: &'a Project,
+    pub thread: &'a Thread,
+    /// The captain's rules as the system message, and the conversation so far.
+    /// The engine keeps its own history; the rules are the host's.
+    pub prompt: &'a Prompt,
+}
+
+/// The agent engine. Its protocol, its processes and its history are the
+/// adapter's business; this crate only drives a session.
+pub trait Engine: Send + Sync {
+    /// The session for one thread, woken if it was parked. Opening the same
+    /// thread twice gives the same session.
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError>;
+}
+
+/// One conversation with the engine, as the turn use case drives it.
+pub trait Session: Send + Sync {
+    /// Hands the person's words over. The engine acknowledges admission, not the
+    /// answer; the answer arrives through [`Session::next`].
+    fn prompt(&self, text: &str) -> Result<(), EngineError>;
+    /// The next event, waiting at most `wait`. `None` means nothing arrived yet.
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError>;
+    /// Answers an ask the session raised, so the turn it blocked can go on.
+    fn answer(&self, ask: &Id, value: &str) -> Result<(), EngineError>;
+    /// Turns an ask down.
+    fn decline(&self, ask: &Id) -> Result<(), EngineError>;
+    /// What the session cost so far, as the engine reports it.
+    fn cost(&self) -> Result<Option<Cost>, EngineError>;
+    /// What the session is doing right now.
+    fn state(&self) -> Result<EngineState, EngineError>;
+    /// Lets the process go; the conversation stays on disk for the next wake.
+    fn park(&self);
+}
+
+/// Something that happened while the captain worked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    /// The engine started working on the prompt.
+    Started,
+    /// A piece of the answer as it streams.
+    TextDelta { text: String },
+    /// One finished assistant message.
+    Text { text: String },
+    /// A tool ran.
+    Tool {
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
+    /// The engine is blocked until the person answers.
+    Ask(AskDraft),
+    /// The crew roster changed.
+    Subagents(Vec<Subagent>),
+    /// Nothing more will happen in this stretch: the turn's answer is complete.
+    Settled,
+    /// Work that was in flight when the session was resumed did not survive.
+    Interrupted { reason: String },
+    /// The turn failed.
+    Failed { message: String },
+}
+
+/// The shape of a question, so the answer travels back in the form the engine asked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskKind {
+    /// One of `options`.
+    Select,
+    /// Yes or no.
+    Confirm,
+    /// Free text.
+    Input,
+    /// Free text, longer.
+    Editor,
+}
+
+/// A question the engine is waiting on, before it becomes a stored [`Ask`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskDraft {
+    /// The ask's identity, so the answer finds the request it belongs to.
+    pub id: Id,
+    pub kind: AskKind,
+    pub title: String,
+    pub detail: Option<String>,
+    pub options: Vec<String>,
+    /// A permission request rather than a question.
+    pub approval: bool,
+}
+
+/// One crew member as the engine reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subagent {
+    pub id: String,
+    pub agent: String,
+    pub status: String,
+    pub session_file: Option<String>,
+}
+
+/// What a session has cost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cost {
+    pub usd: f64,
+    pub tokens: u64,
+    /// How full the context window is, when the engine says.
+    pub context_percent: Option<f64>,
+}
+
+/// What a session is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineState {
+    pub streaming: bool,
+    pub settled: bool,
+    /// Background work (subagents, async bash) that can still wake the session.
+    pub pending_async: bool,
+    pub context_percent: Option<f64>,
+}
+
 /// Persistence: projects with their captains, plans with their markup.
 pub trait ProjectStore: Send + Sync {
     /// Resolves a folder the person pointed at into a canonical root.
@@ -70,6 +193,14 @@ pub trait ProjectStore: Send + Sync {
     /// the turn's write.
     /// Adds an entry to one thread of one project.
     fn append_entry(&self, project: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
+    /// Stores an ask and its resolution: one file per ask, overwritten as it is answered.
+    fn save_ask(&self, project: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError>;
+    fn ask(&self, project: &Id, ask: &Id) -> Result<Ask, StoreError>;
+    /// Every ask a thread raised, oldest first.
+    fn asks(&self, project: &Id, thread: &Id) -> Result<Vec<Ask>, StoreError>;
+    /// What the engine last reported this thread cost.
+    fn save_cost(&self, project: &Id, thread: &Id, cost: &Cost) -> Result<(), StoreError>;
+    fn cost(&self, project: &Id, thread: &Id) -> Result<Option<Cost>, StoreError>;
     /// The captain's rules, the crew's rules and every `AGENTS.md`.
     fn rules(&self, project: &Project) -> Result<ProjectRules, StoreError>;
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;
@@ -107,6 +238,20 @@ pub enum ModelError {
     Empty,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EngineError {
+    #[error("{0}")]
+    Unconfigured(String),
+    #[error("could not start the engine: {0}")]
+    Spawn(String),
+    #[error("the engine broke its protocol: {0}")]
+    Protocol(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("the engine went away")]
+    Closed,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
     #[error(transparent)]
@@ -115,4 +260,6 @@ pub enum UseCaseError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Model(#[from] ModelError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
 }

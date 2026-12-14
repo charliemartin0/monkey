@@ -6,6 +6,7 @@ pub mod prompt;
 pub mod use_cases;
 
 pub use ports::{
-    Clock, Model, ModelError, ProjectRules, ProjectStore, Prompt, PromptLine, Root, Speaker,
-    StoreError, UseCaseError,
+    AskDraft, AskKind, Clock, Cost, Engine, EngineError, EngineEvent, EngineState, Model,
+    ModelError, ProjectRules, ProjectStore, Prompt, PromptLine, Root, Session, SessionRequest,
+    Speaker, StoreError, Subagent, UseCaseError,
 };

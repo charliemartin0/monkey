@@ -1,6 +1,6 @@
 //! A project and the captains that answer on it.
 
-use crate::{DomainError, Entry, Id, Thread, Timestamp};
+use crate::{DomainError, Entry, Id, SessionId, Thread, Timestamp};
 
 /// One project: one or more folders on this machine, and its captains.
 ///
@@ -26,12 +26,17 @@ pub struct Captain {
 }
 
 impl Captain {
-    pub(crate) fn start(id: Id, name: impl Into<String>, thread: Id) -> Result<Captain, DomainError> {
+    pub(crate) fn start(
+        id: Id,
+        name: impl Into<String>,
+        thread: Id,
+        session: SessionId,
+    ) -> Result<Captain, DomainError> {
         let name = check_name(name.into())?;
         Ok(Captain {
             id,
             name,
-            threads: vec![Thread::start(thread)],
+            threads: vec![Thread::start(thread, session)],
         })
     }
 
@@ -65,8 +70,8 @@ impl Captain {
         &self.threads[0]
     }
 
-    pub(crate) fn start_thread(&mut self, id: Id) -> &Thread {
-        self.threads.push(Thread::start(id));
+    pub(crate) fn start_thread(&mut self, id: Id, session: SessionId) -> &Thread {
+        self.threads.push(Thread::start(id, session));
         self.threads.last().expect("a thread was just pushed")
     }
 }
@@ -80,6 +85,7 @@ impl Project {
         created: Timestamp,
         captain: Id,
         thread: Id,
+        session: SessionId,
     ) -> Result<Project, DomainError> {
         let (name, roots) = check(name.into(), roots)?;
         Ok(Project {
@@ -87,7 +93,7 @@ impl Project {
             name: name.clone(),
             roots,
             created,
-            captains: vec![Captain::start(captain, name, thread)?],
+            captains: vec![Captain::start(captain, name, thread, session)?],
         })
     }
 
@@ -158,16 +164,22 @@ impl Project {
         id: Id,
         name: impl Into<String>,
         thread: Id,
+        session: SessionId,
     ) -> Result<&Captain, DomainError> {
         if self.captain(&id).is_some() {
             return Err(DomainError::invalid(format!("captain {id} already exists")));
         }
-        self.captains.push(Captain::start(id, name, thread)?);
+        self.captains.push(Captain::start(id, name, thread, session)?);
         Ok(self.captains.last().expect("a captain was just pushed"))
     }
 
     /// Adds a thread to a captain that is already here.
-    pub fn start_thread(&mut self, captain: &Id, thread: Id) -> Result<&Thread, DomainError> {
+    pub fn start_thread(
+        &mut self,
+        captain: &Id,
+        thread: Id,
+        session: SessionId,
+    ) -> Result<&Thread, DomainError> {
         if self.thread(&thread).is_some() {
             return Err(DomainError::invalid(format!("thread {thread} already exists")));
         }
@@ -176,7 +188,7 @@ impl Project {
             .iter_mut()
             .find(|known| known.id() == captain)
             .ok_or_else(|| DomainError::invalid(format!("no captain {captain}")))?;
-        Ok(captain.start_thread(thread))
+        Ok(captain.start_thread(thread, session))
     }
 
     /// Adds an entry to the project's first thread.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use monkey_fs::FsStore;
-use monkeyd::config::{self, ModelConfig};
+use monkeyd::config::{self, EngineConfig, ModelConfig};
 use monkeyd::{Client, default_state_root};
 use serde_json::{Value, json};
 
@@ -22,9 +22,15 @@ Usage:
   monkeyd [--state DIR] plan list [--project ID]
   monkeyd [--state DIR] routine new --name NAME --every SECONDS --prompt TEXT [--project ID]
   monkeyd [--state DIR] routine list [--project ID]
+  monkeyd [--state DIR] ask list
+  monkeyd [--state DIR] ask answer <ask> <value>
+  monkeyd [--state DIR] ask decline <ask>
   monkeyd [--state DIR] config show
   monkeyd [--state DIR] config set --base-url URL --model NAME [--key-file FILE]
   monkeyd [--state DIR] config key
+  monkeyd [--state DIR] config engine set --model PROVIDER/MODEL [--overlay FILE]
+                                      [--agent-dir DIR] [--key-file FILE]
+  monkeyd [--state DIR] config engine off
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
@@ -74,6 +80,7 @@ fn run() -> Result<(), String> {
         Some("say") => say(&client, &words[1..]),
         Some("plan") => plan(&client, &words[1..]),
         Some("routine") => routine(&client, &words[1..]),
+        Some("ask") => ask(&client, &words[1..]),
         Some("config") => config_command(&state, &words[1..]),
         Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
         None => {
@@ -137,9 +144,18 @@ fn say(client: &Client, words: &[String]) -> Result<(), String> {
             &json!({ "text": text }),
         )
         .map_err(|error| error.to_string())?;
+    // An entry is parts, not one string: print its text parts and name the rest.
     for entry in answer["entries"].as_array().into_iter().flatten() {
-        if entry["role"] == "captain" {
-            println!("{}", entry["text"].as_str().unwrap_or_default());
+        if entry["role"] != "captain" {
+            continue;
+        }
+        for part in entry["parts"].as_array().into_iter().flatten() {
+            match part["kind"].as_str() {
+                Some("text") => println!("{}", part["text"].as_str().unwrap_or_default()),
+                Some("report") => println!("{}", part["body"].as_str().unwrap_or_default()),
+                Some(other) => println!("[{other}]"),
+                None => {}
+            }
         }
     }
     Ok(())
@@ -295,6 +311,81 @@ fn routine(client: &Client, words: &[String]) -> Result<(), String> {
     }
 }
 
+/// The asks the engine is waiting on: list them, answer one, or turn it down.
+fn ask(client: &Client, words: &[String]) -> Result<(), String> {
+    match words {
+        [verb] if verb == "list" => {
+            let open: Value = client.get("/asks").map_err(|error| error.to_string())?;
+            let asks = open["asks"].as_array().cloned().unwrap_or_default();
+            if asks.is_empty() {
+                println!("no open asks");
+                return Ok(());
+            }
+            for ask in asks {
+                println!(
+                    "{}  {}  [{}]",
+                    ask["id"].as_str().unwrap_or("?"),
+                    ask["title"].as_str().unwrap_or("?").replace('\n', " / "),
+                    ask["options"]
+                        .as_array()
+                        .map(|options| options
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        [verb, id, value] if verb == "answer" => {
+            let (project, thread) = open_ask(client, id)?;
+            let answered: Value = client
+                .post(
+                    &format!("/projects/{project}/threads/{thread}/asks/{id}"),
+                    &json!({ "answer": value }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!(
+                "answered {} with {}",
+                ask_id(&answered),
+                answered["answer"].as_str().unwrap_or(value)
+            );
+            Ok(())
+        }
+        [verb, id] if verb == "decline" => {
+            let (project, thread) = open_ask(client, id)?;
+            let answered: Value = client
+                .post(
+                    &format!("/projects/{project}/threads/{thread}/asks/{id}"),
+                    &json!({ "decline": true }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!("declined {}", ask_id(&answered));
+            Ok(())
+        }
+        _ => Err("usage: monkeyd ask list | ask answer <ask> <value> | ask decline <ask>".into()),
+    }
+}
+
+fn open_ask(client: &Client, id: &str) -> Result<(String, String), String> {
+    let open: Value = client.get("/asks").map_err(|error| error.to_string())?;
+    let ask = open["asks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|ask| ask["id"].as_str() == Some(id))
+        .ok_or_else(|| format!("no open ask {id}: run `monkeyd ask list`"))?;
+    Ok((
+        ask["project"].as_str().unwrap_or_default().to_string(),
+        ask["thread"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+fn ask_id(ask: &Value) -> &str {
+    ask["id"].as_str().unwrap_or("?")
+}
+
 fn config_command(state: &Path, words: &[String]) -> Result<(), String> {
     match words {
         [verb] if verb == "show" => {
@@ -344,7 +435,77 @@ fn config_command(state: &Path, words: &[String]) -> Result<(), String> {
             println!("wrote {} (mode 0600)", path.display());
             Ok(())
         }
-        _ => Err("usage: monkeyd config show | config set ... | config key".into()),
+        [verb, rest @ ..] if verb == "engine" => engine_command(state, rest),
+        _ => Err("usage: monkeyd config show | config set ... | config key | config engine ..."
+            .into()),
+    }
+}
+
+fn engine_command(state: &Path, words: &[String]) -> Result<(), String> {
+    match words {
+        [verb] if verb == "show" => {
+            match EngineConfig::load(state) {
+                Ok(Some(config)) => {
+                    println!("model {}", config.model);
+                    println!(
+                        "agent_dir {}",
+                        config.agent_dir.display()
+                    );
+                    println!(
+                        "overlay {}",
+                        config
+                            .overlay
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "(none)".to_string())
+                    );
+                    println!("key_file {}", config.key_file.display());
+                }
+                Ok(None) => println!("no [engine] configured: the model endpoint answers"),
+                Err(error) => println!("{error}"),
+            }
+            Ok(())
+        }
+        [verb] if verb == "off" => {
+            config::clear_engine(state).map_err(|error| error.to_string())?;
+            println!("removed [engine]: the model endpoint answers");
+            Ok(())
+        }
+        [verb, rest @ ..] if verb == "set" => {
+            let mut model = None;
+            let mut overlay = None;
+            let mut agent_dir = None;
+            let mut key_file = None;
+            let mut index = 0;
+            while index < rest.len() {
+                let word = rest[index].as_str();
+                let value = rest
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--model" => model = Some(value),
+                    "--overlay" => overlay = Some(value),
+                    "--agent-dir" => agent_dir = Some(value),
+                    "--key-file" => key_file = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            let model = model.ok_or("--model is required, as provider/model-id")?;
+            config::save_engine(
+                state,
+                &model,
+                overlay.as_deref(),
+                key_file.as_deref(),
+                agent_dir.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+            println!("wrote [engine] into {}", ModelConfig::path(state).display());
+            Ok(())
+        }
+        _ => Err("usage: monkeyd config engine set --model PROVIDER/MODEL [--overlay FILE] \
+                 [--agent-dir DIR] [--key-file FILE] | config engine show | config engine off"
+            .into()),
     }
 }
 

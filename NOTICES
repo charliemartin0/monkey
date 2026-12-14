@@ -1,0 +1,19 @@
+Monkey is GPL-3.0-or-later.
+
+Rune (the window toolkit, pinned in rune-pin.toml)
+  MIT
+  https://github.com/anomalyco/rune
+
+omp — oh-my-pi (the agent engine monkeyd drives over RPC, pinned to 19.6.1)
+  MIT, © Stencil Labs
+  a fork of pi-mono, © Mario Zechner
+  https://github.com/can1357/oh-my-pi
+
+Apache-2.0 NOTICE obligations
+  None: no Apache-2.0 code is vendored, and omp is invoked as a separate process
+  through its documented protocol, not copied into this tree.
+
+The pin
+  @oh-my-pi/pi-coding-agent 19.6.1. Upgrades are deliberate: replay the five
+  scenarios in handoffs/MONK-14/client.mjs against the new version before moving
+  the pin, then run scripts/smoke-engine.sh here.

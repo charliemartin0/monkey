@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 monkey-domain = { path = "../monkey-domain" }
 thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

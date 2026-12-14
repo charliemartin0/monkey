@@ -1,0 +1,7 @@
+{"type": "ready", "protocolVersion": 1, "supportedProtocolVersions": [1, 2], "maxFrameBytes": 1048576, "maxReassembledFrameBytes": 67108864, "supportsBashExcludeFromContext": true}
+{"type": "message_end", "messageId": "msg-2", "message": {"role": "assistant", "stopReason": "toolUse", "content": [{"type": "text", "text": "I'll run that exact command."}, {"type": "toolCall"}]}}
+{"type": "extension_ui_request", "id": "15f4453fd0a6bd40", "method": "select", "title": "Allow tool: bash\nCommand: echo monkey-rpc-approval-ok", "options": ["Approve", "Approve bash for this session", "Deny"], "approval": true}
+{"type": "tool_execution_end", "toolName": "bash", "isError": false, "result": {"content": [{"type": "text", "text": "monkey-rpc-approval-ok\n"}]}}
+{"type": "message_end", "messageId": "msg-4", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "```\nmonkey-rpc-approval-ok\n```"}]}}
+{"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "completed", "sessionSettled": true}
+{"type": "session_settled"}

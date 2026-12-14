@@ -4,7 +4,7 @@
 //! report are others. The data belongs to the entry; drawing it belongs to the
 //! window.
 
-use crate::{DomainError, Id, Timestamp};
+use crate::{DomainError, Id, SessionId, Timestamp};
 
 /// Who wrote an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,28 +220,43 @@ impl Entry {
 }
 
 /// The captain's thread. Created with the project, never on its own.
+///
+/// It is bound to one engine session for its whole life: the session id is minted
+/// with the thread and has no setter, because the engine's history is addressed by
+/// it and a second id would be a second conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Thread {
     id: Id,
+    session: SessionId,
     entries: Vec<Entry>,
 }
 
 impl Thread {
-    pub(crate) fn start(id: Id) -> Thread {
+    pub(crate) fn start(id: Id, session: SessionId) -> Thread {
         Thread {
             id,
+            session,
             entries: Vec::new(),
         }
     }
 
     /// Rebuilds a thread read from storage. It only becomes meaningful once
     /// [`crate::Project::restore`] attaches it to the captain that owns it.
-    pub fn restore(id: Id, entries: Vec<Entry>) -> Thread {
-        Thread { id, entries }
+    pub fn restore(id: Id, session: SessionId, entries: Vec<Entry>) -> Thread {
+        Thread {
+            id,
+            session,
+            entries,
+        }
     }
 
     pub fn id(&self) -> &Id {
         &self.id
+    }
+
+    /// The engine session this thread speaks through, minted at creation.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session
     }
 
     pub fn entries(&self) -> &[Entry] {

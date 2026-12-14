@@ -5,11 +5,16 @@ use std::time::Duration;
 
 use monkey_domain::{
     Annotation, AnnotationKind, DomainError, Entry, Gate, Id, Part, Plan, Point, Project, Role,
-    Routine, Series, Timestamp,
+    Routine, Series, SessionId, Timestamp,
 };
 
 fn id(value: &str) -> Id {
     Id::parse(value).unwrap()
+}
+
+/// A distinct, valid session id per thread in these tests.
+fn session(tail: char) -> SessionId {
+    SessionId::parse(format!("23557197-b940-4ce3-9c74-aa101cb9e43{tail}")).unwrap()
 }
 
 fn project() -> Project {
@@ -20,6 +25,7 @@ fn project() -> Project {
         Timestamp::from_millis(1),
         id("c1"),
         id("t1"),
+        session('1'),
     )
     .unwrap()
 }
@@ -40,9 +46,11 @@ fn a_project_starts_with_its_captain_and_that_captains_thread() {
 fn a_captain_owns_its_threads_and_a_project_can_hold_more_than_one() {
     let mut project = project();
     project
-        .start_captain(id("c2"), "Reviewer", id("t2"))
+        .start_captain(id("c2"), "Reviewer", id("t2"), session('2'))
         .unwrap();
-    project.start_thread(&id("c1"), id("t3")).unwrap();
+    project
+        .start_thread(&id("c1"), id("t3"), session('3'))
+        .unwrap();
 
     let captains: Vec<&str> = project.captains().iter().map(|c| c.name()).collect();
     assert_eq!(captains, ["monkey", "Reviewer"], "in the order they arrived");
@@ -52,9 +60,22 @@ fn a_captain_owns_its_threads_and_a_project_can_hold_more_than_one() {
     assert_eq!(threads, ["t1", "t3"], "a captain's oldest thread first");
     assert_eq!(project.thread(&id("t2")).unwrap().id(), &id("t2"));
 
-    assert!(project.start_captain(id("c2"), "again", id("t9")).is_err());
-    assert!(project.start_thread(&id("c1"), id("t1")).is_err(), "a thread id is used once");
-    assert!(project.start_thread(&id("nope"), id("t9")).is_err());
+    assert!(
+        project
+            .start_captain(id("c2"), "again", id("t9"), session('9'))
+            .is_err()
+    );
+    assert!(
+        project
+            .start_thread(&id("c1"), id("t1"), session('8'))
+            .is_err(),
+        "a thread id is used once"
+    );
+    assert!(
+        project
+            .start_thread(&id("nope"), id("t9"), session('7'))
+            .is_err()
+    );
 
     let entry = Entry::new(id("e1"), Timestamp::from_millis(2), Role::Person, "hi").unwrap();
     project.record_on(id("t2"), entry.clone()).unwrap();
@@ -74,13 +95,22 @@ fn a_project_without_a_name_or_a_folder_is_refused() {
         Timestamp::from_millis(1),
         id("c1"),
         id("t1"),
+        session('1'),
     )
     .unwrap_err();
     assert!(matches!(error, DomainError::Invalid(_)));
     assert!(error.to_string().contains("name"), "{error}");
 
-    let error = Project::start(id("p1"), "x", vec![], Timestamp::from_millis(1), id("c1"), id("t1"))
-        .unwrap_err();
+    let error = Project::start(
+        id("p1"),
+        "x",
+        vec![],
+        Timestamp::from_millis(1),
+        id("c1"),
+        id("t1"),
+        session('1'),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("folder"), "{error}");
 }
 

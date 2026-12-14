@@ -4,10 +4,18 @@
 use std::fs;
 use std::path::Path;
 
-use monkey_app::ports::{Clock, Model, ModelError, Prompt, ProjectStore};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use monkey_app::ports::{
+    Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError, Prompt, ProjectStore,
+    Session, SessionRequest,
+};
 use monkey_app::use_cases;
 use monkey_domain::{
-    AnnotationKind, Entry, Gate, IssueStatus, Part, Point, Role, Routine, Series, Timestamp,
+    AnnotationKind, Ask, Entry, Gate, IssueStatus, Part, Point, Role, Routine, Series, SessionId,
+    Timestamp,
 };
 use monkey_fs::FsStore;
 use tempfile::TempDir;
@@ -26,6 +34,67 @@ impl Model for Echo {
     fn reply(&self, prompt: &Prompt) -> Result<String, ModelError> {
         Ok(format!("you said: {}", prompt.history.last().unwrap().text))
     }
+}
+
+/// The model endpoint behind the engine port, so a stored turn has an answer.
+struct EchoEngine;
+
+impl Engine for EchoEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<std::sync::Arc<dyn Session>, EngineError> {
+        Ok(std::sync::Arc::new(EchoTurn {
+            prompt: request.prompt.clone(),
+            events: Mutex::new(VecDeque::new()),
+        }))
+    }
+}
+
+struct EchoTurn {
+    prompt: Prompt,
+    events: Mutex<VecDeque<EngineEvent>>,
+}
+
+impl Session for EchoTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        let reply = Echo.reply(&self.prompt).map_err(|error| match error {
+            ModelError::Unconfigured(message) => EngineError::Unconfigured(message),
+            other => EngineError::Failed(other.to_string()),
+        })?;
+        let mut events = self.events.lock().unwrap();
+        events.push_back(EngineEvent::Text { text: reply });
+        events.push_back(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        Ok(self.events.lock().unwrap().pop_front())
+    }
+
+    fn answer(&self, _ask: &monkey_domain::Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &monkey_domain::Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+fn session(tail: char) -> SessionId {
+    SessionId::parse(format!("23557197-b940-4ce3-9c74-aa101cb9e43{tail}")).unwrap()
 }
 
 fn folder(root: &Path, name: &str) -> std::path::PathBuf {
@@ -76,7 +145,7 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
             use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
         use_cases::take_turn(
             &store,
-            &Echo,
+            &EchoEngine,
             &FixedClock,
             project.id().as_str(),
             project.first_thread().id().as_str(),
@@ -312,12 +381,14 @@ fn a_captain_and_its_threads_read_back_after_reopening() {
                 monkey_domain::Id::parse("c2").unwrap(),
                 "reviewer",
                 monkey_domain::Id::parse("t2").unwrap(),
+                session('2'),
             )
             .unwrap();
         project
             .start_thread(
                 &monkey_domain::Id::parse("c2").unwrap(),
                 monkey_domain::Id::parse("t3").unwrap(),
+                session('3'),
             )
             .unwrap();
         store.save_project(&project).unwrap();
@@ -337,4 +408,126 @@ fn a_captain_and_its_threads_read_back_after_reopening() {
         .map(|thread| thread.id().as_str())
         .collect();
     assert_eq!(threads, ["t2", "t3"]);
+}
+
+#[test]
+fn a_threads_session_is_written_and_reads_back_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "sessions");
+    let root = tmp.path().join("state");
+    let (id, thread, minted) = {
+        let store = FsStore::open(&root).unwrap();
+        let project =
+            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        (
+            project.id().clone(),
+            project.first_thread().id().clone(),
+            project.first_thread().session_id().clone(),
+        )
+    };
+
+    let reopened = FsStore::open(&root).unwrap();
+    let project = reopened.project(&id).unwrap();
+    let stored = project.thread(&thread).unwrap();
+    assert_eq!(stored.session_id(), &minted, "the session is immutable");
+    let manifest = fs::read_to_string(
+        reopened
+            .root()
+            .join("projects")
+            .join(id.as_str())
+            .join("project.toml"),
+    )
+    .unwrap();
+    assert!(manifest.contains(minted.as_str()), "{manifest}");
+}
+
+#[test]
+fn a_thread_written_before_sessions_derives_one_and_keeps_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let project_dir = root.join("projects").join("old");
+    fs::create_dir_all(project_dir.join("threads").join("t1")).unwrap();
+    fs::write(
+        project_dir.join("project.toml"),
+        "id = \"old\"\nname = \"old\"\nroots = [\"/tmp/old\"]\ncreated = \"2026-01-01T00:00:00.000Z\"\nthread = \"t1\"\n",
+    )
+    .unwrap();
+
+    let store = FsStore::open(&root).unwrap();
+    let project = store.project(&monkey_domain::Id::parse("old").unwrap()).unwrap();
+    let derived = project.first_thread().session_id().clone();
+    assert_eq!(derived.as_str().len(), 36, "{}", derived.as_str());
+    drop(store);
+
+    let reopened = FsStore::open(&root).unwrap();
+    let project = reopened
+        .project(&monkey_domain::Id::parse("old").unwrap())
+        .unwrap();
+    assert_eq!(
+        project.first_thread().session_id(),
+        &derived,
+        "an old thread names the same session on every read"
+    );
+}
+
+#[test]
+fn an_ask_and_its_answer_read_back_after_reopening() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "asks");
+    let root = tmp.path().join("state");
+    let (id, thread) = {
+        let store = FsStore::open(&root).unwrap();
+        let project =
+            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        (project.id().clone(), project.first_thread().id().clone())
+    };
+
+    let store = FsStore::open(&root).unwrap();
+    let mut ask = Ask::new(
+        monkey_domain::Id::parse("a1").unwrap(),
+        FixedClock.now(),
+        "Allow tool: bash",
+        Some("Command: echo hi".into()),
+        vec!["Approve".into(), "Deny".into()],
+        true,
+    )
+    .unwrap();
+    ask.answer("Approve").unwrap();
+    store.save_ask(&id, &thread, &ask).unwrap();
+    drop(store);
+
+    let reopened = FsStore::open(&root).unwrap();
+    let asks = reopened.asks(&id, &thread).unwrap();
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].is_approval());
+    assert_eq!(asks[0].title(), "Allow tool: bash");
+    assert_eq!(asks[0].resolution().answer(), Some("Approve"));
+}
+
+#[test]
+fn the_cost_the_engine_reported_reads_back_after_reopening() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "cost");
+    let root = tmp.path().join("state");
+    let (id, thread) = {
+        let store = FsStore::open(&root).unwrap();
+        let project =
+            use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+        (project.id().clone(), project.first_thread().id().clone())
+    };
+    let cost = monkey_app::Cost {
+        usd: 0.003_850_96,
+        tokens: 93_917,
+        context_percent: Some(9.85),
+    };
+    {
+        let store = FsStore::open(&root).unwrap();
+        store.save_cost(&id, &thread, &cost).unwrap();
+    }
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.cost(&id, &thread).unwrap().expect("a cost file");
+    assert_eq!(stored.tokens, 93_917);
+    assert!((stored.usd - cost.usd).abs() < 1e-12);
+    assert_eq!(stored.context_percent, Some(9.85));
 }
