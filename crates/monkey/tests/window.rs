@@ -409,6 +409,13 @@ fn wait_for(state: &mut State, ready: impl Fn(&State) -> bool) {
 }
 
 fn runtime_with(fake: Arc<Fake>) -> Runtime<State> {
+    let mut runtime = runtime_collapsed(fake);
+    click(&mut runtime, "toggle-rail");
+    click(&mut runtime, "toggle-plan");
+    runtime
+}
+
+fn runtime_collapsed(fake: Arc<Fake>) -> Runtime<State> {
     let mut state = State::new(Link::new(fake));
     wait_for(&mut state, |state| {
         state.snapshot.project.is_some() || state.error.is_some()
@@ -483,6 +490,70 @@ fn settle(runtime: &mut Runtime<State>) {
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(0.0);
+}
+
+#[test]
+fn home_uses_root_ownership_and_sidebars_toggle_independently() {
+    let fake = Arc::new(Fake::railed());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().unwrap();
+        snapshot.bots.swap(0, 1);
+        snapshot.bots.iter_mut().find(|bot| bot.kind == BotKind::Root).unwrap().name = "Renamed".into();
+    }
+    let mut runtime = runtime_collapsed(fake);
+    assert_eq!(runtime.state.page, Page::Home);
+    assert_eq!(runtime.state.shown_thread_id(), "t1");
+    assert!(!runtime.state.rail_open && !runtime.state.plan_open);
+    assert!(shown(&runtime).contains("monkey"));
+    assert!(shown(&runtime).contains("hello captain"));
+    assert!(!shown(&runtime).contains("NEEDS YOU"));
+    click(&mut runtime, "toggle-rail");
+    assert!(runtime.state.rail_open && !runtime.state.plan_open);
+    click(&mut runtime, "toggle-plan");
+    assert!(runtime.state.rail_open && runtime.state.plan_open);
+    click(&mut runtime, "toggle-rail");
+    assert!(!runtime.state.rail_open && runtime.state.plan_open);
+    runtime.state.open_captain("c2");
+    runtime.state.go_home();
+    assert_eq!(runtime.state.shown_thread_id(), "t1");
+}
+
+#[test]
+fn empty_root_does_not_fall_back_to_another_conversation() {
+    let fake = Arc::new(Fake::railed());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().unwrap();
+        snapshot.bots.iter_mut().find(|bot| bot.kind == BotKind::Root).unwrap().thread = None;
+        snapshot.captains.iter_mut().find(|owner| owner.id == "c1").unwrap().threads.clear();
+    }
+    let mut runtime = runtime_collapsed(fake);
+    runtime.state.thread = "t2".into();
+    assert!(runtime.state.shown_thread().is_none());
+    assert!(shown(&runtime).contains("Nothing said yet."));
+}
+
+#[test]
+fn sidebar_controls_work_from_the_keyboard() {
+    let mut runtime = runtime_collapsed(Arc::new(Fake::railed()));
+    runtime.key(key(Key::Tab));
+    runtime.frame(0.0);
+    assert_eq!(runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key).as_deref(), Some("toggle-rail"));
+    runtime.key(key(Key::Enter));
+    runtime.key_up(key(Key::Enter));
+    runtime.frame(0.0);
+    assert!(runtime.state.rail_open);
+    assert!(!runtime.state.plan_open);
+    runtime.key(key(Key::Tab));
+    runtime.frame(0.0);
+    assert_eq!(runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key).as_deref(), Some("toggle-plan"));
+    runtime.key(key(Key::Text(" ".into())));
+    runtime.frame(0.0);
+    assert!(runtime.state.rail_open && runtime.state.plan_open);
+    runtime.key(key(Key::Text(" ".into())));
+    runtime.frame(0.0);
+    assert!(runtime.state.rail_open && !runtime.state.plan_open);
 }
 
 #[test]
@@ -709,6 +780,7 @@ fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
     let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
     state.snapshot = monkey::demo::snapshot();
     state.thread = "worst-thread".into();
+    state.page = Page::Thread;
 
     let catchup = state.catchup();
     assert!(
@@ -1381,11 +1453,12 @@ fn a_held_block_expires_rather_than_sticking_forever() {
 fn the_ask_row_answers_through_the_route_it_names() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
     stream(&fake, "reading the log");
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
     runtime.update(|state, tx| {
-        state.page = Page::Home;
+        state.page = Page::Activity;
         tx.instant();
     });
     runtime.frame(0.05);
@@ -1475,6 +1548,7 @@ fn a_send_never_stops_the_window_reading_the_stream() {
 fn the_wired_ask_list_is_read_and_an_answer_reaches_the_route() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
     stream(&fake, "a first turn");
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
@@ -1700,7 +1774,7 @@ fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
         .map(|key| boxed(&runtime, key)[3])
         .collect();
     assert!(rail.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5), "{rail:?}");
-    let shown = texts(&runtime);
+    let shown = rail_texts(&runtime);
     for title in ["hello captain", "a second thread"] {
         assert!(
             !shown.iter().any(|line| line == title),
@@ -1771,6 +1845,7 @@ fn a_bot_with_no_thread_opens_its_charter_not_an_apology() {
 fn a_proposal_reads_as_an_ask_and_keeps_its_record() {
     let fake = Arc::new(Fake::railed());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    click(&mut runtime, "activity-link");
 
     let question = runtime
         .elements()
@@ -1851,7 +1926,7 @@ fn home_has_three_bands_in_order_and_says_each_caption_once() {
     let fake = Arc::new(Fake::railed());
     let mut runtime = runtime_with(Arc::clone(&fake));
     runtime.update(|state, tx| {
-        state.page = Page::Home;
+        state.page = Page::Activity;
         tx.instant();
     });
     runtime.frame(0.05);

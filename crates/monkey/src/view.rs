@@ -19,8 +19,10 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .fill(theme::ground())
         .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             crate::shortcuts::handle(s, event)
-        })
-        .child(rail(s));
+        });
+    if s.rail_open {
+        screen = screen.child(rail(s));
+    }
     screen = screen.child(
         col()
             .key("main")
@@ -30,12 +32,39 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .fill(theme::ground())
+            .child(sidebar_controls(s))
             .child(page(s)),
     );
     if s.palette.is_some() {
         screen = screen.child(palette(s));
     }
     screen
+}
+
+fn sidebar_controls(s: &State) -> El {
+    let rail_label = if s.rail_open { "Close bots sidebar" } else { "Open bots sidebar" };
+    let plan_label = if s.plan_open { "Close plan sidebar" } else { "Open plan sidebar" };
+    row().key("sidebar-controls").w_full().px(12.0).pt(8.0).gap(12.0)
+        .child(row().key("toggle-rail").role("button").label(rail_label)
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.rail_open = !s.rail_open)
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    s.rail_open = !s.rail_open;
+                    true
+                } else { false }
+            })
+            .child(text(rail_label).font(theme::SMALL).color(theme::muted())))
+        .child(row().key("toggle-plan").role("button").label(plan_label)
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.plan_open = !s.plan_open)
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    s.plan_open = !s.plan_open;
+                    true
+                } else { false }
+            })
+            .child(text(plan_label).font(theme::SMALL).color(theme::muted())))
 }
 
 /// The rail: the mark and the wordmark, then the conversations — a whisper of names on the
@@ -74,6 +103,7 @@ fn rail(s: &State) -> El {
         .shrink()
         .pt(16.0)
         .fill(theme::ground())
+        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
         .child(
             row()
                 .key("rail-lockup")
@@ -89,6 +119,17 @@ fn rail(s: &State) -> El {
                     crate::mark::wordmark(13.0, theme::text()).key("rail-wordmark"),
                 ),
         )
+        .child(row().key("home-link").px(16.0).py(10.0)
+            .role("button").label_static("Home").focusable(true).tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.go_home())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    s.go_home();
+                    true
+                } else { false }
+            })
+            .child(text("Home").font(theme::SMALL).color(theme::muted())))
         .child(
             col()
                 .key("rail-scroll")
@@ -99,6 +140,17 @@ fn rail(s: &State) -> El {
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(rows),
         )
+        .child(row().key("activity-link").px(16.0).py(10.0)
+            .role("button").label_static("Activity").focusable(true).tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.goto(Page::Activity))
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    s.goto(Page::Activity);
+                    true
+                } else { false }
+            })
+            .child(text("Activity").font(theme::SMALL).color(theme::muted())))
 }
 
 /// A captain: its caret on one line with its name, and the turn's state at the name's left,
@@ -553,6 +605,7 @@ fn page(s: &State) -> El {
         Page::Bot(id) => bot_page(s, id),
         Page::Mark => mark_page(),
         Page::Home => home(s),
+        Page::Activity => activity(s),
     }
 }
 
@@ -813,7 +866,7 @@ fn thread(s: &State) -> El {
         .min_h(0.0)
         .fill(theme::ground())
         .child(content);
-    if let Some(plan) = &s.snapshot.plan {
+    if s.plan_open && let Some(plan) = &s.snapshot.plan {
         page = page.child(plan_panel(plan));
     }
     page
@@ -821,6 +874,10 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
+    if s.page == Page::Home {
+        entries = entries.child(text("monkey").key("home-heading")
+            .font(theme::HEADING).color(theme::text()));
+    }
     let shown = s.shown_thread();
     let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
     if said.is_empty() {
@@ -1286,9 +1343,17 @@ fn bot_page(s: &State, id: &str) -> El {
 /// differs: its state, its bot, its age. A repeated caption under each row is noise wearing
 /// the clothes of an explanation.
 fn home(s: &State) -> El {
+    if s.snapshot.project.is_none() && s.snapshot.bots.is_empty() && s.error.is_none() {
+        empty_state(s)
+    } else {
+        thread(s)
+    }
+}
+
+fn activity(s: &State) -> El {
     // Nothing to show at all: the window says who it is rather than showing empty bands.
     // A daemon that failed to answer is not nothing — its error is the page.
-    if s.snapshot.project.is_none() && s.error.is_none() {
+    if s.snapshot.project.is_none() && s.snapshot.bots.is_empty() && s.error.is_none() {
         return empty_state(s);
     }
     let bands = &s.snapshot.home;
