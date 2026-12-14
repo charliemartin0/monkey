@@ -1926,6 +1926,24 @@ fn the_rail_leads_with_the_mark_and_the_name_under_it() {
     );
 }
 
+#[test]
+fn the_lockup_and_root_bot_survive_a_long_cyrillic_project_name() {
+    let fake = Fake::railed();
+    {
+        let mut snapshot = fake.snapshot.lock().unwrap();
+        snapshot.as_mut().unwrap().project.as_mut().unwrap().name =
+            "Вероника Павловна Смирнова-Ковалёва".into();
+    }
+    let runtime = runtime_with(Arc::new(fake));
+    let rail = rail_texts(&runtime);
+    assert!(rail.iter().any(|name| name == "Monkey"), "{rail:?}");
+    assert!(!rail.iter().any(|name| name.contains("Вероника")), "{rail:?}");
+    let lockup = boxed(&runtime, "rail-lockup");
+    let root = boxed(&runtime, "bot-c1");
+    assert!(root[1] >= lockup[1] + lockup[3]);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("project")));
+}
+
 /// A window with no project says who it is: the mark large, the wordmark beside it, the
 /// tagline under them — not a page of empty bands.
 #[test]
