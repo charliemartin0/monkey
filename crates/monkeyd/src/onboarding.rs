@@ -18,6 +18,10 @@ struct Endpoint {
     base_url: String,
     model: String,
     key_file: String,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
 }
 
 fn invalid(section: &str, field: &str, reason: &str) -> Response {
@@ -35,6 +39,12 @@ fn load(root: &Path) -> Result<toml::Value, Response> {
         }
         Err(_) => Err(Response::error(500, "cannot read config.toml")),
     }
+}
+
+pub(crate) fn is_managed(root: &Path) -> bool {
+    load(root)
+        .ok()
+        .is_some_and(|config| str_at(&config, "engine", "base_url").is_some())
 }
 
 fn save(root: &Path, config: &toml::Value) -> Result<(), Response> {
@@ -98,6 +108,23 @@ fn endpoint(body: &str, section: &str) -> Result<Endpoint, Response> {
     if input.model.is_empty() || input.model.chars().any(char::is_whitespace) {
         return Err(invalid(section, "model", "invalid_model"));
     }
+    if input.context_window == Some(0) {
+        return Err(invalid(section, "context_window", "must_be_positive"));
+    }
+    if input.max_output_tokens == Some(0) {
+        return Err(invalid(section, "max_output_tokens", "must_be_positive"));
+    }
+    if matches!((input.context_window, input.max_output_tokens), (Some(context), Some(output)) if output > context)
+    {
+        return Err(invalid(
+            section,
+            "max_output_tokens",
+            "exceeds_context_window",
+        ));
+    }
+    if section == "image" && (input.context_window.is_some() || input.max_output_tokens.is_some()) {
+        return Err(invalid(section, "body", "invalid_fields"));
+    }
     if !Path::new(&input.key_file).is_absolute() {
         return Err(invalid(section, "key_file", "absolute_path_required"));
     }
@@ -110,7 +137,14 @@ fn str_at<'a>(config: &'a toml::Value, section: &str, field: &str) -> Option<&'a
 }
 
 fn safe_base_url(config: &toml::Value, section: &str) -> Option<String> {
-    let url = Url::parse(str_at(config, section, "base_url")?).ok()?;
+    literal_url(str_at(config, section, "base_url")?)
+}
+
+fn literal_url(value: &str) -> Option<String> {
+    if value.contains(['$', '{', '}']) {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -120,6 +154,70 @@ fn safe_base_url(config: &toml::Value, section: &str) -> Option<String> {
         return None;
     }
     Some(url.to_string())
+}
+
+#[derive(Default)]
+struct LegacyMetadata {
+    base_url: Option<String>,
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+}
+
+fn legacy_metadata(root: &Path, model: &str) -> Option<LegacyMetadata> {
+    let (provider, model_id) = model.split_once('/')?;
+    if provider.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    let engine = crate::config::EngineConfig::load(root).ok().flatten()?;
+    let path = ["models.yml", "models.yaml"]
+        .iter()
+        .map(|name| engine.agent_dir.join(name))
+        .find(|path| path.exists())?;
+    let file = fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(1_048_577).read_to_string(&mut text).ok()?;
+    if text.len() > 1_048_576 {
+        return None;
+    }
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    let providers = yaml.get("providers")?.as_mapping()?;
+    let provider = providers.get(serde_yaml::Value::String(provider.to_string()))?;
+    let base_url = provider
+        .get("baseUrl")
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(literal_url);
+    let matching: Vec<_> = provider
+        .get("models")
+        .and_then(serde_yaml::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter(|model| model.get("id").and_then(serde_yaml::Value::as_str) == Some(model_id))
+        .collect();
+    let (context_window, max_output_tokens) = if matching.len() == 1 {
+        let entry = matching[0];
+        let context = entry
+            .get("contextWindow")
+            .and_then(serde_yaml::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0);
+        let output = entry
+            .get("maxTokens")
+            .and_then(serde_yaml::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0);
+        match (context, output) {
+            (Some(context), Some(output)) if output <= context => (Some(context), Some(output)),
+            (Some(_), Some(_)) => (None, None),
+            values => values,
+        }
+    } else {
+        (None, None)
+    };
+    Some(LegacyMetadata {
+        base_url,
+        context_window,
+        max_output_tokens,
+    })
 }
 
 fn path_for(root: &Path, path: Option<&str>, default: &str) -> PathBuf {
@@ -154,6 +252,38 @@ pub fn config(api: &Api) -> Response {
     };
     let engine_model = str_at(&config, "engine", "model");
     let managed = str_at(&config, "engine", "base_url").is_some();
+    let version = api
+        .binding
+        .as_ref()
+        .map(|binding| binding.version())
+        .unwrap_or(crate::engine::VersionStatus::Unchecked);
+    let legacy = (!managed)
+        .then(|| engine_model.and_then(|model| legacy_metadata(root, model)))
+        .flatten()
+        .unwrap_or_default();
+    let engine_url = safe_base_url(&config, "engine").or(legacy.base_url);
+    let context_window = config
+        .get("engine")
+        .and_then(|v| v.get("context_window"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .or(legacy.context_window);
+    let max_output_tokens = config
+        .get("engine")
+        .and_then(|v| v.get("max_output_tokens"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .or(legacy.max_output_tokens);
+    let limits_valid = matches!((context_window, max_output_tokens), (Some(context), Some(output)) if output <= context);
+    let engine_url_status = if engine_url.is_some() {
+        "set"
+    } else if engine_model.is_some_and(|model| !model.is_empty()) {
+        "needs_reentry"
+    } else {
+        "unset"
+    };
     let image_set = str_at(&config, "image", "base_url").is_some_and(|v| !v.is_empty())
         && str_at(&config, "image", "model").is_some_and(|v| !v.is_empty());
     let image_skipped = config
@@ -174,7 +304,9 @@ pub fn config(api: &Api) -> Response {
             }
         }
     };
-    let step = if legacy_ready {
+    let step = if managed && (version != crate::engine::VersionStatus::Ok || !limits_valid) {
+        Some("engine")
+    } else if legacy_ready {
         None
     } else if engine_model.is_none_or(str::is_empty) || key(&engine_key).is_err() {
         Some("engine")
@@ -192,7 +324,10 @@ pub fn config(api: &Api) -> Response {
         "key_file":path_for(root, legacy_key, "model.key"),
         "key": if legacy_key_usable(&path_for(root, legacy_key, "model.key")) {"present"} else {"missing"},
         "bootstrap": if let Some(step) = step { json!({"state":"unconfigured", "step":step}) } else {json!({"state":"configured", "step":null})},
-        "engine": {"model":engine_model, "base_url":safe_base_url(&config,"engine"),
+        "engine": {"model":engine_model, "base_url":engine_url, "base_url_status":engine_url_status,
+            "context_window":context_window, "max_output_tokens":max_output_tokens,
+            "limits_status":if limits_valid {"set"} else {"needs_input"},
+            "omp":{"bin":crate::engine::omp_bin(), "expected_version":"19.6.1", "status":version.as_str()},
             "key":key_view(&engine_key), "probed":config.get("engine").and_then(|v|v.get("probed")).and_then(toml::Value::as_bool).unwrap_or(false),
             "operator_only":{"overlay":str_at(&config,"engine","overlay").is_some()}},
         "image": {"model":str_at(&config,"image","model"), "base_url":safe_base_url(&config,"image"),
@@ -218,6 +353,12 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
         Ok(input) => input,
         Err(e) => return e,
     };
+    if section == "engine" && input.context_window.is_none() {
+        return invalid(section, "context_window", "required");
+    }
+    if section == "engine" && input.max_output_tokens.is_none() {
+        return invalid(section, "max_output_tokens", "required");
+    }
     let Some(binding) = &api.binding else {
         return Response::error(503, "configuration unavailable");
     };
@@ -244,6 +385,7 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
     section_value.insert("base_url".into(), input.base_url.clone().into());
     section_value.insert("key_file".into(), input.key_file.clone().into());
     let mut replacement = None;
+    let mut replacement_version = None;
     if section == "engine" {
         let dir_root = root.join("engine").join("managed");
         if fs::create_dir_all(&dir_root).is_err() {
@@ -295,11 +437,15 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
             }
         }
         let model = format!("monkey/{}", input.model);
+        let context_window = input.context_window.expect("validated context window");
+        let max_output_tokens = input.max_output_tokens.expect("validated output limit");
         let document = format!(
-            "providers:\n  monkey:\n    baseUrl: {}\n    apiKey: MONKEY_MODEL_API_KEY\n    models:\n      - id: {}\n        name: {}\n        api: openai-completions\n        reasoning: false\n        input: [text]\n        contextWindow: 128000\n        maxTokens: 16384\n        cost: {{input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}\n",
+            "providers:\n  monkey:\n    baseUrl: {}\n    apiKey: MONKEY_MODEL_API_KEY\n    models:\n      - id: {}\n        name: {}\n        api: openai-completions\n        reasoning: false\n        input: [text]\n        contextWindow: {}\n        maxTokens: {}\n        cost: {{input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}\n",
             json!(input.base_url),
             json!(input.model),
             json!(input.model),
+            context_window,
+            max_output_tokens,
         );
         if fs::write(dir.join("models.yml"), document).is_err() {
             return Response::error(500, "cannot write engine projection");
@@ -308,23 +454,35 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
             .get("overlay")
             .and_then(toml::Value::as_str)
             .map(|value| path_for(root, Some(value), ""));
-        let started = match crate::engine::start_managed(
-            root,
-            &model,
-            Path::new(&input.key_file),
-            &dir,
-            overlay,
-        ) {
-            Ok(started) => started,
-            Err(_) => return Response::error(500, "cannot prepare engine"),
+        let version = crate::engine::check_version();
+        replacement_version = Some(version);
+        let started = if version == crate::engine::VersionStatus::Ok {
+            match crate::engine::start_managed(
+                root,
+                &model,
+                Path::new(&input.key_file),
+                &dir,
+                overlay,
+            ) {
+                Ok(started) => started,
+                Err(_) => return Response::error(500, "cannot prepare engine"),
+            }
+            .into()
+        } else {
+            None
         };
-        if let Some(omp) = &started.omp {
+        if let Some(omp) = started.as_ref().and_then(|started| started.omp.as_ref()) {
             crate::bots::project(api.store.as_ref(), omp);
         }
         section_value.insert("model".into(), model.into());
         section_value.insert("agent_dir".into(), dir.to_string_lossy().to_string().into());
         section_value.insert("probed".into(), false.into());
-        replacement = Some(started);
+        section_value.insert("context_window".into(), i64::from(context_window).into());
+        section_value.insert(
+            "max_output_tokens".into(),
+            i64::from(max_output_tokens).into(),
+        );
+        replacement = started;
     } else {
         section_value.insert("model".into(), input.model.into());
         section_value.insert("skipped".into(), false.into());
@@ -339,6 +497,9 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
             crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
         }
         binding.replace(started);
+    }
+    if let Some(version) = replacement_version {
+        binding.set_version(version);
     }
     config_response(api)
 }

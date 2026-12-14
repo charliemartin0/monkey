@@ -357,6 +357,10 @@ struct EngineSection {
     probed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_agent_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -421,6 +425,8 @@ pub fn save_engine(
         base_url: None,
         probed: None,
         legacy_agent_dir: None,
+        context_window: None,
+        max_output_tokens: None,
     });
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),

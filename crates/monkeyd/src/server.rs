@@ -62,18 +62,28 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let socket = store.socket_path();
     let listener = bind(&socket)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let started = match crate::engine::start(state_root, Arc::new(ChatCompletions::new(state_root)))
+    let version = if crate::onboarding::is_managed(state_root) {
+        crate::engine::check_version()
+    } else {
+        crate::engine::VersionStatus::Unchecked
+    };
+    let started = if version != crate::engine::VersionStatus::Unchecked
+        && version != crate::engine::VersionStatus::Ok
     {
-        Ok(started) => started,
-        Err(error) => {
-            let missing_key = crate::config::EngineConfig::load(state_root)
-                .ok()
-                .flatten()
-                .is_some_and(|engine| !crate::onboarding::legacy_key_usable(&engine.key_file));
-            if missing_key {
-                crate::engine::unavailable()
-            } else {
-                return Err(ServerError::Engine(error));
+        crate::engine::unavailable()
+    } else {
+        match crate::engine::start(state_root, Arc::new(ChatCompletions::new(state_root))) {
+            Ok(started) => started,
+            Err(error) => {
+                let missing_key = crate::config::EngineConfig::load(state_root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|engine| !crate::onboarding::legacy_key_usable(&engine.key_file));
+                if missing_key {
+                    crate::engine::unavailable()
+                } else {
+                    return Err(ServerError::Engine(error));
+                }
             }
         }
     };
@@ -105,7 +115,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         Arc::clone(&clock),
         crate::scheduler::TICK,
     );
-    let binding = Arc::new(crate::engine::Binding::new(started));
+    let binding = Arc::new(crate::engine::Binding::new(started, version));
     let dispatches = Arc::new(crate::dispatch::Dispatches::new(
         Arc::clone(&store),
         Arc::clone(&clock),

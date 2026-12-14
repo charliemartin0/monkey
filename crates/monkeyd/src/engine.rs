@@ -6,7 +6,9 @@
 //! either way.
 
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -31,15 +33,48 @@ pub struct Started {
 /// opens use the newly installed binding.
 pub struct Binding {
     current: RwLock<Started>,
+    version: RwLock<VersionStatus>,
     pub activity: RwLock<()>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionStatus {
+    Unchecked,
+    Ok,
+    Missing,
+    Incompatible,
+    Timeout,
+    Error,
+}
+
+impl VersionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Incompatible => "incompatible",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
 impl Binding {
-    pub fn new(started: Started) -> Self {
+    pub fn new(started: Started, version: VersionStatus) -> Self {
         Self {
             current: RwLock::new(started),
+            version: RwLock::new(version),
             activity: RwLock::new(()),
         }
+    }
+
+    pub fn version(&self) -> VersionStatus {
+        *self.version.read().expect("engine version lock poisoned")
+    }
+
+    pub fn set_version(&self, version: VersionStatus) {
+        *self.version.write().expect("engine version lock poisoned") = version;
     }
 
     pub fn replace(&self, started: Started) {
@@ -55,6 +90,73 @@ impl Binding {
     }
 }
 
+pub fn check_version() -> VersionStatus {
+    check_version_at(&omp_bin(), Duration::from_secs(5))
+}
+
+fn check_version_at(bin: &Path, timeout: Duration) -> VersionStatus {
+    let mut output = match tempfile::tempfile() {
+        Ok(file) => file,
+        Err(_) => return VersionStatus::Error,
+    };
+    let copy = match output.try_clone() {
+        Ok(file) => file,
+        Err(_) => return VersionStatus::Error,
+    };
+    let mut command = Command::new(bin);
+    let bin_dir = bin.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let path = bin_dir.map_or_else(
+        || "/usr/local/bin:/usr/bin:/bin".to_string(),
+        |dir| format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display()),
+    );
+    command
+        .arg("--version")
+        .env_clear()
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(copy))
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return VersionStatus::Missing;
+        }
+        Err(_) => return VersionStatus::Error,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !output
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() <= 256)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return VersionStatus::Error;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return VersionStatus::Error,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return VersionStatus::Timeout;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    if output.seek(SeekFrom::Start(0)).is_err() {
+        return VersionStatus::Error;
+    }
+    let mut version = String::new();
+    if output.take(256).read_to_string(&mut version).is_err() {
+        return VersionStatus::Error;
+    }
+    if version.trim() == "omp/19.6.1" {
+        VersionStatus::Ok
+    } else {
+        VersionStatus::Incompatible
+    }
+}
 impl Engine for Binding {
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
         let engine = self
@@ -90,7 +192,7 @@ struct Unavailable;
 impl Engine for Unavailable {
     fn open(&self, _: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
         Err(EngineError::Unconfigured(
-            "the engine key is unavailable; open setup".to_string(),
+            "the engine is unavailable; open setup for details".to_string(),
         ))
     }
 }
@@ -168,7 +270,7 @@ pub fn start_managed(
 ///
 /// A daemon has no shell startup file, so the bun install is named explicitly
 /// rather than hoped for.
-fn omp_bin() -> PathBuf {
+pub(crate) fn omp_bin() -> PathBuf {
     if let Some(path) = std::env::var_os("MONKEY_OMP") {
         return PathBuf::from(path);
     }
@@ -263,5 +365,45 @@ fn from_model(error: ModelError) -> EngineError {
     match error {
         ModelError::Unconfigured(message) => EngineError::Unconfigured(message),
         other => EngineError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn version_check_handles_pinned_incompatible_missing_error_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("omp");
+        let write = |script: &str| {
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        assert_eq!(
+            check_version_at(&binary, Duration::from_millis(100)),
+            VersionStatus::Missing
+        );
+        write("#!/bin/sh\nprintf 'omp/19.6.1\\n'\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Ok
+        );
+        write("#!/bin/sh\nprintf 'omp/99.0.0\\n'\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Incompatible
+        );
+        write("#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Error
+        );
+        write("#!/bin/sh\nexec sleep 2\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_millis(50)),
+            VersionStatus::Timeout
+        );
     }
 }
