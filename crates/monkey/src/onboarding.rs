@@ -1,0 +1,515 @@
+//! The provisional onboarding wire, kept separate from the window's navigation.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use rune::{Cx, El, ScrollSpec, TextEdit, col, row, text, text_input};
+
+use crate::theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Engine,
+    Image,
+}
+
+impl Section {
+    fn route(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Image => "image",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub base_url: String,
+    pub model: String,
+    pub key_file: String,
+}
+
+impl Endpoint {
+    fn body(&self) -> Value {
+        json!({
+            "base_url": self.base_url,
+            "model": self.model,
+            "key_file": self.key_file,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub field: Option<String>,
+    pub reason: String,
+}
+
+impl Failure {
+    fn response(value: &Value) -> Self {
+        let field = match value["field"].as_str() {
+            Some("base_url" | "model" | "key_file" | "folder") => {
+                value["field"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        };
+        let reason = match value["reason"].as_str() {
+            Some(reason @ ("invalid_url" | "invalid_model" | "absolute_path_required"
+                | "missing" | "insecure" | "empty" | "not_file" | "unreadable"
+                | "invalid_fields" | "active_turn" | "overlap")) => reason,
+            _ => "unknown",
+        };
+        Self {
+            field,
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self.reason.as_str() {
+            "invalid_url" => "Enter a valid endpoint URL.",
+            "invalid_model" => "Enter a model name.",
+            "absolute_path_required" => "Enter an absolute path.",
+            "missing" => "The key file does not exist.",
+            "insecure" => "The key file must have permissions 0600.",
+            "empty" => "The key file is empty.",
+            "not_file" => "The key path must point to a regular file.",
+            "unreadable" => "The key file cannot be read by the daemon.",
+            "invalid_fields" => "Check the fields and try again.",
+            "active_turn" => "Wait for the active turn to finish before changing the text model.",
+            "overlap" => "This folder overlaps an existing project.",
+            "connection" => "Could not reach the local daemon. Check that it is running and try again.",
+            _ => "Setup could not be saved. Please try again.",
+        }
+    }
+}
+
+pub fn probe_message(state: &str) -> &'static str {
+    match state {
+        "ok" => "Connection successful.",
+        "unreachable" => "The endpoint could not be reached.",
+        "tls" => "A secure connection could not be established. Check the endpoint's TLS certificate.",
+        "refused_key" => "The endpoint refused the key.",
+        "model_missing" => "The endpoint could not find this model.",
+        "rate_limited" => "The endpoint is rate limiting requests. Try again later.",
+        _ => "The connection test failed. Check the endpoint and try again.",
+    }
+}
+
+pub struct Client {
+    socket: PathBuf,
+}
+
+impl Client {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self { socket: socket.into() }
+    }
+
+    pub fn bootstrap(&self) -> Result<Value, Failure> {
+        self.call("GET", "/bootstrap", None)
+    }
+
+    pub fn config(&self) -> Result<Value, Failure> {
+        self.call("GET", "/config", None)
+    }
+
+    pub fn restart(&self) -> Result<Value, Failure> {
+        self.call("POST", "/bootstrap/restart", Some(json!({})))
+    }
+
+    pub fn save(&self, section: Section, endpoint: &Endpoint) -> Result<Value, Failure> {
+        self.call("POST", &format!("/bootstrap/{}", section.route()), Some(endpoint.body()))
+    }
+
+    pub fn probe(&self, section: Section, endpoint: &Endpoint) -> Result<Value, Failure> {
+        self.call("POST", &format!("/bootstrap/{}/probe", section.route()), Some(endpoint.body()))
+    }
+
+    pub fn skip_image(&self) -> Result<Value, Failure> {
+        self.call("POST", "/bootstrap/image/skip", Some(json!({})))
+    }
+
+    pub fn project(&self, folder: &Path) -> Result<Value, Failure> {
+        self.call("POST", "/bootstrap/project", Some(json!({"folder": folder})))
+    }
+
+    pub fn execute(&self, action: &Action) -> Result<Value, Failure> {
+        match action {
+            Action::Save(section, endpoint) => self.save(*section, endpoint),
+            Action::Probe(section, endpoint) => self.probe(*section, endpoint),
+            Action::SkipImage => self.skip_image(),
+            Action::Project(folder) => self.project(Path::new(folder)),
+            Action::Cancel | Action::Complete => Ok(Value::Null),
+        }
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, Failure> {
+        let body = body.map(|value| value.to_string()).unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = crate::client::unix_request(&self.socket, &request).map_err(|_| transport_failure())?;
+        let (status, text) = crate::client::split_response(&raw).map_err(|_| transport_failure())?;
+        let value: Value = serde_json::from_str(&text).map_err(|_| transport_failure())?;
+        if status == 200 || status == 201 {
+            Ok(value)
+        } else {
+            Err(Failure::response(&value))
+        }
+    }
+}
+
+fn transport_failure() -> Failure {
+    Failure { field: None, reason: "connection".into() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Engine,
+    Image,
+    Project,
+    Configured,
+}
+
+impl Step {
+    pub fn from_bootstrap(value: &Value) -> Result<Self, &'static str> {
+        match (value["state"].as_str(), value["step"].as_str()) {
+            (Some("configured"), None) => Ok(Self::Configured),
+            (Some("unconfigured" | "rerun"), Some("engine")) => Ok(Self::Engine),
+            (Some("unconfigured" | "rerun"), Some("image")) => Ok(Self::Image),
+            (Some("unconfigured" | "rerun"), Some("project")) => Ok(Self::Project),
+            _ => Err("The daemon returned an unrecognized setup state."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Save(Section, Endpoint),
+    Probe(Section, Endpoint),
+    SkipImage,
+    Project(String),
+    Cancel,
+    Complete,
+}
+
+#[derive(Default)]
+pub struct Fields {
+    pub base_url: TextEdit,
+    pub model: TextEdit,
+    pub key_file: TextEdit,
+    pub key_status: String,
+    status_path: String,
+}
+
+impl Fields {
+    fn from_config(value: &Value, engine: bool) -> Self {
+        let key = &value["key"];
+        let key_status = match (key["set"].as_bool(), key["usable"].as_bool()) {
+            (Some(false), _) => "Key not set",
+            (Some(true), Some(true)) => "Key set and usable",
+            (Some(true), _) => "Key set but not usable",
+            _ => "Key status unavailable",
+        };
+        Self {
+            base_url: TextEdit::new(value["base_url"].as_str().unwrap_or_default().to_owned()),
+            model: TextEdit::new({
+                let model = value["model"].as_str().unwrap_or_default();
+                if engine { model.strip_prefix("monkey/").unwrap_or(model) } else { model }.to_owned()
+            }),
+            key_file: TextEdit::new(key["path"].as_str().unwrap_or_default().to_owned()),
+            key_status: key_status.into(),
+            status_path: key["path"].as_str().unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            base_url: self.base_url.text.clone(),
+            model: self.model.text.clone(),
+            key_file: self.key_file.text.clone(),
+        }
+    }
+}
+
+pub struct Flow {
+    pub step: Step,
+    pub rerun: bool,
+    pub engine: Fields,
+    pub image: Fields,
+    pub folder: TextEdit,
+    pub error: Option<Failure>,
+    pub probe: Option<String>,
+    pub pending: Option<Action>,
+    pub busy: bool,
+}
+
+impl Flow {
+    pub fn new(bootstrap: &Value, config: &Value, rerun: bool) -> Result<Self, &'static str> {
+        Ok(Self {
+            step: Step::from_bootstrap(bootstrap)?,
+            rerun,
+            engine: Fields::from_config(&config["engine"], true),
+            image: Fields::from_config(&config["image"], false),
+            folder: TextEdit::default(),
+            error: None,
+            probe: None,
+            pending: None,
+            busy: false,
+        })
+    }
+
+    fn emit(&mut self, action: Action) {
+        if !self.busy {
+            self.error = None;
+            self.probe = None;
+            self.busy = !matches!(action, Action::Cancel | Action::Complete);
+            self.pending = Some(action);
+        }
+    }
+
+    pub fn take_action(&mut self) -> Option<Action> {
+        self.pending.take()
+    }
+
+    pub fn failed(&mut self, failure: Failure) {
+        self.busy = false;
+        self.error = Some(failure);
+    }
+
+    pub fn saved(&mut self, action: &Action, response: &Value) -> Result<(), &'static str> {
+        self.busy = false;
+        self.error = None;
+        match action {
+            Action::Probe(..) => {
+                self.probe = Some(probe_message(response["state"].as_str().unwrap_or("")).into());
+            }
+            Action::Save(Section::Engine, _) | Action::Save(Section::Image, _) | Action::SkipImage => {
+                self.engine = Fields::from_config(&response["engine"], true);
+                self.image = Fields::from_config(&response["image"], false);
+                self.step = if self.rerun {
+                    match action {
+                        Action::Save(Section::Engine, _) => Step::Image,
+                        _ => Step::Project,
+                    }
+                } else {
+                    Step::from_bootstrap(&response["bootstrap"])?
+                };
+            }
+            Action::Project(_) => self.step = Step::Configured,
+            Action::Cancel | Action::Complete => {}
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) {
+        match self.step {
+            Step::Engine => self.emit(Action::Save(Section::Engine, self.engine.endpoint())),
+            Step::Image => self.emit(Action::Save(Section::Image, self.image.endpoint())),
+            Step::Project => self.emit(Action::Project(self.folder.text.clone())),
+            Step::Configured => self.emit(Action::Complete),
+        }
+    }
+
+    fn probe(&mut self) {
+        match self.step {
+            Step::Engine => self.emit(Action::Probe(Section::Engine, self.engine.endpoint())),
+            Step::Image => self.emit(Action::Probe(Section::Image, self.image.endpoint())),
+            _ => {}
+        }
+    }
+
+    fn back(&mut self) {
+        if !self.busy {
+            self.error = None;
+            self.probe = None;
+            self.step = match self.step {
+                Step::Image => Step::Engine,
+                Step::Project => Step::Image,
+                other => other,
+            };
+        }
+    }
+}
+
+fn label(key: &str, value: impl Into<String>) -> El {
+    text(value.into()).key(key.to_owned()).font(theme::BODY).color(theme::text()).wrap()
+}
+
+fn control(key: &'static str, title: &'static str, action: fn(&mut Flow)) -> El {
+    row().key(key).px(12.0).py(8.0).fill(theme::raised())
+        .on_press(action)
+        .child(text(title).key(format!("{key}-label")).font(theme::LABEL).color(theme::text()))
+}
+
+fn field(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit) -> El {
+    col().key(format!("{key}-group")).w_full().gap(4.0)
+        .child(text(title).key(format!("{key}-label")).font(theme::SMALL).color(theme::muted()))
+        .child(text_input(edit, theme::BODY).key(key).label_static(title).single_line()
+            .w_full().on_edit(bind))
+}
+
+pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
+    let title = match flow.step {
+        Step::Engine => "Set up your text model",
+        Step::Image => "Set up images",
+        Step::Project => "Choose your first project",
+        Step::Configured => "Setup complete",
+    };
+    let mut body = col().key("setup-body").w(theme::MEASURE).shrink().pt(44.0).pb(32.0).gap(16.0)
+        .child(text(title).key("setup-title").font(theme::TITLE).color(theme::text()).wrap());
+    match flow.step {
+        Step::Engine | Step::Image => {
+            let fields = if flow.step == Step::Engine { &flow.engine } else { &flow.image };
+            type Binding = fn(&mut Flow) -> &mut TextEdit;
+            let (base, model, key): (Binding, Binding, Binding) = if flow.step == Step::Engine {
+                (|s| &mut s.engine.base_url, |s| &mut s.engine.model, |s| &mut s.engine.key_file)
+            } else {
+                (|s| &mut s.image.base_url, |s| &mut s.image.model, |s| &mut s.image.key_file)
+            };
+            body = body.child(label("setup-description", if flow.step == Step::Image {
+                "Optional. Skip to keep any existing image endpoint."
+            } else {
+                "Connect a text model. Enter the path to a local key file, not the key itself."
+            }))
+                .child(field("setup-url", "Endpoint URL", &fields.base_url, base))
+                .child(field("setup-model", "Model", &fields.model, model))
+                .child(field("setup-key", "Key file path", &fields.key_file, key))
+                .child(label("setup-key-status", if fields.key_file.text == fields.status_path {
+                    &fields.key_status
+                } else {
+                    "Key status is for the saved path; save to check this path."
+                }));
+        }
+        Step::Project => {
+            body = body.child(label("setup-project-description", "Choose an absolute folder path. A default bot is created with the project."))
+                .child(field("setup-folder", "Project folder", &flow.folder, |s| &mut s.folder));
+        }
+        Step::Configured => {
+            body = body.child(label("setup-configured", "Your setup is configured."));
+        }
+    }
+    if let Some(error) = &flow.error {
+        body = body.child(text(error.message()).key("setup-error").font(theme::BODY).color(theme::danger()).wrap());
+    }
+    if let Some(probe) = &flow.probe {
+        body = body.child(label("setup-probe-result", probe));
+    }
+    if flow.busy {
+        body = body.child(label("setup-busy", "Working…"));
+    } else {
+        let mut actions = row().key("setup-actions").gap(8.0);
+        if matches!(flow.step, Step::Image | Step::Project) {
+            actions = actions.child(control("setup-back", "Back", Flow::back));
+        }
+        if matches!(flow.step, Step::Engine | Step::Image) {
+            actions = actions.child(control("setup-test", "Test connection", Flow::probe));
+        }
+        if flow.step == Step::Image {
+            actions = actions.child(control("setup-skip", "Skip images", |s| s.emit(Action::SkipImage)));
+        }
+        actions = actions.child(control("setup-save", if flow.step == Step::Configured { "Continue" } else { "Save and continue" }, Flow::save));
+        if flow.rerun {
+            actions = actions.child(control("setup-cancel", "Cancel", |s| s.emit(Action::Cancel)));
+        }
+        body = body.child(actions);
+    }
+    col().key("setup").w_full().h_full().fill(theme::ground())
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(row().key("setup-column").w_full().justify_center().child(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        writes: Vec<Action>,
+    }
+
+    impl Fake {
+        fn run(&mut self, flow: &mut Flow, response: Value) {
+            let action = flow.take_action().expect("action");
+            self.writes.push(action.clone());
+            flow.saved(&action, &response).expect("fixture response");
+        }
+    }
+
+    fn config(step: &str) -> Value {
+        json!({
+            "bootstrap":{"state":"unconfigured","step":step},
+            "engine":{"base_url":"http://localhost/v1","model":"monkey/text",
+                "key":{"path":"/state/text.key","set":true,"usable":true}},
+            "image":{"base_url":"http://localhost/image","model":"image",
+                "key":{"path":"/state/image.key","set":true,"usable":false}}
+        })
+    }
+
+    #[test]
+    fn fake_flow_resumes_and_only_writes_on_explicit_actions() {
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"image"}), &config("image"), false).unwrap();
+        let mut fake = Fake { writes: vec![] };
+        assert_eq!(flow.step, Step::Image);
+        assert_eq!(flow.engine.model.text, "text");
+        assert_eq!(flow.image.key_status, "Key set but not usable");
+        flow.back();
+        assert!(flow.take_action().is_none());
+        flow.save();
+        fake.run(&mut flow, config("image"));
+        assert_eq!(flow.step, Step::Image);
+        flow.emit(Action::SkipImage);
+        fake.run(&mut flow, config("project"));
+        assert_eq!(flow.image.base_url.text, "http://localhost/image");
+        assert_eq!(flow.step, Step::Project);
+        flow.folder = TextEdit::new("/home/person/project");
+        flow.save();
+        fake.run(&mut flow, json!({"project":"p","default_bot":"b"}));
+        assert_eq!(flow.step, Step::Configured);
+        assert!(matches!(fake.writes.as_slice(), [Action::Save(Section::Engine, _), Action::SkipImage, Action::Project(_)]));
+    }
+
+    #[test]
+    fn rerun_cancel_and_probe_do_not_save() {
+        let mut flow = Flow::new(&json!({"state":"rerun","step":"engine"}), &config("engine"), true).unwrap();
+        let mut fake = Fake { writes: vec![] };
+        flow.probe();
+        fake.run(&mut flow, json!({"state":"refused_key"}));
+        assert_eq!(flow.probe.as_deref(), Some("The endpoint refused the key."));
+        flow.emit(Action::Cancel);
+        assert_eq!(flow.take_action(), Some(Action::Cancel));
+        assert!(matches!(fake.writes.as_slice(), [Action::Probe(Section::Engine, _)]));
+        assert_eq!(Step::from_bootstrap(&json!({"state":"configured","step":null})), Ok(Step::Configured));
+    }
+
+    #[test]
+    fn endpoint_sends_only_path_and_configuration() {
+        let endpoint = Endpoint {
+            base_url: "https://example.test/v1".into(),
+            model: "model".into(),
+            key_file: "/state/model.key".into(),
+        };
+        assert_eq!(endpoint.body(), json!({
+            "base_url": "https://example.test/v1",
+            "model": "model",
+            "key_file": "/state/model.key"
+        }));
+    }
+
+    #[test]
+    fn failures_do_not_surface_provider_body() {
+        let error = Failure::response(&json!({
+            "field": "key_file", "reason": "insecure", "body": "sensitive provider response"
+        }));
+        assert_eq!(error.field.as_deref(), Some("key_file"));
+        assert_eq!(error.message(), "The key file must have permissions 0600.");
+        assert!(!format!("{error:?}").contains("sensitive provider response"));
+    }
+
+    #[test]
+    fn probe_causes_are_distinct() {
+        let states = ["ok", "unreachable", "tls", "refused_key", "model_missing", "rate_limited", "probe_failed"];
+        let messages: std::collections::HashSet<_> = states.iter().map(|state| probe_message(state)).collect();
+        assert_eq!(messages.len(), states.len());
+    }
+}

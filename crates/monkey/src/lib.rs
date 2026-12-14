@@ -8,6 +8,7 @@ pub mod demo;
 pub mod mark;
 pub mod markdown;
 pub mod mermaid;
+pub mod onboarding;
 pub mod parts;
 pub mod shortcuts;
 pub mod sigil;
