@@ -343,16 +343,26 @@ fn label(key: &str, value: impl Into<String>) -> El {
 }
 
 fn control(key: &'static str, title: &'static str, action: fn(&mut Flow)) -> El {
-    row().key(key).px(12.0).py(8.0).fill(theme::raised())
+    let primary = key == "setup-save";
+    row().key(key).px(12.0).py(8.0).fill(if primary { theme::raised() } else { theme::clear() })
         .on_press(action)
-        .child(text(title).key(format!("{key}-label")).font(theme::LABEL).color(theme::text()))
+        .child(text(title).key(format!("{key}-label")).font(theme::LABEL)
+            .color(if key == "setup-cancel" { theme::muted() } else { theme::text() }))
 }
 
 fn field(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit) -> El {
+    let placeholder = match key {
+        "setup-url" => "Enter an endpoint URL",
+        "setup-model" => "Enter a model ID",
+        "setup-key" => "Enter an absolute key file path",
+        _ => "Enter an absolute folder path",
+    };
     col().key(format!("{key}-group")).w_full().gap(4.0)
         .child(text(title).key(format!("{key}-label")).font(theme::SMALL).color(theme::muted()))
         .child(text_input(edit, theme::BODY).key(key).label_static(title).single_line()
-            .w_full().on_edit(bind))
+            .w_full().h(36.0).color(theme::text()).placeholder(placeholder, theme::muted())
+            .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::line() })
+            .on_edit(bind))
 }
 
 pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
@@ -362,7 +372,16 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
         Step::Project => "Choose your first project",
         Step::Configured => "Setup complete",
     };
+    let position = match flow.step {
+        Step::Engine => "1 of 3 · Text model",
+        Step::Image => "2 of 3 · Images",
+        Step::Project => "3 of 3 · Project",
+        Step::Configured => "Setup complete",
+    };
     let mut body = col().key("setup-body").w(theme::MEASURE).shrink().pt(44.0).pb(32.0).gap(16.0)
+        .child(row().key("setup-identity").w_full().gap(12.0).center_y()
+            .child(crate::mark::wordmark(13.0, theme::muted()).key("setup-wordmark"))
+            .child(text(position).key("setup-position").font(theme::SMALL).color(theme::muted())))
         .child(text(title).key("setup-title").font(theme::TITLE).color(theme::text()).wrap());
     match flow.step {
         Step::Engine | Step::Image => {
@@ -379,16 +398,21 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
                 "Connect a text model. Enter the path to a local key file, not the key itself."
             }));
             if fields.needs_reentry {
-                body = body.child(label("setup-reentry", "The existing endpoint was configured outside Monkey and must be entered here to continue."));
+                body = body.child(text("The existing endpoint was configured outside Monkey and must be entered here to continue.")
+                    .key("setup-reentry").font(theme::SMALL).color(theme::muted()).wrap());
             }
             body = body.child(field("setup-url", "Endpoint URL", &fields.base_url, base))
                 .child(field("setup-model", "Model", &fields.model, model))
-                .child(field("setup-key", "Key file path", &fields.key_file, key))
-                .child(label("setup-key-status", if fields.key_file.text == fields.status_path {
-                    &fields.key_status
-                } else {
+                .child(field("setup-key", "Key file path", &fields.key_file, key));
+            body = if fields.key_file.text == fields.status_path && fields.key_status == "Key set but not usable" {
+                body.child(row().key("setup-key-status").child(text("Key set but ").key("setup-key-prefix")
+                    .font(theme::SMALL).color(theme::muted()))
+                    .child(text("not usable").key("setup-key-unusable").font(theme::SMALL).color(theme::danger())))
+            } else {
+                body.child(text(if fields.key_file.text == fields.status_path { &fields.key_status } else {
                     "Key status is for the saved path; save to check this path."
-                }));
+                }).key("setup-key-status").font(theme::SMALL).color(theme::muted()).wrap())
+            };
         }
         Step::Project => {
             body = body.child(label("setup-project-description", "Choose an absolute folder path. A default bot is created with the project."))
