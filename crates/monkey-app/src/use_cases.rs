@@ -802,6 +802,29 @@ pub fn live_project(
     })
 }
 
+/// One stored thread's live projection, whether or not it belongs to a project.
+pub fn live_thread(
+    store: &dyn ProjectStore,
+    live: &Live,
+    bot: &str,
+    thread: &str,
+) -> Result<LiveThread, UseCaseError> {
+    let found = store.thread(&Id::parse(bot)?, &Id::parse(thread)?)?;
+    let open_asks = store
+        .asks(found.bot(), found.id())?
+        .iter()
+        .filter(|ask| ask.resolution().is_open())
+        .count();
+    let view = live.view(found.bot(), found.id());
+    Ok(LiveThread {
+        bot: found.bot().clone(),
+        thread: found.id().clone(),
+        status: crate::live::activity(&view, open_asks),
+        open_asks,
+        view,
+    })
+}
+
 /// The transcript row that holds one tool call's output.
 ///
 /// Once a turn settles the live projection is gone, so a fetch of a call's
