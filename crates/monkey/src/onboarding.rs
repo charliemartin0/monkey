@@ -178,17 +178,25 @@ fn transport_failure() -> Failure {
     Failure { field: None, reason: "connection".into() }
 }
 
-fn omp_notice(omp: &Value) -> Option<String> {
+pub struct OmpNotice {
+    pub problem: &'static str,
+    pub bin: String,
+    pub expected_version: String,
+}
+
+fn omp_notice(omp: &Value) -> Option<OmpNotice> {
     let problem = match omp["status"].as_str()? {
-        "missing" => "could not be found",
-        "incompatible" => "has an incompatible version",
-        "timeout" => "did not answer the version check in time",
-        "error" => "failed the version check",
+        "missing" => "omp could not be found.",
+        "incompatible" => "omp has an incompatible version.",
+        "timeout" => "The omp version check timed out.",
+        "error" => "The omp version check failed.",
         _ => return None,
     };
-    let bin = omp["bin"].as_str().unwrap_or("the configured executable");
-    let version = omp["expected_version"].as_str().unwrap_or("the expected version");
-    Some(format!("Endpoint settings were saved, but {bin} {problem}; version {version} is required. The previous engine binding remains active. Fix the executable and save this step again to recheck."))
+    Some(OmpNotice {
+        problem,
+        bin: omp["bin"].as_str().unwrap_or("the configured executable").into(),
+        expected_version: omp["expected_version"].as_str().unwrap_or("unknown").into(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,7 +291,7 @@ pub struct Flow {
     pub probe: Option<String>,
     pub pending: Option<Action>,
     pub busy: bool,
-    pub omp_notice: Option<String>,
+    pub omp_notice: Option<OmpNotice>,
 }
 
 impl Flow {
@@ -501,7 +509,15 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
         }
     }
     if let Some(notice) = &flow.omp_notice && flow.step == Step::Engine {
-        body = body.child(text(notice.clone()).key("setup-omp-status").font(theme::SMALL).color(theme::danger()).wrap());
+        body = body.child(col().key("setup-omp-status").w_full().gap(4.0)
+            .child(text("Settings saved.").key("setup-omp-saved").font(theme::SMALL).color(theme::text()))
+            .child(text(notice.problem).key("setup-omp-problem").font(theme::SMALL).color(theme::danger()).wrap())
+            .child(text("Fix this binary:").key("setup-omp-fix").font(theme::SMALL).color(theme::muted()))
+            .child(text(notice.bin.clone()).key("setup-omp-bin").font(theme::SMALL).color(theme::text()).wrap())
+            .child(row().key("setup-omp-version-row").gap(4.0)
+                .child(text("Expected version:").key("setup-omp-version-label").font(theme::SMALL).color(theme::muted()))
+                .child(text(notice.expected_version.clone()).key("setup-omp-version").font(theme::SMALL).color(theme::text()).wrap()))
+            .child(text("Save this step again to recheck.").key("setup-omp-retry").font(theme::SMALL).color(theme::muted()).wrap()));
     }
     if let Some(error) = &flow.error && !matches!(error.field.as_deref(), Some("context_window" | "max_output_tokens")) {
         body = body.child(text(error.message()).key("setup-error").font(theme::BODY).color(theme::danger()).wrap());
@@ -642,8 +658,10 @@ mod tests {
             response["engine"]["omp"] = json!({"status":status,"bin":"/opt/omp","expected_version":"19.6.1"});
             flow.saved(&action, &response).unwrap();
             assert_eq!(flow.step, Step::Engine);
-            let notice = flow.omp_notice.as_deref().unwrap();
-            assert!(notice.contains("saved") && notice.contains("/opt/omp") && notice.contains("19.6.1") && notice.contains("previous engine binding"));
+            let notice = flow.omp_notice.as_ref().unwrap();
+            assert_eq!(notice.bin, "/opt/omp");
+            assert_eq!(notice.expected_version, "19.6.1");
+            assert!(notice.problem.starts_with("omp") || notice.problem.starts_with("The omp"));
         }
     }
 
