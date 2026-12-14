@@ -311,7 +311,10 @@ impl Session for ModelTurn {
             other => EngineError::Failed(other.to_string()),
         })?;
         let mut events = self.events.lock().unwrap();
-        events.push_back(EngineEvent::Text { text: reply });
+        events.push_back(EngineEvent::Text {
+            id: "msg-1".into(),
+            text: reply,
+        });
         events.push_back(EngineEvent::Settled);
         Ok(())
     }
@@ -736,6 +739,7 @@ impl Session for FakeTurn {
             0 if self.script.plain => {
                 *step = 2;
                 EngineEvent::Text {
+                    id: "msg-2".into(),
                     text: "straight answer".into(),
                 }
             }
@@ -760,6 +764,7 @@ impl Session for FakeTurn {
                 Some(answer) => {
                     *step = 2;
                     EngineEvent::Text {
+                        id: "msg-4".into(),
                         text: format!("you said {answer}"),
                     }
                 }
@@ -1096,12 +1101,14 @@ impl Session for HeldTurn {
                 drop(step);
                 std::thread::sleep(wait.min(Duration::from_millis(10)));
                 return Ok(Some(EngineEvent::TextDelta {
+                    id: "msg-2".into(),
                     text: "half ".into(),
                 }));
             }
             1 => {
                 *step = 2;
                 EngineEvent::Text {
+                    id: "msg-2".into(),
                     text: "half an answer".into(),
                 }
             }
@@ -1191,6 +1198,17 @@ fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
         );
         assert_eq!(view.queued, 2, "a message typed mid-turn is counted");
 
+        // The block is named now, and that name is the entry's name.
+        let streamed = view
+            .message_id
+            .clone()
+            .expect("the block carries the message id it is becoming");
+        assert_eq!(
+            streamed,
+            monkey_app::live::message_id("msg-2", FixedClock.now()).unwrap(),
+            "the id is the engine's name, and the turn's"
+        );
+
         let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
         assert_eq!(project_view.threads.len(), 1);
         assert_eq!(project_view.threads[0].status, Activity::Working);
@@ -1199,10 +1217,16 @@ fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
         engine.release.store(true, Ordering::SeqCst);
         let turn = turn.join().unwrap().unwrap();
         assert_eq!(turn.answer.text(), "half an answer");
+        assert_eq!(
+            turn.answer.id(),
+            &streamed,
+            "one identity across the settle: the stored entry is the block"
+        );
 
         let view = live.view(&id, &thread);
         assert!(view.settled, "a settled turn leaves nothing live: {view:?}");
         assert!(view.text.is_empty());
+        assert!(view.message_id.is_none(), "a settled block is nobody's row");
         assert_eq!(live.running(), 0);
 
         let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
@@ -1306,4 +1330,164 @@ fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
         "the newest settled ask leads"
     );
     assert_eq!(asks.open.len(), 0);
+}
+
+// ---- a tool call, in the store and on the wire ----
+
+/// An engine that runs one command and then answers.
+struct ToolsEngine;
+
+impl Engine for ToolsEngine {
+    fn open(&self, _request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Ok(Arc::new(ToolsTurn {
+            step: Mutex::new(0),
+        }))
+    }
+}
+
+struct ToolsTurn {
+    step: Mutex<usize>,
+}
+
+/// `seq 1 n` as the engine reports it: every line, each one terminated.
+fn numbers(count: usize) -> String {
+    (1..=count).map(|line| format!("{line}\n")).collect()
+}
+
+impl Session for ToolsTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        let mut step = self.step.lock().unwrap();
+        let event = match *step {
+            0 => {
+                *step = 1;
+                EngineEvent::Started
+            }
+            1 => {
+                *step = 2;
+                EngineEvent::ToolStarted {
+                    call: "call_1".into(),
+                    name: "bash".into(),
+                    summary: "seq 1 40".into(),
+                }
+            }
+            2 => {
+                *step = 3;
+                EngineEvent::ToolUpdate {
+                    call: "call_1".into(),
+                    output: numbers(10),
+                }
+            }
+            3 => {
+                *step = 4;
+                EngineEvent::Tool {
+                    call: "call_1".into(),
+                    name: "bash".into(),
+                    command: "seq 1 40".into(),
+                    output: numbers(40),
+                    is_error: false,
+                }
+            }
+            4 => {
+                *step = 5;
+                EngineEvent::Text {
+                    id: "msg-6".into(),
+                    text: "all forty lines are there".into(),
+                }
+            }
+            5 => {
+                *step = 6;
+                EngineEvent::Settled
+            }
+            _ => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+#[test]
+fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/tools").unwrap();
+    let id = project.id().clone();
+    let thread = project.first_thread().id().clone();
+
+    let turn = use_cases::take_turn(
+        &store,
+        &ToolsEngine,
+        &FixedClock,
+        id.as_str(),
+        thread.as_str(),
+        "count to forty",
+    )
+    .unwrap();
+    assert_eq!(turn.answer.text(), "all forty lines are there");
+
+    let project = store.project(&id).unwrap();
+    let entries = project.thread(&thread).unwrap().entries();
+    let row = entries
+        .iter()
+        .find(|entry| {
+            entry.parts().iter().any(|part| {
+                matches!(part, monkey_domain::Part::Tool { call, .. } if call == "call_1")
+            })
+        })
+        .expect("the call is a row of the transcript, not just a live line");
+    match &row.parts()[0] {
+        monkey_domain::Part::Tool {
+            call,
+            name,
+            command,
+            output,
+        } => {
+            assert_eq!(call, "call_1");
+            assert_eq!(name, "bash");
+            assert_eq!(command, "seq 1 40");
+            assert_eq!(output.len(), 40, "the store keeps every line, not the tail");
+            assert_eq!(output[39], "40");
+        }
+        other => panic!("unexpected part: {other:?}"),
+    }
+
+    let found = use_cases::tool_entry(&store, id.as_str(), thread.as_str(), "call_1").unwrap();
+    assert_eq!(
+        found.as_ref(),
+        Some(row.id()),
+        "a settled fetch points at the row that now holds the output"
+    );
+    assert_eq!(
+        use_cases::tool_entry(&store, id.as_str(), thread.as_str(), "nobody").unwrap(),
+        None
+    );
 }

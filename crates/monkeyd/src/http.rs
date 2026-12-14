@@ -18,6 +18,7 @@ pub struct Request {
 pub struct Response {
     pub status: u16,
     pub body: String,
+    pub content_type: &'static str,
 }
 
 impl Response {
@@ -25,6 +26,17 @@ impl Response {
         Response {
             status,
             body: value.to_string(),
+            content_type: "application/json; charset=utf-8",
+        }
+    }
+
+    /// A body that is the thing itself rather than JSON about it: a tool's own
+    /// output, read the way the command wrote it.
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        Response {
+            status,
+            body: body.into(),
+            content_type: "text/plain; charset=utf-8",
         }
     }
 
@@ -47,6 +59,7 @@ impl Response {
             404 => "Not Found",
             405 => "Method Not Allowed",
             409 => "Conflict",
+            410 => "Gone",
             502 => "Bad Gateway",
             503 => "Service Unavailable",
             _ => "Internal Server Error",
@@ -127,9 +140,10 @@ pub fn read_request(stream: &mut UnixStream) -> io::Result<Option<Request>> {
 
 pub fn write_response(stream: &mut UnixStream, response: &Response) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.status,
         response.reason(),
+        response.content_type,
         response.body.len()
     );
     stream.write_all(head.as_bytes())?;

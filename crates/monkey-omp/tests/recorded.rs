@@ -69,7 +69,7 @@ fn every_recorded_frame_decodes_and_the_fanout_reads_as_one_turn() {
     let text: Vec<&String> = events
         .iter()
         .filter_map(|event| match event {
-            EngineEvent::Text { text } => Some(text),
+            EngineEvent::Text { text, .. } => Some(text),
             _ => None,
         })
         .collect();

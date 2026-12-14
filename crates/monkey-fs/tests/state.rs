@@ -60,7 +60,10 @@ impl Session for EchoTurn {
             other => EngineError::Failed(other.to_string()),
         })?;
         let mut events = self.events.lock().unwrap();
-        events.push_back(EngineEvent::Text { text: reply });
+        events.push_back(EngineEvent::Text {
+            id: String::new(),
+            text: reply,
+        });
         events.push_back(EngineEvent::Settled);
         Ok(())
     }
@@ -178,6 +181,12 @@ fn a_multi_part_entry_round_trips_through_the_store() {
 
     let parts = vec![
         Part::text("Numbers for the week."),
+        Part::Tool {
+            call: "call_1".into(),
+            name: "bash".into(),
+            command: "seq 1 2".into(),
+            output: vec!["1".into(), "2".into()],
+        },
         Part::table(
             vec!["day".into(), "requests".into()],
             vec![vec!["mon".into(), "3".into()]],

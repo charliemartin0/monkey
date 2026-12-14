@@ -64,6 +64,9 @@ pub fn draft(id: Id, ui: &UiRequest) -> Option<AskDraft> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Projection {
     roster: BTreeMap<String, Subagent>,
+    /// What each running call said it was about to do, kept from its start
+    /// frame: the end frame names the call but does not repeat its arguments.
+    commands: BTreeMap<String, String>,
 }
 
 impl Projection {
@@ -91,6 +94,7 @@ impl Projection {
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
                         .map(|text| vec![EngineEvent::TextDelta {
+                            id: message_id(value),
                             text: text.to_string(),
                         }])
                         .unwrap_or_default(),
@@ -108,38 +112,40 @@ impl Projection {
                 if text.trim().is_empty() {
                     return Vec::new();
                 }
-                vec![EngineEvent::Text { text }]
+                vec![EngineEvent::Text {
+                    id: message_id(value),
+                    text,
+                }]
             }
-            "tool_execution_start" => vec![EngineEvent::ToolStarted {
-                call: value
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                name: value
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string(),
-                summary: tool_start_summary(value),
+            "tool_execution_start" => {
+                let call = call_id(value);
+                let summary = tool_start_summary(value);
+                self.commands.insert(call.clone(), summary.clone());
+                vec![EngineEvent::ToolStarted {
+                    call,
+                    name: tool_name(value),
+                    summary,
+                }]
+            }
+            // A running tool repeats its output so far rather than appending a
+            // piece, so this is a snapshot to replace the last one.
+            "tool_execution_update" => vec![EngineEvent::ToolUpdate {
+                call: call_id(value),
+                output: result_text(value.get("partialResult").unwrap_or(&Value::Null)),
             }],
-            "tool_execution_end" => vec![EngineEvent::Tool {
-                call: value
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                name: value
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string(),
-                summary: tool_summary(value),
-                is_error: value
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            }],
+            "tool_execution_end" => {
+                let call = call_id(value);
+                vec![EngineEvent::Tool {
+                    call: call.clone(),
+                    name: tool_name(value),
+                    command: self.commands.remove(&call).unwrap_or_default(),
+                    output: result_text(value.get("result").unwrap_or(&Value::Null)),
+                    is_error: value
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }]
+            }
             "prompt_result" => {
                 let status = value.get("status").and_then(Value::as_str).unwrap_or_default();
                 if status != "error" {
@@ -235,11 +241,36 @@ fn tool_start_summary(value: &Value) -> String {
     shorten(text)
 }
 
-/// What a tool did, short enough for a transcript row.
-fn tool_summary(value: &Value) -> String {
-    let text = value
-        .get("result")
-        .and_then(|result| result.get("content"))
+/// The engine's name for the message a frame belongs to, when it gave one.
+fn message_id(value: &Value) -> String {
+    value
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn call_id(value: &Value) -> String {
+    value
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn tool_name(value: &Value) -> String {
+    value
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_string()
+}
+
+/// Everything a tool result carries as text, in full: the live route bounds
+/// what a poll carries, the transcript keeps every line.
+fn result_text(result: &Value) -> String {
+    result
+        .get("content")
         .and_then(Value::as_array)
         .map(|blocks| {
             blocks
@@ -248,15 +279,7 @@ fn tool_summary(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .or_else(|| {
-            value
-                .get("args")
-                .and_then(|args| args.get("command"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    shorten(&text)
+        .unwrap_or_default()
 }
 
 /// One line, at most 200 characters, ending in an ellipsis when cut.
@@ -340,7 +363,26 @@ mod tests {
         assert_eq!(
             projection.event(&frame),
             vec![EngineEvent::Text {
+                id: "msg-14".to_string(),
                 text: "the answer".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_delta_carries_the_name_of_the_message_it_belongs_to() {
+        let mut projection = Projection::new();
+        let frame = json!({
+            "type": "message_update",
+            "messageId": "msg-2",
+            "message": { "role": "assistant", "content": [] },
+            "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": "ok" }
+        });
+        assert_eq!(
+            projection.event(&frame),
+            vec![EngineEvent::TextDelta {
+                id: "msg-2".to_string(),
+                text: "ok".to_string()
             }]
         );
     }
@@ -402,8 +444,8 @@ mod tests {
             }]
         );
 
-        // The end frame carries the same call id, so the live view can drop exactly
-        // the call that finished.
+        // The end frame names the same call, and the command is the one its own
+        // start frame carried: the end frame does not repeat the arguments.
         let end = json!({
             "type": "tool_execution_end",
             "toolCallId": "toolu_123",
@@ -411,13 +453,16 @@ mod tests {
             "isError": false,
             "result": { "content": [{ "type": "text", "text": "total 0" }] }
         });
-        match projection.event(&end).as_slice() {
-            [EngineEvent::Tool { call, summary, .. }] => {
-                assert_eq!(call, "toolu_123");
-                assert_eq!(summary, "total 0");
-            }
-            other => panic!("unexpected events: {other:?}"),
-        }
+        assert_eq!(
+            projection.event(&end),
+            vec![EngineEvent::Tool {
+                call: "toolu_123".to_string(),
+                name: "bash".to_string(),
+                command: "ls -la".to_string(),
+                output: "total 0".to_string(),
+                is_error: false,
+            }]
+        );
     }
 
     #[test]
@@ -448,28 +493,43 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_result_is_shortened_for_a_row() {
+    fn a_tool_result_is_carried_whole_and_an_update_is_a_snapshot() {
         let mut projection = Projection::new();
         let long = "x".repeat(400);
-        let frame = json!({
+        let end = json!({
             "type": "tool_execution_end",
+            "toolCallId": "c9",
             "toolName": "bash",
             "isError": false,
             "result": { "content": [{ "type": "text", "text": long }] }
         });
-        match projection.event(&frame).as_slice() {
+        match projection.event(&end).as_slice() {
             [EngineEvent::Tool {
                 name,
-                summary,
+                output,
                 is_error,
                 ..
             }] => {
                 assert_eq!(name, "bash");
                 assert!(!is_error);
-                assert!(summary.chars().count() <= 201, "{summary}");
-                assert!(summary.ends_with('…'));
+                assert_eq!(output.chars().count(), 400, "nothing is cut for a row");
             }
             other => panic!("unexpected events: {other:?}"),
         }
+
+        let update = json!({
+            "type": "tool_execution_update",
+            "toolCallId": "c9",
+            "toolName": "bash",
+            "args": { "command": "seq 1 40" },
+            "partialResult": { "content": [{ "type": "text", "text": "1\n2\n3\n" }] }
+        });
+        assert_eq!(
+            projection.event(&update),
+            vec![EngineEvent::ToolUpdate {
+                call: "c9".to_string(),
+                output: "1\n2\n3\n".to_string(),
+            }]
+        );
     }
 }

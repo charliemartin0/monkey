@@ -105,10 +105,12 @@ pub trait Session: Send + Sync {
 pub enum EngineEvent {
     /// The engine started working on the prompt.
     Started,
-    /// A piece of the answer as it streams.
-    TextDelta { text: String },
-    /// One finished assistant message.
-    Text { text: String },
+    /// A piece of the answer as it streams. `id` is the engine's name for the
+    /// message this piece belongs to, if it gave one.
+    TextDelta { id: String, text: String },
+    /// One finished assistant message, under the same engine id its deltas came
+    /// with.
+    Text { id: String, text: String },
     /// A tool started, and is running until [`EngineEvent::Tool`] names the same
     /// call. `summary` is what the engine said it was about to do.
     ToolStarted {
@@ -116,11 +118,17 @@ pub enum EngineEvent {
         name: String,
         summary: String,
     },
-    /// A tool ran.
+    /// What a running tool has printed so far, as a snapshot rather than a piece.
+    ToolUpdate {
+        call: String,
+        output: String,
+    },
+    /// A tool ran: what it was asked to do, and everything it printed.
     Tool {
         call: String,
         name: String,
-        summary: String,
+        command: String,
+        output: String,
         is_error: bool,
     },
     /// The engine is blocked until the person answers.

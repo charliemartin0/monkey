@@ -224,6 +224,14 @@ pub enum PartDto {
         title: String,
         body: String,
     },
+    /// A tool call as the transcript keeps it: finished, with every line it
+    /// printed.
+    Tool {
+        call: String,
+        name: String,
+        command: String,
+        output: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -481,6 +489,17 @@ fn part_from_domain(part: &Part) -> PartDto {
             title: title.clone(),
             body: body.clone(),
         },
+        Part::Tool {
+            call,
+            name,
+            command,
+            output,
+        } => PartDto::Tool {
+            call: call.clone(),
+            name: name.clone(),
+            command: command.clone(),
+            output: output.clone(),
+        },
     }
 }
 
@@ -512,6 +531,17 @@ fn part_to_domain(dto: &PartDto) -> Result<Part, StoreError> {
         PartDto::Report { title, body } => {
             Part::report(title.clone(), body.clone()).map_err(invalid)
         }
+        PartDto::Tool {
+            call,
+            name,
+            command,
+            output,
+        } => Ok(Part::Tool {
+            call: call.clone(),
+            name: name.clone(),
+            command: command.clone(),
+            output: output.clone(),
+        }),
     }
 }
 

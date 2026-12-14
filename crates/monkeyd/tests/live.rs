@@ -95,6 +95,12 @@ fn until(api: &Api, path: &str, done: impl Fn(&Value) -> bool) -> Value {
 enum Mode {
     Stream,
     Ask,
+    Tools,
+}
+
+/// `seq 1 n`, as the engine reports it.
+fn numbers(count: usize) -> String {
+    (1..=count).map(|line| format!("{line}\n")).collect()
 }
 
 #[derive(Clone)]
@@ -134,12 +140,14 @@ impl Session for FakeTurn {
                 drop(step);
                 std::thread::sleep(wait.min(Duration::from_millis(10)));
                 return Ok(Some(EngineEvent::TextDelta {
+                    id: "msg-2".to_string(),
                     text: "half ".to_string(),
                 }));
             }
             (Mode::Stream, 1) => {
                 *step = 2;
                 EngineEvent::Text {
+                    id: "msg-2".to_string(),
                     text: "half an answer".to_string(),
                 }
             }
@@ -167,11 +175,57 @@ impl Session for FakeTurn {
                 *step = 2;
                 let answer = self.engine.answered.lock().unwrap().clone().unwrap_or_default();
                 EngineEvent::Text {
+                    id: "msg-4".to_string(),
                     text: format!("you said {answer}"),
                 }
             }
             (Mode::Ask, 2) => {
                 *step = 3;
+                EngineEvent::Settled
+            }
+            (Mode::Tools, 0) => {
+                *step = 1;
+                EngineEvent::Started
+            }
+            (Mode::Tools, 1) => {
+                *step = 2;
+                EngineEvent::ToolStarted {
+                    call: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    summary: "seq 1 40".to_string(),
+                }
+            }
+            (Mode::Tools, 2) => {
+                *step = 3;
+                EngineEvent::ToolUpdate {
+                    call: "call_1".to_string(),
+                    output: numbers(10),
+                }
+            }
+            (Mode::Tools, 3) => {
+                *step = 4;
+                EngineEvent::Tool {
+                    call: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    command: "seq 1 40".to_string(),
+                    output: numbers(40),
+                    is_error: false,
+                }
+            }
+            (Mode::Tools, 4) if !self.engine.release.load(Ordering::SeqCst) => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(10)));
+                return Ok(None);
+            }
+            (Mode::Tools, 4) => {
+                *step = 5;
+                EngineEvent::Text {
+                    id: "msg-6".to_string(),
+                    text: "all forty lines are there".to_string(),
+                }
+            }
+            (Mode::Tools, 5) => {
+                *step = 6;
                 EngineEvent::Settled
             }
             _ => {
@@ -246,6 +300,14 @@ fn a_poll_sees_the_turn_while_it_runs_and_nothing_once_it_settles() {
         let thread = &live["threads"][0];
         assert_eq!(thread["live"]["text"], "half ");
         assert_eq!(thread["live"]["streaming"], true);
+        let streamed = thread["live"]["message_id"]
+            .as_str()
+            .expect("the block names the message it is becoming")
+            .to_string();
+        assert!(
+            streamed.starts_with("msg-2-"),
+            "the id is the engine's name, made path-safe: {streamed}"
+        );
         assert_eq!(thread["live"]["settled"], false);
         assert_eq!(thread["live"]["has_pending_async_work"], false);
         assert_eq!(thread["live"]["context_percent"], 12.5);
@@ -256,6 +318,11 @@ fn a_poll_sees_the_turn_while_it_runs_and_nothing_once_it_settles() {
         fixture.release.store(true, Ordering::SeqCst);
         let (status, answer) = turn.join().unwrap();
         assert_eq!(status, 201, "{answer}");
+        assert_eq!(
+            answer["entries"][1]["id"].as_str(),
+            Some(streamed.as_str()),
+            "one identity across the settle: the block became this entry"
+        );
 
         let live = until(&fixture.api, &format!("/projects/{}/live", fixture.project), |live| {
             live["threads"][0]["status"] == "idle"
@@ -364,5 +431,112 @@ fn an_unknown_project_is_a_404_on_both_routes() {
     for path in ["/projects/nope/live", "/projects/nope/asks"] {
         let (status, body) = get(&fixture.api, path);
         assert_eq!(status, 404, "{body}");
+    }
+}
+
+#[test]
+fn a_tool_call_is_clamped_on_the_poll_read_in_full_while_live_and_pointed_at_once_settled() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, Mode::Tools);
+    let project = fixture.project.clone();
+    let thread = fixture.thread.clone();
+
+    // The turn runs on its own thread so a failed reading here cannot hold the
+    // test until the turn's deadline.
+    let api = Arc::clone(&fixture.api);
+    let path = format!("/projects/{project}/threads/{thread}/messages");
+    let turn = std::thread::spawn(move || call(&api, "POST", &path, r#"{"text":"count to forty"}"#));
+    {
+
+        // The command has finished but the turn has not: the row is frozen with
+        // its count, its tail is bounded, and its whole output is fetchable.
+        let live = until(
+            &fixture.api,
+            &format!("/projects/{project}/live"),
+            |live| live["threads"][0]["live"]["tools"][0]["done"] == true,
+        );
+        let view = &live["threads"][0]["live"];
+        let tool = &view["tools"][0];
+        assert_eq!(tool["call"], "call_1");
+        assert_eq!(tool["call_id"], "call_1");
+        assert_eq!(tool["name"], "bash");
+        assert_eq!(tool["summary"], "seq 1 40");
+        assert_eq!(tool["lines"], 40, "the count is the whole command's");
+        let tail = tool["tail"].as_str().unwrap();
+        assert_eq!(tail.lines().count(), 20, "the tail is clamped: {tail}");
+        assert_eq!(tail.lines().next(), Some("21"));
+        assert_eq!(tail.lines().last(), Some("40"));
+
+        let fetch = fixture.api.handle(&Request {
+            method: "GET".to_string(),
+            path: format!("/projects/{project}/threads/{thread}/tools/call_1"),
+            body: String::new(),
+        });
+        assert_eq!(fetch.status, 200);
+        assert_eq!(fetch.content_type, "text/plain; charset=utf-8");
+        assert_eq!(fetch.body, numbers(40), "the fetch is every line, not the tail");
+
+        fixture.release.store(true, Ordering::SeqCst);
+        let (status, answer) = turn.join().unwrap();
+        assert_eq!(status, 201, "{answer}");
+
+        // Settled: the store is the truth, and the fetch says where it went.
+        let live = until(
+            &fixture.api,
+            &format!("/projects/{project}/live"),
+            |live| live["threads"][0]["live"]["settled"] == true,
+        );
+        assert_eq!(
+            live["threads"][0]["live"]["tools"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "nothing is left live"
+        );
+
+        let (status, gone) = get(
+            &fixture.api,
+            &format!("/projects/{project}/threads/{thread}/tools/call_1"),
+        );
+        assert_eq!(status, 410, "{gone}");
+        assert_eq!(gone["settled"], true);
+        let row = gone["entry"].as_str().expect("a pointer to the row");
+        assert_eq!(gone["transcript"], format!("/projects/{project}/threads/{thread}"));
+
+        let (status, transcript) = get(
+            &fixture.api,
+            &format!("/projects/{project}/threads/{thread}"),
+        );
+        assert_eq!(status, 200);
+        let entries = transcript["entries"].as_array().unwrap();
+        let found = entries
+            .iter()
+            .find(|entry| entry["id"] == row)
+            .expect("the pointer names an entry of the transcript");
+        let part = &found["parts"][0];
+        assert_eq!(part["kind"], "tool");
+        assert_eq!(part["call"], "call_1");
+        assert_eq!(part["command"], "seq 1 40");
+        assert_eq!(part["done"], true);
+        let lines: Vec<&str> = part["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert_eq!(lines.len(), 40, "the transcript holds every line");
+        assert_eq!(lines[39], "40");
+
+        // An unknown call is not found, whichever side of a settle it is on.
+        let (unknown, _) = get(
+            &fixture.api,
+            &format!("/projects/{project}/threads/{thread}/tools/nobody"),
+        );
+        assert_eq!(unknown, 404);
+        let (no_thread, _) = get(
+            &fixture.api,
+            &format!("/projects/{project}/threads/nope/tools/call_1"),
+        );
+        assert_eq!(no_thread, 404);
     }
 }

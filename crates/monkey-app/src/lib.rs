@@ -4,6 +4,7 @@
 pub mod live;
 pub mod ports;
 pub mod prompt;
+pub mod tail;
 pub mod use_cases;
 
 pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};

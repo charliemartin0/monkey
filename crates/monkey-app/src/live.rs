@@ -15,8 +15,57 @@ use std::sync::{Arc, Mutex};
 use monkey_domain::{Id, Timestamp};
 
 use crate::ports::{EngineEvent, EngineState};
+use crate::tail::Tail;
 
-/// A tool the engine is running right now.
+/// The id the store gives the entry a streamed message becomes.
+///
+/// omp names every message it sends (`msg-4`) and keeps that name from the first
+/// delta through the finished message, so the live block and the stored entry can
+/// be one row. The name is unique only within one engine process — RPC mode
+/// counts per session — so the id also carries the turn's start: a thread that
+/// wakes twice never writes the same entry id twice.
+pub fn message_id(engine_id: &str, turn: Timestamp) -> Option<Id> {
+    let mut base = String::new();
+    for character in engine_id.chars() {
+        if base.len() >= 40 {
+            break;
+        }
+        if character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || character == '-'
+            || character == '_'
+        {
+            base.push(character);
+        } else if character.is_ascii_uppercase() {
+            base.push(character.to_ascii_lowercase());
+        } else {
+            base.push('-');
+        }
+    }
+    let base = base.trim_matches('-');
+    if base.is_empty() {
+        return None;
+    }
+    Id::parse(format!("{base}-{}", base36(turn.millis()))).ok()
+}
+
+/// Base 36, the shortest path-safe form of a millisecond count.
+fn base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = [0u8; 13];
+    let mut at = out.len();
+    loop {
+        at -= 1;
+        out[at] = DIGITS[(value % 36) as usize];
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    String::from_utf8(out[at..].to_vec()).expect("base 36 is ascii")
+}
+
+/// A tool the engine ran, from its start to the end of the turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTool {
     pub call: String,
@@ -24,6 +73,11 @@ pub struct LiveTool {
     /// What the engine said the call is about, not what it returned.
     pub summary: String,
     pub started_at: Timestamp,
+    /// The end of what it printed: bounded, whole lines.
+    pub tail: Tail,
+    /// Whether the call has finished. A finished call keeps its row until the
+    /// turn settles, so its output can be read while the rest of the turn runs.
+    pub done: bool,
 }
 
 /// One turn in flight: the message being streamed, the tools still running, and
@@ -33,8 +87,12 @@ pub struct LiveTurn {
     project: Id,
     thread: Id,
     started_at: Timestamp,
+    message_id: Option<Id>,
     text: String,
     tools: Vec<LiveTool>,
+    /// Every call's output in full, for the one route that asks for it. A poll
+    /// never reads this: it carries the tail.
+    outputs: BTreeMap<String, String>,
     streaming: bool,
     pending_async: bool,
     context_percent: Option<f64>,
@@ -47,8 +105,10 @@ impl LiveTurn {
             project,
             thread,
             started_at: at,
+            message_id: None,
             text: String::new(),
             tools: Vec::new(),
+            outputs: BTreeMap::new(),
             streaming: false,
             pending_async: false,
             context_percent: None,
@@ -66,6 +126,11 @@ impl LiveTurn {
 
     pub fn started_at(&self) -> Timestamp {
         self.started_at
+    }
+
+    /// The message being streamed, as the entry it is becoming will be named.
+    pub fn message_id(&self) -> Option<&Id> {
+        self.message_id.as_ref()
     }
 
     /// The assistant text of the message being streamed. A finished message is
@@ -98,12 +163,14 @@ impl LiveTurn {
     pub fn observe(&mut self, event: &EngineEvent, at: Timestamp) {
         match event {
             EngineEvent::Started => self.streaming = true,
-            EngineEvent::TextDelta { text } => {
+            EngineEvent::TextDelta { id, text } => {
                 self.streaming = true;
+                self.name_message(id);
                 self.text.push_str(text);
             }
-            EngineEvent::Text { .. } => {
+            EngineEvent::Text { id, .. } => {
                 // The message is finished and stored; the next delta starts a new one.
+                self.name_message(id);
                 self.text.clear();
                 self.streaming = false;
             }
@@ -116,9 +183,23 @@ impl LiveTurn {
                 name: name.clone(),
                 summary: summary.clone(),
                 started_at: at,
+                tail: Tail::default(),
+                done: false,
             }),
-            EngineEvent::Tool { call, .. } => {
-                self.tools.retain(|tool| tool.call != *call);
+            EngineEvent::ToolUpdate { call, output } => {
+                if let Some(tool) = self.tools.iter_mut().find(|tool| tool.call == *call) {
+                    tool.tail = Tail::of(output);
+                }
+                self.outputs.insert(call.clone(), output.clone());
+            }
+            EngineEvent::Tool { call, output, .. } => {
+                // A finished call keeps its row until the turn settles: the
+                // count freezes, and its output stays readable.
+                if let Some(tool) = self.tools.iter_mut().find(|tool| tool.call == *call) {
+                    tool.tail = Tail::of(output);
+                    tool.done = true;
+                }
+                self.outputs.insert(call.clone(), output.clone());
             }
             EngineEvent::Ask(_) => {
                 // The engine is blocked on the person, not answering.
@@ -128,6 +209,13 @@ impl LiveTurn {
                 self.streaming = false;
             }
             EngineEvent::Subagents(_) => {}
+        }
+    }
+
+    /// Names the message a piece belongs to, when the engine named it.
+    fn name_message(&mut self, engine_id: &str) {
+        if let Some(id) = message_id(engine_id, self.started_at) {
+            self.message_id = Some(id);
         }
     }
 
@@ -146,6 +234,9 @@ impl LiveTurn {
 /// reads as settled and empty, so a poller always binds the same fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveView {
+    /// The entry the streaming message will be stored as, so the window keys one
+    /// row across the settle.
+    pub message_id: Option<Id>,
     pub streaming: bool,
     pub settled: bool,
     pub pending_async: bool,
@@ -160,6 +251,7 @@ impl LiveView {
     /// Nothing in flight: the store is the only truth.
     pub fn empty() -> LiveView {
         LiveView {
+            message_id: None,
             streaming: false,
             settled: true,
             pending_async: false,
@@ -173,6 +265,7 @@ impl LiveView {
 
     pub fn of(turn: &LiveTurn) -> LiveView {
         LiveView {
+            message_id: turn.message_id.clone(),
             streaming: turn.streaming,
             settled: false,
             pending_async: turn.pending_async,
@@ -287,6 +380,15 @@ impl Live {
         }
     }
 
+    /// Everything one call printed, in full, while its turn is live. None once
+    /// the turn settles: from then on the transcript is the truth.
+    pub fn tool_output(&self, project: &Id, thread: &Id, call: &str) -> Option<String> {
+        let turns = self.turns.lock().expect("live lock poisoned");
+        turns
+            .get(&(project.clone(), thread.clone()))
+            .and_then(|turn| turn.outputs.get(call).cloned())
+    }
+
     pub fn turn(&self, project: &Id, thread: &Id) -> Option<LiveTurn> {
         self.turns
             .lock()
@@ -323,6 +425,7 @@ mod tests {
 
     fn delta(text: &str) -> EngineEvent {
         EngineEvent::TextDelta {
+            id: "msg-2".to_string(),
             text: text.to_string(),
         }
     }
@@ -338,12 +441,58 @@ mod tests {
 
         turn.observe(
             &EngineEvent::Text {
+                id: "msg-2".to_string(),
                 text: "The captain is here".to_string(),
             },
             at(5),
         );
         assert_eq!(turn.text(), "", "a stored message is not streamed twice");
         assert!(!turn.streaming());
+    }
+
+    #[test]
+    fn the_block_and_the_stored_entry_are_named_by_one_id() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, at(1_000));
+        turn.observe(&delta("half"), at(2));
+        let id = turn.message_id().cloned().expect("a named message");
+        assert_eq!(
+            id,
+            message_id("msg-2", at(1_000)).unwrap(),
+            "the block carries the id the store will use"
+        );
+
+        // The same message keeps its id to its last delta and its end.
+        turn.observe(&delta(" answer"), at(3));
+        assert_eq!(turn.message_id().cloned(), Some(id.clone()));
+        turn.observe(
+            &EngineEvent::Text {
+                id: "msg-2".to_string(),
+                text: "half answer".to_string(),
+            },
+            at(4),
+        );
+        assert_eq!(turn.message_id().cloned(), Some(id));
+    }
+
+    #[test]
+    fn an_engine_name_is_made_path_safe_and_kept_unique_per_turn() {
+        let id = message_id("msg-4", at(1_000)).expect("a message id");
+        assert_eq!(id.as_str(), format!("msg-4-{}", base36(1_000)));
+        assert!(Id::parse(id.as_str()).is_ok());
+
+        let upper = message_id("MSG.4/7", at(1_000)).expect("a message id");
+        assert_eq!(upper.as_str(), format!("msg-4-7-{}", base36(1_000)));
+
+        // omp counts message ids per session, so two wakes of one thread both
+        // say msg-2; the turn's start keeps them apart.
+        assert_ne!(
+            message_id("msg-2", at(1_000)).unwrap(),
+            message_id("msg-2", at(2_000)).unwrap()
+        );
+
+        assert!(message_id("", at(1_000)).is_none(), "no name, no id");
+        let long = message_id(&"m".repeat(200), at(1_000)).unwrap();
+        assert!(long.as_str().len() <= 64, "{}", long.as_str().len());
     }
 
     #[test]
@@ -359,16 +508,79 @@ mod tests {
         assert_eq!(turn.tools().len(), 2);
 
         turn.observe(
-            &EngineEvent::Tool {
+            &EngineEvent::ToolUpdate {
                 call: "c1".to_string(),
-                name: "bash".to_string(),
-                summary: "its output".to_string(),
-                is_error: false,
+                output: "one\ntwo\n".to_string(),
             },
             at(4),
         );
-        assert_eq!(turn.tools().len(), 1);
-        assert_eq!(turn.tools()[0].name, "read", "the other call is still running");
+        assert_eq!(turn.tools()[0].tail.text(), "one\ntwo");
+        assert!(!turn.tools()[0].done, "the call is still running");
+
+        turn.observe(
+            &EngineEvent::Tool {
+                call: "c1".to_string(),
+                name: "bash".to_string(),
+                command: "seq 1 40".to_string(),
+                output: numbered(40),
+                is_error: false,
+            },
+            at(5),
+        );
+        // A finished call keeps its row, its count and its output until the turn
+        // settles; the other call is untouched.
+        assert_eq!(turn.tools().len(), 2);
+        assert!(turn.tools()[0].done);
+        assert_eq!(turn.tools()[0].tail.lines(), 40);
+        assert_eq!(turn.tools()[0].tail.text().lines().count(), crate::tail::LINES);
+        assert_eq!(turn.text(), "", "a tool prints nothing into the answer");
+    }
+
+    #[test]
+    fn the_run_of_a_tool_is_kept_for_the_one_route_that_asks_for_it() {
+        let live = Live::new();
+        let (project, thread) = ids();
+        let started = live.begin(&project, &thread, at(1));
+        live.observe(
+            &project,
+            &thread,
+            &EngineEvent::ToolStarted {
+                call: "c1".to_string(),
+                name: "bash".to_string(),
+                summary: "seq 1 40".to_string(),
+            },
+            at(2),
+        );
+        live.observe(
+            &project,
+            &thread,
+            &EngineEvent::Tool {
+                call: "c1".to_string(),
+                name: "bash".to_string(),
+                command: "seq 1 40".to_string(),
+                output: numbered(40),
+                is_error: false,
+            },
+            at(3),
+        );
+
+        assert_eq!(
+            live.tool_output(&project, &thread, "c1").as_deref(),
+            Some(numbered(40).as_str()),
+            "the route gets every line, not the tail"
+        );
+        assert_eq!(live.tool_output(&project, &thread, "nobody"), None);
+
+        live.end(&project, &thread, started);
+        assert_eq!(
+            live.tool_output(&project, &thread, "c1"),
+            None,
+            "after the settle the store is the truth"
+        );
+    }
+
+    fn numbered(count: usize) -> String {
+        (1..=count).map(|line| format!("{line}\n")).collect()
     }
 
     #[test]
