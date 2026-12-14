@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use monkey_app::{
-    Cost, Engine, EngineError, EngineEvent, EngineState, Model, ModelError, Prompt, Session,
-    SessionRequest,
+    Cost, Dispatcher, Engine, EngineError, EngineEvent, EngineState, Model, ModelError, Prompt,
+    Session, SessionRequest,
 };
 
 use crate::config::EngineConfig;
@@ -22,6 +22,9 @@ use crate::config::EngineConfig;
 pub struct Started {
     pub engine: Arc<dyn Engine>,
     pub omp: Option<Arc<monkey_omp::OmpEngine>>,
+    /// The same engine, for background work: a dispatch is one `task` item, not
+    /// a conversation, so it has its own port and its own runs.
+    pub dispatcher: Option<Arc<dyn Dispatcher>>,
 }
 
 /// Reads `[engine]` and starts what it names.
@@ -42,9 +45,12 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
             let engine = Arc::new(
                 monkey_omp::OmpEngine::start(config).map_err(|error| error.to_string())?,
             );
+            let dispatcher = monkey_omp::OmpDispatcher::new(&engine)
+                .map_err(|error| error.to_string())?;
             Ok(Started {
                 engine: Arc::clone(&engine) as Arc<dyn Engine>,
                 omp: Some(engine),
+                dispatcher: Some(Arc::new(dispatcher) as Arc<dyn Dispatcher>),
             })
         }
         None => {
@@ -52,6 +58,7 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
             Ok(Started {
                 engine: Arc::clone(&engine) as Arc<dyn Engine>,
                 omp: None,
+                dispatcher: None,
             })
         }
     }

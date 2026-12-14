@@ -56,6 +56,16 @@ pub struct FsStore {
 }
 
 impl FsStore {
+    /// Writes one dispatch file. The caller holds the store's write lock.
+    fn write_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+        let dir = self.root.join("dispatches");
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join(format!("{}.toml", dispatch.id())),
+            &dispatch_to_dto(dispatch),
+        )
+    }
+
     /// Opens a state root: creates what is missing, upgrades a version 1 project
     /// in place, and makes sure the root bot exists.
     pub fn open(root: impl Into<PathBuf>) -> Result<FsStore, StoreError> {
@@ -980,6 +990,32 @@ impl ProjectStore for FsStore {
         Ok(out)
     }
 
+    fn dispatch(&self, id: &Id) -> Result<Dispatch, StoreError> {
+        let path = self.root.join("dispatches").join(format!("{id}.toml"));
+        if !path.exists() {
+            return Err(StoreError::NotFound {
+                kind: "dispatch",
+                id: id.to_string(),
+            });
+        }
+        dispatch_from_dto(read_toml(&path)?)
+    }
+
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        self.write_dispatch(dispatch)
+    }
+
+    fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let current = self.dispatch(dispatch.id())?;
+        if current.state().is_terminal() {
+            return Ok(current);
+        }
+        self.write_dispatch(dispatch)?;
+        Ok(dispatch.clone())
+    }
+
     fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError> {
         let dir = self.bot_dir(bot).join("proposals");
         let mut out = Vec::new();
@@ -1024,6 +1060,14 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         what: "dispatch",
         why: format!("unknown time {:?}", dto.at),
     })?;
+    let engine = match dto.session {
+        Some(session) => Some(
+            monkey_domain::DispatchEngine::restore(session, dto.agent, dto.session_file)
+                .map_err(invalid)?,
+        ),
+        None => None,
+    };
+    let result = dto.result.as_ref().map(|result| result.to_domain()).transpose()?;
     Dispatch::restore(
         id(&dto.id)?,
         id(&dto.bot)?,
@@ -1032,10 +1076,43 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         dto.assignment,
         state,
         at,
+        engine,
+        dto.branch,
+        dto.artifact,
         dto.cost,
-        dto.result,
+        result,
+        dto.reason,
     )
     .map_err(invalid)
+}
+
+/// One dispatch as it is written to `dispatches/<id>.toml`.
+fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
+    DispatchDto {
+        id: dispatch.id().to_string(),
+        bot: dispatch.bot().to_string(),
+        thread: dispatch.thread().map(|thread| thread.to_string()),
+        project: dispatch.project().map(|project| project.to_string()),
+        assignment: dispatch.assignment().to_string(),
+        state: dispatch.state().as_str().to_string(),
+        at: dto::stamp_to_string(dispatch.at()),
+        session: dispatch
+            .engine()
+            .map(|engine| engine.session().to_string()),
+        agent: dispatch
+            .engine()
+            .and_then(|engine| engine.agent().map(str::to_string)),
+        session_file: dispatch
+            .engine()
+            .and_then(|engine| engine.session_file().map(str::to_string)),
+        branch: dispatch.branch().map(str::to_string),
+        artifact: dispatch.artifact().map(str::to_string),
+        cost: dispatch.cost(),
+        result: dispatch
+            .result()
+            .map(crate::dto::DispatchResultDto::from_domain),
+        reason: dispatch.reason().map(str::to_string),
+    }
 }
 
 /// The threads under one `threads/` folder: each id with the bot that owns it.

@@ -23,7 +23,7 @@ mod time;
 pub use ask::{Ask, AskResolution};
 pub use avatar::{AVATAR_FILE, Avatar, AvatarSource};
 pub use bot::{Bot, BotKind, CHARTER_LIMIT};
-pub use dispatch::{Dispatch, DispatchState};
+pub use dispatch::{Dispatch, DispatchEngine, DispatchResult, DispatchState};
 pub use error::DomainError;
 pub use id::Id;
 pub use issue::{Issue, IssueStatus};

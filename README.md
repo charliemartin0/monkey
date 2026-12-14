@@ -150,6 +150,10 @@ route keeps answering while the captain works.
 | `GET /projects/:id/issues`, `POST …`, `POST …/status` | issues |
 | `GET /projects/:id/plans`, `POST …`, `…/versions`, `…/approve`, `…/annotations` | plans |
 | `GET /projects/:id/routines`, `POST …` | routines |
+| `GET /home` | one read: the root bot's line, what needs you, what changed, threads |
+| `GET /bots`, `POST /bots`, `GET /bots/:id` | bots, their rules and their threads |
+| `POST /dispatches`, `GET /dispatches`, `GET /dispatches/:id` | background work: file one, list them, read one in full |
+| `POST /dispatches/:id/steer`, `POST /dispatches/:id/cancel` | hand a running agent new words; stop it |
 
 The live route is an ephemeral projection of engine state, not a record: a poll
 every ~100 ms is fine. When a turn settles its entry is dropped and the store is
@@ -214,6 +218,68 @@ Once the turn settles that fetch answers `410` with `{ "settled": true, "entry":
 and the row it names carries the call as a `tool` part (`call`, `name`, `command`,
 `output[]`, `done`). An unknown call is `404` either way.
 
+## Dispatches
+
+A dispatch is background work one bot hands to another: one omp `task` item, run
+headless in a worktree of the project folder, with a typed result. It is not a
+thread — there is no conversation to steer into and no transcript in the window —
+and **it can never ask the person anything**: a headless subagent runs `yolo`, so
+the only place its question can go is its result.
+
+```sh
+# file one: the project bot takes the work, and the conversation that handed it
+# over is named so the record says where it came from
+./target/debug/monkeyd dispatch new --bot <bot> --project <project> \
+    --thread <thread> "list the crates and their public modules"
+
+./target/debug/monkeyd dispatch list
+./target/debug/monkeyd dispatch show <id>
+./target/debug/monkeyd dispatch steer <id> "keep it under a page"
+./target/debug/monkeyd dispatch cancel <id> "the person stopped it"
+```
+
+A dispatch moves `queued → running → settled | failed | cancelled` and never
+moves again; a cancellation is a terminal state, not a missing row. A cancel
+writes the record before it stops the engine, and the driver's own writes go
+through a compare-and-set, so the aborted result the stop causes can never turn
+a cancel into a failure. A daemon that stops mid-dispatch fails what it was
+running, with that reason, at its next boot.
+
+**The result is a record, not prose.** The engine is handed this schema and the
+dispatch stores exactly what it yields:
+
+```json
+{
+  "summary": "what it did and found",
+  "changed": ["files it changed, relative to the project root"],
+  "findings": ["what the person or the dispatching bot needs to know"],
+  "questions": ["what only a person can decide; empty when there is none"],
+  "report": "the path of a report it wrote in its worktree, if any"
+}
+```
+
+`summary` is required; the rest may be empty. A result that does not fit the
+schema fails the dispatch — nothing about a dispatch is inferred from text.
+A settled dispatch also keeps the engine's own handles: its session, the
+subagent id, the worktree branch (only when something changed), the engine's
+artifact file for the agent's report, and the agent's per-spawn cost.
+A failed or cancelled dispatch stores why, and no result.
+
+**Where a dispatch's question goes.** `questions` is how a dispatch asks. When it
+settles, each question becomes an `Ask` in the owning bot's own thread — the
+thread in the project when it has one, else its first, else a new conversation —
+so it appears under "what needs you" and is answered like any other ask. The
+window never shows a dispatch's transcript: an ask is conversational, work is
+not.
+
+**What happens to its worktree branch.** A dispatch's changes are committed to
+`omp/task/<dispatch id>` and left there: the dispatch overlay sets
+`task.isolation.apply: false`, so nothing is merged into the project's working
+tree behind the person's back. The branch — with the engine's patch and the
+agent's `.md` beside omp's session — is the artifact. Applying it is a decision
+for the bot that owns the folder, not for background work; a later slice can
+offer "land this branch" as an issue.
+
 ## State
 
 ```text
@@ -221,16 +287,19 @@ and the row it names carries the call as a `tool` part (`call`, `name`, `command
   config.toml              the endpoint and the model id, never the key
   model.key                the key, mode 0600
   monkey.sock              the daemon's socket
-    project.toml           id, name, roots, created, captains, their threads and sessions
-    captain.md             the captain's own rules
-    notes.md               the captain's notes, editable
-    crew.md                rules every crew thread reads
-    routines/<name>.toml   name, prompt, every_secs, last_run_ms, enabled
-    engine/omp/               omp's agent dir: sessions, models.yml, the law overlay
-  projects/<id>/
-    threads/<id>/transcript.jsonl, cost.toml
-    asks/<id>.toml          a question the engine asked, with its answer
-    plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
+  bots/<id>/bot.toml       the record: id, name, kind, charter, engine tunables
+  bots/<id>/rules.md       the bot's own rules, read fresh every turn
+  bots/<id>/notes.md       the bot's notes, editable
+  bots/<id>/catch-up.md    what changed since the person was last here
+  bots/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
+  bots/<id>/proposals/<id>.toml
+  projects/<id>/project.toml   id, name, roots, created, the bots that may act here
+  projects/<id>/crew.md        rules every thread in the project reads
+  projects/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
+  projects/<id>/routines/<name>.toml, plans/<id>/plan.toml, v1.md, ..., annotations.jsonl
+  dispatches/<id>.toml     one dispatch: state, typed result, branch, artifact, agent, cost, reason
+  engine/omp/              omp's agent dir: sessions/, agents/ (one file per bot), models.yml,
+                           the law overlay and the dispatch overlay
 ```
 
 `AGENTS.md` is never copied here. It stays in the project folder it belongs to and
@@ -238,13 +307,15 @@ is injected into every turn from there.
 
 ## Crates
 
-- `monkey-domain`: `Project`, `Captain`, `Thread`, `Routine`, `Plan`, `Annotation`,
-  `Gate`, `Part`, and the invariants. No serde, no files, no clock, no HTTP.
+- `monkey-domain`: `Bot`, `Project`, `Thread`, `Routine`, `Plan`, `Annotation`,
+  `Gate`, `Part`, `Dispatch`, and the invariants. No serde, no files, no clock, no
+  HTTP.
 - `monkey-app`: the use cases and the ports they need — `ProjectStore`, `Model`,
-  `Engine`, `Clock`. No filesystem, no HTTP client, no processes.
+  `Engine`, `Dispatcher`, `Clock`. No filesystem, no HTTP client, no processes.
 - `monkey-fs`: `ProjectStore` over a state root; the TOML and JSON shapes live here.
 - `monkey-omp`: the engine adapter. Spawns and supervises `omp`, speaks its NDJSON
-  RPC, projects its frames into `EngineEvent`, and holds no product rule.
+  RPC, projects its frames into `EngineEvent`, and runs one dispatch as one
+  headless `task` item. It holds no product rule.
 - `monkeyd`: the composition root. The socket, the chat-completions client, the
   scheduler, the supervisor, the wiring.
 - `monkey`: the Rune window, a driving adapter.

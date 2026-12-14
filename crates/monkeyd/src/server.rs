@@ -80,6 +80,13 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     if filed > 0 {
         eprintln!("monkeyd: filed {filed} interrupted turn(s)");
     }
+    // A dispatch the last daemon was running has no engine behind it now: it is
+    // failed with that reason rather than left looking alive forever.
+    let interrupted = use_cases::reconcile_dispatches(&*store_port)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
+    if interrupted > 0 {
+        eprintln!("monkeyd: failed {interrupted} dispatch(es) the last daemon was running");
+    }
     if let Some(omp) = &started.omp {
         // One record, two projections: every bot's agent definition is rewritten
         // from its record before anything can spawn it.
@@ -88,12 +95,18 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         crate::scheduler::supervise(Arc::clone(omp), monkey_omp::EngineConfig::IDLE);
     }
     crate::scheduler::spawn(Arc::clone(&store_port), Arc::clone(&clock), crate::scheduler::TICK);
+    let dispatches = Arc::new(crate::dispatch::Dispatches::new(
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        started.dispatcher.clone(),
+    ));
     let api = Arc::new(Api {
         engine: started.engine,
         omp: started.omp.clone(),
         clock,
         store,
         live: Arc::new(monkey_app::Live::new()),
+        dispatches,
         image: Arc::new(crate::image::Images::new(state_root)),
     });
     eprintln!("monkeyd listening on {}", socket.display());
