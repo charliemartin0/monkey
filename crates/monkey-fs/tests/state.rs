@@ -14,8 +14,8 @@ use monkey_app::ports::{
 };
 use monkey_app::use_cases;
 use monkey_domain::{
-    AVATAR_FILE, AnnotationKind, Ask, Avatar, BotKind, Entry, Gate, Id, IssueStatus, Part, Point,
-    Role, Routine, Series, SessionId, Timestamp,
+    AVATAR_FILE, AnnotationKind, Ask, Avatar, BotKind, Dispatch, DispatchEngine, DispatchResult,
+    Entry, Gate, Id, IssueStatus, Part, Point, Role, Routine, Series, SessionId, Timestamp,
 };
 use monkey_fs::FsStore;
 use tempfile::TempDir;
@@ -842,4 +842,140 @@ fn a_project_thread_is_only_reachable_through_the_bot_that_owns_it() {
     let error = store.thread(other.id(), &made.thread).unwrap_err();
     assert!(error.to_string().contains("not found"), "{error}");
     assert!(session('1').as_str().len() == 36);
+}
+
+#[test]
+fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let made = {
+        let store = FsStore::open(&root).unwrap();
+        created(&store, &tmp, "dispatch")
+    };
+
+    let id = Id::parse("01m9tdispatch0000000000001").unwrap();
+    {
+        let store = FsStore::open(&root).unwrap();
+        let mut dispatch = Dispatch::start(
+            id.clone(),
+            made.bot.clone(),
+            Some(made.thread.clone()),
+            Some(made.project.clone()),
+            "list the repository's crates and report each one's public modules",
+            Timestamp::from_millis(1_700_000_000_000),
+        )
+        .unwrap();
+        store.save_dispatch(&dispatch).unwrap();
+        let filed = store.dispatch(&id).unwrap();
+        assert_eq!(filed.state(), monkey_domain::DispatchState::Queued);
+        assert_eq!(filed.result(), None);
+
+        dispatch
+            .begin(
+                DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22")
+                    .unwrap()
+                    .with_agent("dispatch-1", Some("/tmp/agents/dispatch-1.jsonl".to_string())),
+            )
+            .unwrap();
+        dispatch
+            .settle(
+                DispatchResult::new(
+                    "Five crates, nine public modules.",
+                    vec!["README.md".to_string()],
+                    vec!["monkey-domain has no serde".to_string()],
+                    vec!["Where should the report live?".to_string()],
+                    Some("reports/crates.md".to_string()),
+                )
+                .unwrap(),
+                Some(0.0123),
+                Some("omp/task/dispatch-1".to_string()),
+                Some("/tmp/agents/dispatch-1.md".to_string()),
+            )
+            .unwrap();
+        store.save_dispatch(&dispatch).unwrap();
+    }
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.dispatch(&id).unwrap();
+    assert_eq!(stored.state(), monkey_domain::DispatchState::Settled);
+    assert_eq!(&made.bot, stored.bot());
+    assert_eq!(Some(&made.thread), stored.thread());
+    let engine = stored.engine().expect("the engine handles survive");
+    assert_eq!(engine.session(), "5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22");
+    assert_eq!(engine.agent(), Some("dispatch-1"));
+    assert_eq!(
+        engine.session_file(),
+        Some("/tmp/agents/dispatch-1.jsonl")
+    );
+    let result = stored.result().expect("the typed result survives");
+    assert_eq!(result.summary(), "Five crates, nine public modules.");
+    assert_eq!(result.changed(), ["README.md"]);
+    assert_eq!(result.findings(), ["monkey-domain has no serde"]);
+    assert_eq!(result.questions(), ["Where should the report live?"]);
+    assert_eq!(result.report(), Some("reports/crates.md"));
+    assert_eq!(stored.branch(), Some("omp/task/dispatch-1"));
+    assert_eq!(stored.artifact(), Some("/tmp/agents/dispatch-1.md"));
+    assert_eq!(stored.cost(), Some(0.0123));
+
+    let text = fs::read_to_string(
+        reopened
+            .root()
+            .join("dispatches")
+            .join(format!("{id}.toml")),
+    )
+    .unwrap();
+    assert!(text.contains("state = \"settled\""), "{text}");
+    assert!(text.contains("branch = \"omp/task/dispatch-1\""), "{text}");
+    assert!(text.contains("summary = \"Five crates"), "{text}");
+    assert!(text.contains("agent = \"dispatch-1\""), "{text}");
+    assert!(reopened.dispatches().unwrap().len() == 1);
+}
+
+#[test]
+fn a_late_frame_cannot_walk_back_a_cancel() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "cancel");
+
+    let id = Id::parse("01m9tcancel00000000000001").unwrap();
+    let mut dispatch = Dispatch::start(
+        id.clone(),
+        made.bot.clone(),
+        None,
+        Some(made.project.clone()),
+        "write a very long report",
+        Timestamp::from_millis(1_700_000_000_000),
+    )
+    .unwrap();
+    store.save_dispatch(&dispatch).unwrap();
+    dispatch
+        .begin(DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap())
+        .unwrap();
+    store.save_dispatch(&dispatch).unwrap();
+
+    // The person cancels: that write wins the record.
+    let mut cancelled = store.dispatch(&id).unwrap();
+    cancelled.cancel("the person stopped it").unwrap();
+    store.save_dispatch(&cancelled).unwrap();
+
+    // A driver still holding the running copy (a spawn frame, then the abort the
+    // cancel caused) writes through the guarded path and must read the truth.
+    let mut late = dispatch.clone();
+    late.bind("dispatch-1", None).unwrap();
+    assert_eq!(
+        store.save_live_dispatch(&late).unwrap().state(),
+        monkey_domain::DispatchState::Cancelled
+    );
+    let mut aborted = dispatch.clone();
+    aborted
+        .fail("Cancelled by caller", None)
+        .unwrap();
+    assert_eq!(
+        store.save_live_dispatch(&aborted).unwrap().state(),
+        monkey_domain::DispatchState::Cancelled
+    );
+    let kept = store.dispatch(&id).unwrap();
+    assert_eq!(kept.state(), monkey_domain::DispatchState::Cancelled);
+    assert_eq!(kept.reason(), Some("the person stopped it"));
 }

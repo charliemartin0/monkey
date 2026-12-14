@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use monkey_domain::{
-    Ask, Avatar, Bot, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, Thread,
+    Ask, Avatar, Bot, Dispatch, DispatchResult, Entry, Id, Issue, Plan, Project, Proposal, Routine,
+    Thread,
     Timestamp,
 };
 
@@ -132,6 +133,65 @@ pub trait Engine: Send + Sync {
     /// The session for one thread, woken if it was parked. Opening the same
     /// thread twice gives the same session.
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError>;
+}
+
+/// What one dispatch asks the engine to do: one `task` item run by a bot in a
+/// project folder, with the rules that bot answers by.
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchRequest<'a> {
+    pub dispatch: &'a Dispatch,
+    pub bot: &'a Bot,
+    pub project: &'a Project,
+    pub rules: &'a BotRules,
+}
+
+/// The engine's background work: one dispatch, run headless in an isolated
+/// worktree. Kept apart from [`Engine`] because a dispatch is not a
+/// conversation: it cannot ask, it has no transcript the person can steer into,
+/// and it ends forever.
+pub trait Dispatcher: Send + Sync {
+    /// Starts the work. The record is already filed; the run reports what the
+    /// engine does through [`DispatchRun::next`].
+    fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError>;
+}
+
+/// One dispatch in flight, as the use case drives it.
+pub trait DispatchRun: Send + Sync {
+    /// The engine session carrying this dispatch, named as soon as it starts.
+    fn session(&self) -> String;
+    /// The next thing the engine did, waiting at most `wait`. `None` means
+    /// nothing arrived yet.
+    fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError>;
+    /// Hands the running agent a new instruction.
+    fn steer(&self, text: &str) -> Result<(), EngineError>;
+    /// Stops the work at the engine. The record's own state says cancelled.
+    fn cancel(&self, reason: &str) -> Result<(), EngineError>;
+    /// Lets the process go; the work is over either way.
+    fn park(&self);
+}
+
+/// Something that happened to a dispatch while it ran.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DispatchEvent {
+    /// The engine spawned the agent, under its own name for it.
+    Spawned {
+        agent: String,
+        session_file: Option<String>,
+    },
+    /// The agent yielded: the typed result, the branch holding its changes, and
+    /// where the engine wrote its report.
+    Settled {
+        result: DispatchResult,
+        branch: Option<String>,
+        /// Where the engine wrote the agent's own report file.
+        artifact: Option<String>,
+        /// What the engine said the agent's own work cost, in dollars.
+        cost: Option<f64>,
+    },
+    /// It did not finish, and this is what the engine said.
+    Failed { reason: String },
+    /// The engine stopped it because the person asked.
+    Cancelled,
 }
 
 /// One conversation with the engine, as the turn use case drives it.
@@ -346,8 +406,17 @@ pub trait ProjectStore: Send + Sync {
     fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError>;
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError>;
 
-    /// Background work, newest first. The shape exists before anything runs.
+    /// Background work, newest first.
     fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError>;
+    /// One dispatch by id, wherever it lives in the root.
+    fn dispatch(&self, id: &Id) -> Result<Dispatch, StoreError>;
+    /// Writes a dispatch's whole record: filed, begun, settled, or ended early.
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError>;
+    /// Writes a dispatch's progress only if the stored record is still live, and
+    /// returns what the store holds. The drive and a cancel race here — a late
+    /// frame must not resurrect a record the person already ended — so every
+    /// write the driver makes goes through this one place.
+    fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError>;
     /// The bot's proposals, oldest first.
     fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError>;
 }

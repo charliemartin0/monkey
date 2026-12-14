@@ -49,6 +49,11 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
     });
     let roster = store.roster(project.id()).unwrap();
     let first = roster.first().expect("a project starts with a thread");
+    let dispatches = Arc::new(monkeyd::Dispatches::new(
+        Arc::clone(&store),
+        Arc::new(SystemClock),
+        None,
+    ));
     let image = Arc::new(monkeyd::Images::new(store.root()));
     let api = Arc::new(Api {
         store,
@@ -56,6 +61,7 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         omp: None,
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
+        dispatches,
         image,
     });
     Fixture {

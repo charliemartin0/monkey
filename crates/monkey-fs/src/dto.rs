@@ -158,7 +158,8 @@ pub struct ThreadFile {
     pub bot: String,
 }
 
-/// A dispatch on disk. Only the shape is written in this slice; nothing runs yet.
+/// A dispatch on disk: one engine `task` item, its typed result and the engine's
+/// own handles on it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DispatchDto {
     pub id: String,
@@ -170,10 +171,69 @@ pub struct DispatchDto {
     pub assignment: String,
     pub state: String,
     pub at: String,
+    /// The engine session carrying it, named when it began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The subagent the engine spawned for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Where the engine keeps that subagent's transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    /// The worktree branch holding what it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The engine's artifact file for the agent's own report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// What it yielded, typed. Present only when it settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<String>,
+    pub result: Option<DispatchResultDto>,
+    /// Why it failed or was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// A settled dispatch's result, as the output schema promised it.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchResultDto {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
+impl DispatchResultDto {
+    pub fn from_domain(result: &monkey_domain::DispatchResult) -> DispatchResultDto {
+        DispatchResultDto {
+            summary: result.summary().to_string(),
+            changed: result.changed().to_vec(),
+            findings: result.findings().to_vec(),
+            questions: result.questions().to_vec(),
+            report: result.report().map(str::to_string),
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<monkey_domain::DispatchResult, StoreError> {
+        monkey_domain::DispatchResult::new(
+            self.summary.clone(),
+            self.changed.clone(),
+            self.findings.clone(),
+            self.questions.clone(),
+            self.report.clone(),
+        )
+        .map_err(|error| StoreError::Invalid {
+            what: "dispatch",
+            why: error.to_string(),
+        })
+    }
 }
 
 /// A proposal on disk: the root bot's suggestion, with the records it points at.

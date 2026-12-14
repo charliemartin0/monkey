@@ -7,6 +7,7 @@
 //! memory off) are what it refuses to start without.
 
 mod codec;
+mod dispatch;
 mod project;
 
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ use crate::codec::{Frame, UiRequest};
 use crate::project::{Projection, draft};
 
 pub use codec::{CodecError, Decoder, Frame as WireFrame, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
+pub use dispatch::{OmpDispatcher, output_schema, parse_result};
 pub use project::{
     Projection as RosterProjection, ask_kind, draft as ask_draft, is_dismissed,
 };
@@ -113,6 +115,10 @@ pub struct AgentDefinition {
     pub tools: Vec<String>,
     /// The MCP scope: `none`, `*`, or names. `None` inherits.
     pub mcp: Option<String>,
+    /// Whether the parent waits for this agent inline. A dispatch is background
+    /// to the person but inline to its harness: the typed result and the branch
+    /// arrive in the one `task` call that spawned it, not in a later delivery.
+    pub blocking: bool,
     /// The body: charter and rules, as the subagent reads them.
     pub body: String,
 }
@@ -131,6 +137,9 @@ impl AgentDefinition {
         }
         if let Some(mcp) = &self.mcp {
             out.push_str(&format!("mcp: {mcp}\n"));
+        }
+        if self.blocking {
+            out.push_str("blocking: true\n");
         }
         out.push_str("---\n\n");
         out.push_str(self.body.trim());
