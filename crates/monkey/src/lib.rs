@@ -10,6 +10,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod parts;
 pub mod shortcuts;
+pub mod sigil;
 pub mod state;
 pub mod theme;
 pub mod view;

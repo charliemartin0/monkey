@@ -39,6 +39,7 @@ pub fn snapshot() -> Snapshot {
                 thread: Some("monkey-thread".to_string()),
                 catch_up: "Jo finished the throughput review; the release gate is open.".to_string(),
                 updated_at: "14:31".to_string(),
+                avatar: None,
             },
             BotView {
                 id: "quality-lead".to_string(),
@@ -49,6 +50,7 @@ pub fn snapshot() -> Snapshot {
                 thread: Some("worst-thread".to_string()),
                 catch_up: "Thirty filings, most of them the same one.".to_string(),
                 updated_at: "12:02".to_string(),
+                avatar: None,
             },
             BotView {
                 id: "jo".to_string(),
@@ -59,6 +61,7 @@ pub fn snapshot() -> Snapshot {
                 thread: Some("empty-thread".to_string()),
                 catch_up: String::new(),
                 updated_at: String::new(),
+                avatar: None,
             },
             BotView {
                 id: "py-lines".to_string(),
@@ -69,6 +72,7 @@ pub fn snapshot() -> Snapshot {
                 thread: Some("py-thread".to_string()),
                 catch_up: "12,401 lines grounded in one parked run.".to_string(),
                 updated_at: "11:48".to_string(),
+                avatar: None,
             },
             BotView {
                 id: "long-charter".to_string(),
@@ -79,6 +83,7 @@ pub fn snapshot() -> Snapshot {
                 thread: None,
                 catch_up: String::new(),
                 updated_at: String::new(),
+                avatar: None,
             },
             // Created, never spoken to: the row is drawn like any other, and its page is its
             // charter.
@@ -96,6 +101,7 @@ pub fn snapshot() -> Snapshot {
                 thread: None,
                 catch_up: String::new(),
                 updated_at: String::new(),
+                avatar: None,
             },
         ],
         home: HomeView {

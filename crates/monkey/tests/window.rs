@@ -155,6 +155,7 @@ impl Fake {
                     thread: Some("t1".to_string()),
                     catch_up: "the answer landed".to_string(),
                     updated_at: "14:31".to_string(),
+                    avatar: None,
                 },
                 BotView {
                     id: "c2".to_string(),
@@ -165,6 +166,7 @@ impl Fake {
                     thread: Some("t2".to_string()),
                     catch_up: String::new(),
                     updated_at: String::new(),
+                    avatar: None,
                 },
                 // Created, never spoken to.
                 BotView {
@@ -179,6 +181,7 @@ impl Fake {
                     thread: None,
                     catch_up: String::new(),
                     updated_at: String::new(),
+                    avatar: None,
                 },
             ];
             snapshot.home = HomeView {
@@ -265,6 +268,10 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    fn generate_avatar(&self, _bot: &str) -> Result<(), String> {
+        Err("the bot's avatar changed while this one was being drawn; nothing was written".into())
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         self.snapshot.lock().unwrap().clone()
     }
@@ -1942,6 +1949,75 @@ fn the_lockup_and_root_bot_survive_a_long_cyrillic_project_name() {
     let root = boxed(&runtime, "bot-c1");
     assert!(root[1] >= lockup[1] + lockup[3]);
     assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("project")));
+}
+
+#[test]
+fn an_avatar_lands_without_moving_its_bot_row() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    let before = [
+        boxed(&runtime, "bot-c1"),
+        boxed(&runtime, "bot-c1-avatar"),
+        boxed(&runtime, "bot-c1-caret"),
+        boxed(&runtime, "bot-c1-name"),
+    ];
+    let png: &[u8] = &[
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,16,8,2,0,0,0,
+        144,145,104,54,0,0,0,9,112,72,89,115,0,0,0,1,0,0,0,1,0,79,37,196,214,0,0,0,33,
+        73,68,65,84,120,156,99,252,203,64,26,96,33,81,61,195,168,6,98,0,11,81,170,144,192,
+        168,6,98,0,201,161,4,0,104,0,1,59,172,168,65,130,0,0,0,0,73,69,78,68,174,66,96,130,
+    ];
+    runtime.update(|state, tx| {
+        state.snapshot.bots[0].avatar = Some(monkey::state::AvatarView {
+            at: "v1".into(),
+            bytes: Arc::from(png),
+        });
+        state.sync_avatars();
+        assert!(state.avatars["c1"].1.wait().is_ok());
+        assert!(state.apply(), "a completed decode requests a fresh view");
+        tx.instant();
+    });
+    runtime.frame(0.05);
+    let after = [
+        boxed(&runtime, "bot-c1"),
+        boxed(&runtime, "bot-c1-avatar"),
+        boxed(&runtime, "bot-c1-caret"),
+        boxed(&runtime, "bot-c1-name"),
+    ];
+    assert_eq!(before, after);
+    assert_eq!((after[1][2], after[1][3]), (20.0, 20.0));
+}
+
+#[test]
+fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    let avatar = boxed(&runtime, "bot-c1-avatar");
+    let caret = boxed(&runtime, "bot-c1-caret");
+    assert!(
+        avatar[0] + avatar[2] <= caret[0] || caret[0] + caret[2] <= avatar[0],
+        "avatar and caret must not overlap: {avatar:?}, {caret:?}"
+    );
+    assert_eq!((caret[2], caret[3]), (20.0, 20.0));
+    let page = runtime.state.page.clone();
+    let thread = runtime.state.thread.clone();
+    click(&mut runtime, "bot-c1-caret");
+    assert!(runtime.state.expanded.iter().any(|id| id == "c1"));
+    assert_eq!(runtime.state.page, page);
+    assert_eq!(runtime.state.thread, thread);
+    assert!(runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some("issue-01m9scn0001") && !element.exiting
+    }));
+}
+
+#[test]
+fn an_avatar_conflict_is_shown_on_the_bot_page() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    click(&mut runtime, "bot-c3");
+    click(&mut runtime, "bot-page-avatar-generate");
+    wait_for(&mut runtime.state, |state| state.avatar_errors.contains_key("c3"));
+    runtime.update(|_, tx| tx.instant());
+    runtime.frame(0.05);
+    assert!(texts(&runtime).iter().any(|text| text.contains("avatar changed")));
+    assert!(!rail_texts(&runtime).iter().any(|text| text.contains("avatar changed")));
 }
 
 /// A window with no project says who it is: the mark large, the wordmark beside it, the
