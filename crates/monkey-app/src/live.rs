@@ -249,14 +249,15 @@ impl Live {
         Live::default()
     }
 
-    /// Starts a turn. A previous entry for the same thread is replaced: one turn
-    /// per thread is what the session allows.
-    pub fn begin(&self, project: &Id, thread: &Id, at: Timestamp) {
+    /// Starts a turn and returns the stamp that names it. A previous entry for the
+    /// same thread is replaced: one turn per thread is what the session allows.
+    pub fn begin(&self, project: &Id, thread: &Id, at: Timestamp) -> Timestamp {
         let mut turns = self.turns.lock().expect("live lock poisoned");
         turns.insert(
             (project.clone(), thread.clone()),
             LiveTurn::new(project.clone(), thread.clone(), at),
         );
+        at
     }
 
     /// Folds one event of the turn in flight. An event for a thread with no turn
@@ -275,10 +276,15 @@ impl Live {
         }
     }
 
-    /// Drops a turn once it settles: from here the store is the whole answer.
-    pub fn end(&self, project: &Id, thread: &Id) {
+    /// Drops the turn `started` names, once it settles: from here the store is
+    /// the whole answer. A turn that has already been replaced by a newer one on
+    /// the same thread leaves the newer entry alone.
+    pub fn end(&self, project: &Id, thread: &Id, started: Timestamp) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        turns.remove(&(project.clone(), thread.clone()));
+        let key = (project.clone(), thread.clone());
+        if turns.get(&key).map(LiveTurn::started_at) == Some(started) {
+            turns.remove(&key);
+        }
     }
 
     pub fn turn(&self, project: &Id, thread: &Id) -> Option<LiveTurn> {
@@ -405,15 +411,32 @@ mod tests {
     fn a_settled_turn_leaves_no_entry_behind() {
         let live = Live::new();
         let (project, thread) = ids();
-        live.begin(&project, &thread, at(1));
+        let started = live.begin(&project, &thread, at(1));
         live.observe(&project, &thread, &delta("hello"), at(2));
         assert!(live.view(&project, &thread).is_live());
 
-        live.end(&project, &thread);
+        live.end(&project, &thread, started);
         let view = live.view(&project, &thread);
         assert_eq!(view, LiveView::empty());
         assert!(view.settled && !view.streaming && view.text.is_empty());
         assert_eq!(live.running(), 0);
+    }
+
+    #[test]
+    fn a_late_turn_ending_does_not_clear_a_newer_one() {
+        let live = Live::new();
+        let (project, thread) = ids();
+        let first = live.begin(&project, &thread, at(1));
+        let second = live.begin(&project, &thread, at(2));
+        assert_ne!(first, second);
+
+        live.end(&project, &thread, first);
+        assert!(
+            live.view(&project, &thread).is_live(),
+            "the older turn must not take the newer one's entry"
+        );
+        live.end(&project, &thread, second);
+        assert!(!live.view(&project, &thread).is_live());
     }
 
     #[test]

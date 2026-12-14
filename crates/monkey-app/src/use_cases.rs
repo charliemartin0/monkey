@@ -208,15 +208,14 @@ fn drive_turn(
         thread: &thread,
         prompt: &prompt,
     })?;
-    if let Some(live) = live {
-        live.begin(&id, thread.id(), clock.now());
-    }
     // Whatever happens next, the live entry goes when this turn does: a failure
-    // must not leave a turn that looks like it is still running.
+    // must not leave a turn that looks like it is still running, and a turn that
+    // was replaced by a newer one leaves the newer entry alone.
     let _reported = live.map(|live| LiveEnd {
         live,
         project: id.clone(),
         thread: thread.id().clone(),
+        started: live.begin(&id, thread.id(), clock.now()),
     });
     session.prompt(text)?;
 
@@ -344,11 +343,12 @@ struct LiveEnd<'a> {
     live: &'a Live,
     project: Id,
     thread: Id,
+    started: Timestamp,
 }
 
 impl Drop for LiveEnd<'_> {
     fn drop(&mut self) {
-        self.live.end(&self.project, &self.thread);
+        self.live.end(&self.project, &self.thread, self.started);
     }
 }
 
