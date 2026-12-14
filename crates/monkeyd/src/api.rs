@@ -28,6 +28,9 @@ pub struct Api {
     pub clock: Arc<dyn Clock>,
     /// The turns in flight, written by every turn and read by every live poll.
     pub live: Arc<Live>,
+    /// The dispatches this daemon is running, so a steer or a cancel has a
+    /// handle to reach.
+    pub dispatches: Arc<crate::dispatch::Dispatches>,
 }
 
 impl Api {
@@ -55,6 +58,53 @@ impl Api {
             ("GET", ["home"]) => {
                 let home = use_cases::home(self.store(), &self.live)?;
                 Ok(Response::ok(&home_json(&home)))
+            }
+
+            // --- dispatches: background work, not a conversation -----------
+            ("GET", ["dispatches"]) => {
+                let dispatches = use_cases::dispatches(self.store())?;
+                Ok(Response::ok(&json!({
+                    "dispatches": dispatches.iter().map(dispatch_json).collect::<Vec<_>>(),
+                })))
+            }
+            ("POST", ["dispatches"]) => {
+                let bot = field(&request.body, "bot")?;
+                let project = field(&request.body, "project")?;
+                let instruction = field(&request.body, "instruction")?;
+                let thread = field_or_empty(&request.body, "thread")?;
+                let thread = if thread.trim().is_empty() {
+                    None
+                } else {
+                    Some(thread)
+                };
+                // A dispatch names the bot as an engine agent, so the
+                // definition is rewritten from the record first. Cheap, and it
+                // cannot go stale behind a bot created after boot.
+                if let Some(omp) = &self.omp {
+                    crate::bots::project(self.store(), omp);
+                }
+                let dispatch = self.dispatches.start(
+                    &bot,
+                    &project,
+                    &instruction,
+                    thread.as_deref(),
+                )?;
+                Ok(Response::json(201, &dispatch_json(&dispatch)))
+            }
+            ("GET", ["dispatches", dispatch]) => {
+                let found = use_cases::dispatch(self.store(), dispatch)?;
+                Ok(Response::ok(&dispatch_json(&found)))
+            }
+            ("POST", ["dispatches", dispatch, "steer"]) => {
+                let text = field(&request.body, "text")?;
+                self.dispatches.steer(dispatch, &text)?;
+                let found = use_cases::dispatch(self.store(), dispatch)?;
+                Ok(Response::ok(&dispatch_json(&found)))
+            }
+            ("POST", ["dispatches", dispatch, "cancel"]) => {
+                let reason = field_or_empty(&request.body, "reason")?;
+                let cancelled = self.dispatches.cancel(dispatch, &reason)?;
+                Ok(Response::ok(&dispatch_json(&cancelled)))
             }
 
             // --- bots -----------------------------------------------------
@@ -178,6 +228,11 @@ impl Api {
             ("POST", ["projects"]) => {
                 let folder = field(&request.body, "folder")?;
                 let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
+                // The project's bot exists now, so its agent definition does
+                // too: a dispatch must never name a bot the engine cannot find.
+                if let Some(omp) = &self.omp {
+                    crate::bots::project(self.store(), omp);
+                }
                 Ok(Response::json(201, &self.project_json(&project)?))
             }
             ("GET", ["projects", id]) => {
@@ -534,6 +589,14 @@ impl Api {
                 .collect::<Vec<_>>()
         );
         value["rules"] = json!(rules_json(&self.store.rules(bot, None)?));
+        let dispatches = use_cases::dispatches(self.store())?;
+        value["dispatches"] = json!(
+            dispatches
+                .iter()
+                .filter(|dispatch| dispatch.bot() == bot.id())
+                .map(dispatch_json)
+                .collect::<Vec<_>>()
+        );
         Ok(value)
     }
 
@@ -743,6 +806,9 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
     })
 }
 
+/// One dispatch on the wire: its state, one line of what it did, and the typed
+/// result in full. `artifact` is where the engine wrote the agent's own report;
+/// `result.report` is the path the agent named inside its worktree.
 fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
     json!({
         "id": dispatch.id().as_str(),
@@ -753,7 +819,19 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
         "state": dispatch.state().as_str(),
         "at": stamp_to_string(dispatch.at()),
         "cost": dispatch.cost(),
-        "result": dispatch.result(),
+        "summary": dispatch.result().map(|result| result.summary_line()),
+        "result": dispatch.result().map(|result| json!({
+            "summary": result.summary(),
+            "changed": result.changed(),
+            "findings": result.findings(),
+            "questions": result.questions(),
+            "report": result.report(),
+        })),
+        "branch": dispatch.branch(),
+        "artifact": dispatch.artifact(),
+        "reason": dispatch.reason(),
+        "session": dispatch.engine().map(|engine| engine.session()),
+        "agent": dispatch.engine().and_then(|engine| engine.agent()),
     })
 }
 

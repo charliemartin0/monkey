@@ -156,12 +156,18 @@ fn fixture(tmp: &TempDir) -> Fixture {
     let engine: Arc<dyn Engine> = Arc::new(AskingEngine {
         script: Arc::clone(&script),
     });
+    let dispatches = Arc::new(monkeyd::Dispatches::new(
+        Arc::clone(&store),
+        Arc::new(SystemClock),
+        None,
+    ));
     let api = Arc::new(Api {
         store,
         engine,
         omp: None,
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
+        dispatches,
     });
     Fixture {
         api,

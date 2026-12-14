@@ -23,6 +23,9 @@ pub fn definition(bot: &Bot, tunables: &Tunables, rules: &BotRules) -> AgentDefi
         model: tunables.model_role.clone(),
         tools: tunables.tools.clone(),
         mcp: tunables.mcp.clone(),
+        // A dispatch is background to the person and inline to its harness, so
+        // the typed result and the branch arrive in the one call that spawned it.
+        blocking: true,
         body,
     }
 }

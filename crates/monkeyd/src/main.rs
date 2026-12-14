@@ -26,6 +26,11 @@ Usage:
   monkeyd [--state DIR] plan list [--project ID]
   monkeyd [--state DIR] routine new --name NAME --every SECONDS --prompt TEXT [--project ID]
   monkeyd [--state DIR] routine list [--project ID]
+  monkeyd [--state DIR] dispatch new --bot ID --project ID [--thread ID] <instruction...>
+  monkeyd [--state DIR] dispatch list
+  monkeyd [--state DIR] dispatch show <id>
+  monkeyd [--state DIR] dispatch steer <id> <text...>
+  monkeyd [--state DIR] dispatch cancel <id> [reason...]
   monkeyd [--state DIR] ask list
   monkeyd [--state DIR] ask answer <ask> <value>
   monkeyd [--state DIR] ask decline <ask>
@@ -86,6 +91,7 @@ fn run() -> Result<(), String> {
         Some("say") => say(&client, &words[1..]),
         Some("plan") => plan(&client, &words[1..]),
         Some("routine") => routine(&client, &words[1..]),
+        Some("dispatch") => dispatch(&client, &words[1..]),
         Some("ask") => ask(&client, &words[1..]),
         Some("config") => config_command(&state, &words[1..]),
         Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
@@ -140,6 +146,21 @@ fn home(client: &Client) -> Result<(), String> {
                 .unwrap_or("")
                 .lines()
                 .next()
+                .unwrap_or("")
+        );
+    }
+    let dispatches = home["changed"]["dispatches"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for dispatch in dispatches.iter().take(5) {
+        println!(
+            "  dispatch {}  {}  {}",
+            dispatch["id"].as_str().unwrap_or("?"),
+            dispatch["state"].as_str().unwrap_or("?"),
+            dispatch["summary"]
+                .as_str()
+                .or_else(|| dispatch["assignment"].as_str())
                 .unwrap_or("")
         );
     }
@@ -513,6 +534,120 @@ fn routine(client: &Client, words: &[String]) -> Result<(), String> {
         }
         _ => Err("usage: monkeyd routine new --name NAME --every SECONDS --prompt TEXT | routine list".into()),
     }
+}
+
+/// Background work: file one, read the ones there are, steer or cancel a live one.
+fn dispatch(client: &Client, words: &[String]) -> Result<(), String> {
+    match words.first().map(String::as_str) {
+        Some("new") => {
+            let mut bot = None;
+            let mut project = None;
+            let mut thread = None;
+            let mut text: Vec<&str> = Vec::new();
+            let mut args = words[1..].iter();
+            while let Some(word) = args.next() {
+                match word.as_str() {
+                    "--bot" => bot = Some(args.next().ok_or("--bot needs an id")?),
+                    "--project" => project = Some(args.next().ok_or("--project needs an id")?),
+                    "--thread" => thread = Some(args.next().ok_or("--thread needs an id")?),
+                    _ => text.push(word),
+                }
+            }
+            let instruction = text.join(" ");
+            if instruction.trim().is_empty() {
+                return Err("dispatch new needs an instruction".into());
+            }
+            let bot = match bot {
+                Some(bot) => bot.clone(),
+                None => {
+                    let bots = bots(client)?;
+                    bots.first()
+                        .and_then(|bot| bot["id"].as_str())
+                        .ok_or("no bot to dispatch to")?
+                        .to_string()
+                }
+            };
+            let project = match project {
+                Some(project) => project.clone(),
+                None => {
+                    let projects = projects(client)?;
+                    projects
+                        .first()
+                        .and_then(|project| project["id"].as_str())
+                        .ok_or("no project to dispatch into")?
+                        .to_string()
+                }
+            };
+            let mut body = json!({ "bot": bot, "project": project, "instruction": instruction });
+            if let Some(thread) = thread {
+                body["thread"] = json!(thread);
+            }
+            let dispatch: Value = client
+                .post("/dispatches", &body)
+                .map_err(|error| error.to_string())?;
+            println!("{}", one_line_dispatch(&dispatch));
+            Ok(())
+        }
+        Some("list") => {
+            let dispatches: Value = client.get("/dispatches").map_err(|error| error.to_string())?;
+            let rows = dispatches["dispatches"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no dispatches");
+                return Ok(());
+            }
+            for dispatch in rows {
+                println!("{}", one_line_dispatch(&dispatch));
+            }
+            Ok(())
+        }
+        Some("show") => {
+            let id = words.get(1).ok_or("dispatch show needs an id")?;
+            let dispatch: Value = client
+                .get(&format!("/dispatches/{id}"))
+                .map_err(|error| error.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&dispatch).unwrap_or_default());
+            Ok(())
+        }
+        Some("steer") => {
+            let id = words.get(1).ok_or("dispatch steer needs an id")?;
+            let text = words[2..].join(" ");
+            if text.trim().is_empty() {
+                return Err("dispatch steer needs something to say".into());
+            }
+            let dispatch: Value = client
+                .post(&format!("/dispatches/{id}/steer"), &json!({ "text": text }))
+                .map_err(|error| error.to_string())?;
+            println!("{}", one_line_dispatch(&dispatch));
+            Ok(())
+        }
+        Some("cancel") => {
+            let id = words.get(1).ok_or("dispatch cancel needs an id")?;
+            let reason = words[2..].join(" ");
+            let dispatch: Value = client
+                .post(
+                    &format!("/dispatches/{id}/cancel"),
+                    &json!({ "reason": reason }),
+                )
+                .map_err(|error| error.to_string())?;
+            println!("{}", one_line_dispatch(&dispatch));
+            Ok(())
+        }
+        _ => Err("usage: monkeyd dispatch new|list|show|steer|cancel".into()),
+    }
+}
+
+/// One dispatch on one line: what it is, where it stands, and what it said.
+fn one_line_dispatch(dispatch: &Value) -> String {
+    format!(
+        "{}  {}  {}  {}",
+        dispatch["id"].as_str().unwrap_or("?"),
+        dispatch["state"].as_str().unwrap_or("?"),
+        dispatch["bot"].as_str().unwrap_or("?"),
+        dispatch["summary"]
+            .as_str()
+            .or_else(|| dispatch["assignment"].as_str())
+            .unwrap_or("")
+    )
 }
 
 /// The asks the engine is waiting on: list them, answer one, or turn it down.

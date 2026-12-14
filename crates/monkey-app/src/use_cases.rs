@@ -3,19 +3,21 @@
 //! No filesystem, no HTTP, no clock of its own: everything outside this crate is
 //! a port.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, Bot, BotKind, Dispatch, DomainError, Entry, Gate, Id, Issue,
-    IssueStatus, Part, Plan, Project, Proposal, Role, Routine, SessionId, Thread, Timestamp,
+    Annotation, AnnotationKind, Ask, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
+    DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan, Project, Proposal, Role, Routine,
+    SessionId, Thread, Timestamp,
 };
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::tail;
 use crate::ports::{
-    BotRules, Clock, Cost, Engine, EngineEvent, ProjectStore, SessionRequest, StoreError,
-    UseCaseError,
+    BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
+    EngineEvent, ProjectStore, SessionRequest, StoreError, ThreadRef, UseCaseError,
 };
 use crate::prompt;
 
@@ -1036,6 +1038,310 @@ pub fn set_issue_status(
     issue.set_status(status);
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
+}
+
+/// How long a dispatch may run before the daemon stops it. The engine's own wall
+/// clock cap (`task.maxRuntimeMs`) is thirty minutes; the daemon gives it a
+/// minute more so the engine's own stop is the one that reports.
+pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(31 * 60);
+
+/// How long one dispatch event wait lasts: short enough to notice a cancellation
+/// written to the store, long enough to cost nothing.
+const DISPATCH_TICK: Duration = Duration::from_secs(1);
+
+/// What filing a dispatch produced: its record, and the handle the daemon keeps
+/// to steer or cancel the work. The handle is `None` when the engine refused to
+/// start it, in which case the record is already failed and says why.
+pub struct Created {
+    pub dispatch: Dispatch,
+    pub run: Option<Arc<dyn DispatchRun>>,
+}
+
+/// Files a dispatch and hands it to the engine.
+///
+/// A dispatch is one engine `task` item against the bot's own agent definition,
+/// run isolated in a worktree, with the typed result the record promises. It
+/// never asks the person: the questions it yields become asks in the bot's own
+/// thread once it has settled.
+#[allow(clippy::too_many_arguments)]
+pub fn create_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatcher: &dyn Dispatcher,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+) -> Result<Created, UseCaseError> {
+    let bot = store.bot(&Id::parse(bot)?)?;
+    let project = store.project(&Id::parse(project)?)?;
+    if !bot.may_act_in(&project) {
+        return Err(StoreError::Invalid {
+            what: "dispatch",
+            why: format!("bot {} may not act in project {}", bot.id(), project.id()),
+        }
+        .into());
+    }
+    // The conversation that handed the work over, when there was one. It may
+    // belong to the bot that handed it rather than the bot that takes it.
+    let handing = match thread {
+        Some(thread) => {
+            let thread = Id::parse(thread)?;
+            let known = store
+                .threads()?
+                .into_iter()
+                .find(|named| named.thread == thread);
+            match known {
+                Some(named) => Some(named.thread),
+                None => {
+                    return Err(StoreError::NotFound {
+                        kind: "thread",
+                        id: thread.to_string(),
+                    }
+                    .into());
+                }
+            }
+        }
+        None => None,
+    };
+
+    let mut dispatch = Dispatch::start(
+        new_id(clock)?,
+        bot.id().clone(),
+        handing,
+        Some(project.id().clone()),
+        instruction,
+        clock.now(),
+    )?;
+    store.save_dispatch(&dispatch)?;
+
+    let rules = store.rules(&bot, Some(&project))?;
+    let run = match dispatcher.start(&DispatchRequest {
+        dispatch: &dispatch,
+        bot: &bot,
+        project: &project,
+        rules: &rules,
+    }) {
+        Ok(run) => run,
+        Err(error) => {
+            // The record is the answer: a dispatch the engine would not start is
+            // failed with the reason, not a missing row.
+            dispatch.fail(format!("the engine did not start it: {error}"), None)?;
+            store.save_dispatch(&dispatch)?;
+            return Ok(Created {
+                dispatch,
+                run: None,
+            });
+        }
+    };
+    match DispatchEngine::new(run.session()) {
+        Ok(engine) => {
+            dispatch.begin(engine)?;
+            store.save_dispatch(&dispatch)?;
+        }
+        Err(error) => {
+            run.park();
+            dispatch.fail(format!("the engine named no session: {error}"), None)?;
+            store.save_dispatch(&dispatch)?;
+            return Ok(Created {
+                dispatch,
+                run: None,
+            });
+        }
+    }
+    Ok(Created {
+        dispatch,
+        run: Some(run),
+    })
+}
+
+/// Drives one dispatch to a terminal state and returns the record it ended on.
+///
+/// Every step on the way is written where it happened, so a daemon that stops
+/// mid-dispatch leaves a record that says what the engine was doing.
+pub fn drive_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+    run: &dyn DispatchRun,
+    timeout: Duration,
+) -> Result<Dispatch, UseCaseError> {
+    let mut live = dispatch.clone();
+    let deadline = Instant::now() + timeout;
+    while !live.state().is_terminal() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = run.cancel("it ran past its deadline");
+            live.fail("it ran past its deadline", None)?;
+            live = store.save_live_dispatch(&live)?;
+            break;
+        }
+        let event = match run.next(remaining.min(DISPATCH_TICK)) {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                // A cancel written by another connection ends the wait even if
+                // the engine is silent.
+                let current = store.dispatch(live.id())?;
+                if current.state().is_terminal() {
+                    live = current;
+                }
+                continue;
+            }
+            Err(error) => {
+                let current = store.dispatch(live.id())?;
+                if current.state().is_terminal() {
+                    live = current;
+                    break;
+                }
+                live.fail(format!("the engine stopped ({error})"), None)?;
+                live = store.save_live_dispatch(&live)?;
+                break;
+            }
+        };
+        match event {
+            DispatchEvent::Spawned {
+                agent,
+                session_file,
+            } => {
+                if live.state() == DispatchState::Running {
+                    live.bind(agent, session_file)?;
+                    live = store.save_live_dispatch(&live)?;
+                }
+            }
+            DispatchEvent::Settled {
+                result,
+                branch,
+                artifact,
+                cost,
+            } => {
+                live.settle(result, cost, branch, artifact)?;
+                live = store.save_live_dispatch(&live)?;
+            }
+            DispatchEvent::Failed { reason } => {
+                live.fail(reason, None)?;
+                live = store.save_live_dispatch(&live)?;
+            }
+            DispatchEvent::Cancelled => {
+                live.cancel("the engine stopped it")?;
+                live = store.save_live_dispatch(&live)?;
+            }
+        }
+    }
+    run.park();
+    if live.state() == DispatchState::Settled {
+        questions_become_asks(store, clock, &live)?;
+    }
+    Ok(live)
+}
+
+/// Fails every dispatch a stopped daemon left live. Work does not survive a
+/// crash: the record says so instead of looking alive forever.
+pub fn reconcile_dispatches(store: &dyn ProjectStore) -> Result<usize, UseCaseError> {
+    let mut filed = 0;
+    for mut dispatch in store.dispatches()? {
+        if dispatch.state().is_terminal() {
+            continue;
+        }
+        dispatch.fail("the daemon stopped before it settled", None)?;
+        store.save_dispatch(&dispatch)?;
+        filed += 1;
+    }
+    Ok(filed)
+}
+
+/// Turns what a settled dispatch needed a person for into asks in its bot's own
+/// thread. A dispatch never asks mid-flight; this is where its question lands.
+pub fn questions_become_asks(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<usize, UseCaseError> {
+    let Some(result) = dispatch.result() else {
+        return Ok(0);
+    };
+    let questions = result.questions();
+    if questions.is_empty() {
+        return Ok(0);
+    }
+    let thread = asking_thread(store, clock, dispatch)?;
+    for question in questions {
+        let ask = Ask::new(
+            new_id(clock)?,
+            clock.now(),
+            first_line(question),
+            Some(question.clone()),
+            Vec::new(),
+            false,
+        )?;
+        store.save_ask(dispatch.bot(), &thread, &ask)?;
+    }
+    Ok(questions.len())
+}
+
+/// Where a dispatch's question is asked: its bot's own thread, the one in its
+/// project when it has one, else its first, else a new conversation for it. A
+/// question that cannot be asked is work lost.
+fn asking_thread(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<Id, UseCaseError> {
+    let bot = store.bot(dispatch.bot())?;
+    let named = store.threads()?;
+    let owned: Vec<ThreadRef> = named
+        .into_iter()
+        .filter(|named| named.bot == *dispatch.bot())
+        .collect();
+    if let Some(thread) = dispatch.thread()
+        && owned.iter().any(|known| known.thread == *thread)
+    {
+        return Ok(thread.clone());
+    }
+    let in_project = owned
+        .iter()
+        .find(|known| known.project == dispatch.project().cloned());
+    if let Some(known) = in_project.or_else(|| owned.first()) {
+        return Ok(known.thread.clone());
+    }
+    let project = dispatch
+        .project()
+        .map(|project| project.as_str().to_string());
+    let thread = start_thread(
+        store,
+        clock,
+        bot.id().as_str(),
+        project.as_deref(),
+    )?;
+    Ok(thread.id().clone())
+}
+
+/// Every dispatch, newest first.
+pub fn dispatches(store: &dyn ProjectStore) -> Result<Vec<Dispatch>, UseCaseError> {
+    let mut out = store.dispatches()?;
+    out.sort_by_key(|dispatch| std::cmp::Reverse(dispatch.at()));
+    Ok(out)
+}
+
+/// One dispatch in full.
+pub fn dispatch(store: &dyn ProjectStore, id: &str) -> Result<Dispatch, UseCaseError> {
+    Ok(store.dispatch(&Id::parse(id)?)?)
+}
+
+/// Marks a dispatch cancelled. The engine handle, when the daemon still has one,
+/// is stopped by the caller; this record is what the person reads afterwards.
+pub fn cancel_dispatch(
+    store: &dyn ProjectStore,
+    id: &str,
+    reason: &str,
+) -> Result<Dispatch, UseCaseError> {
+    let mut dispatch = store.dispatch(&Id::parse(id)?)?;
+    dispatch.cancel(if reason.trim().is_empty() {
+        "cancelled by the person"
+    } else {
+        reason
+    })?;
+    store.save_dispatch(&dispatch)?;
+    Ok(dispatch)
 }
 
 /// Rewrites one bot's catch-up from durable facts and returns what it says.

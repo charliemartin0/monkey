@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Bot, BotKind, Dispatch, DispatchState, DomainError, Entry, Evidence,
-    EvidenceSource, Gate, Id, Plan, Project, Proposal, ProposalState, Role, Routine, SessionId,
-    Thread, Timestamp,
+    Annotation, AnnotationKind, Bot, BotKind, Dispatch, DispatchEngine, DispatchResult,
+    DispatchState, DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Plan, Project, Proposal,
+    ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 fn id(value: &str) -> Id {
@@ -175,21 +175,130 @@ fn an_entry_cannot_be_empty_and_a_person_can_talk_to_their_bot() {
 
 #[test]
 fn a_dispatch_runs_to_one_terminal_state_and_never_comes_back() {
-    let mut dispatch =
-        Dispatch::start(id("d1"), id("b1"), Some(id("t1")), Some(id("p1")), "review #1", Timestamp::from_millis(1))
-            .unwrap();
-    assert_eq!(dispatch.state(), DispatchState::Pending);
-    dispatch.settle(DispatchState::Running, None, None).unwrap();
+    let mut dispatch = Dispatch::start(
+        id("d1"),
+        id("b1"),
+        Some(id("t1")),
+        Some(id("p1")),
+        "review #1",
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Queued);
+
     dispatch
-        .settle(DispatchState::Done, Some(0.02), Some("{\"ok\":true}".into()))
+        .begin(DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap())
         .unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Running);
+    dispatch
+        .bind("d1", Some("/tmp/d1.jsonl".to_string()))
+        .unwrap();
+    assert_eq!(dispatch.engine().unwrap().agent(), Some("d1"));
+
+    dispatch
+        .settle(
+            DispatchResult::new(
+                "counted the crates\nand their modules",
+                vec!["Cargo.toml".to_string()],
+                vec!["monkey-domain has no serde".to_string()],
+                vec!["Which crate first?".to_string()],
+                Some("reports/dispatch.md".to_string()),
+            )
+            .unwrap(),
+            Some(0.02),
+            Some("omp/task/d1".to_string()),
+            Some("/tmp/agents/d1.md".to_string()),
+        )
+        .unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Settled);
     assert_eq!(dispatch.cost(), Some(0.02));
-    assert_eq!(dispatch.result(), Some("{\"ok\":true}"));
+    assert_eq!(dispatch.branch(), Some("omp/task/d1"));
+    let result = dispatch.result().unwrap();
+    assert_eq!(result.summary_line(), "counted the crates");
+    assert_eq!(result.changed(), ["Cargo.toml"]);
+    assert_eq!(result.questions(), ["Which crate first?"]);
+    assert_eq!(result.report(), Some("reports/dispatch.md"));
 
-    let error = dispatch.settle(DispatchState::Running, None, None).unwrap_err();
-    assert!(error.to_string().contains("already done"), "{error}");
+    let error = dispatch.cancel("too late").unwrap_err();
+    assert!(error.to_string().contains("already settled"), "{error}");
+    assert!(dispatch.fail("no", None).is_err(), "a terminal dispatch stays put");
 
-    assert!(Dispatch::start(id("d2"), id("b1"), None, None, "  ", Timestamp::from_millis(1)).is_err());
+    assert!(
+        Dispatch::start(id("d2"), id("b1"), None, None, "  ", Timestamp::from_millis(1)).is_err()
+    );
+}
+
+#[test]
+fn a_dispatch_moves_only_along_the_states_it_has() {
+    let filed = |name: &str| {
+        Dispatch::start(
+            id(name),
+            id("b1"),
+            None,
+            Some(id("p1")),
+            "list the crates",
+            Timestamp::from_millis(1),
+        )
+        .unwrap()
+    };
+    let engine = || DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap();
+
+    let mut dispatch = filed("d1");
+    let error = dispatch
+        .settle(
+            DispatchResult::new("did it", vec![], vec![], vec![], None).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot go from queued"), "{error}");
+
+    let mut dispatch = filed("d2");
+    dispatch.cancel("the person stopped it").unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Cancelled);
+    assert_eq!(dispatch.reason(), Some("the person stopped it"));
+    assert!(dispatch.begin(engine()).is_err(), "a cancel is final");
+
+    let mut dispatch = filed("d3");
+    dispatch.begin(engine()).unwrap();
+    dispatch.fail("the engine exited", Some(0.001)).unwrap();
+    assert_eq!(dispatch.state(), DispatchState::Failed);
+    assert_eq!(dispatch.reason(), Some("the engine exited"));
+    assert_eq!(dispatch.cost(), Some(0.001));
+    assert!(dispatch.fail("again", None).is_err());
+
+    let mut dispatch = filed("d4");
+    assert!(dispatch.fail("  ", None).is_err(), "a failure says why");
+    assert!(dispatch.bind("d4", None).is_err(), "nothing spawned yet");
+}
+
+#[test]
+fn a_result_is_a_record_not_prose() {
+    assert!(DispatchResult::new("  ", vec![], vec![], vec![], None).is_err());
+
+    let result = DispatchResult::new(
+        "  did the thing  ",
+        vec![" src/a.rs ".into(), "   ".into()],
+        vec!["nothing broke".into()],
+        vec![],
+        Some("   ".into()),
+    )
+    .unwrap();
+    assert_eq!(result.summary(), "did the thing");
+    assert_eq!(result.changed(), ["src/a.rs"]);
+    assert_eq!(result.report(), None, "a blank report path is no report");
+
+    let long = result_with_summary(&"x".repeat(400));
+    assert_eq!(long.summary_line().chars().count(), 161);
+
+    assert!(DispatchEngine::new("").is_err());
+    let restored = DispatchEngine::restore("session-1", Some("  ".into()), None).unwrap();
+    assert_eq!(restored.agent(), None);
+}
+
+fn result_with_summary(summary: &str) -> DispatchResult {
+    DispatchResult::new(summary, vec![], vec![], vec![], None).unwrap()
 }
 
 #[test]

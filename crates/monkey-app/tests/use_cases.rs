@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
-    BotRules, CatchUp, Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError,
-    ProjectStore, Prompt, Root, RosterThread, Session, SessionRequest, ThreadRef, Tunables,
+    BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
+    EngineError, EngineEvent, Model, ModelError, ProjectStore, Prompt, Root, RosterThread, Session,
+    SessionRequest, ThreadRef, Tunables,
 };
 use monkey_app::{Activity, Live, StoreError, use_cases};
 use monkey_domain::Ask;
@@ -34,6 +35,7 @@ struct MemoryStore {
     routines: Mutex<Vec<(String, Routine)>>,
     issues: Mutex<Vec<(String, Issue)>>,
     asks: Mutex<Vec<(String, Ask)>>,
+    dispatches: Mutex<Vec<Dispatch>>,
     costs: Mutex<Vec<(String, String, Cost)>>,
     catch_ups: Mutex<Vec<(String, String)>>,
     rules: Mutex<BotRules>,
@@ -333,7 +335,39 @@ impl ProjectStore for MemoryStore {
     }
 
     fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError> {
-        Ok(Vec::new())
+        Ok(self.dispatches.lock().unwrap().clone())
+    }
+
+    fn dispatch(&self, id: &Id) -> Result<Dispatch, StoreError> {
+        self.dispatches
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|dispatch| dispatch.id() == id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "dispatch",
+                id: id.to_string(),
+            })
+    }
+
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+        let mut dispatches = self.dispatches.lock().unwrap();
+        dispatches.retain(|known| known.id() != dispatch.id());
+        dispatches.push(dispatch.clone());
+        Ok(())
+    }
+
+    fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
+        let mut dispatches = self.dispatches.lock().unwrap();
+        if let Some(current) = dispatches.iter().find(|known| known.id() == dispatch.id())
+            && current.state().is_terminal()
+        {
+            return Ok(current.clone());
+        }
+        dispatches.retain(|known| known.id() != dispatch.id());
+        dispatches.push(dispatch.clone());
+        Ok(dispatch.clone())
     }
 
     fn proposals(&self, _bot: &Id) -> Result<Vec<Proposal>, StoreError> {
@@ -1622,4 +1656,369 @@ fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
         use_cases::tool_entry(&store, id.as_str(), thread.as_str(), "nobody").unwrap(),
         None
     );
+}
+
+/// A dispatcher whose one run is fed by the test: what the engine would report,
+/// without an engine.
+struct FakeDispatcher {
+    sender: std::sync::mpsc::Sender<DispatchEvent>,
+    receiver: Arc<Mutex<std::sync::mpsc::Receiver<DispatchEvent>>>,
+    start_error: Mutex<Option<String>>,
+    steered: Arc<Mutex<Vec<String>>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    parked: Arc<AtomicBool>,
+}
+
+impl FakeDispatcher {
+    fn new() -> FakeDispatcher {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        FakeDispatcher {
+            sender,
+            receiver: Arc::new(Mutex::new(receiver)),
+            start_error: Mutex::new(None),
+            steered: Arc::new(Mutex::new(Vec::new())),
+            cancelled: Arc::new(Mutex::new(Vec::new())),
+            parked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn event(&self, event: DispatchEvent) {
+        self.sender.send(event).expect("the run is alive");
+    }
+}
+
+impl Dispatcher for FakeDispatcher {
+    fn start(&self, _request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        if let Some(reason) = self.start_error.lock().unwrap().take() {
+            return Err(EngineError::Unconfigured(reason));
+        }
+        Ok(Arc::new(FakeRun {
+            receiver: Arc::clone(&self.receiver),
+            steered: Arc::clone(&self.steered),
+            cancelled: Arc::clone(&self.cancelled),
+            parked: Arc::clone(&self.parked),
+        }))
+    }
+}
+
+struct FakeRun {
+    receiver: Arc<Mutex<std::sync::mpsc::Receiver<DispatchEvent>>>,
+    steered: Arc<Mutex<Vec<String>>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    parked: Arc<AtomicBool>,
+}
+
+impl DispatchRun for FakeRun {
+    fn session(&self) -> String {
+        "0f2b0b7e-3f3a-4b3a-9a4b-2f8b0b7e3f3a".to_string()
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
+        let receiver = self.receiver.lock().unwrap();
+        match receiver.recv_timeout(wait) {
+            Ok(event) => Ok(Some(event)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        }
+    }
+
+    fn steer(&self, text: &str) -> Result<(), EngineError> {
+        self.steered.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+
+    fn cancel(&self, reason: &str) -> Result<(), EngineError> {
+        self.cancelled.lock().unwrap().push(reason.to_string());
+        Ok(())
+    }
+
+    fn park(&self) {
+        self.parked.store(true, Ordering::SeqCst);
+    }
+}
+
+fn a_settled_result() -> monkey_domain::DispatchResult {
+    monkey_domain::DispatchResult::new(
+        "Five crates, nine public modules.",
+        vec!["README.md".to_string()],
+        vec!["monkey-domain has no serde".to_string()],
+        vec!["Should the report live in reports/ or docs/?".to_string()],
+        Some("reports/crates.md".to_string()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_dispatch_settles_into_a_typed_record_and_asks_in_the_bots_thread() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot.as_str(),
+        project.id().as_str(),
+        "list the crates and their public modules",
+        Some(thread_of(&store, &project).as_str()),
+    )
+    .unwrap();
+    assert_eq!(created.dispatch.state(), monkey_domain::DispatchState::Running);
+    let run = created.run.expect("the engine started it");
+
+    dispatcher.event(use_cases_dispatch_event::spawned("dispatch-1"));
+    dispatcher.event(DispatchEvent::Settled {
+        result: a_settled_result(),
+        branch: Some("omp/task/dispatch-1".to_string()),
+        artifact: Some("/tmp/agents/dispatch-1.md".to_string()),
+        cost: Some(0.42),
+    });
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        run.as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Settled);
+    assert_eq!(ended.branch(), Some("omp/task/dispatch-1"));
+    assert_eq!(ended.artifact(), Some("/tmp/agents/dispatch-1.md"));
+    assert_eq!(ended.cost(), Some(0.42));
+    assert_eq!(ended.engine().unwrap().agent(), Some("dispatch-1"));
+    assert_eq!(
+        ended.result().unwrap().summary(),
+        "Five crates, nine public modules."
+    );
+    assert!(dispatcher.parked.load(Ordering::SeqCst), "the child is let go");
+
+    // The record on disk is the one that settled, not the one that was filed.
+    let stored = store.dispatch(ended.id()).unwrap();
+    assert_eq!(stored.state(), monkey_domain::DispatchState::Settled);
+    assert_eq!(stored.result().unwrap().changed(), ["README.md"]);
+
+    // The question a headless dispatch could not ask is an ask in the bot's
+    // thread, with the question itself as the detail.
+    let asks = store.asks(&bot, &thread_of(&store, &project)).unwrap();
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].resolution().is_open());
+    assert_eq!(
+        asks[0].detail(),
+        Some("Should the report live in reports/ or docs/?")
+    );
+
+    // And home carries it, newest first, with one line of what it did.
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    assert_eq!(home.changed.dispatches.len(), 1);
+    assert_eq!(
+        home.changed.dispatches[0]
+            .result()
+            .unwrap()
+            .summary_line(),
+        "Five crates, nine public modules."
+    );
+}
+
+#[test]
+fn a_dispatch_the_engine_will_not_start_is_failed_not_missing() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    *dispatcher.start_error.lock().unwrap() = Some("no engine: write [engine] in config.toml".into());
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot_of(&project).as_str(),
+        project.id().as_str(),
+        "list the crates",
+        None,
+    )
+    .unwrap();
+
+    assert!(created.run.is_none());
+    assert_eq!(created.dispatch.state(), monkey_domain::DispatchState::Failed);
+    let reason = created.dispatch.reason().unwrap();
+    assert!(reason.contains("no engine"), "{reason}");
+    assert_eq!(
+        store.dispatch(created.dispatch.id()).unwrap().state(),
+        monkey_domain::DispatchState::Failed
+    );
+}
+
+#[test]
+fn a_dispatch_that_fails_says_why_and_a_cancel_is_its_own_state() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let dispatcher = FakeDispatcher::new();
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+
+    // Failed: the engine's own words are the reason.
+    let created = use_cases::create_dispatch(
+        &*store,
+        &FixedClock,
+        &dispatcher,
+        bot.as_str(),
+        project.id().as_str(),
+        "count the crates",
+        None,
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Failed {
+        reason: "the agent exited with code 1".to_string(),
+    });
+    let failed = use_cases::drive_dispatch(
+        &*store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(failed.state(), monkey_domain::DispatchState::Failed);
+    assert_eq!(failed.reason(), Some("the agent exited with code 1"));
+    assert!(failed.result().is_none(), "nothing was inferred from prose");
+
+    // Cancelled: the record the person reads says cancelled, and the driver
+    // stops without writing a settle over it.
+    let created = use_cases::create_dispatch(
+        &*store,
+        &FixedClock,
+        &dispatcher,
+        bot.as_str(),
+        project.id().as_str(),
+        "write a very long report",
+        None,
+    )
+    .unwrap();
+    let id = created.dispatch.id().to_string();
+    let cancelling = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            use_cases::cancel_dispatch(&*store, &id, "the person stopped it").unwrap();
+        })
+    };
+    let ended = use_cases::drive_dispatch(
+        &*store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    cancelling.join().unwrap();
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Cancelled);
+    assert_eq!(ended.reason(), Some("the person stopped it"));
+    assert_eq!(
+        store.dispatch(ended.id()).unwrap().state(),
+        monkey_domain::DispatchState::Cancelled,
+        "a cancel is a state, not a missing row"
+    );
+}
+
+#[test]
+fn a_dispatch_that_runs_past_its_deadline_is_failed_where_it_landed() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot_of(&project).as_str(),
+        project.id().as_str(),
+        "count every line in the repository",
+        None,
+    )
+    .unwrap();
+
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Failed);
+    assert_eq!(ended.reason(), Some("it ran past its deadline"));
+    assert_eq!(
+        store.dispatch(ended.id()).unwrap().state(),
+        monkey_domain::DispatchState::Failed,
+        "the deadline failure is written, not only returned"
+    );
+    assert!(dispatcher.parked.load(Ordering::SeqCst));
+    assert_eq!(
+        dispatcher.cancelled.lock().unwrap().as_slice(),
+        ["it ran past its deadline"]
+    );
+}
+
+#[test]
+fn a_dispatch_only_goes_to_a_bot_that_may_act_in_the_project() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let stranger = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "reviewer",
+        monkey_domain::BotKind::Specialist,
+        "Reviews changes. It does not implement them.",
+    )
+    .unwrap();
+
+    let error = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        stranger.id().as_str(),
+        project.id().as_str(),
+        "review the crates",
+        None,
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(error.to_string().contains("may not act"), "{error}");
+
+    // A dispatch left running by a stopped daemon is failed at boot with that
+    // reason, not left looking alive.
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot_of(&project).as_str(),
+        project.id().as_str(),
+        "list the crates",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        created.dispatch.state(),
+        monkey_domain::DispatchState::Running
+    );
+    assert_eq!(use_cases::reconcile_dispatches(&store).unwrap(), 1);
+    let reconciled = store.dispatch(created.dispatch.id()).unwrap();
+    assert_eq!(
+        reconciled.state(),
+        monkey_domain::DispatchState::Failed
+    );
+    assert_eq!(reconciled.reason(), Some("the daemon stopped before it settled"));
+}
+
+/// A tiny namespace so the spawn event reads at the call site.
+mod use_cases_dispatch_event {
+    use super::DispatchEvent;
+
+    pub fn spawned(agent: &str) -> DispatchEvent {
+        DispatchEvent::Spawned {
+            agent: agent.to_string(),
+            session_file: Some(format!("/tmp/agents/{agent}.jsonl")),
+        }
+    }
 }

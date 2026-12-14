@@ -9,7 +9,8 @@ pub mod use_cases;
 
 pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
 pub use ports::{
-    AskDraft, AskKind, Clock, Cost, Engine, EngineError, EngineEvent, EngineState, Model,
-    BotRules, CatchUp, ModelError, ProjectStore, Prompt, PromptLine, RosterThread, Root, Session,
-    SessionRequest, Speaker, StoreError, Subagent, ThreadRef, Tunables, UseCaseError,
+    AskDraft, AskKind, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
+    EngineError, EngineEvent, EngineState, Model, BotRules, CatchUp, ModelError, ProjectStore,
+    Prompt, PromptLine, RosterThread, Root, Session, SessionRequest, Speaker, StoreError, Subagent,
+    ThreadRef, Tunables, UseCaseError,
 };

@@ -1,0 +1,1182 @@
+//! A dispatch at the engine: one `task` item, headless, with a typed result.
+//!
+//! omp has no command that spawns a subagent by itself: `task` is a tool a model
+//! calls. A dispatch is therefore a throwaway harness session whose only job is
+//! to call `task` once — against the bot's projected agent definition, with the
+//! output schema below — and the daemon reads the engine's own frames for what
+//! was spawned, what it yielded, and which branch holds its changes.
+//!
+//! Nothing here decides what a dispatch is: the record, its states and its
+//! result live in `monkey-domain`, and the use case owns the transitions. This
+//! module translates frames into [`DispatchEvent`]s.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use monkey_app::{DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, EngineError};
+use monkey_domain::DispatchResult;
+use serde_json::{Value, json};
+
+use crate::codec::{self, Frame};
+use crate::{OmpEngine, Prepared, drain, grouped, kill_tree, write_line};
+
+/// The one shape a dispatched agent must yield. It is the projection's contract
+/// as much as the agent's: what is not here is not read.
+pub fn output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string",
+                "description": "What you did and what you found, in a few sentences."
+            },
+            "changed": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Files you changed, relative to the project root."
+            },
+            "findings": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Facts the person or the bot that dispatched you needs to know."
+            },
+            "questions": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Anything only a person can decide. No one is here to answer, so this becomes an ask on their return."
+            },
+            "report": {
+                "type": "string",
+                "description": "The path of a report you wrote in your worktree, if you wrote one."
+            }
+        },
+        "required": ["summary"],
+        "additionalProperties": false
+    })
+}
+
+/// The typed result as the engine delivered it. A result missing its summary is
+/// not a result: the schema asked for one, and prose alone is not an answer.
+pub fn parse_result(data: &Value) -> Result<DispatchResult, String> {
+    let summary = data
+        .get("summary")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the agent yielded no summary".to_string())?;
+    DispatchResult::new(
+        summary,
+        strings(data, "changed"),
+        strings(data, "findings"),
+        strings(data, "questions"),
+        data.get("report")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn strings(data: &Value, field: &str) -> Vec<String> {
+    data.get(field)
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The harness system prompt: a throwaway session that must spend its one turn
+/// on a single `task` call and nothing else.
+const HARNESS: &str = "\
+You are monkeyd's dispatch harness. Your whole job is one `task` tool call: copy the JSON batch \
+you are given, unchanged, into the task tool, wait for it to return, then reply with exactly \
+`done`. Never read a file, never run a command, never edit anything, never add or remove a field, \
+and never summarise the result. The batch's assignment is the person's words and must reach the \
+agent verbatim.";
+
+/// The overlay a dispatch runs under: its work is committed to a branch and left
+/// there, never merged into the person's working tree behind their back.
+const DISPATCH_OVERLAY: &str = "\
+# Written by monkeyd for dispatch runs. A dispatch's changes stay on its branch:
+# applying them to the project is its owner's decision, not background work's.
+task:
+  isolation:
+    merge: branch
+    apply: false
+";
+
+/// The engine behind [`Dispatcher`], sharing the session engine's process law.
+pub struct OmpDispatcher {
+    config: Arc<crate::EngineConfig>,
+    prepared: Prepared,
+    overlay: PathBuf,
+}
+
+impl OmpDispatcher {
+    /// Wraps the started engine, and writes the overlay every dispatch runs
+    /// under: a dispatch's changes are captured on a branch, never applied.
+    pub fn new(engine: &OmpEngine) -> Result<OmpDispatcher, EngineError> {
+        let overlay = engine.config.agent_dir.join("monkey-dispatch.yml");
+        fs::write(&overlay, DISPATCH_OVERLAY).map_err(|error| {
+            EngineError::Unconfigured(format!("cannot write {}: {error}", overlay.display()))
+        })?;
+        Ok(OmpDispatcher {
+            config: Arc::clone(&engine.config),
+            prepared: engine.prepared.clone(),
+            overlay,
+        })
+    }
+}
+
+impl Dispatcher for OmpDispatcher {
+    fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        let run = Run::start(self, request)?;
+        Ok(Arc::new(run))
+    }
+}
+
+/// The folder a dispatch works in: the project's first root that exists and is a
+/// git repository, because isolation is a worktree.
+fn worktree_root(request: &DispatchRequest<'_>) -> Result<PathBuf, EngineError> {
+    let mut tried = Vec::new();
+    for root in request.project.roots() {
+        let path = PathBuf::from(root);
+        if !path.is_dir() {
+            tried.push(format!("{root} (missing)"));
+            continue;
+        }
+        if path.join(".git").exists() {
+            return Ok(path);
+        }
+        tried.push(format!("{root} (not a git repository)"));
+    }
+    Err(EngineError::Unconfigured(format!(
+        "a dispatch needs a git repository to isolate its worktree in: {}",
+        tried.join(", ")
+    )))
+}
+
+/// What one dispatch asks the engine to do, as the item the harness copies.
+fn task_item(request: &DispatchRequest<'_>) -> Value {
+    let mut context = String::new();
+    context.push_str(&format!(
+        "You are {}, acting for the person on one piece of background work.\n",
+        request.bot.name()
+    ));
+    context.push_str(&format!(
+        "The project folder is {}.\n",
+        request.project.roots().first().cloned().unwrap_or_default()
+    ));
+    context.push_str(
+        "No one is present: never ask a question mid-work. Anything only a person can decide \
+         belongs in the result's `questions`.\n",
+    );
+    if !request.rules.rules.trim().is_empty() {
+        context.push_str("\n## The rules you answer by\n\n");
+        context.push_str(request.rules.rules.trim());
+        context.push('\n');
+    }
+    let assignment = format!(
+        "{}\n\n# What you must yield\n\
+         Call the `yield` tool once when the work is done, with an object that matches the output \
+         schema: `summary` (what you did and found), `changed` (files you changed), `findings` \
+         (what the person needs to know), `questions` (what only a person can decide; empty when \
+         there is none), and `report` (the path of a report you wrote, if any).",
+        request.dispatch.assignment()
+    );
+    json!({
+        "context": context,
+        "tasks": [{
+            "name": request.dispatch.id().as_str(),
+            "agent": request.bot.id().as_str(),
+            "task": assignment,
+            "solutionSpace": "a given assignment in one repository; the work is known, the findings are not",
+            "outputSchema": output_schema(),
+            "schemaMode": "strict",
+            "isolated": true
+        }]
+    })
+}
+
+/// The harness's one turn: the batch to copy, and nothing else.
+fn harness_prompt(request: &DispatchRequest<'_>) -> String {
+    format!(
+        "Call the `task` tool exactly once with this JSON as its argument. Copy it unchanged; the \
+         assignment inside it is the person's.\n\n{}\n\nWhen it returns, reply with only: done",
+        serde_json::to_string_pretty(&task_item(request)).unwrap_or_default()
+    )
+}
+
+/// One dispatch in flight: the harness child, and what its frames said.
+struct Run {
+    config: Arc<crate::EngineConfig>,
+    prepared: Prepared,
+    session: String,
+    /// The engine's registry id for the agent: the dispatch id, because the
+    /// harness names the item after it.
+    name: String,
+    /// The bot the item must spawn. Anything else is the harness going wrong.
+    agent: String,
+    /// The subagent id the engine actually used, once the reader saw it.
+    spawned: Arc<Mutex<Option<String>>>,
+    overlay: PathBuf,
+    outbox: mpsc::Sender<DispatchEvent>,
+    inbox: Mutex<mpsc::Receiver<DispatchEvent>>,
+    wire: Arc<Wire>,
+    running: Mutex<Option<Running>>,
+    requests: AtomicU64,
+}
+
+struct Running {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+#[derive(Default)]
+struct Wire {
+    /// Command responses, by the id the command carried.
+    pending: Mutex<HashMap<String, mpsc::Sender<Result<Value, String>>>>,
+}
+
+impl Run {
+    fn start(dispatcher: &OmpDispatcher, request: &DispatchRequest<'_>) -> Result<Run, EngineError> {
+        let root = worktree_root(request)?;
+        let session = uuid::Uuid::new_v4().to_string();
+        let (outbox, inbox) = mpsc::channel();
+        let run = Run {
+            config: Arc::clone(&dispatcher.config),
+            prepared: dispatcher.prepared.clone(),
+            session: session.clone(),
+            name: request.dispatch.id().to_string(),
+            agent: request.bot.id().to_string(),
+            spawned: Arc::new(Mutex::new(None)),
+            overlay: dispatcher.overlay.clone(),
+            outbox,
+            inbox: Mutex::new(inbox),
+            wire: Arc::new(Wire::default()),
+            running: Mutex::new(None),
+            requests: AtomicU64::new(0),
+        };
+        let mut command = run.command(&root);
+        command
+            .arg("--session-id")
+            .arg(&session)
+            .arg("--append-system-prompt")
+            .arg(HARNESS);
+        let mut child = command
+            .spawn()
+            .map_err(|error| EngineError::Spawn(format!("{}: {error}", run.prepared.bin.display())))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stdout".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stderr".to_string()))?;
+        let stdin = Arc::new(Mutex::new(stdin));
+        let tail = Arc::new(Mutex::new(String::new()));
+        drain(stderr, Arc::clone(&tail));
+        *run.running.lock().expect("run lock poisoned") = Some(Running {
+            child,
+            stdin: Arc::clone(&stdin),
+            stderr: tail,
+        });
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let reader = Reader {
+            wire: Arc::clone(&run.wire),
+            stdin: Arc::clone(&stdin),
+            closed: Arc::new(AtomicBool::new(false)),
+            frames: Frames {
+                outbox: run.outbox.clone(),
+                agent: run.agent.clone(),
+                spawned: Arc::clone(&run.spawned),
+            },
+        };
+        thread::Builder::new()
+            .name("omp-dispatch".to_string())
+            .spawn(move || reader.run(stdout, ready_tx))
+            .map_err(|error| EngineError::Spawn(format!("cannot start the reader: {error}")))?;
+
+        match ready_rx.recv_timeout(run.config.ready_timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                run.park();
+                return Err(error);
+            }
+            Err(_) => {
+                run.park();
+                let detail = run.stderr_tail();
+                return Err(EngineError::Spawn(format!(
+                    "the engine never said ready{}",
+                    if detail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", detail.trim())
+                    }
+                )));
+            }
+        }
+
+        // Subscribe to the child's whole event stream: the typed result is a
+        // `yield` frame inside it, and the lifecycle frames name the agent.
+        run.request("set_subagent_subscription", json!({ "level": "events" }))?;
+        run.request("prompt", json!({ "message": harness_prompt(request) }))?;
+        Ok(run)
+    }
+
+    fn command(&self, root: &Path) -> Command {
+        let mut args = self.prepared.args.clone();
+        // A dispatch runs headless: no dialog can be answered, so nothing may
+        // ask. Replace the session's approval mode rather than adding a second.
+        if let Some(at) = args.iter().position(|arg| arg == "--approval-mode")
+            && let Some(value) = args.get_mut(at + 1)
+        {
+            *value = "yolo".to_string();
+        }
+        args.push("--config".to_string());
+        args.push(self.overlay.to_string_lossy().to_string());
+        let mut command = Command::new(&self.prepared.bin);
+        command
+            .args(&args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in &self.prepared.env {
+            command.env(name, value);
+        }
+        for name in crate::STRIPPED_ENV {
+            command.env_remove(name);
+        }
+        grouped(&mut command);
+        command
+    }
+
+    fn request(&self, kind: &str, fields: Value) -> Result<Value, EngineError> {
+        let running = self.running.lock().expect("run lock poisoned");
+        let running = running.as_ref().ok_or(EngineError::Closed)?;
+        let id = format!("d{}", self.requests.fetch_add(1, Ordering::Relaxed));
+        let (sender, receiver) = mpsc::channel();
+        self.wire
+            .pending
+            .lock()
+            .expect("pending lock poisoned")
+            .insert(id.clone(), sender);
+        write_line(&running.stdin, &codec::command(&id, kind, fields))?;
+        match receiver.recv_timeout(self.config.request_timeout) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(message)) => Err(EngineError::Failed(format!("{kind}: {message}"))),
+            Err(_) => {
+                self.wire
+                    .pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .remove(&id);
+                Err(EngineError::Failed(format!("{kind} timed out")))
+            }
+        }
+    }
+
+    /// The engine's id for the agent: the one it reported, else the name the
+    /// harness was told to use before anything spawned.
+    fn target(&self) -> String {
+        self.spawned
+            .lock()
+            .ok()
+            .and_then(|spawned| spawned.clone())
+            .unwrap_or_else(|| self.name.clone())
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.running
+            .lock()
+            .expect("run lock poisoned")
+            .as_ref()
+            .and_then(|running| running.stderr.lock().ok().map(|tail| tail.clone()))
+            .unwrap_or_default()
+    }
+}
+
+impl DispatchRun for Run {
+    fn session(&self) -> String {
+        self.session.clone()
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
+        let inbox = self.inbox.lock().expect("inbox lock poisoned");
+        match inbox.recv_timeout(wait) {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let tail = self.stderr_tail();
+                if tail.trim().is_empty() {
+                    Err(EngineError::Closed)
+                } else {
+                    Err(EngineError::Failed(format!(
+                        "the engine exited: {}",
+                        tail.trim()
+                    )))
+                }
+            }
+        }
+    }
+
+    fn steer(&self, text: &str) -> Result<(), EngineError> {
+        let target = self.target();
+        self.request(
+            "steer_subagent",
+            json!({ "subagentId": target, "message": text }),
+        )
+        .map(|_| ())
+    }
+
+    fn cancel(&self, _reason: &str) -> Result<(), EngineError> {
+        // The agent first, then the harness: a harness still thinking would
+        // otherwise keep the session alive after its agent is gone.
+        let target = self.target();
+        let _ = self.request("cancel_subagent", json!({ "subagentId": target }));
+        let _ = self.request("abort", json!({}));
+        let _ = self.outbox.send(DispatchEvent::Cancelled);
+        Ok(())
+    }
+
+    fn park(&self) {
+        let mut running = self.running.lock().expect("run lock poisoned");
+        if let Some(mut gone) = running.take() {
+            kill_tree(&mut gone.child);
+        }
+        self.wire
+            .pending
+            .lock()
+            .expect("pending lock poisoned")
+            .clear();
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock()
+            && let Some(mut gone) = running.take()
+        {
+            kill_tree(&mut gone.child);
+        }
+    }
+}
+
+/// What the frames have said so far, so a late frame cannot overwrite a result
+/// that already arrived.
+#[derive(Default)]
+struct Told {
+    /// The `task` call the harness made.
+    call: Option<String>,
+    result: Option<DispatchResult>,
+    typed_error: Option<String>,
+    done: bool,
+}
+
+/// The reader: frames in, responses routed, dispatch events out. It reads only
+/// the frames the dispatch needs; everything else is another session's business.
+struct Reader {
+    wire: Arc<Wire>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    closed: Arc<AtomicBool>,
+    frames: Frames,
+}
+
+impl Reader {
+    fn run(self, stdout: impl std::io::Read + Send + 'static, ready: mpsc::Sender<Result<(), EngineError>>) {
+        let mut decoder = codec::Decoder::new();
+        let mut told = Told::default();
+        let mut buffer = Vec::new();
+        let mut lines = BufReader::new(stdout);
+        let mut said_ready = false;
+        loop {
+            buffer.clear();
+            match lines.read_until(b'\n', &mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let frame = match decoder.frame(&buffer) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.frames
+                        .fail(&mut told, format!("the engine sent a frame we cannot read: {error}"));
+                    break;
+                }
+            };
+            match frame {
+                Frame::Ready { .. } => {
+                    said_ready = true;
+                    let _ = ready.send(Ok(()));
+                }
+                Frame::Response {
+                    id,
+                    command,
+                    success,
+                    data,
+                    error,
+                } => {
+                    let Some(id) = id else { continue };
+                    let sender = self
+                        .wire
+                        .pending
+                        .lock()
+                        .expect("pending lock poisoned")
+                        .remove(&id);
+                    if let Some(sender) = sender {
+                        let _ = sender.send(if success {
+                            Ok(data.unwrap_or(Value::Null))
+                        } else {
+                            Err(format!(
+                                "{command}: {}",
+                                error.unwrap_or_else(|| "no reason given".to_string())
+                            ))
+                        });
+                    }
+                }
+                // A dispatch can ask no one: a dialog is a harness going wrong,
+                // and it is refused rather than left blocking the run.
+                Frame::Ui(ui) => {
+                    let _ = write_line(
+                        &self.stdin,
+                        &codec::ui_response(&ui.id, json!({ "cancelled": true })),
+                    );
+                }
+                Frame::Event(value) => self.frames.event(&value, &mut told),
+            }
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        self.wire
+            .pending
+            .lock()
+            .expect("pending lock poisoned")
+            .clear();
+        if !said_ready {
+            let _ = ready.send(Err(EngineError::Spawn(
+                "the engine exited before saying ready".to_string(),
+            )));
+        }
+    }
+}
+
+/// What one dispatch's frames mean, without a process: the reader feeds it, and
+/// the tests feed it recorded frames.
+struct Frames {
+    outbox: mpsc::Sender<DispatchEvent>,
+    /// The bot id the task item must name as its agent.
+    agent: String,
+    /// The subagent id the engine actually used, once it said.
+    spawned: Arc<Mutex<Option<String>>>,
+}
+
+impl Frames {
+    fn event(&self, value: &Value, told: &mut Told) {
+        // Past a terminal event the harness is only finishing its own turn:
+        // nothing it says may revise what the dispatch already reported.
+        if told.done {
+            return;
+        }
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "tool_execution_start" if tool(value) == "task" => {
+                let call = value
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                told.call = Some(call);
+                // The batch must carry our item, for our agent. A harness that
+                // spawns something else has not run the assignment.
+                let item = value
+                    .get("args")
+                    .and_then(|args| args.get("tasks"))
+                    .and_then(Value::as_array)
+                    .and_then(|tasks| tasks.first());
+                let spawned = item
+                    .and_then(|item| item.get("agent"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !spawned.is_empty() && spawned != self.agent {
+                    self.fail(
+                        told,
+                        format!(
+                            "the harness spawned agent {spawned:?} instead of {}",
+                            self.agent
+                        ),
+                    );
+                }
+            }
+            "tool_execution_end" if tool(value) == "task" => {
+                let call = value
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if told.call.as_deref() == Some(call) {
+                    self.task_result(value, told);
+                }
+            }
+            "subagent_lifecycle" => {
+                let payload = value.get("payload").unwrap_or(&Value::Null);
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or_default();
+                if id.is_empty() {
+                    return;
+                }
+                let session_file = payload
+                    .get("sessionFile")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Ok(mut spawned) = self.spawned.lock() {
+                    *spawned = Some(id.to_string());
+                }
+                let _ = self.outbox.send(DispatchEvent::Spawned {
+                    agent: id.to_string(),
+                    session_file,
+                });
+            }
+            "subagent_event" => {
+                let payload = value.get("payload").unwrap_or(&Value::Null);
+                let event = payload.get("event").unwrap_or(payload);
+                if event.get("type").and_then(Value::as_str) == Some("tool_execution_end")
+                    && tool(event) == "yield"
+                {
+                    let data = event
+                        .get("result")
+                        .and_then(|result| result.get("details"))
+                        .and_then(|details| details.get("data"));
+                    if let Some(data) = data {
+                        match parse_result(data) {
+                            Ok(result) => told.result = Some(result),
+                            Err(error) => told.typed_error = Some(error),
+                        }
+                    }
+                }
+            }
+            "prompt_result" => {
+                if value.get("status").and_then(Value::as_str) == Some("error") {
+                    let message = value
+                        .get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("the harness failed without saying why");
+                    self.fail(told, message.to_string());
+                }
+            }
+            "session_settled" => {
+                if told.done {
+                    return;
+                }
+                // The harness's turn is over. A typed result that arrived as a
+                // `yield` frame is still a result; without one, this dispatch
+                // never ran its assignment.
+                if let Some(result) = told.result.take() {
+                    let _ = self.outbox.send(DispatchEvent::Settled {
+                        result,
+                        branch: None,
+                        artifact: None,
+                        cost: None,
+                    });
+                    told.done = true;
+                } else {
+                    let reason = told.typed_error.take().unwrap_or_else(|| {
+                        "the harness finished without the agent yielding a typed result".to_string()
+                    });
+                    self.fail(told, reason);
+                }
+            }
+            "notice" => {
+                if value.get("level").and_then(Value::as_str) == Some("error") {
+                    let message = value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the engine reported an error");
+                    self.fail(told, message.to_string());
+                }
+            }
+            "rpc_frame_error" => {
+                let message = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("a frame was too large to carry");
+                self.fail(told, message.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// The parent's `task` tool result: one inline spawn, because the bot's
+    /// definition declares `blocking: true`, so this is the whole run.
+    fn task_result(&self, value: &Value, told: &mut Told) {
+        let details = value
+            .get("result")
+            .and_then(|result| result.get("details"))
+            .unwrap_or(&Value::Null);
+        let result = details
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|results| results.first());
+        let Some(result) = result else {
+            // Background spawns deliver later; nothing to read yet.
+            return;
+        };
+        let branch = result
+            .get("branchName")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let artifact = result
+            .get("outputPath")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let cost = cost_of(result);
+        let typed = typed_data(result);
+        let typed = match typed {
+            Some(data) => match parse_result(data) {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    self.fail(told, format!("the agent's result did not fit: {error}"));
+                    return;
+                }
+            },
+            None => told.result.take(),
+        };
+        if let Some(result) = typed {
+            let _ = self.outbox.send(DispatchEvent::Settled {
+                result,
+                branch,
+                artifact,
+                cost,
+            });
+            told.done = true;
+            return;
+        }
+        if let Some(error) = result.get("error").and_then(Value::as_str) {
+            self.fail(told, error.to_string());
+            return;
+        }
+        if result.get("aborted").and_then(Value::as_bool) == Some(true) {
+            let reason = result
+                .get("abortReason")
+                .and_then(Value::as_str)
+                .unwrap_or("the agent was stopped");
+            self.fail(told, reason.to_string());
+            return;
+        }
+        if let Some(code) = result.get("exitCode").and_then(Value::as_i64)
+            && code != 0
+        {
+            self.fail(told, format!("the agent exited with code {code}"));
+            return;
+        }
+        let reason = told
+            .typed_error
+            .take()
+            .unwrap_or_else(|| "the agent finished without yielding a typed result".to_string());
+        self.fail(told, reason);
+    }
+
+    fn fail(&self, told: &mut Told, reason: String) {
+        if told.done {
+            return;
+        }
+        told.done = true;
+        let _ = self.outbox.send(DispatchEvent::Failed { reason });
+    }
+}
+
+/// The typed object the agent yielded. The session's own delivery carries it
+/// under `extractedToolData` with the schema's verdict beside it; a sidecar read
+/// carries it under `structuredOutput`. Neither is invented here.
+fn typed_data(result: &Value) -> Option<&Value> {
+    if let Some(data) = result
+        .get("structuredOutput")
+        .and_then(|structured| structured.get("data"))
+    {
+        return Some(data);
+    }
+    result
+        .get("extractedToolData")
+        .and_then(|data| data.get("yield"))
+        .and_then(Value::as_array)
+        .and_then(|yields| yields.first())
+        .and_then(|yielded| yielded.get("data"))
+}
+
+/// What the engine says one spawned agent's work cost, in dollars. The delivery
+/// carries it per spawn: the parent session's total would also charge the
+/// harness turn that dispatched it.
+fn cost_of(result: &Value) -> Option<f64> {
+    let cost = result.get("usage").and_then(|usage| usage.get("cost"));
+    cost.and_then(|cost| match cost {
+        Value::Number(number) => number.as_f64(),
+        _ => cost
+            .get("total")
+            .or_else(|| cost.get("usd"))
+            .and_then(Value::as_f64),
+    })
+}
+
+fn tool(value: &Value) -> &str {
+    value
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monkey_app::BotRules;
+    use monkey_domain::{Bot, BotKind, Dispatch, Id, Project, Timestamp};
+
+    fn id(value: &str) -> Id {
+        Id::parse(value).unwrap()
+    }
+
+    fn filed() -> Dispatch {
+        Dispatch::start(
+            id("d1"),
+            id("bot1"),
+            None,
+            Some(id("p1")),
+            "list the repository's crates and report each one's public modules",
+            Timestamp::from_millis(1),
+        )
+        .unwrap()
+    }
+
+    fn request<'a>(
+        dispatch: &'a Dispatch,
+        bot: &'a Bot,
+        project: &'a Project,
+        rules: &'a BotRules,
+    ) -> DispatchRequest<'a> {
+        DispatchRequest {
+            dispatch,
+            bot,
+            project,
+            rules,
+        }
+    }
+
+    fn bot() -> Bot {
+        Bot::start(
+            id("bot1"),
+            "monkey",
+            BotKind::Project,
+            "The monkey project's resident bot. It reports, it does not merge.",
+        )
+        .unwrap()
+    }
+
+    fn project() -> Project {
+        Project::start(
+            id("p1"),
+            "monkey",
+            vec!["/tmp/monkey".to_string()],
+            Timestamp::from_millis(1),
+            vec![id("bot1")],
+        )
+        .unwrap()
+    }
+
+    /// A frames reader with a channel the test can read events from.
+    fn feed() -> (Frames, mpsc::Receiver<DispatchEvent>) {
+        let (outbox, inbox) = mpsc::channel();
+        (
+            Frames {
+                outbox,
+                agent: "bot1".to_string(),
+                spawned: Arc::new(Mutex::new(None)),
+            },
+            inbox,
+        )
+    }
+
+    fn next(inbox: &mpsc::Receiver<DispatchEvent>) -> DispatchEvent {
+        inbox
+            .recv_timeout(Duration::from_secs(1))
+            .expect("an event")
+    }
+
+    #[test]
+    fn the_schema_asks_for_exactly_what_the_record_stores() {
+        let schema = output_schema();
+        let properties = schema["properties"].as_object().unwrap();
+        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut expected = ["summary", "changed", "findings", "questions", "report"];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        assert_eq!(schema["required"], json!(["summary"]));
+        assert_eq!(schema["additionalProperties"], json!(false));
+
+        // The schema's own example fits the record: that is the test of both.
+        let result = parse_result(&json!({
+            "summary": "Five crates; two publish modules.",
+            "changed": [],
+            "findings": ["monkey-domain exports fourteen types"],
+            "questions": ["Should monkey-omp keep the engine key in the state root?"],
+            "report": "reports/crates.md"
+        }))
+        .unwrap();
+        assert_eq!(
+            result.questions(),
+            ["Should monkey-omp keep the engine key in the state root?"]
+        );
+        assert_eq!(result.report(), Some("reports/crates.md"));
+
+        assert!(parse_result(&json!({ "changed": [] })).is_err());
+    }
+
+    #[test]
+    fn the_batch_names_the_bot_the_dispatch_and_the_worktree() {
+        let (dispatch, bot, project) = (filed(), bot(), project());
+        let rules = BotRules {
+            name: "monkey".to_string(),
+            charter: "reports".to_string(),
+            rules: "Never merge.".to_string(),
+            ..BotRules::default()
+        };
+        let item = task_item(&request(&dispatch, &bot, &project, &rules));
+        let task = &item["tasks"][0];
+        assert_eq!(task["agent"], json!("bot1"));
+        assert_eq!(task["name"], json!("d1"));
+        assert_eq!(task["isolated"], json!(true));
+        assert_eq!(task["schemaMode"], json!("strict"));
+        assert_eq!(task["outputSchema"], output_schema());
+        let assignment = task["task"].as_str().unwrap();
+        assert!(
+            assignment.starts_with(dispatch.assignment()),
+            "the person's words reach the agent first: {assignment}"
+        );
+        assert!(assignment.contains("`yield`"));
+        let context = item["context"].as_str().unwrap();
+        assert!(context.contains("No one is present"));
+        assert!(context.contains("Never merge."), "the rules ride along");
+
+        let prompt = harness_prompt(&request(&dispatch, &bot, &project, &rules));
+        assert!(prompt.contains("\"agent\": \"bot1\""));
+        assert!(prompt.contains("reply with only: done"));
+    }
+
+    #[test]
+    fn a_blocking_task_result_is_the_whole_settled_dispatch() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call_1",
+                "toolName": "task",
+                "args": { "tasks": [ { "agent": "bot1", "name": "d1" } ] }
+            }),
+            &mut told,
+        );
+        frames.event(
+            &json!({
+                "type": "subagent_lifecycle",
+                "payload": { "id": "d1", "agent": "bot1", "status": "started",
+                             "sessionFile": "/tmp/agents/d1.jsonl" }
+            }),
+            &mut told,
+        );
+        match next(&inbox) {
+            DispatchEvent::Spawned {
+                agent,
+                session_file,
+            } => {
+                assert_eq!(agent, "d1");
+                assert_eq!(session_file.as_deref(), Some("/tmp/agents/d1.jsonl"));
+            }
+            other => panic!("expected a spawn, got {other:?}"),
+        }
+        assert_eq!(
+            frames.spawned.lock().unwrap().as_deref(),
+            Some("d1"),
+            "the run steers and cancels by the id the engine reported"
+        );
+
+        frames.event(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call_1",
+                "toolName": "task",
+                "isError": false,
+                "result": {
+                    "content": [ { "type": "text", "text": "Five crates." } ],
+                    "details": {
+                        "results": [ {
+                            "id": "d1",
+                            "agent": "bot1",
+                            "status": "completed",
+                            "exitCode": 0,
+                            "branchName": "omp/task/d1",
+                            "branchBaseSha": "64949bc",
+                            "outputPath": "/tmp/agents/d1.md",
+                            "extractedToolData": {
+                                "yield": [ { "status": "success", "data": {
+                                    "summary": "Five crates, nine public modules.",
+                                    "changed": [],
+                                    "findings": ["monkey-domain has no serde"],
+                                    "questions": [],
+                                    "report": "reports/crates.md"
+                                } } ]
+                            },
+                            "usage": { "cost": { "total": 0.0006 } }
+                        } ]
+                    }
+                }
+            }),
+            &mut told,
+        );
+        match next(&inbox) {
+            DispatchEvent::Settled {
+                result,
+                branch,
+                artifact,
+                cost,
+            } => {
+                assert_eq!(cost, Some(0.0006));
+                assert_eq!(result.summary(), "Five crates, nine public modules.");
+                assert_eq!(result.findings(), ["monkey-domain has no serde"]);
+                assert_eq!(result.report(), Some("reports/crates.md"));
+                assert_eq!(branch.as_deref(), Some("omp/task/d1"));
+                assert_eq!(artifact.as_deref(), Some("/tmp/agents/d1.md"));
+            }
+            other => panic!("expected a settle, got {other:?}"),
+        }
+        assert!(told.done);
+    }
+
+    #[test]
+    fn a_yield_frame_is_a_result_even_without_the_task_delivery() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "subagent_event",
+                "payload": {
+                    "id": "d1",
+                    "event": {
+                        "type": "tool_execution_end",
+                        "toolName": "yield",
+                        "result": { "details": {
+                            "data": { "summary": "listed the crates", "changed": ["README.md"] },
+                            "status": "success"
+                        } }
+                    }
+                }
+            }),
+            &mut told,
+        );
+        frames.event(&json!({ "type": "session_settled" }), &mut told);
+        match next(&inbox) {
+            DispatchEvent::Settled { result, branch, .. } => {
+                assert_eq!(result.summary(), "listed the crates");
+                assert_eq!(result.changed(), ["README.md"]);
+                assert_eq!(branch, None, "no delivery named a branch");
+            }
+            other => panic!("expected a settle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_harness_that_spawned_the_wrong_agent_fails_the_dispatch() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call_1",
+                "toolName": "task",
+                "args": { "tasks": [ { "agent": "scout", "name": "d1" } ] }
+            }),
+            &mut told,
+        );
+        match next(&inbox) {
+            DispatchEvent::Failed { reason } => {
+                assert!(reason.contains("scout"), "{reason}");
+                assert!(reason.contains("bot1"), "{reason}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_harness_that_settles_without_a_result_fails_with_that_reason() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(&json!({ "type": "session_settled" }), &mut told);
+        match next(&inbox) {
+            DispatchEvent::Failed { reason } => {
+                assert!(reason.contains("without the agent yielding"), "{reason}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+
+        // A typed result that does not fit the record is a failure, not a settle.
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call_1",
+                "toolName": "task",
+                "args": { "tasks": [ { "agent": "bot1" } ] }
+            }),
+            &mut told,
+        );
+        frames.event(
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call_1",
+                "toolName": "task",
+                "result": { "details": { "results": [ {
+                    "id": "d1", "exitCode": 0,
+                    "structuredOutput": { "data": { "changed": ["src/lib.rs"] } }
+                } ] } }
+            }),
+            &mut told,
+        );
+        match next(&inbox) {
+            DispatchEvent::Failed { reason } => {
+                assert!(reason.contains("did not fit"), "{reason}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_prompt_is_the_dispatch_failing() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "prompt_result",
+                "status": "error",
+                "error": { "message": "401 invalid x-api-key", "retryable": false }
+            }),
+            &mut told,
+        );
+        match next(&inbox) {
+            DispatchEvent::Failed { reason } => assert_eq!(reason, "401 invalid x-api-key"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+}
