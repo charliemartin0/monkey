@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use monkey_domain::{
-    Ask, Bot, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, Thread, Timestamp,
+    Ask, Avatar, Bot, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine, Thread,
+    Timestamp,
 };
 
 /// Millisecond time. Tests use a clock they control.
@@ -88,6 +89,26 @@ pub struct Prompt {
 /// The model endpoint. Its wire shape is the adapter's business.
 pub trait Model: Send + Sync {
     fn reply(&self, prompt: &Prompt) -> Result<String, ModelError>;
+}
+
+/// One picture an images endpoint made: the bytes, what they are, how big, and
+/// which model answered. The app checks the product's rules (a square PNG); the
+/// adapter checks the wire's (a cap, a content type).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedImage {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub model: String,
+}
+
+/// The image endpoint, when one is configured. Its wire shape is the adapter's
+/// business; the use cases only know a prompt and a picture.
+pub trait Image: Send + Sync {
+    /// One square picture for this prompt. Bounded: the adapter caps the time,
+    /// the response body and the picture it parses out of it.
+    fn generate(&self, prompt: &str) -> Result<GeneratedImage, ImageError>;
 }
 
 /// What one thread asks the engine to open: the bot answering, the project it
@@ -262,6 +283,25 @@ pub trait ProjectStore: Send + Sync {
     fn bot(&self, id: &Id) -> Result<Bot, StoreError>;
     fn save_bot(&self, bot: &Bot) -> Result<(), StoreError>;
 
+    /// The bot's current avatar, or nothing: a bot without one is normal.
+    fn avatar(&self, bot: &Id) -> Result<Option<Avatar>, StoreError>;
+    /// The bytes of the avatar the record names.
+    fn avatar_bytes(&self, bot: &Id, avatar: &Avatar) -> Result<Vec<u8>, StoreError>;
+    /// Writes an avatar's bytes and its record, but only while the record is
+    /// still the one the caller started from: `expected` is the id of the avatar
+    /// it read, or `None` when the bot had none. `false` means a newer change
+    /// won and nothing was written.
+    fn save_avatar(
+        &self,
+        bot: &Id,
+        expected: Option<&Id>,
+        avatar: &Avatar,
+        bytes: &[u8],
+    ) -> Result<bool, StoreError>;
+    /// Back to no avatar: the record first, then the bytes. Always wins, so a
+    /// generation still in flight can never bring an avatar back.
+    fn clear_avatar(&self, bot: &Id) -> Result<(), StoreError>;
+
     /// Every thread, named only: which bot owns it and where it runs.
     fn threads(&self) -> Result<Vec<ThreadRef>, StoreError>;
     /// One thread with its whole transcript.
@@ -350,6 +390,22 @@ pub enum EngineError {
     Closed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImageError {
+    #[error("{0}")]
+    Unconfigured(String),
+    #[error("could not reach the image endpoint: {0}")]
+    Unreachable(String),
+    #[error("the image endpoint answered {status}: {message}")]
+    Refused { status: u16, message: String },
+    #[error("the image endpoint's answer was over {limit} bytes")]
+    TooLarge { limit: usize },
+    #[error("the image endpoint did not return a square PNG: {0}")]
+    Unreadable(String),
+    #[error("the image endpoint answered without a picture")]
+    Empty,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
     #[error(transparent)]
@@ -360,4 +416,6 @@ pub enum UseCaseError {
     Model(#[from] ModelError),
     #[error(transparent)]
     Engine(#[from] EngineError),
+    #[error(transparent)]
+    Image(#[from] ImageError),
 }

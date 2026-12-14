@@ -94,6 +94,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         clock,
         store,
         live: Arc::new(monkey_app::Live::new()),
+        image: Arc::new(crate::image::Images::new(state_root)),
     });
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {

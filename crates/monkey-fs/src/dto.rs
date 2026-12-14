@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use monkey_app::{Cost, StoreError};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, AskResolution, Entry, Gate, Id, Issue, IssueStatus, Part,
-    Point, Project, Role, Series, SessionId, Timestamp,
+    Avatar, AvatarSource, Point, Project, Role, Series, SessionId, Timestamp,
 };
 
 /// A project on disk, version 2: the bots that may act in it, default first.
@@ -96,6 +96,57 @@ pub struct BotDto {
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<String>,
+}
+
+/// An avatar on disk: the record that says which file is current, and what made
+/// it. The bytes live beside it, in the file named here.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AvatarDto {
+    pub id: String,
+    pub source: String,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub at: String,
+}
+
+pub fn avatar_from_domain(avatar: &Avatar) -> AvatarDto {
+    AvatarDto {
+        id: avatar.id().to_string(),
+        source: avatar.source().as_str().to_string(),
+        file: avatar.file().to_string(),
+        prompt: avatar.prompt().map(str::to_string),
+        model: avatar.model().map(str::to_string),
+        at: stamp_to_string(avatar.at()),
+    }
+}
+
+pub fn avatar_to_domain(dto: AvatarDto) -> Result<Avatar, StoreError> {
+    let source = AvatarSource::parse(&dto.source).ok_or_else(|| StoreError::Invalid {
+        what: "avatar.toml",
+        why: format!("source {:?} is not generated or custom", dto.source),
+    })?;
+    let at = stamp_from_string(&dto.at).ok_or_else(|| StoreError::Invalid {
+        what: "avatar.toml",
+        why: format!("{:?} is not a timestamp", dto.at),
+    })?;
+    Avatar::restore(
+        Id::parse(&dto.id).map_err(|error| StoreError::Invalid {
+            what: "avatar.toml",
+            why: error.to_string(),
+        })?,
+        source,
+        dto.file,
+        dto.prompt,
+        dto.model,
+        at,
+    )
+    .map_err(|error| StoreError::Invalid {
+        what: "avatar.toml",
+        why: error.to_string(),
+    })
 }
 
 /// One thread's own file: which bot owns it and which session it speaks through.
