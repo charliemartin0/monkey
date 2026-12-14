@@ -221,6 +221,10 @@ impl Api {
                     "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
                 })))
             }
+            ("GET", ["bots", bot, "threads", thread, "live"]) => {
+                let live = use_cases::live_thread(self.store(), &self.live, bot, thread)?;
+                Ok(Response::ok(&live_thread_json(&live)))
+            }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
                 let turn = use_cases::take_turn_live(
@@ -1012,15 +1016,19 @@ fn live_project_json(live: &use_cases::LiveProject) -> Value {
         "threads": live
             .threads
             .iter()
-            .map(|thread| json!({
-                "id": thread.thread.as_str(),
-                "captain": thread.bot.as_str(),
-                "bot": thread.bot.as_str(),
-                "status": thread.status.as_str(),
-                "open_asks": thread.open_asks,
-                "live": live_view_json(&thread.view),
-            }))
+            .map(live_thread_json)
             .collect::<Vec<_>>(),
+    })
+}
+
+fn live_thread_json(thread: &use_cases::LiveThread) -> Value {
+    json!({
+        "id": thread.thread.as_str(),
+        "captain": thread.bot.as_str(),
+        "bot": thread.bot.as_str(),
+        "status": thread.status.as_str(),
+        "open_asks": thread.open_asks,
+        "live": live_view_json(&thread.view),
     })
 }
 
