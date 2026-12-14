@@ -31,5 +31,5 @@ The brand — brand/ (the approved Monkey terminal brand pack)
   file ships here, so no font licence is in play. The pack's own note that larger
   PNGs are resampled rather than native high-resolution art is recorded in
   brand/README.md, which is also where production's vector redraw is pointed.
-  Upstream: charliemartin0/monkey, branch of record for the pack: none — the
-  files here are the pack, byte for byte.
+  The files here are the pack as supplied and committed unchanged; there is no
+  other upstream to attribute.
