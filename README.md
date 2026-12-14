@@ -255,8 +255,9 @@ is injected into every turn from there.
 
 ## Crates
 
-- `monkey-domain`: `Project`, `Captain`, `Thread`, `Routine`, `Plan`, `Annotation`,
-  `Gate`, `Part`, and the invariants. No serde, no files, no clock, no HTTP.
+- `monkey-domain`: `Bot` (with its kinds and charter), `Project`, `Thread`,
+  `Routine`, `Plan`, `Annotation`, `Gate`, `Part`, and the invariants. No serde, no
+  files, no clock, no HTTP.
 - `monkey-app`: the use cases and the ports they need — `ProjectStore`, `Model`,
   `Engine`, `Clock`. No filesystem, no HTTP client, no processes.
 - `monkey-fs`: `ProjectStore` over a state root; the TOML and JSON shapes live here.
