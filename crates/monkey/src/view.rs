@@ -493,20 +493,30 @@ fn transcript(s: &State) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(
-            entries
+            col()
+                .key("transcript-scroll")
+                .w_full()
                 .px(theme::INSET)
                 .pt(20.0)
                 .pb(8.0)
                 .scroll(ScrollSpec::stick_bottom())
                 .shrink()
-                .min_h(0.0),
+                .min_h(0.0)
+                .child(entries.max_w(theme::MEASURE)),
         )
 }
 
-/// One entry: its text, and nothing around it. A routine is one muted line.
+/// One entry: the person's own words sit on the 6% step, the captain's reply is plain text, and
+/// a routine is one muted line. No card, no label, no badge.
 fn entry_block(entry: &EntryView) -> El {
     let routine = entry.role == "routine";
     let mut block = col().key(format!("entry-{}", entry.id)).w_full().gap(8.0);
+    if entry.role == "person" {
+        block = block
+            .padding(10.0)
+            .radius(theme::RADIUS_MESSAGE)
+            .fill(theme::selected());
+    }
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
         block = block.child(if routine {
@@ -618,6 +628,7 @@ fn composer(s: &State) -> El {
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit());
 
+    let ready = !s.draft.text.trim().is_empty();
     let send = row()
         .key("send")
         .h(24.0)
@@ -625,14 +636,14 @@ fn composer(s: &State) -> El {
         .px(10.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
-        .fill(theme::accent())
+        .fill(if ready { theme::accent() } else { theme::clear() })
         .motion(motion::SNAPPY)
         .on_press(|s: &mut State| s.submit())
         .child(
             text("Send")
                 .key("send-label")
                 .font(theme::SMALL)
-                .color(theme::text()),
+                .color(if ready { theme::text() } else { theme::muted() }),
         );
 
     row()
@@ -645,13 +656,14 @@ fn composer(s: &State) -> El {
             row()
                 .key("composer-field")
                 .w_full()
+                .max_w(theme::MEASURE)
                 .gap(8.0)
                 .center_y()
                 .pl(12.0)
                 .pr(4.0)
                 .py(4.0)
                 .radius(theme::RADIUS_FIELD)
-                .fill(theme::panel())
+                .fill(theme::raised())
                 .border(0.5, theme::line())
                 .child(field)
                 .child(send),

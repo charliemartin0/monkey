@@ -100,6 +100,8 @@ pub const INSET: f32 = 16.0;
 pub const MEASURE: f32 = 600.0;
 /// The composer field's corners.
 pub const RADIUS_FIELD: f32 = 12.0;
+/// The corners of a message the person wrote: a step on the panel, never a card.
+pub const RADIUS_MESSAGE: f32 = 10.0;
 /// The send control's corners, and the palette's.
 pub const RADIUS_CONTROL: f32 = 8.0;
 
