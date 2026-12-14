@@ -7,6 +7,7 @@ fn init() -> Flow {
         &json!({"state":"unconfigured","step":"engine"}),
         &json!({
             "engine":{"base_url":"http://127.0.0.1:8080/v1","model":"local-model",
+                "limits_status":"set","context_window":32768,"max_output_tokens":4096,
                 "key":{"path":"/home/charlie/.config/monkey/model.key","set":true,"usable":true}},
             "image":{"key":{"path":"/home/charlie/.config/monkey/image.key","set":false,"usable":false}}
         }),
@@ -35,6 +36,33 @@ fn needs_reentry(s: &mut Flow) {
         "image":{}
     }), true).expect("fixture");
 }
+fn limits_empty(s: &mut Flow) {
+    s.engine.context_window = rune::TextEdit::default();
+    s.engine.max_output_tokens = rune::TextEdit::default();
+}
+fn limits_set(_: &mut Flow) {}
+fn limit_required(s: &mut Flow) {
+    limits_empty(s);
+    s.error = Some(Failure { field: Some("context_window".into()), reason: "required".into() });
+}
+fn limit_exceeds(s: &mut Flow) {
+    s.engine.context_window = rune::TextEdit::new("4096");
+    s.engine.max_output_tokens = rune::TextEdit::new("8192");
+    s.error = Some(Failure { field: Some("max_output_tokens".into()), reason: "exceeds_context_window".into() });
+}
+fn omp(s: &mut Flow, status: &str) {
+    *s = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &json!({
+        "engine":{"base_url":"http://127.0.0.1:8080/v1","model":"monkey/local-model",
+            "limits_status":"set","context_window":32768,"max_output_tokens":4096,
+            "key":{"path":"/state/model.key","set":true,"usable":true},
+            "omp":{"status":status,"bin":"/home/person/.bun/bin/omp","expected_version":"19.6.1"}},
+        "image":{}
+    }), false).expect("fixture");
+}
+fn omp_missing(s: &mut Flow) { omp(s, "missing"); }
+fn omp_incompatible(s: &mut Flow) { omp(s, "incompatible"); }
+fn omp_timeout(s: &mut Flow) { omp(s, "timeout"); }
+fn omp_error(s: &mut Flow) { omp(s, "error"); }
 
 fn main() {
     rune::run(AppSpec {
@@ -47,6 +75,10 @@ fn main() {
             ("probe-failed", probe_failed), ("field-error", field_error),
             ("active-turn", active_turn), ("overlap", overlap),
             ("needs-reentry", needs_reentry),
+            ("limits-empty", limits_empty), ("limits-set", limits_set),
+            ("limit-required", limit_required), ("limit-exceeds", limit_exceeds),
+            ("omp-missing", omp_missing), ("omp-incompatible", omp_incompatible),
+            ("omp-timeout", omp_timeout), ("omp-error", omp_error),
         ],
         families: ("Noto Sans", "Adwaita Mono"),
         ..AppSpec::new("Monkey setup fixtures", (1080.0, 720.0), init, monkey::onboarding::view)

@@ -1,4 +1,4 @@
-//! The provisional onboarding wire, kept separate from the window's navigation.
+//! The onboarding wire and screen, kept separate from the window's navigation.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,8 @@ pub struct Endpoint {
     pub base_url: String,
     pub model: String,
     pub key_file: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
 }
 
 impl Endpoint {
@@ -36,6 +38,15 @@ impl Endpoint {
             "model": self.model,
             "key_file": self.key_file,
         })
+    }
+
+    fn save_body(&self, section: Section) -> Value {
+        let mut body = self.body();
+        if section == Section::Engine {
+            body["context_window"] = json!(self.context_window);
+            body["max_output_tokens"] = json!(self.max_output_tokens);
+        }
+        body
     }
 }
 
@@ -48,7 +59,7 @@ pub struct Failure {
 impl Failure {
     fn response(value: &Value) -> Self {
         let field = match value["field"].as_str() {
-            Some("base_url" | "model" | "key_file" | "folder") => {
+            Some("base_url" | "model" | "key_file" | "folder" | "context_window" | "max_output_tokens") => {
                 value["field"].as_str().map(str::to_owned)
             }
             _ => None,
@@ -56,7 +67,8 @@ impl Failure {
         let reason = value["reason"].as_str().filter(|reason| matches!(*reason,
             "invalid_url" | "invalid_model" | "absolute_path_required" | "missing"
             | "insecure" | "empty" | "not_file" | "unreadable" | "invalid_fields"
-            | "active_turn" | "overlap")).unwrap_or("unknown");
+            | "active_turn" | "overlap" | "required" | "must_be_positive"
+            | "exceeds_context_window")).unwrap_or("unknown");
         Self {
             field,
             reason: reason.to_owned(),
@@ -65,6 +77,10 @@ impl Failure {
 
     pub fn message(&self) -> &'static str {
         match self.reason.as_str() {
+            "required" if self.field.as_deref() == Some("context_window") => "Enter the context window in tokens.",
+            "required" if self.field.as_deref() == Some("max_output_tokens") => "Enter the maximum output in tokens.",
+            "must_be_positive" => "Enter a positive whole number of tokens within the supported range.",
+            "exceeds_context_window" => "Output must not exceed the context window.",
             "invalid_url" => "Enter a valid endpoint URL.",
             "invalid_model" => "Enter a model name.",
             "absolute_path_required" => "Enter an absolute path.",
@@ -116,7 +132,7 @@ impl Client {
     }
 
     pub fn save(&self, section: Section, endpoint: &Endpoint) -> Result<Value, Failure> {
-        self.call("POST", &format!("/bootstrap/{}", section.route()), Some(endpoint.body()))
+        self.call("POST", &format!("/bootstrap/{}", section.route()), Some(endpoint.save_body(section)))
     }
 
     pub fn probe(&self, section: Section, endpoint: &Endpoint) -> Result<Value, Failure> {
@@ -162,6 +178,19 @@ fn transport_failure() -> Failure {
     Failure { field: None, reason: "connection".into() }
 }
 
+fn omp_notice(omp: &Value) -> Option<String> {
+    let problem = match omp["status"].as_str()? {
+        "missing" => "could not be found",
+        "incompatible" => "has an incompatible version",
+        "timeout" => "did not answer the version check in time",
+        "error" => "failed the version check",
+        _ => return None,
+    };
+    let bin = omp["bin"].as_str().unwrap_or("the configured executable");
+    let version = omp["expected_version"].as_str().unwrap_or("the expected version");
+    Some(format!("Endpoint settings were saved, but {bin} {problem}; version {version} is required. The previous engine binding remains active. Fix the executable and save this step again to recheck."))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Engine,
@@ -197,6 +226,8 @@ pub struct Fields {
     pub base_url: TextEdit,
     pub model: TextEdit,
     pub key_file: TextEdit,
+    pub context_window: TextEdit,
+    pub max_output_tokens: TextEdit,
     pub key_status: String,
     status_path: String,
     pub needs_reentry: bool,
@@ -220,9 +251,11 @@ impl Fields {
             }),
             model: TextEdit::new({
                 let model = value["model"].as_str().unwrap_or_default();
-                if engine { model.split_once('/').map_or(model, |(_, id)| id) } else { model }.to_owned()
+                model.split_once('/').map_or(model, |(_, id)| id).to_owned()
             }),
             key_file: TextEdit::new(key["path"].as_str().unwrap_or_default().to_owned()),
+            context_window: TextEdit::new(if engine && value["limits_status"] == "set" { value["context_window"].as_u64().map(|v| v.to_string()).unwrap_or_default() } else { String::new() }),
+            max_output_tokens: TextEdit::new(if engine && value["limits_status"] == "set" { value["max_output_tokens"].as_u64().map(|v| v.to_string()).unwrap_or_default() } else { String::new() }),
             key_status: key_status.into(),
             status_path: key["path"].as_str().unwrap_or_default().to_owned(),
             needs_reentry,
@@ -234,6 +267,8 @@ impl Fields {
             base_url: self.base_url.text.clone(),
             model: self.model.text.clone(),
             key_file: self.key_file.text.clone(),
+            context_window: self.context_window.text.parse().ok(),
+            max_output_tokens: self.max_output_tokens.text.parse().ok(),
         }
     }
 }
@@ -248,6 +283,7 @@ pub struct Flow {
     pub probe: Option<String>,
     pub pending: Option<Action>,
     pub busy: bool,
+    pub omp_notice: Option<String>,
 }
 
 impl Flow {
@@ -262,6 +298,7 @@ impl Flow {
             probe: None,
             pending: None,
             busy: false,
+            omp_notice: omp_notice(&config["engine"]["omp"]),
         })
     }
 
@@ -293,7 +330,12 @@ impl Flow {
             Action::Save(Section::Engine, _) | Action::Save(Section::Image, _) | Action::SkipImage => {
                 self.engine = Fields::from_config(&response["engine"], true);
                 self.image = Fields::from_config(&response["image"], false);
-                self.step = if self.rerun {
+                if matches!(action, Action::Save(Section::Engine, _)) {
+                    self.omp_notice = omp_notice(&response["engine"]["omp"]);
+                }
+                self.step = if matches!(action, Action::Save(Section::Engine, _)) && self.omp_notice.is_some() {
+                    Step::Engine
+                } else if self.rerun {
                     match action {
                         Action::Save(Section::Engine, _) => Step::Image,
                         _ => Step::Project,
@@ -310,7 +352,23 @@ impl Flow {
 
     fn save(&mut self) {
         match self.step {
-            Step::Engine => self.emit(Action::Save(Section::Engine, self.engine.endpoint())),
+            Step::Engine => {
+                for (name, text) in [("context_window", &self.engine.context_window.text), ("max_output_tokens", &self.engine.max_output_tokens.text)] {
+                    let reason = if text.trim().is_empty() { Some("required") }
+                        else if !matches!(text.parse::<u32>(), Ok(1..=u32::MAX)) { Some("must_be_positive") }
+                        else { None };
+                    if let Some(reason) = reason {
+                        self.error = Some(Failure { field: Some(name.into()), reason: reason.into() });
+                        return;
+                    }
+                }
+                let endpoint = self.engine.endpoint();
+                if endpoint.max_output_tokens > endpoint.context_window {
+                    self.error = Some(Failure { field: Some("max_output_tokens".into()), reason: "exceeds_context_window".into() });
+                    return;
+                }
+                self.emit(Action::Save(Section::Engine, endpoint));
+            }
             Step::Image => self.emit(Action::Save(Section::Image, self.image.endpoint())),
             Step::Project => self.emit(Action::Project(self.folder.text.clone())),
             Step::Configured => self.emit(Action::Complete),
@@ -355,12 +413,14 @@ fn field(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut 
         "setup-url" => "Enter an endpoint URL",
         "setup-model" => "Enter a model ID",
         "setup-key" => "Enter an absolute key file path",
+        "setup-context" | "setup-output" => "Required",
         _ => "Enter an absolute folder path",
     };
     col().key(format!("{key}-group")).w_full().gap(4.0)
         .child(text(title).key(format!("{key}-label")).font(theme::SMALL).color(theme::muted()))
         .child(text_input(edit, theme::BODY).key(key).label_static(title).single_line()
             .w_full().h(36.0).color(theme::text()).placeholder(placeholder, theme::muted())
+            .input_mode(if matches!(key, "setup-context" | "setup-output") { rune::InputMode::Numeric } else { rune::InputMode::Text })
             .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::line() })
             .on_edit(bind))
 }
@@ -402,8 +462,26 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
                     .key("setup-reentry").font(theme::SMALL).color(theme::muted()).wrap());
             }
             body = body.child(field("setup-url", "Endpoint URL", &fields.base_url, base))
-                .child(field("setup-model", "Model", &fields.model, model))
-                .child(field("setup-key", "Key file path", &fields.key_file, key));
+                .child(field("setup-model", "Model", &fields.model, model));
+            if flow.step == Step::Engine {
+                let limit_field = |key, title, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit, name: &str| {
+                    let mut group = col().key(format!("{key}-column")).grow(1.0).shrink().min_w(0.0)
+                        .child(field(key, title, edit, bind));
+                    if let Some(error) = flow.error.as_ref().filter(|e| e.field.as_deref() == Some(name) && e.reason != "exceeds_context_window") {
+                        group = group.child(text(error.message()).key(format!("{key}-error")).font(theme::SMALL).color(theme::danger()).wrap());
+                    }
+                    group
+                };
+                body = body.child(row().key("setup-limits").w_full().gap(16.0)
+                    .child(limit_field("setup-context", "Context window (tokens)", &fields.context_window, |s| &mut s.engine.context_window, "context_window"))
+                    .child(limit_field("setup-output", "Maximum output (tokens)", &fields.max_output_tokens, |s| &mut s.engine.max_output_tokens, "max_output_tokens")));
+                let context = fields.context_window.text.parse::<u32>();
+                let output = fields.max_output_tokens.text.parse::<u32>();
+                if matches!((context, output), (Ok(c), Ok(o)) if o > c) || flow.error.as_ref().is_some_and(|e| e.reason == "exceeds_context_window") {
+                    body = body.child(text("Output must not exceed the context window.").key("setup-limit-relation").font(theme::SMALL).color(theme::danger()).wrap());
+                }
+            }
+            body = body.child(field("setup-key", "Key file path", &fields.key_file, key));
             body = if fields.key_file.text == fields.status_path && fields.key_status == "Key set but not usable" {
                 body.child(row().key("setup-key-status").child(text("Key set but ").key("setup-key-prefix")
                     .font(theme::SMALL).color(theme::muted()))
@@ -422,7 +500,10 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
             body = body.child(label("setup-configured", "Your setup is configured."));
         }
     }
-    if let Some(error) = &flow.error {
+    if let Some(notice) = &flow.omp_notice && flow.step == Step::Engine {
+        body = body.child(text(notice.clone()).key("setup-omp-status").font(theme::SMALL).color(theme::danger()).wrap());
+    }
+    if let Some(error) = &flow.error && !matches!(error.field.as_deref(), Some("context_window" | "max_output_tokens")) {
         body = body.child(text(error.message()).key("setup-error").font(theme::BODY).color(theme::danger()).wrap());
     }
     if let Some(probe) = &flow.probe {
@@ -472,6 +553,7 @@ mod tests {
         json!({
             "bootstrap":{"state":"unconfigured","step":step},
             "engine":{"base_url":"http://localhost/v1","model":"monkey/text",
+                "limits_status":"set","context_window":32768,"max_output_tokens":4096,
                 "key":{"path":"/state/text.key","set":true,"usable":true}},
             "image":{"base_url":"http://localhost/image","model":"image",
                 "key":{"path":"/state/image.key","set":true,"usable":false}}
@@ -533,17 +615,54 @@ mod tests {
     }
 
     #[test]
+    fn limits_are_required_and_probes_do_not_need_them() {
+        let mut config = config("engine");
+        config["engine"]["limits_status"] = json!("needs_input");
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &config, false).unwrap();
+        assert!(flow.engine.context_window.text.is_empty());
+        flow.save();
+        assert_eq!(flow.error.as_ref().unwrap().reason, "required");
+        flow.probe();
+        assert!(matches!(flow.take_action(), Some(Action::Probe(Section::Engine, _))));
+        flow.busy = false;
+        flow.engine.context_window = TextEdit::new("4096");
+        flow.engine.max_output_tokens = TextEdit::new("8192");
+        flow.save();
+        assert_eq!(flow.error.as_ref().unwrap().reason, "exceeds_context_window");
+        assert!(flow.take_action().is_none());
+    }
+
+    #[test]
+    fn failed_omp_check_does_not_advance_rerun() {
+        for status in ["missing", "incompatible", "timeout", "error"] {
+            let mut flow = Flow::new(&json!({"state":"rerun","step":"engine"}), &config("engine"), true).unwrap();
+            flow.save();
+            let action = flow.take_action().unwrap();
+            let mut response = config("engine");
+            response["engine"]["omp"] = json!({"status":status,"bin":"/opt/omp","expected_version":"19.6.1"});
+            flow.saved(&action, &response).unwrap();
+            assert_eq!(flow.step, Step::Engine);
+            let notice = flow.omp_notice.as_deref().unwrap();
+            assert!(notice.contains("saved") && notice.contains("/opt/omp") && notice.contains("19.6.1") && notice.contains("previous engine binding"));
+        }
+    }
+
+    #[test]
     fn endpoint_sends_only_path_and_configuration() {
         let endpoint = Endpoint {
             base_url: "https://example.test/v1".into(),
             model: "model".into(),
             key_file: "/state/model.key".into(),
+            context_window: Some(32768),
+            max_output_tokens: Some(4096),
         };
         assert_eq!(endpoint.body(), json!({
             "base_url": "https://example.test/v1",
             "model": "model",
             "key_file": "/state/model.key"
         }));
+        assert_eq!(endpoint.save_body(Section::Engine)["context_window"], 32768);
+        assert!(endpoint.save_body(Section::Image).get("context_window").is_none());
     }
 
     #[test]
