@@ -8,14 +8,16 @@ pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod http;
+pub mod image;
 pub mod model;
 pub mod scheduler;
 pub mod server;
 
 pub use client::{Client, ClientError};
 pub use clock::SystemClock;
-pub use config::{ConfigError, EngineConfig, ModelConfig};
+pub use config::{ConfigError, EngineConfig, ImageConfig, ModelConfig};
 pub use engine::Started;
+pub use image::Images;
 pub use model::ChatCompletions;
 pub use server::{ServerError, serve};
 

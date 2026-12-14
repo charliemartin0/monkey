@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Bot, BotKind, Dispatch, DispatchState, DomainError, Entry, Evidence,
-    EvidenceSource, Gate, Id, Plan, Project, Proposal, ProposalState, Role, Routine, SessionId,
-    Thread, Timestamp,
+    Annotation, AnnotationKind, AVATAR_FILE, Avatar, AvatarSource, Bot, BotKind, Dispatch,
+    DispatchState, DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Plan, Project,
+    Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 fn id(value: &str) -> Id {
@@ -295,6 +295,73 @@ fn a_replace_without_replacement_text_is_not_markup() {
     .unwrap();
     assert_eq!(replacement.replacement(), Some("other text"));
     assert!(!replacement.addressed());
+}
+
+#[test]
+fn a_generated_avatar_names_its_prompt_and_its_model() {
+    let avatar = Avatar::generated(
+        id("av1"),
+        AVATAR_FILE,
+        "One square app icon.",
+        "an-image-model",
+        Timestamp::from_millis(1_000),
+    )
+    .unwrap();
+    assert_eq!(avatar.source(), AvatarSource::Generated);
+    assert_eq!(avatar.file(), "avatar.png");
+    assert_eq!(avatar.prompt(), Some("One square app icon."));
+    assert_eq!(avatar.model(), Some("an-image-model"));
+    assert_eq!(avatar.at(), Timestamp::from_millis(1_000));
+}
+
+#[test]
+fn a_generated_avatar_without_a_prompt_or_a_model_is_refused() {
+    let error = Avatar::generated(
+        id("av1"),
+        AVATAR_FILE,
+        "   ",
+        "a-model",
+        Timestamp::from_millis(1_000),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("prompt"), "{error}");
+    let error = Avatar::generated(
+        id("av1"),
+        AVATAR_FILE,
+        "a prompt",
+        "",
+        Timestamp::from_millis(1_000),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("model"), "{error}");
+}
+
+#[test]
+fn a_custom_avatar_claims_nothing_about_a_prompt() {
+    let avatar = Avatar::custom(id("av1"), "mine.png", Timestamp::from_millis(1_000)).unwrap();
+    assert_eq!(avatar.source(), AvatarSource::Custom);
+    assert_eq!(avatar.prompt(), None);
+    assert_eq!(avatar.model(), None);
+    let error = Avatar::restore(
+        id("av1"),
+        AvatarSource::Custom,
+        "mine.png",
+        Some("a prompt".into()),
+        None,
+        Timestamp::from_millis(1_000),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("custom"), "{error}");
+}
+
+#[test]
+fn an_avatar_file_is_a_bare_name_inside_the_bots_folder() {
+    for file in ["", "  ", "../avatar.png", "threads/avatar.png", "a\\b.png"] {
+        assert!(
+            Avatar::custom(id("av1"), file, Timestamp::from_millis(1)).is_err(),
+            "{file:?} should be refused"
+        );
+    }
 }
 
 #[test]
