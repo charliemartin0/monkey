@@ -130,6 +130,59 @@ The key lives in `<state>/model.key`, mode 0600. A key file other users can read
 is refused rather than used. The key is never in argv, never in a log, never in
 the window and never in a request body: it travels as `Authorization: Bearer`.
 
+## The socket
+
+`monkeyd` answers HTTP/1.1 on `<state>/monkey.sock`: one request per connection,
+JSON in and JSON out. A turn runs on its own connection's thread, so every other
+route keeps answering while the captain works.
+
+| Route | What it answers |
+| --- | --- |
+| `GET /health` | the daemon is up |
+| `GET /projects`, `POST /projects` | projects; create from a folder |
+| `GET /projects/:id` | one project with its captains and threads |
+| `GET /projects/:id/threads/:thread` | the transcript, the session, the cost, the asks |
+| `POST /projects/:id/threads/:thread/messages` | one turn; answers when it settles |
+| `GET /projects/:id/asks` | open asks first, then the recent settled ones |
+| `POST /projects/:id/asks/:ask/answer` | `{"answer": "..."}`, or `{"decline": true}` |
+| `GET /projects/:id/live` | what is happening **now**, per thread and per captain |
+| `GET /projects/:id/issues`, `POST …`, `POST …/status` | issues |
+| `GET /projects/:id/plans`, `POST …`, `…/versions`, `…/approve`, `…/annotations` | plans |
+| `GET /projects/:id/routines`, `POST …` | routines |
+
+The live route is an ephemeral projection of engine state, not a record: a poll
+every ~100 ms is fine. When a turn settles its entry is dropped and the store is
+the only truth again, so a thread with nothing running reads as settled and
+empty rather than missing.
+
+```json
+{
+  "project": "01m9jp43f1000",
+  "captains": [{ "id": "01m9jp43f1001", "status": "working", "open_asks": 0 }],
+  "threads": [{
+    "id": "01m9jp43f1002",
+    "captain": "01m9jp43f1001",
+    "status": "working",
+    "open_asks": 0,
+    "live": {
+      "streaming": true,
+      "settled": false,
+      "has_pending_async_work": false,
+      "context_percent": 8.1,
+      "queued": 0,
+      "text": "the answer as it streams",
+      "tools": [{ "call": "toolu_1", "name": "bash", "summary": "ls -la", "at": "2026-12-14T10:00:00.000Z" }],
+      "started_at": "2026-12-14T09:59:59.500Z"
+    }
+  }]
+}
+```
+
+`status` is `waiting` while the captain is blocked on an ask, `working` while a
+turn is in flight, and `idle` otherwise; a captain's status is the worst of its
+threads'. `text` is the message being streamed — a finished message is cleared,
+because by then it is in the transcript.
+
 ## State
 
 ```text

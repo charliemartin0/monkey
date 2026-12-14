@@ -715,6 +715,10 @@ impl Session for OmpSession {
                 .get("contextUsage")
                 .and_then(|usage| usage.get("percent"))
                 .and_then(Value::as_f64),
+            queued: state
+                .get("queuedMessageCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
         })
     }
 

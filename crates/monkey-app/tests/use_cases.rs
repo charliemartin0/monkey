@@ -2,14 +2,15 @@
 //! prompt, and the plan gate.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
     Clock, Cost, Engine, EngineError, EngineEvent, Model, ModelError, ProjectRules, ProjectStore,
-    Prompt, Root, Session, SessionRequest,
+    Prompt, Root, RosterThread, Session, SessionRequest,
 };
-use monkey_app::{StoreError, use_cases};
+use monkey_app::{Activity, Live, StoreError, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
     AnnotationKind, DomainError, Gate, Id, Issue, IssueStatus, Plan, Project, Routine, Thread,
@@ -139,6 +140,20 @@ impl ProjectStore for MemoryStore {
             .iter()
             .find(|(owner, known, _)| owner == project.as_str() && known == thread.as_str())
             .map(|(_, _, cost)| *cost))
+    }
+
+    fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError> {
+        let project = self.project(project)?;
+        Ok(project
+            .captains()
+            .iter()
+            .flat_map(|captain| {
+                captain.threads().iter().map(|thread| RosterThread {
+                    captain: captain.id().clone(),
+                    thread: thread.id().clone(),
+                })
+            })
+            .collect())
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {
@@ -323,6 +338,7 @@ impl Session for ModelTurn {
             settled: true,
             pending_async: false,
             context_percent: None,
+            queued: 0,
         })
     }
 
@@ -787,6 +803,7 @@ impl Session for FakeTurn {
             settled: true,
             pending_async: false,
             context_percent: None,
+            queued: 0,
         })
     }
 
@@ -1039,4 +1056,254 @@ fn every_thread_carries_a_session_minted_with_it() {
         &first,
         "a second project gets a second session"
     );
+}
+
+// ---- the live projection, driven by a streaming engine ----
+
+/// An engine that streams one delta and then waits for the test to let the turn
+/// finish, so the live view can be read while the turn is still running.
+struct StreamingEngine {
+    release: Arc<AtomicBool>,
+}
+
+impl Engine for StreamingEngine {
+    fn open(&self, _request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Ok(Arc::new(HeldTurn {
+            step: Mutex::new(0),
+            release: Arc::clone(&self.release),
+        }))
+    }
+}
+
+struct HeldTurn {
+    step: Mutex<usize>,
+    release: Arc<AtomicBool>,
+}
+
+impl Session for HeldTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        let mut step = self.step.lock().unwrap();
+        let event = match *step {
+            0 => {
+                *step = 1;
+                EngineEvent::Started
+            }
+            1 if !self.release.load(Ordering::SeqCst) => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(10)));
+                return Ok(Some(EngineEvent::TextDelta {
+                    text: "half ".into(),
+                }));
+            }
+            1 => {
+                *step = 2;
+                EngineEvent::Text {
+                    text: "half an answer".into(),
+                }
+            }
+            2 => {
+                *step = 3;
+                EngineEvent::Settled
+            }
+            _ => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(10)));
+                return Ok(None);
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: true,
+            settled: false,
+            pending_async: false,
+            context_percent: Some(42.0),
+            queued: 2,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+/// Polls a live view until `done` holds or the deadline passes.
+fn await_view(live: &Live, project: &Id, thread: &Id, done: impl Fn(&monkey_app::LiveView) -> bool) -> monkey_app::LiveView {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = live.view(project, thread);
+        if done(&view) {
+            return view;
+        }
+        assert!(Instant::now() < deadline, "the live view never arrived: {view:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_live_turn_is_readable_while_it_runs_and_gone_when_it_settles() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/live").unwrap();
+    let id = project.id().clone();
+    let thread = project.first_thread().id().clone();
+    let engine = StreamingEngine {
+        release: Arc::new(AtomicBool::new(false)),
+    };
+    let live = Live::new();
+
+    std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            use_cases::take_turn_live(
+                &store,
+                &engine,
+                &FixedClock,
+                &live,
+                id.as_str(),
+                thread.as_str(),
+                "say half an answer",
+            )
+        });
+
+        let view = await_view(&live, &id, &thread, |view| !view.text.is_empty());
+        assert_eq!(view.text, "half ");
+        assert!(view.streaming, "the answer is arriving");
+        assert!(!view.settled);
+        assert_eq!(
+            view.context_percent,
+            Some(42.0),
+            "the engine's own state reaches the poll"
+        );
+        assert_eq!(view.queued, 2, "a message typed mid-turn is counted");
+
+        let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
+        assert_eq!(project_view.threads.len(), 1);
+        assert_eq!(project_view.threads[0].status, Activity::Working);
+        assert_eq!(project_view.captains[0].status, Activity::Working);
+
+        engine.release.store(true, Ordering::SeqCst);
+        let turn = turn.join().unwrap().unwrap();
+        assert_eq!(turn.answer.text(), "half an answer");
+
+        let view = live.view(&id, &thread);
+        assert!(view.settled, "a settled turn leaves nothing live: {view:?}");
+        assert!(view.text.is_empty());
+        assert_eq!(live.running(), 0);
+
+        let project_view = use_cases::live_project(&store, &live, id.as_str()).unwrap();
+        assert_eq!(
+            project_view.threads[0].status,
+            Activity::Idle,
+            "the store is the only truth again"
+        );
+        assert_eq!(project_view.captains[0].status, Activity::Idle);
+    });
+}
+
+#[test]
+fn a_thread_with_no_turn_in_flight_reads_as_settled_and_empty() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/quiet").unwrap();
+    let view = use_cases::live_project(&store, &Live::new(), project.id().as_str()).unwrap();
+
+    assert_eq!(view.threads.len(), 1);
+    assert_eq!(view.threads[0].status, Activity::Idle);
+    assert_eq!(view.threads[0].view, monkey_app::LiveView::empty());
+    assert_eq!(view.captains[0].captain, *project.first_captain().id());
+}
+
+#[test]
+fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
+    let (store, project) = ask_store();
+    let project_id = project.id().clone();
+    let thread_id = project.first_thread().id().clone();
+
+    let mut answered = monkey_domain::Ask::new(
+        Id::parse("a1").unwrap(),
+        Timestamp::from_millis(1_000),
+        "Allow tool: bash",
+        None,
+        vec!["Approve".to_string(), "Deny".to_string()],
+        true,
+    )
+    .unwrap();
+    answered.answer("Approve").unwrap();
+    store.save_ask(&project_id, &thread_id, &answered).unwrap();
+    let open = monkey_domain::Ask::new(
+        Id::parse("a2").unwrap(),
+        Timestamp::from_millis(2_000),
+        "Allow tool: read",
+        None,
+        vec!["Approve".to_string(), "Deny".to_string()],
+        true,
+    )
+    .unwrap();
+    store.save_ask(&project_id, &thread_id, &open).unwrap();
+
+    let asks = use_cases::project_asks(&*store, project.id().as_str()).unwrap();
+    assert_eq!(asks.open.len(), 1);
+    assert_eq!(asks.open[0].ask.id().as_str(), "a2", "what blocks leads");
+    assert_eq!(asks.open[0].thread, thread_id);
+    assert_eq!(asks.open[0].captain, *project.first_captain().id());
+    assert_eq!(asks.resolved.len(), 1);
+    assert_eq!(asks.resolved[0].ask.id().as_str(), "a1");
+    assert_eq!(asks.resolved[0].ask.resolution().answer(), Some("Approve"));
+
+    // The answer route is given the ask alone; it must find the thread itself.
+    let found = use_cases::ask_thread(&*store, project.id().as_str(), "a2").unwrap();
+    assert_eq!(found, thread_id);
+    assert!(
+        use_cases::ask_thread(&*store, project.id().as_str(), "a9").is_err(),
+        "an ask nobody raised is not found"
+    );
+
+    let view = use_cases::live_project(&*store, &Live::new(), project.id().as_str()).unwrap();
+    assert_eq!(view.threads[0].status, Activity::Waiting);
+    assert_eq!(view.threads[0].open_asks, 1);
+    assert_eq!(view.captains[0].status, Activity::Waiting);
+    assert_eq!(view.captains[0].open_asks, 1);
+}
+
+#[test]
+fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
+    let (store, project) = ask_store();
+    let project_id = project.id().clone();
+    let thread_id = project.first_thread().id().clone();
+    for index in 0..30u64 {
+        let mut ask = monkey_domain::Ask::new(
+            Id::parse(format!("s{index:02}")).unwrap(),
+            Timestamp::from_millis(1_000 + index),
+            "Allow tool: bash",
+            None,
+            vec!["Approve".to_string()],
+            true,
+        )
+        .unwrap();
+        ask.answer("Approve").unwrap();
+        store.save_ask(&project_id, &thread_id, &ask).unwrap();
+    }
+
+    let asks = use_cases::project_asks(&*store, project.id().as_str()).unwrap();
+    assert_eq!(asks.resolved.len(), use_cases::RECENT_ASKS);
+    assert_eq!(
+        asks.resolved[0].ask.id().as_str(),
+        "s29",
+        "the newest settled ask leads"
+    );
+    assert_eq!(asks.open.len(), 0);
 }

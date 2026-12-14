@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use monkey_app::{Cost, ProjectRules, ProjectStore, Root, StoreError};
+use monkey_app::{Cost, ProjectRules, ProjectStore, Root, RosterThread, StoreError};
 use monkey_domain::{Ask, Entry, Id, Issue, Plan, Project, Routine, Thread};
 
 use crate::dto::{
@@ -182,6 +182,29 @@ impl ProjectStore for FsStore {
         let dto: ProjectDto = read_toml(&manifest)?;
         let captains = self.load_captains(&dir, &dto)?;
         dto::project_to_domain(dto, captains)
+    }
+
+    fn roster(&self, id: &Id) -> Result<Vec<RosterThread>, StoreError> {
+        let dir = self.project_dir(id);
+        let manifest = dir.join("project.toml");
+        if !manifest.exists() {
+            return Err(StoreError::NotFound {
+                kind: "project",
+                id: id.to_string(),
+            });
+        }
+        let dto: ProjectDto = read_toml(&manifest)?;
+        let mut roster = Vec::new();
+        for captain in dto.captains() {
+            let owner = captain_id(&captain.id)?;
+            for thread in &captain.threads {
+                roster.push(RosterThread {
+                    captain: owner.clone(),
+                    thread: thread_id(thread.id())?,
+                });
+            }
+        }
+        Ok(roster)
     }
 
     fn save_project(&self, project: &Project) -> Result<(), StoreError> {

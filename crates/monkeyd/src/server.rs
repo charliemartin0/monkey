@@ -88,6 +88,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         engine: started.engine,
         clock,
         store,
+        live: Arc::new(monkey_app::Live::new()),
     });
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {
