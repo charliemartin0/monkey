@@ -12,6 +12,7 @@ monkey-domain = { path = "../monkey-domain" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 base64 = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

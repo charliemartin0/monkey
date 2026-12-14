@@ -464,8 +464,7 @@ impl OmpSession {
         }
         let mut running = self.running.lock().expect("session lock poisoned");
         if let Some(mut gone) = running.take() {
-            let _ = gone.child.kill();
-            let _ = gone.child.wait();
+            kill_tree(&mut gone.child);
         }
         // A child already carried this session, or the engine has it on disk from
         // an earlier daemon: either way the conversation is resumed, not restarted.
@@ -520,6 +519,7 @@ impl OmpSession {
         for name in STRIPPED_ENV {
             command.env_remove(name);
         }
+        grouped(&mut command);
         let mut child = command.spawn().map_err(|error| {
             EngineError::Spawn(format!("{}: {error}", self.prepared.bin.display()))
         })?;
@@ -550,13 +550,11 @@ impl OmpSession {
         match ready_rx.recv_timeout(self.config.ready_timeout) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 return Err(error);
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 let detail = tail.lock().map(|tail| tail.clone()).unwrap_or_default();
                 return Err(EngineError::Spawn(format!(
                     "the engine never said ready{}",
@@ -724,8 +722,7 @@ impl Session for OmpSession {
         self.touch();
         let mut running = self.running.lock().expect("session lock poisoned");
         if let Some(mut gone) = running.take() {
-            let _ = gone.child.kill();
-            let _ = gone.child.wait();
+            kill_tree(&mut gone.child);
         }
         self.wire
             .pending
@@ -742,8 +739,7 @@ impl Drop for OmpSession {
         if let Ok(mut running) = self.running.lock()
             && let Some(mut gone) = running.take()
         {
-            let _ = gone.child.kill();
-            let _ = gone.child.wait();
+            kill_tree(&mut gone.child);
         }
     }
 }
@@ -762,6 +758,32 @@ fn write_line(stdin: &Arc<Mutex<ChildStdin>>, line: &str) -> Result<(), EngineEr
         .write_all(format!("{line}\n").as_bytes())
         .and_then(|()| stdin.flush())
         .map_err(|error| EngineError::Failed(format!("the engine's stdin is closed: {error}")))
+}
+
+/// Puts the child in its own process group, so the whole tree it spawns can be
+/// torn down at once. omp spawns bash commands and subagent processes of its own.
+fn grouped(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+/// Kills the child's whole process group and reaps the leader: a parked thread
+/// must not leave a running `bash` or a subagent's process behind it.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // The child leads its own group (see `grouped`), so `-pid` is the tree.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn drain(stderr: impl std::io::Read + Send + 'static, tail: Arc<Mutex<String>>) {
@@ -914,4 +936,59 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tree_tests {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    use super::{grouped, kill_tree};
+
+    /// Whether the process is still running: a zombie has nothing left to do and
+    /// may simply not be reaped yet.
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let state = stat.rsplit(')').next().and_then(|rest| rest.trim().chars().next());
+                state != Some('Z')
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn a_childs_child_dies_with_its_group() {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 300 & echo $!; wait")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped());
+        grouped(&mut command);
+        let mut child = command.spawn().expect("a shell to hold a child");
+
+        let stdout = child.stdout.take().expect("the child's stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("the grandchild's pid");
+        let grandchild: i32 = line.trim().parse().expect("a pid");
+        assert!(alive(grandchild), "the grandchild runs");
+
+        kill_tree(&mut child);
+
+        let mut gone = false;
+        for _ in 0..150 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "the grandchild {grandchild} outlived its group: teardown only killed the leader"
+        );
+    }
 }

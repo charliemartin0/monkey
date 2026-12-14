@@ -27,6 +27,7 @@ ureq = "2"
 rpassword = "7"
 uuid = { version = "1", features = ["v4", "v5"] }
 base64 = "0.22"
+libc = "0.2"
 # rune-pin.toml's `[dependencies]` line. A virtual manifest has no `[dependencies]`
 # block of its own, so the pin lives here and crates/monkey takes it with
 # `rune = { workspace = true }`. Same URL and revision as the distro pin.
