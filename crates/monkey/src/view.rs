@@ -123,6 +123,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         item = item.child(
             caret(open)
                 .key(format!("captain-{}-caret", captain.id))
+                .absolute(3.0, 4.0)
                 .on_press(move |s: &mut State| s.toggle_captain(&caret_id)),
         );
     }
@@ -295,7 +296,7 @@ fn caret(open: bool) -> El {
     })
     .w(20.0)
     .h(20.0)
-    .absolute(3.0, 4.0)
+    .shrink_by(0.0)
 }
 
 /// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while

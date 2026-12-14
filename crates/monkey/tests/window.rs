@@ -1957,6 +1957,7 @@ fn an_avatar_lands_without_moving_its_bot_row() {
     let before = [
         boxed(&runtime, "bot-c1"),
         boxed(&runtime, "bot-c1-avatar"),
+        boxed(&runtime, "bot-c1-caret"),
         boxed(&runtime, "bot-c1-name"),
     ];
     let png: &[u8] = &[
@@ -1979,10 +1980,32 @@ fn an_avatar_lands_without_moving_its_bot_row() {
     let after = [
         boxed(&runtime, "bot-c1"),
         boxed(&runtime, "bot-c1-avatar"),
+        boxed(&runtime, "bot-c1-caret"),
         boxed(&runtime, "bot-c1-name"),
     ];
     assert_eq!(before, after);
     assert_eq!((after[1][2], after[1][3]), (20.0, 20.0));
+}
+
+#[test]
+fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    let avatar = boxed(&runtime, "bot-c1-avatar");
+    let caret = boxed(&runtime, "bot-c1-caret");
+    assert!(
+        avatar[0] + avatar[2] <= caret[0] || caret[0] + caret[2] <= avatar[0],
+        "avatar and caret must not overlap: {avatar:?}, {caret:?}"
+    );
+    assert_eq!((caret[2], caret[3]), (20.0, 20.0));
+    let page = runtime.state.page.clone();
+    let thread = runtime.state.thread.clone();
+    click(&mut runtime, "bot-c1-caret");
+    assert!(runtime.state.expanded.iter().any(|id| id == "c1"));
+    assert_eq!(runtime.state.page, page);
+    assert_eq!(runtime.state.thread, thread);
+    assert!(runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some("issue-01m9scn0001") && !element.exiting
+    }));
 }
 
 #[test]
