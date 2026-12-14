@@ -16,6 +16,7 @@ pub struct UnixBackend {
     names: Mutex<Vec<(String, String)>>,
     avatars: Mutex<AvatarCache>,
     bot_send: Mutex<()>,
+    root_target: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl UnixBackend {
@@ -27,6 +28,7 @@ impl UnixBackend {
             names: Mutex::new(Vec::new()),
             avatars: Mutex::new(std::collections::BTreeMap::new()),
             bot_send: Mutex::new(()),
+            root_target: Mutex::new(None),
         }
     }
 
@@ -159,6 +161,9 @@ impl UnixBackend {
                 turn: crate::state::TurnState::Idle,
             });
         }
+        *self.root_target.lock().expect("root target lock") = bots.iter()
+            .find(|bot| bot.kind == crate::state::BotKind::Root)
+            .map(|bot| (bot.id.clone(), bot.thread.clone()));
         Some((bots, owners))
     }
 }
@@ -286,15 +291,28 @@ impl Backend for UnixBackend {
     }
 
     fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
-        let (project, _) = self.target()?;
-        let live = self.get(&format!("/projects/{project}/live"))?;
-        let mut reply = live_reply(&live);
+        let project = self.target().ok().map(|(project, _)| project);
+        let mut reply = match &project {
+            Some(project) => live_reply(&self.get(&format!("/projects/{project}/live"))?),
+            None => crate::state::LiveReply::default(),
+        };
+        let root = self.root_target.lock().expect("root target lock").clone();
+        if let Some((bot, Some(thread))) = root {
+            let row = self.get(&format!("/bots/{bot}/threads/{thread}/live"))?;
+            let root_live = live_reply(&json!({ "threads": [row] }));
+            if let Some(reading) = root_live.threads.into_iter().next() {
+                reply.threads.retain(|known| known.thread != reading.thread);
+                reply.captains.retain(|(id, _)| id != &bot);
+                reply.captains.push((bot, reading.status));
+                reply.threads.push(reading);
+            }
+        }
         if fetch_asks {
-            let asks = self.get(&format!("/projects/{project}/asks"))?;
-            let mut rows: Vec<crate::state::AskView> = asks["asks"]
-                    .as_array()
-                    .map(|asks| asks.iter().map(ask_view).collect())
-                    .unwrap_or_default();
+            let mut rows: Vec<crate::state::AskView> = match project {
+                Some(project) => self.get(&format!("/projects/{project}/asks"))?["asks"]
+                    .as_array().map(|asks| asks.iter().map(ask_view).collect()).unwrap_or_default(),
+                None => Vec::new(),
+            };
             if let Ok(global) = self.get("/asks") {
                 for ask in global["asks"].as_array().into_iter().flatten().map(ask_view) {
                     if !rows.iter().any(|known| known.id == ask.id) {
@@ -317,10 +335,10 @@ impl Backend for UnixBackend {
     }
 
     fn send_to_bot(&self, bot: &str, thread: Option<&str>, text: &str) -> Result<(), String> {
-        let _guard = self.bot_send.lock().expect("bot send lock");
         let thread = match thread {
             Some(thread) => thread.to_string(),
             None => {
+                let _guard = self.bot_send.lock().expect("bot send lock");
                 let detail = self.get(&format!("/bots/{bot}"))?;
                 match detail["threads"].as_array().and_then(|threads| threads.first())
                     .and_then(|thread| thread["id"].as_str()) {
@@ -330,6 +348,12 @@ impl Backend for UnixBackend {
                 }
             }
         };
+        {
+            let mut root = self.root_target.lock().expect("root target lock");
+            if let Some((id, known_thread)) = root.as_mut() && id == bot {
+                *known_thread = Some(thread.clone());
+            }
+        }
         self.post(&format!("/bots/{bot}/threads/{thread}/messages"), &json!({ "text": text }))?;
         Ok(())
     }
@@ -846,6 +870,37 @@ mod avatar_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn projectless_root_live_uses_the_same_thread_row_parser() {
+        let path = std::env::temp_dir().join(format!("monkey-root-live-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", r#"{"id":"t1","bot":"root","captain":"root","status":"working","open_asks":0,"live":{"message_id":"e2","text":"streaming","streaming":true,"settled":false,"context_percent":42,"queued":1,"tools":[{"call_id":"call1","name":"bash","summary":"ls","tail":"one","lines":1,"done":false}]}}"#),
+                ("GET /asks ", r#"{"asks":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.root_target.lock().unwrap() = Some(("root".into(), Some("t1".into())));
+        let live = backend.poll_live(true).unwrap();
+        assert_eq!(live.threads[0].thread, "t1");
+        assert_eq!(live.threads[0].entry, "e2");
+        assert_eq!(live.threads[0].text, "streaming");
+        assert_eq!(live.threads[0].tools[0].call, "call1");
+        assert_eq!(live.threads[0].context_percent, Some(42));
+        assert_eq!(live.threads[0].queued, 1);
+        assert_eq!(live.captains, [("root".into(), crate::state::TurnState::Working)]);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn empty_root_creates_and_sends_to_the_same_bot_thread_without_a_project() {

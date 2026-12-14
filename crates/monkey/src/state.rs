@@ -886,6 +886,10 @@ fn tick(
     let Some(held) = last.as_mut() else {
         return read(backend);
     };
+    if live.threads.iter().any(|reading| !held.captains.iter().any(|owner|
+        owner.threads.iter().any(|thread| thread.id == reading.thread))) {
+        return read(backend);
+    }
     let was_streaming = held
         .captains
         .iter()

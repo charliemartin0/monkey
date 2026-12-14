@@ -45,7 +45,7 @@ fn sidebar_controls(s: &State) -> El {
     let rail_label = if s.rail_open { "Close bots sidebar" } else { "Open bots sidebar" };
     let plan_label = if s.plan_open { "Close plan sidebar" } else { "Open plan sidebar" };
     row().key("sidebar-controls").w_full().px(12.0).pt(8.0).gap(12.0)
-        .child(row().key("toggle-rail").role("button").label(rail_label)
+        .child(row().key("toggle-rail").role("button").label(rail_label).expanded(s.rail_open)
             .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
             .on_press(|s: &mut State| s.rail_open = !s.rail_open)
             .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
@@ -55,7 +55,7 @@ fn sidebar_controls(s: &State) -> El {
                 } else { false }
             })
             .child(text(rail_label).font(theme::SMALL).color(theme::muted())))
-        .child(row().key("toggle-plan").role("button").label(plan_label)
+        .child(row().key("toggle-plan").role("button").label(plan_label).expanded(s.plan_open)
             .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
             .on_press(|s: &mut State| s.plan_open = !s.plan_open)
             .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
