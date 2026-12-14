@@ -16,8 +16,9 @@
 #
 # Requirements:
 #   - omp 19.6.1 (`omp --version`), found at $MONKEY_OMP, ~/.bun/bin/omp, or PATH;
-#   - SYNTHETIC_API_KEY in the environment (it is written to a 0600 file and never
-#     printed, never passed in argv);
+#   - the model credential, either as a 0600 key file (MONKEY_KEY_FILE, used where it
+#     lies and never read by this script) or as SYNTHETIC_API_KEY in the environment
+#     (written to a 0600 file in the state root). It is never printed, never in argv;
 #   - cargo, and curl (for the socket reads).
 #
 # Usage:
@@ -26,6 +27,7 @@
 #   KEEP=1 ...                                               # keep the state root
 #   MONKEY_MODELS=/tmp/models.yml ...                        # another provider entry
 #     (a local OpenAI-compatible double, to exercise this script without a credential)
+#   MONKEY_KEY_FILE=~/.local/share/monkey/engine.key ...     # use a key file as it is
 #
 set -euo pipefail
 
@@ -36,7 +38,6 @@ BASE_URL=${MONKEY_BASE_URL:-https://api.synthetic.new/openai/v1}
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'smoke: %s\n' "$*" >&2; exit 1; }
 
-[ -n "${SYNTHETIC_API_KEY:-}" ] || die "SYNTHETIC_API_KEY is not set: the model credential comes from the environment, and it is written straight into a 0600 file"
 command -v curl >/dev/null || die "curl is needed to read the daemon's socket"
 
 OMP=${MONKEY_OMP:-}
@@ -62,14 +63,24 @@ say "state root: $STATE"
 # --- the daemon's laws, from the spike -------------------------------------
 # omp's agent dir lives inside monkey's state root; the key is a 0600 file the
 # daemon reads and exports under the name models.yml gives the provider.
-KEY_FILE="$STATE/model.key"
-printf '%s\n' "$SYNTHETIC_API_KEY" | "$MONKEYD" --state "$STATE" config key >/dev/null
-chmod 600 "$KEY_FILE"
+if [ -n "${MONKEY_KEY_FILE:-}" ]; then
+  # The key stays where its owner put it: this script only checks the mode.
+  KEY_FILE=$MONKEY_KEY_FILE
+  [ -f "$KEY_FILE" ] || die "no key file at $KEY_FILE"
+  [ "$(stat -c %a "$KEY_FILE" 2>/dev/null || stat -f %Lp "$KEY_FILE")" = "600" ] \
+    || die "the key file at $KEY_FILE is not 0600"
+else
+  [ -n "${SYNTHETIC_API_KEY:-}" ] || die "no credential: set MONKEY_KEY_FILE to a 0600 key file, or SYNTHETIC_API_KEY in the environment"
+  KEY_FILE="$STATE/model.key"
+  printf '%s\n' "$SYNTHETIC_API_KEY" | "$MONKEYD" --state "$STATE" config key >/dev/null
+  chmod 600 "$KEY_FILE"
+fi
 AGENT_DIR="$STATE/engine/omp"
 mkdir -p "$AGENT_DIR"
 cp "${MONKEY_MODELS:-$ROOT/scripts/omp-models.yml}" "$AGENT_DIR/models.yml"
 "$MONKEYD" --state "$STATE" config set --base-url "$BASE_URL" --model "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" >/dev/null
-"$MONKEYD" --state "$STATE" config engine set --model "$MODEL" --agent-dir engine/omp >/dev/null
+"$MONKEYD" --state "$STATE" config engine set --model "$MODEL" \
+  --agent-dir engine/omp --key-file "$KEY_FILE" >/dev/null
 
 mkdir -p "$STATE/demo"
 printf 'fn main() {}\n' > "$STATE/demo/main.rs"
@@ -155,7 +166,17 @@ esac
 say "turn 3: kill the daemon mid-turn, restart, and look"
 "$MONKEYD" --state "$STATE" say "Run this exact bash command: sleep 20; echo monkey-late . Then answer in one line." >"$STATE/killed-turn.out" 2>&1 &
 TURN=$!
-sleep 4
+# Approve the command, then kill the daemon while it is still running: a turn that
+# is genuinely mid-flight, not one that finished first.
+ASK=
+for _ in $(seq 1 120); do
+  ASK=$(first_ask)
+  [ -n "$ASK" ] && break
+  sleep 0.5
+done
+[ -n "$ASK" ] || die "the tool ask never appeared in turn 3; log: $STATE/daemon.log"
+"$MONKEYD" --state "$STATE" ask answer "$ASK" Approve >/dev/null
+sleep 2
 stop_daemon
 wait "$TURN" 2>/dev/null || true
 start_daemon
@@ -189,10 +210,15 @@ print("smoke: ok")
 
 # --- the key never leaked ---------------------------------------------------
 say "checking the key did not leak"
-if grep -qF "$SYNTHETIC_API_KEY" "$STATE/daemon.log" 2>/dev/null; then
+# grep reads the pattern straight out of the key file, so the credential never
+# becomes a shell variable, an argument, or a line in this script's output.
+if grep -qF -f "$KEY_FILE" "$STATE/daemon.log" 2>/dev/null; then
   die "the key is in the daemon log"
 fi
-if grep -rqF "$SYNTHETIC_API_KEY" "$AGENT_DIR" 2>/dev/null; then
+if grep -rqF -f "$KEY_FILE" "$AGENT_DIR" 2>/dev/null; then
   die "the key is somewhere in the agent directory"
+fi
+if [ "$(grep -cF -f "$KEY_FILE" "$STATE/config.toml" 2>/dev/null || true)" != "0" ]; then
+  die "the key is in config.toml"
 fi
 printf 'the key is only in %s (0600)\n' "$KEY_FILE"
