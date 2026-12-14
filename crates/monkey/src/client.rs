@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use crate::state::{Backend, Snapshot};
+type AvatarCache = std::collections::BTreeMap<String, (String, Option<std::sync::Arc<[u8]>>)>;
 /// The window talks to a local `monkeyd` over its unix socket.
 pub struct UnixBackend {
     socket: PathBuf,
@@ -13,6 +14,7 @@ pub struct UnixBackend {
     resolved: Mutex<Option<(String, String)>>,
     /// Every project's id and the name the person reads, read once with the target.
     names: Mutex<Vec<(String, String)>>,
+    avatars: Mutex<AvatarCache>,
 }
 
 impl UnixBackend {
@@ -22,6 +24,7 @@ impl UnixBackend {
             project,
             resolved: Mutex::new(None),
             names: Mutex::new(Vec::new()),
+            avatars: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -68,6 +71,24 @@ impl UnixBackend {
 
     fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         self.call("POST", path, Some(body.to_string()))
+    }
+
+    fn avatar(&self, id: &str, summary: &Value) -> Option<crate::state::AvatarView> {
+        let at = summary["avatar"]["at"].as_str()?;
+        let mut cache = self.avatars.lock().expect("avatar cache lock");
+        if let Some((cached_at, bytes)) = cache.get(id)
+            && cached_at == at
+        {
+            return bytes.clone().map(|bytes| crate::state::AvatarView { at: at.into(), bytes });
+        }
+        let request = format!("GET /bots/{id}/avatar HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n");
+        let bytes = unix_request(&self.socket, &request).ok().and_then(|raw| {
+            let end = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
+            let status = String::from_utf8_lossy(&raw[..end]).split_whitespace().nth(1)?.parse::<u16>().ok()?;
+            (status == 200).then(|| std::sync::Arc::<[u8]>::from(&raw[end + 4..]))
+        });
+        cache.insert(id.to_string(), (at.to_string(), bytes.clone()));
+        bytes.map(|bytes| crate::state::AvatarView { at: at.into(), bytes })
     }
 
     fn call(&self, method: &str, path: &str, body: Option<String>) -> Result<Value, String> {
@@ -127,6 +148,7 @@ impl UnixBackend {
                 thread: threads.first().map(|thread| thread.id.clone()),
                 catch_up: summary["catch_up"].as_str().unwrap_or_default().to_string(),
                 updated_at: summary["updated_at"].as_str().unwrap_or_default().to_string(),
+                avatar: self.avatar(&id, summary),
             });
             owners.push(crate::state::CaptainView {
                 id,
@@ -140,6 +162,10 @@ impl UnixBackend {
 }
 
 impl Backend for UnixBackend {
+    fn generate_avatar(&self, bot: &str) -> Result<(), String> {
+        self.post(&format!("/bots/{bot}/avatar"), &json!({})).map(|_| ())
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         let (project, _) = self.target()?;
         let detail = self.get(&format!("/projects/{project}"))?;
@@ -667,6 +693,7 @@ fn no_project() -> String {
     "no project yet: create one with `monkeyd project new <folder>`".to_string()
 }
 
+
 fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| {
@@ -752,4 +779,35 @@ fn asked_at(ask: &Value) -> String {
         .and_then(Value::as_str)
         .map(crate::state::hhmm)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn avatar_bytes_are_fetched_once_per_bot_and_timestamp() {
+        let path = std::env::temp_dir().join(format!("monkey-avatar-test-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [b"first".as_slice(), b"second".as_slice()] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with("GET /bots/b1/avatar "));
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let first = json!({"avatar": {"at": "one"}});
+        let second = json!({"avatar": {"at": "two"}});
+        assert_eq!(&*backend.avatar("b1", &first).unwrap().bytes, b"first");
+        assert_eq!(&*backend.avatar("b1", &first).unwrap().bytes, b"first");
+        assert_eq!(&*backend.avatar("b1", &second).unwrap().bytes, b"second");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }

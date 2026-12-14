@@ -171,6 +171,15 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         .gap(6.0)
         .center_y()
         .on_press(move |s: &mut State| s.open_bot(&id));
+    let avatar = match s.avatars.get(&bot.id) {
+        Some((_, image)) if image.size().is_some() => el()
+            .size(20.0, 20.0)
+            .radius(10.0)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+            .shrink(),
+        _ => crate::sigil::sigil(&bot.id),
+    };
+    item = item.child(avatar.key(format!("bot-{}-avatar", bot.id)));
     item = item.child(turn_glyph(&format!("bot-{}-turn", bot.id), turn));
     if has_work {
         item = item.child(
@@ -1185,7 +1194,7 @@ fn bot_page(s: &State, id: &str) -> El {
         (Some(project), _) => format!("{} · {}", bot.kind.label(), s.project_name(project)),
         (None, kind) => kind.label().to_string(),
     };
-    let body = col()
+    let mut body = col()
         .key("bot-column")
         .w(theme::MEASURE)
         .pt(32.0)
@@ -1226,6 +1235,26 @@ fn bot_page(s: &State, id: &str) -> El {
                 .w_full()
                 .wrap(),
         );
+    let bot_id = id.to_string();
+    body = body.child(
+        text("Draw avatar")
+            .key("bot-page-avatar-generate")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pt(18.0)
+            .on_press(move |state: &mut State| state.generate_avatar(&bot_id)),
+    );
+    if let Some(error) = s.avatar_errors.get(id) {
+        body = body.child(
+            text(error.clone())
+                .key("bot-page-avatar-error")
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .pt(8.0)
+                .w_full()
+                .wrap(),
+        );
+    }
     col()
         .key("bot-page")
         .w_full()

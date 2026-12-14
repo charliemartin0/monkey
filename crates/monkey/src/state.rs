@@ -370,6 +370,13 @@ pub struct BotView {
     /// What happened since the person was last here, as the daemon wrote it.
     pub catch_up: String,
     pub updated_at: String,
+    pub avatar: Option<AvatarView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarView {
+    pub at: String,
+    pub bytes: Arc<[u8]>,
 }
 
 /// Which bot this is. The rail never draws this — the order says it — but a bot's own page
@@ -609,6 +616,9 @@ pub trait Backend: Send + Sync {
     /// One tool call's whole output, while its turn is live. A call whose turn has settled
     /// answers [`ToolOutput::Settled`]: the store holds it, and the transcript is the place.
     fn tool_output(&self, call: &str) -> Result<ToolOutput, String>;
+    fn generate_avatar(&self, _bot: &str) -> Result<(), String> {
+        Err("Avatar generation is unavailable".into())
+    }
 }
 
 /// What the tool route says: the output in full, or that the turn has settled and the store
@@ -668,6 +678,7 @@ enum Command {
     SetStatus(String, String),
     AnswerAsk(String, Option<String>, bool),
     ToolOutput(String),
+    GenerateAvatar(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -684,6 +695,7 @@ pub struct Link {
     inbox: Arc<Mutex<Option<Message>>>,
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
+    avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
 }
 
 impl Link {
@@ -696,6 +708,7 @@ impl Link {
             inbox,
             wake,
             commands,
+            avatar_failures: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         };
         link.start_worker(receiver);
         link
@@ -728,6 +741,10 @@ impl Link {
         let _ = self.commands.send(Command::ToolOutput(call));
     }
 
+    pub fn generate_avatar(&self, bot: String) {
+        let _ = self.commands.send(Command::GenerateAvatar(bot));
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").take()
@@ -744,6 +761,7 @@ impl Link {
         let inbox = Arc::clone(&self.inbox);
         let wake = Arc::clone(&self.wake);
         let commands_for_tasks = self.commands.clone();
+        let avatar_failures = Arc::clone(&self.avatar_failures);
         let _worker = thread::spawn(move || {
             let mut last: Option<Snapshot> = None;
             let mut wait = POLL_QUIET;
@@ -771,7 +789,8 @@ impl Link {
                     Ok(
                         offloaded @ (Command::Send(_)
                         | Command::AnswerAsk(..)
-                        | Command::ToolOutput(_)),
+                        | Command::ToolOutput(_)
+                        | Command::GenerateAvatar(_)),
                     ) => {
                         // A turn is about to open: read at the streaming cadence from the
                         // first tick, not the quiet one.
@@ -781,6 +800,7 @@ impl Link {
                             Arc::clone(&inbox),
                             Arc::clone(&wake),
                             commands_for_tasks.clone(),
+                            Arc::clone(&avatar_failures),
                             offloaded,
                         );
                         None
@@ -883,9 +903,22 @@ fn offload(
     inbox: Arc<Mutex<Option<Message>>>,
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
+    avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     command: Command,
 ) {
     thread::spawn(move || {
+        if let Command::GenerateAvatar(bot) = &command {
+            match backend.generate_avatar(bot) {
+                Ok(()) => { let _ = commands.send(Command::Refresh); }
+                Err(error) => {
+                    avatar_failures.lock().expect("avatar failures lock").insert(bot.clone(), error);
+                    if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
+                        waker();
+                    }
+                }
+            }
+            return;
+        }
         let result = match command {
             Command::Send(text) => backend.send(&text).map(|()| None),
             Command::AnswerAsk(ask, answer, decline) => backend
@@ -1118,10 +1151,20 @@ pub struct State {
     pub clock: f64,
     /// The streamed block being held across a settle, when there is one.
     pub held_live: Option<HeldLive>,
+    avatar_cache: rune::ImageCache,
+    pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
+    avatar_ready: std::collections::BTreeSet<String>,
+    pub avatar_errors: std::collections::BTreeMap<String, String>,
 }
 
 impl State {
     pub fn new(link: Link) -> State {
+        let wake = Arc::clone(&link.wake);
+        let avatar_cache = rune::ImageCache::new(Arc::new(move || {
+            if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
+                waker();
+            }
+        }));
         State {
             link,
             snapshot: Snapshot::default(),
@@ -1140,7 +1183,35 @@ impl State {
             fixture: false,
             clock: 0.0,
             held_live: None,
+            avatar_cache,
+            avatars: std::collections::BTreeMap::new(),
+            avatar_ready: std::collections::BTreeSet::new(),
+            avatar_errors: std::collections::BTreeMap::new(),
         }
+    }
+
+    pub fn sync_avatars(&mut self) {
+        self.avatars.retain(|id, (at, _)| {
+            self.snapshot.bots.iter().any(|bot| {
+                bot.id == *id && bot.avatar.as_ref().is_some_and(|avatar| avatar.at == *at)
+            })
+        });
+        self.avatar_ready.retain(|id| self.avatars.contains_key(id));
+        for bot in &self.snapshot.bots {
+            if let Some(avatar) = &bot.avatar
+                && !self.avatars.contains_key(&bot.id)
+            {
+                self.avatars.insert(
+                    bot.id.clone(),
+                    (avatar.at.clone(), self.avatar_cache.load(Arc::clone(&avatar.bytes))),
+                );
+            }
+        }
+    }
+
+    pub fn generate_avatar(&mut self, bot: &str) {
+        self.avatar_errors.remove(bot);
+        self.link.generate_avatar(bot.to_string());
     }
 
     /// Advances the fixture's engine to `clock`, consuming every cue whose time has come.
@@ -1808,6 +1879,15 @@ impl State {
     /// Applies whatever the daemon last said. True when anything changed. In a scene run the
     /// fixture owns the state and the link is quiescent, so there is nothing to apply.
     pub fn apply(&mut self) -> bool {
+        let mut decoded = false;
+        for (id, (_, image)) in &self.avatars {
+            if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
+                decoded = true;
+            }
+        }
+        let failures = std::mem::take(&mut *self.link.avatar_failures.lock().expect("avatar failures lock"));
+        let avatar_changed = decoded || !failures.is_empty();
+        self.avatar_errors.extend(failures);
         // A held block outlives its turn by a bounded window even if no reading arrives to
         // release it: a row that can stick forever is worse than a hard cut.
         let expired = match &self.held_live {
@@ -1817,6 +1897,7 @@ impl State {
             }
             _ => false,
         };
+        let expired = expired || avatar_changed;
         if self.fixture {
             return expired;
         }
@@ -1843,6 +1924,7 @@ impl State {
                         .unwrap_or_default();
                 }
                 self.snapshot = snapshot;
+                self.sync_avatars();
                 if let Some((id, live, entries)) = before
                     && live.streaming
                     && !live.text.trim().is_empty()
