@@ -8,9 +8,15 @@
 use std::sync::Mutex;
 
 use crate::state::{
-    Backend, CaptainView, EntryView, IssueView, Page, PartView, PlanView, ProjectView, SeriesView,
-    Snapshot, State, Status, ThreadView,
+    Act, AskResolution, AskView, Backend, CaptainView, Cue, Cues, EntryView, IssueView, LiveView,
+    Page, PartView, PlanView, ProjectView, SeriesView, Snapshot, State, Status, ThreadView,
+    TurnState,
 };
+
+/// The id of the thread whose turn the fixture drives, and of the entry the stream writes
+/// into: the same id survives the settling, which is the join key the wire will carry.
+pub const LIVE_THREAD: &str = "live-thread";
+const LIVE_ENTRY: &str = "live-1";
 
 /// The project the scenes show.
 pub fn snapshot() -> Snapshot {
@@ -24,25 +30,43 @@ pub fn snapshot() -> Snapshot {
             CaptainView {
                 id: "quality-lead".to_string(),
                 name: "Performance Reviews Quarterly Insights".to_string(),
-                threads: vec![ThreadView {
-                    id: "worst-thread".to_string(),
-                    title: "Analyse the queue processor throughput before the release"
-                        .to_string(),
-                    entries: worst_thread(),
-                }],
+                turn: TurnState::Idle,
+                threads: vec![
+                    ThreadView {
+                        id: "worst-thread".to_string(),
+                        title: "Analyse the queue processor throughput before the release"
+                            .to_string(),
+                        entries: worst_thread(),
+                        live: LiveView::default(),
+                    },
+                    live_thread(),
+                ],
             },
             CaptainView {
                 id: "jo".to_string(),
                 name: "Jo".to_string(),
+                // The rollup the /live route answers with: Jo's open ask outranks
+                // everything, so the rail's loudest glyph belongs here.
+                turn: TurnState::Waiting,
                 threads: vec![ThreadView {
                     id: "empty-thread".to_string(),
                     title: "New thread".to_string(),
                     entries: Vec::new(),
+                    // Jo's conversation has stopped on a question only the person can
+                    // answer: the engine named it, and MONK-15 stored it as an ask.
+                    live: LiveView {
+                        entry: String::new(),
+                        state: TurnState::Waiting,
+                        context_percent: None,
+                        queued: 0,
+                        ..LiveView::default()
+                    },
                 }],
             },
             CaptainView {
                 id: "foreman-ivanov".to_string(),
                 name: "Вероника Павловна Смирнова-Ковалёва".to_string(),
+                turn: TurnState::Idle,
                 threads: vec![ThreadView {
                     id: "foreign-thread".to_string(),
                     title: "Привет, проверь ретраи очереди до пятницы".to_string(),
@@ -53,10 +77,12 @@ pub fn snapshot() -> Snapshot {
                             "Привет, проверь ретраи очереди до пятницы".to_string(),
                         )],
                     }],
+                    live: LiveView::default(),
                 }],
             },
         ],
         issues: issues(),
+        asks: asks(),
         plan: Some(PlanView {
             id: "one-plan".to_string(),
             title: "Break the window with worst-case data through the real store".to_string(),
@@ -421,6 +447,270 @@ IssueView {
     ]
 }
 
+/// The conversation the fixture drives live: a soak that has not been answered yet, a crew
+/// member parked on the roster, and a session whose window is nearly full with three of the
+/// person's messages still waiting to be delivered. The captain's streaming entry is not in
+/// this data: the cues below write it, the way the engine will.
+fn live_thread() -> ThreadView {
+    ThreadView {
+        id: LIVE_THREAD.to_string(),
+        title: "Run the soak test against staging before Friday's release".to_string(),
+        entries: vec![
+            EntryView {
+                id: "l1".to_string(),
+                role: "person".to_string(),
+                parts: vec![PartView::Text(
+                    "Run the soak test against staging before Friday's release and tell me what breaks at 12,000 concurrent connections."
+                        .to_string(),
+                )],
+            },
+            EntryView {
+                id: "l2".to_string(),
+                role: "captain".to_string(),
+                parts: vec![
+                    PartView::Text(
+                        "Taking the connection table first, then the retry path. PyLines grounded out yesterday's ingest numbers so we can hold them against the soak. It has gone quiet and I have parked it rather than keep the process awake for nothing."
+                            .to_string(),
+                    ),
+                    PartView::Crew {
+                        name: "PyLines".to_string(),
+                        line: "parked at 04:12 — 12,401 lines grounded".to_string(),
+                    },
+                ],
+            },
+        ],
+        live: LiveView {
+            entry: String::new(),
+            state: TurnState::Idle,
+            context_percent: Some(94),
+            queued: 3,
+            ..LiveView::default()
+        },
+    }
+}
+
+/// MONK-15's own recorded ask, word for word: the permission dialog the engine put to the
+/// host during the smoke run, still waiting on the person.
+fn asks() -> Vec<AskView> {
+    vec![AskView {
+        id: "15f4503e91d50e6e".to_string(),
+        captain: "jo".to_string(),
+        thread: "empty-thread".to_string(),
+        question: "Allow tool: bash".to_string(),
+        detail: Some("Command: echo monkey-ask-ok".to_string()),
+        options: vec![
+            "Approve".to_string(),
+            "Approve bash for this session".to_string(),
+            "Deny".to_string(),
+        ],
+        approval: true,
+        opened_at: "10:14".to_string(),
+        resolution: AskResolution::Open,
+    }]
+}
+
+/// What `bash · tail -n 200 /var/log/queue/soak.err` prints, all forty lines of it: the
+/// worst case the live row must survive — counts that grow while the call runs, a line long
+/// enough to wrap, and a tail that keeps its shape.
+const SOAK: &[&str] = &[
+    "00:04:09.102 soak-ep-45 ingest accepted conn=11_997 fd=8189 depth=373 backlog=1,284",
+    "00:04:10.318 soak-ep-45 enqueue ok depth=384 leases=64 keepalive=65s",
+    "00:04:11.556 soak-ep-45 retry_backoff converging jitter=0.83 pending=1",
+    "00:04:12.318 soak-ep-45 ingest accepted conn=12_000 fd=8192 depth=384 backlog=1,284",
+    "00:04:12.319 WARN eviction pool at 97% capacity (12,000/12,360) keepalive=65s idle=2,890",
+    "00:04:13.401 soak-ep-45 p99 window open: 190ms -> 402ms -> 1.1s -> 3.8s over 9m",
+    "00:04:14.220 dead_letter_redrive sweep started page=1/7 lease=90m",
+    "00:04:15.001 soak-ep-45 fd 6531 set KEEPALIVE idle=0 last_recv=4.1s_ago",
+    "00:04:15.338 WARN enqueue stall 1,802ms on shard=14 (borrowed 3 of 4 lanes)",
+    "00:04:16.772 soak-ep-45 retry_backoff converging jitter=0.87 pending=0",
+    "00:04:17.104 dead_letter_redrive page=2/7 redriven=1,284 dropped=0",
+    "00:04:18.001 soak-ep-45 ingest accepted conn=12_000 fd=8193 depth=390",
+    "00:04:18.663 WARN eviction pool at 99% capacity idle=3,114 (climbing 40/min)",
+    "00:04:19.350 dead_letter_redrive page=3/7 redriven=2,560 dropped=12",
+    "00:04:19.351 WARN redrive dropped 12 replies older than the 65s keepalive on shard=9",
+    "00:04:20.002 00:04:20.002 00:04:20.002 very long log line for layout purposes",
+    "00:04:20.556 soak-ep-45 p99 3.8s verified from four probes at 00:03:41.002 00:03:53.113 00:04:01.789 00:04:12.318 against the reconciliation window pinned to staging-cluster-04.northwind.example.com by Vera's team",
+    "00:04:21.204 ingest depth=391 (soft cap 400 not yet reached)",
+    "00:04:22.318 dead_letter_redrive page=4/7 redriven=3,840 dropped=19",
+    "00:04:23.001 soak-ep-45 ensemble holds: 2,900 idle of 12,000 (24%)",
+    "00:04:24.109 retry_backoff converged after 3 attempts, no thundering herd",
+    "00:04:25.551 dead_letter_redrive page=5/7 redriven=5,120 dropped=24",
+    "00:04:26.318 WARN keepalive reaping woke 2× more sockets than the last sweep",
+    "00:04:27.880 ioctl backlog=512 on shard=14 (budget 512) — borderline",
+    "00:04:28.102 soak-ep-45 ingest accepted conn=12_000 fd=8194",
+    "00:04:29.338 dead_letter_redrive page=6/7 redriven=6,400 dropped=27",
+    "00:04:30.001 soak-ep-45 p50 holds at 12ms through the window",
+    "00:04:31.556 WARN eviction pool saturated: 12,000/12,000 idle=3,204",
+    "00:04:32.104 reconnect storm from 19 clients (window 300ms)",
+    "00:04:33.318 soak-ep-45 enqueue ok depth=396",
+    "00:04:34.550 dead_letter_redrive page=7/7 redriven=7,680 dropped=31 totals: ok=1,284,000",
+    "00:04:35.001 soak-ep-45 holding pattern: 12,000 connections, 3,204 idle",
+    "00:04:36.772 retry_backoff steady state reached (decay 0.5, jitter ±30%)",
+    "00:04:37.318 WARN keepalive reaper behind by 2 sweeps (14,597 candidates)",
+    "00:04:38.001 ingest heartbeat loss on 2 of 64 leases",
+    "00:04:39.109 soak-ep-45 p99 3.8s steady; p50 12ms; err=0.05",
+    "00:04:40.556 totals after 31m: 1,284,000 requests, 12 dropped, 0 crashes",
+    "00:04:41.002 reconciliation sweep expected 02:00 (owns staging 02:00-04:00)",
+    "00:04:42.318 soak-ep-45 tail closed: log ends here",
+    "00:04:43.001 redrive totals: 31 dropped, 19 of them past the keepalive, 12 at the cap",
+];
+
+/// The fixture's turn: every cue the stream plays, on the second a scripted `--at` names.
+/// The steps before a scene's cut build its still state; the steps after it wait for a
+/// script to drive them. `Open` mints the live entry; `Stream` appends into its text part
+/// (the block grows downward, nothing above it reflows); `Tool` starts one line; `Out`
+/// prints into its output; `EndTool` ends it; `Settle` rests the turn — keys unchanged.
+fn live_steps() -> Vec<Cue> {
+    vec![
+        Cue { at: 0.2, act: Act::Open("Holding the soak at 12,000 connections now") },
+        Cue {
+            at: 0.6,
+            act: Act::Stream("p99 climbed from 190 ms to 3.8 s within nine minutes, all of it inside the enqueue path"),
+        },
+        Cue {
+            at: 1.0,
+            act: Act::Stream("— the retry backoff is converging with jitter, but the connection table says the eviction pool saturates first: 12,000 fds against a 65-second keepalive, 2,900 of them idle"),
+        },
+        Cue { at: 1.4, act: Act::Tool("bash · tail -n 200 /var/log/queue/soak.err") },
+        Cue { at: 1.8, act: Act::Out(&SOAK[..5]) },
+        Cue { at: 2.6, act: Act::Out(&SOAK[5..16]) },
+        Cue {
+            at: 3.4,
+            act: Act::Stream("The redrive sweep is dropping replies it should have kept. Reading the log to say which pool gives first"),
+        },
+        Cue { at: 3.8, act: Act::Out(&SOAK[16..40]) },
+        Cue { at: 4.6, act: Act::EndTool },
+        Cue {
+            at: 4.8,
+            act: Act::Stream("— one failing pool, one bad keepalive reaper, and a redrive that grew teeth. Named below in one line"),
+        },
+        Cue { at: 5.2, act: Act::Settle },
+    ]
+}
+
+/// The turn the fixture answers a fresh message with: on the thread the fixture owns, the
+/// message the person sends opens a streamed reply that mints a new live entry and settles.
+/// Any other thread: nothing — Jo does not play-act.
+pub fn turn(thread: &str) -> Option<(&'static str, Vec<Cue>)> {
+    if thread != LIVE_THREAD {
+        return None;
+    }
+    let steps = vec![
+        Cue { at: 0.3, act: Act::Open("On it — the soak's log is already under my hand") },
+        Cue { at: 0.7, act: Act::Stream("and the redrive sweep is the part I trust least, so I am reading its pages against the keepalive the connection table named") },
+        Cue { at: 1.1, act: Act::Tool("bash · grep -c 'dropped=' /var/log/queue/soak.err") },
+        Cue { at: 1.5, act: Act::Out(&["31 drops across 7 pages, all past the 65-second keepalive"]) },
+        Cue { at: 1.9, act: Act::EndTool },
+        Cue { at: 2.1, act: Act::Stream("— I will name the pool in the next line") },
+        Cue { at: 2.4, act: Act::Settle },
+    ];
+    Some(("live-2", steps))
+}
+
+/// Arms the live thread's turn, mid-flight: the cut leaves the stream running with its tool
+/// open and nothing printed yet — the row's oldest state, one line and a breathing mark.
+fn arm_live(state: &mut State) {
+    state.thread = LIVE_THREAD.to_string();
+    state.cues = Some(Cues::new(LIVE_THREAD, LIVE_ENTRY, live_steps()));
+    state.run_cues_until(1.5);
+}
+
+/// The live row: a captain mid-stream, its parked crew on the roster, the session near its
+/// cap with three messages queued, the rail's half-filled ring on its captain. `--at` past
+/// the cut drives the rest of the turn; a plain `--snap` holds this frame forever.
+pub fn live_scene(state: &mut State) {
+    arm_live(state);
+    state.page = Page::Thread;
+}
+
+/// The same stream, deeper in: the tool call in flight with all forty lines of its output,
+/// clamped to the window's tail and one count — and still one shape.
+pub fn live_out_scene(state: &mut State) {
+    state.thread = LIVE_THREAD.to_string();
+    state.cues = Some(Cues::new(LIVE_THREAD, LIVE_ENTRY, live_steps()));
+    state.run_cues_until(4.0);
+    state.page = Page::Thread;
+}
+
+/// The settled turn: the block that streamed is the block that stays — same keys, same
+/// width, the activity mark a dot gone still. Two renders side by side show the settling
+/// was not a redraw.
+pub fn settled_scene(state: &mut State) {
+    state.thread = LIVE_THREAD.to_string();
+    state.cues = Some(Cues::new(LIVE_THREAD, LIVE_ENTRY, live_steps()));
+    state.run_cues_until(5.3);
+    state.page = Page::Thread;
+}
+
+/// The ask, on home: Jo's question reading in the company of the plan and the filings, its
+/// options inline as quiet text actions — and the rail carrying all three glyphs: the half
+/// on the streaming captain, the disc on the one that waits, nothing on the one at rest.
+pub fn ask_scene(state: &mut State) {
+    arm_live(state);
+    state.page = Page::Home;
+}
+
+/// The record: the ask answered three ways — "Approved · bash", "Denied", and the person's
+/// own typed words — each in its place, muted, with its time. The rows that answered are
+/// the rows that asked.
+pub fn answered_scene(state: &mut State) {
+    ask_scene(state);
+    if let Some(ask) = state
+        .snapshot
+        .asks
+        .iter_mut()
+        .find(|ask| ask.id == "15f4503e91d50e6e")
+    {
+        ask.resolution = AskResolution::Answered {
+            answer: "Approve".to_string(),
+            at: "10:14".to_string(),
+        };
+    }
+    state.snapshot.asks.push(AskView {
+        id: "15f45042ba150e70".to_string(),
+        captain: "jo".to_string(),
+        thread: "empty-thread".to_string(),
+        question: "Allow tool: bash".to_string(),
+        detail: Some("Command: sleep 20; echo monkey-late".to_string()),
+        options: vec![
+            "Approve".to_string(),
+            "Approve bash for this session".to_string(),
+            "Deny".to_string(),
+        ],
+        approval: true,
+        opened_at: "10:14".to_string(),
+        resolution: AskResolution::Answered {
+            answer: "Deny".to_string(),
+            at: "10:15".to_string(),
+        },
+    });
+    state.snapshot.asks.push(AskView {
+        id: "16a001f3c2b71e22".to_string(),
+        captain: "jo".to_string(),
+        thread: "empty-thread".to_string(),
+        question: "Which retry cap should the redrive hold?".to_string(),
+        detail: None,
+        options: Vec::new(),
+        approval: false,
+        opened_at: "10:16".to_string(),
+        resolution: AskResolution::Answered {
+            answer: "Hold it at three until the soak ends".to_string(),
+            at: "10:17".to_string(),
+        },
+    });
+    if let Some(jo) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .find(|captain| captain.id == "jo")
+    {
+        jo.turn = TurnState::Idle;
+        if let Some(thread) = jo.threads.first_mut() {
+            thread.live.state = TurnState::Idle;
+        }
+    }
+}
+
 /// The thread page: the worst conversation, the filings open under it, and the stored plan.
 pub fn thread_scene(state: &mut State) {
     state.thread = "worst-thread".to_string();
@@ -502,5 +792,60 @@ impl Backend for DemoBackend {
             .ok_or_else(|| format!("no issue {issue}"))?;
         found.status = Status::parse(status);
         Ok(())
+    }
+
+    fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
+        let snapshot = self.snapshot.lock().expect("demo snapshot").clone();
+        let mut threads = Vec::new();
+        let mut captains = Vec::new();
+        for captain in &snapshot.captains {
+            captains.push((captain.id.clone(), captain.turn));
+            for thread in &captain.threads {
+                threads.push(crate::state::ThreadLive {
+                    thread: thread.id.clone(),
+                    status: thread.live.state,
+                    open_asks: snapshot
+                        .asks
+                        .iter()
+                        .filter(|ask| {
+                            ask.thread == thread.id
+                                && ask.resolution == AskResolution::Open
+                        })
+                        .count(),
+                    entry: thread.live.entry.clone(),
+                    streaming: thread.live.streaming,
+                    settled: thread.live.settled,
+                    text: thread.live.text.clone(),
+                    tools: thread.live.tools.clone(),
+                    context_percent: thread.live.context_percent,
+                    queued: thread.live.queued,
+                });
+            }
+        }
+        Ok(crate::state::LiveReply {
+            threads,
+            captains,
+            asks: fetch_asks.then_some(snapshot.asks),
+        })
+    }
+
+    fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
+        let mut snapshot = self.snapshot.lock().expect("demo snapshot");
+        let found = snapshot
+            .asks
+            .iter_mut()
+            .find(|known| known.id == ask)
+            .ok_or_else(|| format!("no ask {ask}"))?;
+        found.resolution = AskResolution::Answered {
+            answer: answer.unwrap_or(if decline { "Decline" } else { "" }).to_string(),
+            at: "10:14".to_string(),
+        };
+        Ok(())
+    }
+
+    /// A scene's tool calls carry no output behind them: the fixture draws the tail it
+    /// already has, and nothing in a scene asks for the rest.
+    fn tool_output(&self, call: &str) -> Result<crate::state::ToolOutput, String> {
+        Err(format!("a scene has no output for {call}"))
     }
 }

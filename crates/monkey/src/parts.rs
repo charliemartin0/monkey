@@ -11,7 +11,7 @@ use rune::tok::motion;
 
 use crate::markdown::{self, Block};
 use crate::mermaid;
-use crate::state::{PartView, SeriesView};
+use crate::state::{PartView, SeriesView, State};
 use crate::theme;
 
 /// One part of an entry, drawn.
@@ -27,7 +27,166 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
+        PartView::Tool {
+            command, output, ..
+        } => tool(key, command, output, false, false),
+        PartView::Crew { name, line } => crew_line(key, name, line),
     }
+}
+
+/// One named crew member on the roster: its life in one quiet mono line, the same grammar
+/// as a tool call.
+fn crew_line(key: &str, name: &str, line: &str) -> El {
+    text(format!("{name} · {line}"))
+        .key(key)
+        .font(theme::CODE)
+        .color(theme::muted())
+        .w_full()
+        .wrap()
+}
+
+/// A tool call: the command as one mono line, then what it printed under it. The shape is
+/// the same in flight as it is ended — the command line never moves, and the output settles
+/// in beside it. Past the tail the window keeps, the newest lines stay and the rest is one
+/// count with a way to see it all: the block keeps its height while output streams, and
+/// expanding it grows it in place. Never a card, never a jump.
+pub fn tool(
+    key: &str,
+    command: &str,
+    output: &[String],
+    expanded: bool,
+    interactive: bool,
+) -> El {
+    tool_block(
+        key,
+        command,
+        output,
+        output.len(),
+        expanded,
+        interactive.then(|| Press::Part(key.to_string())),
+    )
+}
+
+/// One tool call as the wire streams it: the block a stored call draws, over the tail a poll
+/// carries. `total` is the daemon's count of every line the call printed, so the clamp says
+/// what it is not showing; opening it asks the daemon for the rest.
+pub fn live_tool(
+    key: &str,
+    call: &str,
+    command: &str,
+    output: &[String],
+    total: usize,
+    expanded: bool,
+    interactive: bool,
+) -> El {
+    tool_block(
+        key,
+        command,
+        output,
+        total.max(output.len()),
+        expanded,
+        interactive.then(|| Press::Live(call.to_string())),
+    )
+}
+
+/// What the clamp line's press does: open a stored part, or open a live call's tail.
+#[derive(Debug, Clone)]
+enum Press {
+    Part(String),
+    Live(String),
+}
+
+/// The block itself, over however much of the output is in hand and the count of all of it.
+fn tool_block(
+    key: &str,
+    command: &str,
+    output: &[String],
+    total: usize,
+    expanded: bool,
+    press: Option<Press>,
+) -> El {
+    let (hidden, shown) = tail_of(output, total, expanded);
+    let block = col()
+        .key(key)
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(command.to_string())
+                .key(format!("{key}-command"))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    if output.is_empty() {
+        return block;
+    }
+    let mut lines = col()
+        .key(format!("{key}-lines"))
+        .w_full()
+        .fill(theme::raised())
+        .radius(8.0)
+        .py(10.0)
+        .px(14.0)
+        .gap(2.0);
+    // Three readings of the same clamp: what is above the tail and a way to see it, what is
+    // above a tail already being fetched, and the way back from the whole output.
+    let clamp_words = if hidden > 0 && !expanded {
+        format!("… {hidden} lines above · Show all {total}")
+    } else if hidden > 0 {
+        format!("… {hidden} lines above")
+    } else if expanded {
+        "Show less".to_string()
+    } else {
+        String::new()
+    };
+    if !clamp_words.is_empty() {
+        let mut clamp = text(clamp_words)
+            .key(format!("{key}-clamp"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pb(6.0)
+            .w_full()
+            .wrap();
+        if let Some(press) = &press {
+            let press = press.clone();
+            clamp = clamp
+                .on_press(move |s: &mut State| match &press {
+                    Press::Part(key) => s.toggle_tool(key),
+                    Press::Live(call) => s.expand_live(call),
+                })
+                .py(2.0)
+                .pr(6.0);
+        }
+        lines = lines.child(clamp);
+    }
+    let first = total - shown.len();
+    for (index, line) in shown.into_iter().enumerate() {
+        lines = lines.child(
+            text(line.clone())
+                .key(format!("{key}-out-{}", first + index))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    block.child(lines)
+}
+
+/// The lines a tool's output shows: the whole of what is in hand when it fits or the person
+/// asked for all of it, else the tail the window keeps. `hidden` counts every line the call
+/// printed that is not on screen, whether the window never received it or it is clamped.
+fn tail_of(output: &[String], total: usize, expanded: bool) -> (usize, Vec<&String>) {
+    let shown: Vec<&String> = if expanded || output.len() <= theme::TOOL_TAIL {
+        output.iter().collect()
+    } else {
+        output
+            .iter()
+            .skip(output.len() - theme::TOOL_TAIL)
+            .collect()
+    };
+    (total.saturating_sub(shown.len()), shown)
 }
 
 /// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
@@ -593,4 +752,35 @@ mod tests {
         assert_eq!(tick_label(2.5), "2.5");
     }
 
+
+    #[test]
+    fn a_tool_output_keeps_its_tail_and_says_what_is_hidden() {
+        let short: Vec<String> = ["one", "two"].iter().map(|s| s.to_string()).collect();
+        let (hidden, shown) = tail_of(&short, short.len(), false);
+        assert_eq!((hidden, shown), (0, vec![&short[0], &short[1]]));
+
+        let forty: Vec<String> = (1..=40).map(|n| format!("line {n}")).collect();
+        let (hidden, shown) = tail_of(&forty, forty.len(), false);
+        assert_eq!(hidden, 37, "37 lines above the 3 the window keeps");
+        assert_eq!(shown.len(), theme::TOOL_TAIL);
+        assert_eq!(shown.last().map(|line| line.as_str()), Some("line 40"));
+
+        let (hidden, shown) = tail_of(&forty, forty.len(), true);
+        assert_eq!(hidden, 0);
+        assert_eq!(shown.len(), 40, "the person asked for all of it");
+    }
+
+    /// The live half: a poll carries only a tail, and the daemon's count is the whole truth
+    /// about what sits above it — never the tail's own length.
+    #[test]
+    fn a_live_tail_hides_what_it_never_received() {
+        let tail: Vec<String> = (981..=1000).map(|n| format!("line {n}")).collect();
+        let (hidden, shown) = tail_of(&tail, 1000, false);
+        assert_eq!(hidden, 997, "1000 lines printed, 3 on screen");
+        assert_eq!(shown.last().map(|line| line.as_str()), Some("line 1000"));
+
+        let (hidden, shown) = tail_of(&tail, 1000, true);
+        assert_eq!(hidden, 980, "opened, but the rest is still being fetched");
+        assert_eq!(shown.len(), tail.len());
+    }
 }

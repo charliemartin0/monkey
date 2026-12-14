@@ -7,9 +7,9 @@
 //! attribution above the captain's words, never a badge or a card.
 
 use rune::tok::motion;
-use rune::{Cx, El, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
+use rune::{Cx, El, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
-use crate::state::{CaptainView, EntryView, IssueView, Page, PlanView, State, Status};
+use crate::state::{AskView, CaptainView, EntryView, IssueView, Page, PartView, PlanView, State, Status, ThreadView, TurnState};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -89,7 +89,8 @@ fn rail(s: &State) -> El {
         )
 }
 
-/// A captain: its caret on one line with its name. Pressing the name opens the conversation.
+/// A captain: its caret on one line with its name, and the turn's state at the name's left,
+/// in the filing glyph's own ink and grammar. Pressing the name opens the conversation.
 fn captain_row(s: &State, captain: &CaptainView) -> El {
     let active = s.page == Page::Thread && s.shown_captain().is_some_and(|shown| shown.id == captain.id);
     let open = s.expanded.iter().any(|known| known == &captain.id);
@@ -105,7 +106,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .gap(6.0)
         .center_y()
         .on_press(move |s: &mut State| s.open_captain(&id));
-    item = item.child(el_w(10.0));
+    item = item.child(turn_glyph(captain.id.as_str(), captain.turn));
     if has_work {
         item = item.child(
             caret(open)
@@ -131,6 +132,39 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         );
     }
     item
+}
+
+/// The state of a captain's turn, in the filing glyph's ink and at its size: a half-filled
+/// ring while work streams (the same half a filing in progress carries), and a solid disc
+/// once the turn has come to rest on the person — the fullest mark in the set, because
+/// waiting is the one state the machine cannot finish by itself. An idle conversation draws
+/// nothing: a resting row was a quiet row before the engine ever ran, and stays one.
+fn turn_glyph(id: &str, state: TurnState) -> El {
+    if state == TurnState::Idle {
+        return el_w(10.0);
+    }
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.6;
+        let ink = theme::muted();
+        match state {
+            TurnState::Working => {
+                let mut half = vec![[x, y]];
+                for step in 0..=12 {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
+                    half.push([x + radius * angle.cos(), y + radius * angle.sin()]);
+                }
+                Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
+            }
+            _ => Shape::new().fill(disc(x, y, radius), ink),
+        }
+    })
+    .key(format!("captain-{id}-turn"))
+    .w(10.0)
+    .h(10.0)
+    .shrink()
 }
 
 /// One issue a captain filed: its state's glyph, then its title, one line.
@@ -566,10 +600,8 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
-    let said = s
-        .shown_thread()
-        .map(|thread| thread.entries.as_slice())
-        .unwrap_or_default();
+    let shown = s.shown_thread();
+    let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
     if said.is_empty() {
         entries = entries.child(
             text("Nothing said yet.")
@@ -580,7 +612,10 @@ fn transcript(s: &State) -> El {
     }
     let author = s.shown_captain().map(|captain| captain.name.clone());
     for entry in said {
-        entries = entries.child(entry_block(entry, author.as_deref()));
+        entries = entries.child(entry_block(s, shown, entry, author.as_deref()));
+    }
+    if let Some(row) = s.live_row() {
+        entries = entries.child(live_block(s, &row));
     }
     col()
         .key("transcript")
@@ -605,20 +640,20 @@ fn transcript(s: &State) -> El {
 
 /// One entry: the person's words come as prose; the captain's words carry a muted line of
 /// attribution above them, the way a letter is signed at the start; a routine is one muted
-/// line.
-fn entry_block(entry: &EntryView, author: Option<&str>) -> El {
+/// line. A captain's live entry carries the activity mark beside its attribution — the
+/// entry's id is the join key the engine's stream addresses, so the block that settles is
+/// the block that streamed: same keys, same width, the mark simply stops.
+fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author: Option<&str>) -> El {
     let routine = entry.role == "routine";
+    let live = shown.is_some_and(|thread| thread.live.entry == entry.id);
+    let running = live
+        && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
     let mut block = col()
         .key(format!("entry-{}", entry.id))
         .w_full()
         .gap(theme::PART_GAP);
     if entry.role == "captain" {
-        block = block.child(
-            text(author.unwrap_or("the captain").to_string())
-                .key(format!("entry-{}-author", entry.id))
-                .font(theme::SMALL)
-                .color(theme::muted()),
-        );
+        block = block.child(attribution(entry, author, live, running));
     }
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
@@ -635,7 +670,136 @@ fn entry_block(entry: &EntryView, author: Option<&str>) -> El {
         } else if entry.role == "person" {
             crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
-            crate::parts::draw(part, &key)
+            match part {
+                PartView::Tool { command, output, .. } => crate::parts::tool(
+                    &key,
+                    command,
+                    output,
+                    s.tool_expanded(&key),
+                    true,
+                ),
+                other => crate::parts::draw(other, &key),
+            }
+        });
+    }
+    block
+}
+
+/// The captain's attribution line: who is speaking, and — when the entry is the live one —
+/// the activity mark at the line's right end: a small dot that breathes while the stream
+/// writes into this block and goes still the moment the turn settles. The dot rides inside
+/// the line's own height, so mounting it moves nothing above or below it, holding it still
+/// moves nothing either, and the line's left edge never travels.
+fn attribution(entry: &EntryView, author: Option<&str>, live: bool, running: bool) -> El {
+    activity_line(&format!("entry-{}", entry.id), author, live, running)
+}
+
+/// An attribution line under a stable key: who is speaking, and — when the block is a live
+/// one — the activity mark at the line's right end. Shared by the scene path (a hand-built
+/// entry with an id) and the wired path (the daemon's stream, which has no entry id yet).
+fn activity_line(key: &str, author: Option<&str>, live: bool, running: bool) -> El {
+    let mut line = row()
+        .key(format!("{key}-attribution"))
+        .w_full()
+        .gap(7.0)
+        .center_y()
+        .child(
+            text(author.unwrap_or("the captain"))
+                .key(format!("{key}-author"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if live {
+        let mut mark = canvas_with(move |size, _scale| {
+            let [width, height] = size;
+            let radius = width.min(height) * 0.5;
+            Shape::new().fill(disc(width * 0.5, height * 0.5, radius), theme::muted())
+        })
+        .key(format!("{key}-mark"))
+        .w(5.0)
+        .h(5.0)
+        .shrink();
+        if running {
+            // A breath, not a blink: the loop eases the mark's opacity between nearly-there
+            // and full, the way a person's own composer caret never snaps.
+            mark = mark.looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0));
+        }
+        line = line.child(mark);
+    }
+    line
+}
+
+/// The block the engine is writing, from `/live`: the captain's attribution with the
+/// breathing mark, the words so far, and the tool calls in flight as a tool block each.
+///
+/// The wire names the entry this turn is writing into, and the store writes the same words
+/// under that id, so the block carries the entry's own keys: what streams and what settles
+/// are one block — same key, same width, same place — and the mark is the only thing that
+/// stops. A daemon that names no entry falls back to keys of the live row's own.
+fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
+    let author = s.shown_captain().map(|captain| captain.name.clone());
+    let base = if row.entry.is_empty() {
+        "live-row".to_string()
+    } else {
+        format!("entry-{}", row.entry)
+    };
+    let mut block = col()
+        .key(base.clone())
+        .w_full()
+        .gap(theme::PART_GAP)
+        .child(activity_line(&base, author.as_deref(), true, row.running));
+    if !row.text.trim().is_empty() {
+        // The words sit where the stored entry's first part sits, under the same key.
+        let key = if row.entry.is_empty() {
+            format!("{base}-text")
+        } else {
+            format!("part-{}-0", row.entry)
+        };
+        block = block.child(
+            text(row.text.clone())
+                .key(key)
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+    }
+    for (index, tool) in row.tools.iter().enumerate() {
+        let line = if tool.name.is_empty() {
+            tool.summary.clone()
+        } else {
+            format!("{} · {}", tool.name, tool.summary)
+        };
+        let key = if tool.call.is_empty() {
+            format!("live-tool-{index}")
+        } else {
+            format!("live-tool-{}", tool.call)
+        };
+        let opened = !tool.call.is_empty() && s.live_expanded(&tool.call);
+        block = block.child(match (opened, s.live_output(&tool.call)) {
+            // Opened and answered: the whole output, grown in place beside the tail's top.
+            (true, Some(output)) => crate::parts::live_tool(
+                &key,
+                &tool.call,
+                &line,
+                output,
+                tool.lines.max(output.len()),
+                true,
+                true,
+            ),
+            // Opened and still asking: the tail stays, and the count says what is coming.
+            _ => crate::parts::live_tool(
+                &key,
+                &tool.call,
+                &line,
+                &tool.tail,
+                tool.lines,
+                opened,
+                !tool.call.is_empty(),
+            ),
         });
     }
     block
@@ -705,9 +869,37 @@ pub fn bullet(key: String, line: &str) -> El {
         .wrap()
 }
 
+/// The composer's own quiet line, under the field and inside the column: how much of the
+/// session's window has been used, and how many of the person's messages wait for the
+/// captain's next turn. There is no header to hang these on, so they belong to the
+/// composer — the one place a person already glances before they act. Muted and one line;
+/// the number is the alarm, never a colour.
+fn live_meta(s: &State) -> Option<El> {
+    let shown = s.shown_thread()?;
+    let mut words = Vec::new();
+    if let Some(percent) = shown.live.context_percent {
+        words.push(format!("Context {percent}%"));
+    }
+    if shown.live.queued > 0 {
+        words.push(format!("{} queued", shown.live.queued));
+    }
+    if words.is_empty() {
+        return None;
+    }
+    Some(
+        text(words.join(" · "))
+            .key("composer-meta")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w(theme::MEASURE)
+            .pl(14.0)
+            .wrap(),
+    )
+}
+
 /// The composer: a field on the raised step, the width of the reading column and centred on
 /// it, with the send control inside its right edge. No border, no box — it belongs to the
-/// column.
+/// column, and under it runs the one meta line the engine's own state earns.
 fn composer(s: &State) -> El {
     let field = text_input(&s.draft, theme::BODY)
         .key("draft")
@@ -762,46 +954,57 @@ fn composer(s: &State) -> El {
                 .fill(theme::raised())
                 .child(field)
                 .child(send),
-                ),
+                )
+                .children(live_meta(s)),
         )
 }
 
 /// Home: the page the window opens on. The captain's catch-up at the top of the column, then
-/// everything it waits on the person for — each row answers in place: pressing it quotes the
-/// row into the composer — then what is still running.
+/// everything it waits on the person for — the engine's asks first, each answering by tap
+/// or by typing and keeping its place and its record once answered — then what is still
+/// running.
 fn home(s: &State) -> El {
     let waiting: Vec<(&'static str, String)> = s.waiting();
     let held_back = waiting.len().saturating_sub(theme::HOME_WAITING);
     let mut waiting_rows = col().key("home-waiting").w_full().gap(4.0);
-    for (index, (kind, title)) in waiting.into_iter().take(theme::HOME_WAITING).enumerate() {
-        let quoted = title.clone();
-        waiting_rows = waiting_rows.child(
-            col()
-                .key(format!("home-ask-{index}"))
-                .w_full()
-                .child(
-                    text(title)
-                        .key(format!("home-ask-{index}-title"))
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap()
-                        .on_press(move |s: &mut State| s.answer(&quoted)),
-                )
-                .child(
-                    text(if kind == "plan" {
-                        "the plan sits at its gate — reply to rule on it"
-                    } else {
-                        "filed by your captain — reply to rule on it"
-                    })
-                    .key(format!("home-ask-{index}-meta"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .pt(1.0)
+    for (index, (kind, row_id)) in waiting.into_iter().take(theme::HOME_WAITING).enumerate() {
+        if let Some(ask) = s
+            .snapshot
+            .asks
+            .iter()
+            .find(|ask| ask.id == row_id || ask.question == row_id)
+        {
+            waiting_rows = waiting_rows.child(ask_row(ask));
+        } else {
+            let quoted = row_id.clone();
+            waiting_rows = waiting_rows.child(
+                col()
+                    .key(format!("home-ask-{index}"))
                     .w_full()
-                    .wrap(),
-                ),
-        );
+                    .child(
+                        text(row_id)
+                            .key(format!("home-ask-{index}-title"))
+                            .font(theme::BODY)
+                            .color(theme::text())
+                            .w_full()
+                            .wrap()
+                            .on_press(move |s: &mut State| s.answer(&quoted)),
+                    )
+                    .child(
+                        text(if kind == "plan" {
+                            "the plan sits at its gate — reply to rule on it"
+                        } else {
+                            "filed by your captain — reply to rule on it"
+                        })
+                        .key(format!("home-ask-{index}-meta"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .pt(1.0)
+                        .w_full()
+                        .wrap(),
+                    ),
+            );
+        }
     }
 
     if held_back > 0 {
@@ -815,10 +1018,10 @@ fn home(s: &State) -> El {
         );
     }
 
-    let running: Vec<(String, Status)> = s.running();
+    let running: Vec<String> = s.running();
     let running_held = running.len().saturating_sub(theme::HOME_ROWS);
     let mut running_rows = col().key("home-running").w_full().gap(6.0);
-    for (index, (title, _)) in running.into_iter().take(theme::HOME_ROWS).enumerate() {
+    for (index, title) in running.into_iter().take(theme::HOME_ROWS).enumerate() {
         running_rows = running_rows.child(
             text(title)
                 .key(format!("home-run-{index}"))
@@ -889,6 +1092,95 @@ fn home(s: &State) -> El {
                 .child(column(vec![body])),
         )
         .child(composer(s))
+}
+
+/// One ask the engine has put to the person, as one row in home's waiting list: the
+/// question at body size, its detail one line of code, and its options inline as quiet text
+/// actions — never a card, a modal, or a banner, and no colour for the asking: accent
+/// belongs to the send control and the open item's mark, so the ask earns its attention by
+/// being the first thing in the list, not by shouting.
+///
+/// Answering happens two ways: an option's own words, tapped; or the person's own words,
+/// typed — pressing the question quotes it into the composer on the conversation the ask
+/// belongs to. Once answered the row keeps its exact place and its record — "Approved ·
+/// bash · 10:14", "Denied · 10:14", or the person's own words in quotes — because what the
+/// person allowed is their memory of this conversation, and a row that vanished would erase
+/// it.
+fn ask_row(ask: &AskView) -> El {
+    let mut block = col()
+        .key(format!("ask-{}", ask.id))
+        .w_full()
+        .gap(2.0);
+    let question = ask.question.clone();
+    let thread = ask.thread.clone();
+    block = block.child(
+        text(ask.question.clone())
+            .key(format!("ask-{}-question", ask.id))
+            .font(theme::BODY)
+            .color(if ask.resolution == crate::state::AskResolution::Open {
+                theme::text()
+            } else {
+                theme::muted()
+            })
+            .w_full()
+            .wrap()
+            .on_press(move |s: &mut State| s.answer_in_thread(&question, &thread)),
+    );
+    if let Some(detail) = &ask.detail {
+        block = block.child(
+            text(detail.clone())
+                .key(format!("ask-{}-detail", ask.id))
+                .font(theme::CODE)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(line) = ask.resolution_line() {
+        block = block.child(
+            text(line)
+                .key(format!("ask-{}-resolution", ask.id))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(2.0)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        let mut options = row()
+            .key(format!("ask-{}-options", ask.id))
+            .w_full()
+            .pt(2.0)
+            .gap(14.0)
+            .center_y();
+        for (index, option) in ask.options.iter().enumerate() {
+            let id = ask.id.clone();
+            let answer = option.clone();
+            options = options.child(
+                text(option.clone())
+                    .key(format!("ask-{}-opt-{index}", ask.id))
+                    .font(theme::LABEL)
+                    .color(theme::muted())
+                    .py(3.0)
+                    .pr(6.0)
+                    .wrap()
+                    .on_press(move |s: &mut State| s.answer_ask(&id, &answer)),
+            );
+        }
+        if ask.options.is_empty() {
+            options = options.child(
+                text("reply to rule on it")
+                    .key(format!("ask-{}-meta", ask.id))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .py(3.0)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        block = block.child(options);
+    }
+    block
 }
 
 /// The command palette: the one floating layer, centred over the column.
