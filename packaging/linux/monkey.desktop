@@ -7,6 +7,6 @@ Exec=monkey
 Icon=monkey
 Terminal=false
 Categories=Development;
-Keywords=agent;development;terminal;captain;monkey;
+Keywords=agent;development;terminal;captain;
 StartupNotify=true
 StartupWMClass=monkey
