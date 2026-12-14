@@ -351,6 +351,154 @@ impl ThreadView {
     }
 }
 
+/// A bot: the rail's row, and the page its name opens.
+///
+/// Every field is `GET /bots`'s — kind, charter, the newest catch-up — and none of it is
+/// derived in the window. The rail's order is that route's order, and a bot with no thread is
+/// an ordinary bot whose `thread` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotView {
+    pub id: String,
+    pub name: String,
+    pub kind: BotKind,
+    /// The bot's one paragraph: what its page shows when it has said nothing yet.
+    pub charter: String,
+    /// The project this bot's thread runs in, when it runs in one.
+    pub project: Option<String>,
+    /// The thread this bot speaks in, when it has one.
+    pub thread: Option<String>,
+    /// What happened since the person was last here, as the daemon wrote it.
+    pub catch_up: String,
+    pub updated_at: String,
+}
+
+/// Which bot this is. The rail never draws this — the order says it — but a bot's own page
+/// says it under the name, where the person is asking who they are about to talk to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotKind {
+    Root,
+    Project,
+    #[default]
+    Specialist,
+}
+
+impl BotKind {
+    pub fn parse(text: &str) -> BotKind {
+        match text {
+            "root" => BotKind::Root,
+            "project" => BotKind::Project,
+            _ => BotKind::Specialist,
+        }
+    }
+
+    /// The kind as a bot's own page says it.
+    pub fn label(self) -> &'static str {
+        match self {
+            BotKind::Root => "root bot",
+            BotKind::Project => "project bot",
+            BotKind::Specialist => "specialist bot",
+        }
+    }
+}
+
+/// A bot's catch-up as home's changed band carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotCatchUp {
+    pub bot: String,
+    pub name: String,
+    pub kind: BotKind,
+    pub catch_up: String,
+    pub updated_at: String,
+}
+
+/// A bot Monkey proposes, with the durable rows behind it. It is drawn in the ask's own
+/// grammar — one question line, the evidence muted beneath, quiet inline actions — because it
+/// is the same thing to the person: something that needs a decision. Two verbs, one row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProposalView {
+    pub id: String,
+    /// The pattern key the daemon files it under: it is what a dismissal closes.
+    pub pattern: String,
+    /// The charter Monkey drafted, in full.
+    pub charter: String,
+    /// The name the draft proposes, from the ask's own title.
+    pub name: String,
+    /// The ask this proposal resolves through, so an answer is one route call.
+    pub ask: String,
+    /// The durable rows behind it: one line each, never a count.
+    pub evidence: Vec<String>,
+    pub state: ProposalState,
+}
+
+/// Where a proposal stands. Answered, it keeps its place and shows its record.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProposalState {
+    #[default]
+    Open,
+    Accepted { at: String },
+    Dismissed { at: String },
+}
+
+/// One dispatch in flight: what a bot was handed, how it is going, and when it started.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DispatchView {
+    pub id: String,
+    pub bot: String,
+    pub assignment: String,
+    pub state: String,
+    /// When it started, as the route stamps it: the row reads the clock time from it.
+    pub at: String,
+    pub cost: String,
+}
+
+/// One plan sitting at its gate, as the changed band names it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlanGateView {
+    pub project: String,
+    pub plan: String,
+    pub title: String,
+    pub gate: String,
+}
+
+/// One conversation as home's threads band lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadBrief {
+    pub id: String,
+    pub bot: String,
+    pub bot_kind: BotKind,
+    pub project: Option<String>,
+    pub status: TurnState,
+    pub open_asks: usize,
+    /// The last thing said, as the route gives it: the clock it was said and the words.
+    pub last_at: String,
+    pub last_text: String,
+}
+
+/// Home's three bands in the order `GET /home` gives them. The window draws this sequence and
+/// invents none of it: needs longest-waiting first, changed newest first, threads grouped by
+/// bot with the root bot's first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HomeView {
+    pub root_bot: String,
+    pub root_catch_up: String,
+    pub root_updated: String,
+    pub needs_asks: Vec<String>,
+    pub needs_proposals: Vec<String>,
+    pub changed_bots: Vec<BotCatchUp>,
+    pub changed_dispatches: Vec<DispatchView>,
+    pub changed_plans: Vec<PlanGateView>,
+    pub threads: Vec<ThreadBrief>,
+}
+
+/// One row of home's changed band. Three shapes of news, one column, each carrying only what
+/// differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedRow {
+    Bot(BotCatchUp),
+    Dispatch(DispatchView),
+    Plan(PlanGateView),
+}
+
 /// A persistent agent, as the window draws it: its name and its threads, and the rollup the
 /// `/live` route answers one poll with — the rail reads this and nothing else.
 #[derive(Debug, Clone, PartialEq)]
@@ -368,6 +516,15 @@ pub struct CaptainView {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub project: Option<ProjectView>,
+    /// The rail's rows, in the order `GET /bots` gives them: the root bot first, then a bot
+    /// per project, then the specialists.
+    pub bots: Vec<BotView>,
+    /// Home's bands as `GET /home` sequences them.
+    pub home: HomeView,
+    /// The proposals Monkey has raised, for home's needs band.
+    pub proposals: Vec<ProposalView>,
+    /// Project ids and the names the person reads, so a bot's page can name its project.
+    pub project_names: Vec<(String, String)>,
     pub captains: Vec<CaptainView>,
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
@@ -383,6 +540,8 @@ pub enum Page {
     Home,
     Thread,
     Issue(String),
+    /// One bot's own page: its conversation when it has one, its charter when it has not.
+    Bot(String),
 }
 
 /// One thing the palette can do: open the conversation with a captain.
@@ -948,6 +1107,10 @@ pub struct State {
     pub live_outputs: std::collections::BTreeMap<String, Vec<String>>,
     /// True in a `--scene` run, where the fixture (not the link) owns the state.
     pub scripted: bool,
+    /// True in any `--scene` run: the fixture's snapshot is the truth, so nothing the link
+    /// last read may replace it. A scene that adds a row mid-run would otherwise have it
+    /// overwritten by the backend's copy one frame later.
+    pub fixture: bool,
     /// The run's clock as the last poll saw it. Cues armed by the person are timed from it.
     pub clock: f64,
     /// The streamed block being held across a settle, when there is one.
@@ -971,6 +1134,7 @@ impl State {
             expanded_live: Vec::new(),
             live_outputs: std::collections::BTreeMap::new(),
             scripted: false,
+            fixture: false,
             clock: 0.0,
             held_live: None,
         }
@@ -1121,7 +1285,7 @@ impl State {
     }
 
     /// The id of the thread on screen (the working one when the script drives it).
-    fn shown_thread_id(&self) -> String {
+    pub fn shown_thread_id(&self) -> String {
         self.shown_thread().map(|thread| thread.id.clone()).unwrap_or_default()
     }
 
@@ -1424,6 +1588,146 @@ impl State {
         self.goto(Page::Issue(id.to_string()));
     }
 
+    /// Opens a bot: its conversation when it has one, its charter when it does not.
+    pub fn open_bot(&mut self, id: &str) {
+        if let Some(thread) = self.bot(id).and_then(|bot| bot.thread.clone()) {
+            self.thread = thread;
+            self.goto(Page::Thread);
+            return;
+        }
+        self.goto(Page::Bot(id.to_string()));
+    }
+
+    /// One bot by id, as the rail's route gave it.
+    pub fn bot(&self, id: &str) -> Option<&BotView> {
+        self.snapshot.bots.iter().find(|bot| bot.id == id)
+    }
+
+    /// The bots the rail draws, each with the turn state `/live` rolls up for it. The order is
+    /// the route's — root, then a bot per project, then the specialists — never a sort here.
+    pub fn rail(&self) -> Vec<(&BotView, TurnState)> {
+        self.snapshot
+            .bots
+            .iter()
+            .map(|bot| (bot, self.turn_of(&bot.id)))
+            .collect()
+    }
+
+    /// One bot's turn as the live rollup says it, `idle` when the route names it not at all.
+    pub fn turn_of(&self, bot: &str) -> TurnState {
+        self.snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.id == bot)
+            .map(|captain| captain.turn)
+            .unwrap_or(TurnState::Idle)
+    }
+
+    /// The bot whose page is on screen, or the one whose thread is.
+    pub fn shown_bot(&self) -> Option<&BotView> {
+        match &self.page {
+            Page::Bot(id) => self.bot(id),
+            _ => {
+                let thread = self.shown_thread_id();
+                self.snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.thread.as_deref() == Some(thread.as_str()))
+            }
+        }
+    }
+
+    /// A bot's project as a name the person reads.
+    pub fn project_name(&self, project: &str) -> String {
+        match &self.snapshot.project {
+            Some(known) if known.id == project => known.name.clone(),
+            _ => self
+                .snapshot
+                .project_names
+                .iter()
+                .find(|(id, _)| id == project)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| project.to_string()),
+        }
+    }
+
+    /// Answers a proposal in place: accept or dismiss, with the clock the record reads. The
+    /// answer goes out through the ask route it carries; a fixture plays it in a scene.
+    pub fn answer_proposal(&mut self, id: &str, accept: bool) {
+        let at = self.their_now();
+        let Some(proposal) = self
+            .snapshot
+            .proposals
+            .iter_mut()
+            .find(|proposal| proposal.id == id && proposal.state == ProposalState::Open)
+        else {
+            return;
+        };
+        proposal.state = if accept {
+            ProposalState::Accepted { at }
+        } else {
+            ProposalState::Dismissed { at }
+        };
+        let ask = proposal.ask.clone();
+        if self.scripted || ask.is_empty() {
+            return;
+        }
+        self.link
+            .answer_ask(ask, accept.then(|| "Accept".to_string()), !accept);
+    }
+
+    /// The proposals home's needs band names, in the route's order.
+    pub fn proposals_in_order(&self) -> Vec<&ProposalView> {
+        self.snapshot
+            .home
+            .needs_proposals
+            .iter()
+            .filter_map(|id| self.snapshot.proposals.iter().find(|proposal| &proposal.id == id))
+            .collect()
+    }
+
+    /// The asks home's needs band draws: the route's open asks in its own order first, then
+    /// the asks it has stopped listing because they are answered — those keep the place they
+    /// asked in, with their record, which is the whole point of answering in place.
+    pub fn asks_in_order(&self) -> Vec<&AskView> {
+        let mut rows: Vec<&AskView> = self
+            .snapshot
+            .home
+            .needs_asks
+            .iter()
+            .filter_map(|id| self.snapshot.asks.iter().find(|ask| &ask.id == id))
+            .collect();
+        for ask in &self.snapshot.asks {
+            if !rows.iter().any(|known| known.id == ask.id) {
+                rows.push(ask);
+            }
+        }
+        rows
+    }
+
+    /// What changed, in the route's order: each bot's catch-up, then the dispatches in
+    /// flight, then the plans at their gates.
+    pub fn changed(&self) -> Vec<ChangedRow> {
+        let mut rows = Vec::new();
+        for catch in &self.snapshot.home.changed_bots {
+            if !catch.catch_up.trim().is_empty() {
+                rows.push(ChangedRow::Bot(catch.clone()));
+            }
+        }
+        for dispatch in &self.snapshot.home.changed_dispatches {
+            rows.push(ChangedRow::Dispatch(dispatch.clone()));
+        }
+        for plan in &self.snapshot.home.changed_plans {
+            rows.push(ChangedRow::Plan(plan.clone()));
+        }
+        rows
+    }
+
+    /// The conversations home lists, in the route's order: the root bot's first.
+    pub fn threads_in_order(&self) -> &[ThreadBrief] {
+        &self.snapshot.home.threads
+    }
+
     /// The issue the page is on, if it is on one.
     pub fn open(&self) -> Option<&IssueView> {
         let Page::Issue(id) = &self.page else {
@@ -1510,7 +1814,7 @@ impl State {
             }
             _ => false,
         };
-        if self.scripted {
+        if self.fixture {
             return expired;
         }
         match self.link.take() {

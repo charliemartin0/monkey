@@ -51,11 +51,22 @@ fn rail(s: &State) -> El {
         .px(8.0)
         .pb(10.0)
         .gap(2.0);
-    for captain in &s.snapshot.captains {
-        rows = rows.child(captain_row(s, captain));
-        if s.expanded.iter().any(|known| known == &captain.id) {
-            for issue in s.issues_of(&captain.id) {
-                rows = rows.child(issue_row(s, issue));
+    if s.snapshot.bots.is_empty() {
+        for captain in &s.snapshot.captains {
+            rows = rows.child(captain_row(s, captain));
+            if s.expanded.iter().any(|known| known == &captain.id) {
+                for issue in s.issues_of(&captain.id) {
+                    rows = rows.child(issue_row(s, issue));
+                }
+            }
+        }
+    } else {
+        for (bot, turn) in s.rail() {
+            rows = rows.child(bot_row(s, bot, turn));
+            if s.expanded.iter().any(|known| known == &bot.id) {
+                for issue in s.issues_of(&bot.id) {
+                    rows = rows.child(issue_row(s, issue));
+                }
             }
         }
     }
@@ -106,7 +117,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .gap(6.0)
         .center_y()
         .on_press(move |s: &mut State| s.open_captain(&id));
-    item = item.child(turn_glyph(captain.id.as_str(), captain.turn));
+    item = item.child(turn_glyph(&format!("captain-{}-turn", captain.id), captain.turn));
     if has_work {
         item = item.child(
             caret(open)
@@ -134,12 +145,65 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
     item
 }
 
+/// A bot: its status glyph on one line with its caret and its name, in the filing glyph's own
+/// ink and grammar. The name opens the conversation, the caret opens what the bot filed — the
+/// same two verbs the captain rows had, over the bots `GET /bots` names. No kind badge: the
+/// order (root, then a project's bot, then specialists) already says what a badge would.
+fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
+    let active = match &s.page {
+        Page::Bot(id) => id == &bot.id,
+        _ => bot
+            .thread
+            .as_deref()
+            .is_some_and(|thread| s.shown_thread_id() == thread),
+    };
+    let open = s.expanded.iter().any(|known| known == &bot.id);
+    let has_work = s.issues_of(&bot.id).next().is_some();
+    let id = bot.id.clone();
+    let caret_id = bot.id.clone();
+    let mut item = row()
+        .key(format!("bot-{}", bot.id))
+        .w_full()
+        .h(28.0)
+        .shrink_by(0.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .on_press(move |s: &mut State| s.open_bot(&id));
+    item = item.child(turn_glyph(&format!("bot-{}-turn", bot.id), turn));
+    if has_work {
+        item = item.child(
+            caret(open)
+                .key(format!("bot-{}-caret", bot.id))
+                .on_press(move |s: &mut State| s.toggle_captain(&caret_id)),
+        );
+    }
+    item = item.child(
+        text(bot.name.clone())
+            .key(format!("bot-{}-name", bot.id))
+            .font(theme::LABEL)
+            .color(if active { theme::text() } else { theme::muted() })
+            .grow(1.0)
+            .truncate_middle(),
+    );
+    if active {
+        item = item.child(
+            el()
+                .key(format!("bot-{}-mark", bot.id))
+                .absolute(0.0, 8.0)
+                .size(2.0, 12.0)
+                .fill(theme::accent()),
+        );
+    }
+    item
+}
+
 /// The state of a captain's turn, in the filing glyph's ink and at its size: a half-filled
 /// ring while work streams (the same half a filing in progress carries), and a solid disc
 /// once the turn has come to rest on the person — the fullest mark in the set, because
 /// waiting is the one state the machine cannot finish by itself. An idle conversation draws
 /// nothing: a resting row was a quiet row before the engine ever ran, and stays one.
-fn turn_glyph(id: &str, state: TurnState) -> El {
+fn turn_glyph(key: &str, state: TurnState) -> El {
     if state == TurnState::Idle {
         return el_w(10.0);
     }
@@ -161,7 +225,7 @@ fn turn_glyph(id: &str, state: TurnState) -> El {
             _ => Shape::new().fill(disc(x, y, radius), ink),
         }
     })
-    .key(format!("captain-{id}-turn"))
+    .key(key.to_string())
     .w(10.0)
     .h(10.0)
     .shrink()
@@ -331,6 +395,7 @@ fn page(s: &State) -> El {
     match &s.page {
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
+        Page::Bot(id) => bot_page(s, id),
         Page::Home => home(s),
     }
 }
@@ -959,121 +1024,300 @@ fn composer(s: &State) -> El {
         )
 }
 
-/// Home: the page the window opens on. The captain's catch-up at the top of the column, then
-/// everything it waits on the person for — the engine's asks first, each answering by tap
-/// or by typing and keeping its place and its record once answered — then what is still
-/// running.
-fn home(s: &State) -> El {
-    let waiting: Vec<(&'static str, String)> = s.waiting();
-    let held_back = waiting.len().saturating_sub(theme::HOME_WAITING);
-    let mut waiting_rows = col().key("home-waiting").w_full().gap(4.0);
-    for (index, (kind, row_id)) in waiting.into_iter().take(theme::HOME_WAITING).enumerate() {
-        if let Some(ask) = s
-            .snapshot
-            .asks
-            .iter()
-            .find(|ask| ask.id == row_id || ask.question == row_id)
-        {
-            waiting_rows = waiting_rows.child(ask_row(ask));
-        } else {
-            let quoted = row_id.clone();
-            waiting_rows = waiting_rows.child(
-                col()
-                    .key(format!("home-ask-{index}"))
-                    .w_full()
-                    .child(
-                        text(row_id)
-                            .key(format!("home-ask-{index}-title"))
-                            .font(theme::BODY)
-                            .color(theme::text())
-                            .w_full()
-                            .wrap()
-                            .on_press(move |s: &mut State| s.answer(&quoted)),
-                    )
-                    .child(
-                        text(if kind == "plan" {
-                            "the plan sits at its gate — reply to rule on it"
-                        } else {
-                            "filed by your captain — reply to rule on it"
-                        })
-                        .key(format!("home-ask-{index}-meta"))
-                        .font(theme::SMALL)
-                        .color(theme::muted())
-                        .pt(1.0)
-                        .w_full()
-                        .wrap(),
-                    ),
-            );
+/// A bot's own page: its name, the kind it is, and its charter — the one paragraph that says
+/// who the person is about to talk to. A bot with a thread never lands here (its name opens
+/// the conversation); this is the page of a bot that has been created and not yet spoken to,
+/// and the charter is the content: the page teaches, it does not apologise for being empty.
+fn bot_page(s: &State, id: &str) -> El {
+    let Some(bot) = s.bot(id) else {
+        return col().key("bot-page").w_full();
+    };
+    let kind = match (&bot.project, bot.kind) {
+        (Some(project), crate::state::BotKind::Project) => {
+            format!("{} · owns {}", bot.kind.label(), s.project_name(project))
         }
-    }
-
-    if held_back > 0 {
-        waiting_rows = waiting_rows.child(
-            text(format!("and {held_back} more filings waiting on you"))
-                .key("home-ask-more")
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .pt(6.0)
-                .w_full(),
-        );
-    }
-
-    let running: Vec<String> = s.running();
-    let running_held = running.len().saturating_sub(theme::HOME_ROWS);
-    let mut running_rows = col().key("home-running").w_full().gap(6.0);
-    for (index, title) in running.into_iter().take(theme::HOME_ROWS).enumerate() {
-        running_rows = running_rows.child(
-            text(title)
-                .key(format!("home-run-{index}"))
-                .font(theme::BODY)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
-    }
-    if running_held > 0 {
-        running_rows = running_rows.child(
-            text(format!("and {running_held} more still running"))
-                .key("home-run-more")
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .pt(6.0)
-                .w_full(),
-        );
-    }
-
+        (Some(project), _) => format!("{} · {}", bot.kind.label(), s.project_name(project)),
+        (None, kind) => kind.label().to_string(),
+    };
     let body = col()
-        .key("home-column")
+        .key("bot-column")
         .w(theme::MEASURE)
         .pt(32.0)
         .pb(16.0)
         .gap(0.0)
         .child(
-            text(s.catchup())
-                .key("home-catchup")
-                .font(theme::LEAD)
+            text(bot.name.clone())
+                .key("bot-page-name")
+                .font(theme::HEADING)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
         )
         .child(
-            text("WAITING ON YOU")
-                .key("home-waiting-caption")
-                .font(theme::CAPTION)
+            text(kind)
+                .key("bot-page-kind")
+                .font(theme::SMALL)
                 .color(theme::muted())
-                
-                .pt(20.0),
+                .pt(4.0)
+                .w_full()
+                .wrap(),
         )
-        .child(waiting_rows.pt(10.0))
         .child(
-            text("STILL RUNNING")
-                .key("home-running-caption")
+            text(bot.charter.clone())
+                .key("bot-page-charter")
+                .font(theme::LEAD)
+                .color(theme::text())
+                .pt(18.0)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text("Say something and this becomes the conversation.")
+                .key("bot-page-prompt")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(18.0)
+                .w_full()
+                .wrap(),
+        );
+    col()
+        .key("bot-page")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::ground())
+        .child(
+            col()
+                .key("bot-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(column(vec![body])),
+        )
+        .child(composer(s))
+}
+
+/// Home: the person's one read, in the three bands `GET /home` sequences.
+///
+/// Needs first — the engine's asks, then Monkey's proposals, longest-waiting first — because
+/// they are the only rows the machine cannot finish alone; then what changed, newest first;
+/// then the conversations, the root bot's first. The root bot's catch-up leads the column,
+/// because it is the same sentence its own row carries on the way in.
+///
+/// Each band says its caption once, in the eyebrow, and every row under it carries only what
+/// differs: its state, its bot, its age. A repeated caption under each row is noise wearing
+/// the clothes of an explanation.
+fn home(s: &State) -> El {
+    let bands = &s.snapshot.home;
+    let asks = s.asks_in_order();
+    let proposals = s.proposals_in_order();
+    let changed = s.changed();
+    let threads = s.threads_in_order();
+    let wired = !(asks.is_empty()
+        && proposals.is_empty()
+        && changed.is_empty()
+        && threads.is_empty()
+        && bands.root_catch_up.is_empty());
+
+    let mut body = col()
+        .key("home-column")
+        .w(theme::MEASURE)
+        .pt(32.0)
+        .pb(16.0)
+        .gap(0.0);
+
+    if wired {
+        body = body.child(
+            text(bands.root_catch_up.clone())
+                .key("home-catchup")
+                .font(theme::LEAD)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+
+        // --- what needs you -------------------------------------------------
+        let waiting = asks.len() + proposals.len();
+        let held_back = waiting.saturating_sub(theme::HOME_WAITING);
+        body = body.child(
+            text(if waiting == 0 {
+                "NEEDS YOU — NOTHING".to_string()
+            } else {
+                "NEEDS YOU".to_string()
+            })
+            .key("home-waiting-caption")
+            .font(theme::CAPTION)
+            .color(theme::muted())
+            .pt(20.0),
+        );
+        if waiting > 0 {
+            // The one thing every row in this band has in common, said once.
+            body = body.child(
+                text("Answering keeps the record where the question was.")
+                    .key("home-waiting-note")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .pt(6.0)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        let mut needs_rows = col().key("home-waiting").w_full().gap(10.0);
+        for ask in asks.iter().take(theme::HOME_WAITING) {
+            needs_rows = needs_rows.child(ask_row(ask));
+        }
+        let room = theme::HOME_WAITING.saturating_sub(asks.len().min(theme::HOME_WAITING));
+        for proposal in proposals.iter().take(room) {
+            needs_rows = needs_rows.child(proposal_row(s, proposal));
+        }
+        if held_back > 0 {
+            needs_rows = needs_rows.child(
+                text(format!("and {held_back} more waiting on you"))
+                    .key("home-ask-more")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full(),
+            );
+        }
+        body = body.child(needs_rows.pt(10.0));
+
+        // --- what changed ---------------------------------------------------
+        body = body.child(
+            text("WHAT CHANGED")
+                .key("home-changed-caption")
                 .font(theme::CAPTION)
                 .color(theme::muted())
-                
                 .pt(20.0),
-        )
-        .child(running_rows.pt(10.0));
+        );
+        let mut changed_rows = col().key("home-changed").w_full().gap(8.0);
+        for row in changed.iter().take(theme::HOME_ROWS) {
+            changed_rows = changed_rows.child(changed_row(row));
+        }
+        if changed.len() > theme::HOME_ROWS {
+            changed_rows = changed_rows.child(
+                text(format!(
+                    "and {} more since you were here",
+                    changed.len() - theme::HOME_ROWS
+                ))
+                .key("home-changed-more")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full(),
+            );
+        }
+        body = body.child(changed_rows.pt(10.0));
+
+        // --- the conversations ----------------------------------------------
+        body = body.child(
+            text("THREADS")
+                .key("home-threads-caption")
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                .pt(20.0),
+        );
+        let mut thread_rows = col().key("home-threads").w_full().gap(8.0);
+        for brief in threads {
+            thread_rows = thread_rows.child(thread_row(s, brief));
+        }
+        body = body.child(thread_rows.pt(10.0));
+    } else {
+        // A daemon with no `/home`: the rows the window can still read, in the order it has
+        // always drawn them — the engine's asks, a plan at its gate, what a captain filed.
+        let waiting: Vec<(&'static str, String)> = s.waiting();
+        let held_back = waiting.len().saturating_sub(theme::HOME_WAITING);
+        let mut waiting_rows = col().key("home-waiting").w_full().gap(4.0);
+        for (index, (kind, row_id)) in waiting.into_iter().take(theme::HOME_WAITING).enumerate() {
+            if let Some(ask) = s
+                .snapshot
+                .asks
+                .iter()
+                .find(|ask| ask.id == row_id || ask.question == row_id)
+            {
+                waiting_rows = waiting_rows.child(ask_row(ask));
+            } else {
+                let quoted = row_id.clone();
+                waiting_rows = waiting_rows.child(
+                    col()
+                        .key(format!("home-ask-{index}"))
+                        .w_full()
+                        .child(
+                            text(row_id)
+                                .key(format!("home-ask-{index}-title"))
+                                .font(theme::BODY)
+                                .color(theme::text())
+                                .w_full()
+                                .wrap()
+                                .on_press(move |s: &mut State| s.answer(&quoted)),
+                        )
+                        .child(
+                            text(if kind == "plan" {
+                                "the plan sits at its gate — reply to rule on it"
+                            } else {
+                                "filed by your captain — reply to rule on it"
+                            })
+                            .key(format!("home-ask-{index}-meta"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .pt(1.0)
+                            .w_full()
+                            .wrap(),
+                        ),
+                );
+            }
+        }
+        if held_back > 0 {
+            waiting_rows = waiting_rows.child(
+                text(format!("and {held_back} more filings waiting on you"))
+                    .key("home-ask-more")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .pt(6.0)
+                    .w_full(),
+            );
+        }
+        let running: Vec<String> = s.running();
+        let mut running_rows = col().key("home-running").w_full().gap(6.0);
+        for (index, title) in running.iter().take(theme::HOME_ROWS).enumerate() {
+            running_rows = running_rows.child(
+                text(title.clone())
+                    .key(format!("home-run-{index}"))
+                    .font(theme::BODY)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body
+            .child(
+                text(s.catchup())
+                    .key("home-catchup")
+                    .font(theme::LEAD)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text("NEEDS YOU")
+                    .key("home-waiting-caption")
+                    .font(theme::CAPTION)
+                    .color(theme::muted())
+                    .pt(20.0),
+            )
+            .child(waiting_rows.pt(10.0));
+        if !running.is_empty() {
+            body = body
+                .child(
+                    text("STILL RUNNING")
+                        .key("home-running-caption")
+                        .font(theme::CAPTION)
+                        .color(theme::muted())
+                        .pt(20.0),
+                )
+                .child(running_rows.pt(10.0));
+        }
+    }
 
     col()
         .key("home")
@@ -1092,6 +1336,226 @@ fn home(s: &State) -> El {
                 .child(column(vec![body])),
         )
         .child(composer(s))
+}
+
+/// A proposal, in the ask's own grammar: one question line, the evidence muted beneath it,
+/// and the two verbs in the place the answers go. Accept and Dismiss are the same act an ask
+/// records — a decision that keeps its place and its clock.
+fn proposal_row(s: &State, proposal: &crate::state::ProposalView) -> El {
+    let mut block = col()
+        .key(format!("proposal-{}", proposal.id))
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(format!("Create a bot: {}", proposal.name))
+                .key(format!("proposal-{}-question", proposal.id))
+                .font(theme::BODY)
+                .color(if proposal.state == crate::state::ProposalState::Open {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(first_sentence(&proposal.charter))
+                .key(format!("proposal-{}-charter", proposal.id))
+                .font(theme::BODY)
+                .color(theme::muted())
+                .pt(2.0)
+                .w_full()
+                .wrap(),
+        );
+    for (index, line) in proposal.evidence.iter().enumerate() {
+        block = block.child(
+            text(line.clone())
+                .key(format!("proposal-{}-evidence-{index}", proposal.id))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if !proposal.pattern.is_empty() {
+        block = block.child(
+            text(format!("seen as: {}", proposal.pattern))
+                .key(format!("proposal-{}-pattern", proposal.id))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    let _ = s;
+    match &proposal.state {
+        crate::state::ProposalState::Open => {
+            let mut verbs = row()
+                .key(format!("proposal-{}-verbs", proposal.id))
+                .w_full()
+                .pt(4.0)
+                .gap(14.0)
+                .center_y();
+            for (index, (label, accept)) in [("Accept", true), ("Dismiss", false)]
+                .into_iter()
+                .enumerate()
+            {
+                let id = proposal.id.clone();
+                verbs = verbs.child(
+                    text(label.to_string())
+                        .key(format!("proposal-{}-opt-{index}", proposal.id))
+                        .font(theme::LABEL)
+                        .color(theme::muted())
+                        .py(3.0)
+                        .pr(6.0)
+                        .on_press(move |s: &mut State| s.answer_proposal(&id, accept)),
+                );
+            }
+            block = block.child(verbs);
+        }
+        crate::state::ProposalState::Accepted { at } => {
+            block = block.child(record(
+                &format!("proposal-{}-record", proposal.id),
+                format!("Accepted · {} · {at}", proposal.name),
+            ));
+        }
+        crate::state::ProposalState::Dismissed { at } => {
+            block = block.child(record(
+                &format!("proposal-{}-record", proposal.id),
+                format!("Dismissed · {} · {at}", proposal.name),
+            ));
+        }
+    }
+    block
+}
+
+/// A decision's record, in the same muted line an answered ask leaves.
+fn record(key: &str, line: String) -> El {
+    text(line)
+        .key(key.to_string())
+        .font(theme::SMALL)
+        .color(theme::muted())
+        .pt(2.0)
+        .w_full()
+        .wrap()
+}
+
+/// The first sentence of a paragraph, kept whole: the line under a proposal that says what
+/// the bot would be.
+fn first_sentence(paragraph: &str) -> String {
+    let flat = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.find(". ") {
+        Some(at) => flat[..=at].trim().to_string(),
+        None => flat,
+    }
+}
+
+/// One row of the changed band: a bot's catch-up, a dispatch in flight, or a plan at its
+/// gate — the news first, then the who and the when in one quiet line.
+fn changed_row(row: &crate::state::ChangedRow) -> El {
+    use crate::state::ChangedRow;
+    let (key, line, who) = match row {
+        ChangedRow::Bot(catch) => (
+            format!("changed-bot-{}", catch.bot),
+            catch.catch_up.clone(),
+            match catch.updated_at.as_str() {
+                "" => catch.name.clone(),
+                at => format!("{} · {at}", catch.name),
+            },
+        ),
+        ChangedRow::Dispatch(dispatch) => (
+            format!("changed-dispatch-{}", dispatch.id),
+            dispatch.assignment.clone(),
+            match dispatch.cost.as_str() {
+                "" => format!("{} · {}", dispatch.state, dispatch.at),
+                cost => format!("{} · {} · {cost}", dispatch.state, dispatch.at),
+            },
+        ),
+        ChangedRow::Plan(plan) => (
+            format!("changed-plan-{}", plan.plan),
+            format!("{} — at its gate", plan.title),
+            format!("gate {}", plan.gate),
+        ),
+    };
+    col()
+        .key(key)
+        .w_full()
+        .gap(1.0)
+        .child(
+            text(line)
+                .key(format!("{}-line", row_key(row)))
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(who)
+                .key(format!("{}-meta", row_key(row)))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn row_key(row: &crate::state::ChangedRow) -> String {
+    use crate::state::ChangedRow;
+    match row {
+        ChangedRow::Bot(catch) => format!("changed-bot-{}", catch.bot),
+        ChangedRow::Dispatch(dispatch) => format!("changed-dispatch-{}", dispatch.id),
+        ChangedRow::Plan(plan) => format!("changed-plan-{}", plan.plan),
+    }
+}
+
+/// One conversation: the bot's name and the last thing said in it, openable. The status
+/// glyph is the same one the rail draws, so a conversation reads the same in both places.
+fn thread_row(s: &State, brief: &crate::state::ThreadBrief) -> El {
+    let name = s
+        .bot(&brief.bot)
+        .map(|bot| bot.name.clone())
+        .unwrap_or_else(|| brief.bot.clone());
+    let id = brief.id.clone();
+    row()
+        .key(format!("home-thread-{}", brief.id))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(turn_glyph(&format!("home-thread-{}-turn", brief.id), brief.status))
+        .child(
+            col()
+                .key(format!("home-thread-{}-text", brief.id))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name)
+                        .key(format!("home-thread-{}-name", brief.id))
+                        .font(theme::BODY)
+                        .color(if s.page == Page::Thread && s.shown_thread_id() == brief.id {
+                            theme::text()
+                        } else {
+                            theme::muted().mix(theme::text(), 0.7)
+                        })
+                        .w_full()
+                        .truncate_middle(),
+                )
+                .child(
+                    text(match brief.last_at.as_str() {
+                        "" => brief.last_text.clone(),
+                        at => format!("{at} · {}", brief.last_text),
+                    })
+                    .key(format!("home-thread-{}-last", brief.id))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .truncate_middle(),
+                ),
+        )
+        .on_press(move |s: &mut State| {
+            s.thread = id.clone();
+            s.goto(Page::Thread);
+        })
 }
 
 /// One ask the engine has put to the person, as one row in home's waiting list: the

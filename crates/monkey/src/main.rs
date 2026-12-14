@@ -81,6 +81,11 @@ const SCENES: &[Scene] = &[
     ("settled", monkey::demo::settled_scene),
     ("ask", monkey::demo::ask_scene),
     ("answered", monkey::demo::answered_scene),
+    ("bots", monkey::demo::bots_scene),
+    ("charter", monkey::demo::charter_scene),
+    ("charter-long", monkey::demo::charter_long_scene),
+    ("proposal", monkey::demo::proposal_scene),
+    ("proposal-answered", monkey::demo::proposal_answered_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
@@ -142,6 +147,7 @@ fn init() -> State {
         let mut state = State::new(Link::new(Arc::new(monkey::demo::DemoBackend::new())));
         state.snapshot = monkey::demo::snapshot();
         state.scripted = launch.script;
+        state.fixture = true;
         return state;
     }
     let backend = Arc::new(UnixBackend::new(
