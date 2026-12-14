@@ -68,6 +68,7 @@ const SCENES: &[Scene] = &[
     ("captains", monkey::demo::captains_closed_scene),
     ("captains-open", monkey::demo::captains_open_scene),
     ("palette", monkey::demo::palette_scene),
+    ("mark", monkey::demo::mark_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {

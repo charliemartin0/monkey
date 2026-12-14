@@ -933,3 +933,59 @@ fn the_window_offers_no_account_no_cloud_and_no_upgrade() {
         assert!(!shown.contains(banned), "{banned:?} has no place in this window: {shown}");
     }
 }
+
+/// The rail leads with the mark and the wordmark, and the project's name sits under them.
+#[test]
+fn the_rail_leads_with_the_mark_and_the_name_under_it() {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let mark = boxed(&runtime, "rail-mark");
+    assert_eq!((mark[2], mark[3]), (22.0, 22.0), "the mark at the rail's own size");
+    let wordmark = boxed(&runtime, "rail-wordmark");
+    assert!(wordmark[2] > 0.0 && wordmark[3] > 0.0, "the wordmark is drawn beside it");
+    assert!(wordmark[0] > mark[0] + mark[2], "beside, not over it");
+    let name = boxed(&runtime, "project");
+    assert!(
+        name[1] >= mark[1] + mark[3],
+        "the project's name sits under the lockup: {} then {}",
+        mark[1],
+        name[1]
+    );
+}
+
+/// A window with no project says who it is: the mark large, the wordmark beside it, the
+/// tagline under them — not a page of empty bands.
+#[test]
+fn an_empty_window_says_who_it_is() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        guard.as_mut().expect("the fixture reads").project = None;
+    }
+    runtime.state.link.refresh();
+    wait_for(&mut runtime.state, |state| state.snapshot.project.is_none());
+    // A frame that knows the window changed: the tree is cached per revision.
+    runtime.update(|state, tx| {
+        state.apply();
+        tx.instant();
+    });
+    runtime.frame(0.05);
+
+    let mark = boxed(&runtime, "empty-mark");
+    assert!(mark[2] >= 96.0, "the mark is the subject at {}pt", mark[2]);
+    assert!(boxed(&runtime, "empty-wordmark")[3] > 0.0);
+    let tagline = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("empty-tagline"))
+        .expect("the tagline is drawn");
+    assert_eq!(
+        tagline.text.as_deref(),
+        Some("Your project. Your captain. Your machine.")
+    );
+    let shown = texts(&runtime);
+    assert!(
+        !shown.iter().any(|line| line == "WAITING ON YOU"),
+        "no empty band on the empty state: {shown:?}"
+    );
+}

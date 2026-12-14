@@ -68,11 +68,27 @@ fn rail(s: &State) -> El {
         .pt(16.0)
         .fill(theme::ground())
         .child(
+            row()
+                .key("rail-lockup")
+                .w_full()
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    crate::mark::compact(22.0, crate::mark::Surface::Ground)
+                        .key("rail-mark"),
+                )
+                .child(
+                    crate::mark::wordmark(13.0, theme::text()).key("rail-wordmark"),
+                ),
+        )
+        .child(
             text(name)
                 .key("project")
                 .font(theme::SMALL)
                 .color(theme::muted())
                 .px(8.0)
+                .pt(12.0)
                 .pb(14.0)
                 .w_full()
                 .truncate_middle(),
@@ -291,11 +307,156 @@ fn error_strip(s: &State) -> Option<El> {
     )
 }
 
+/// The empty state: the mark large enough to be the subject, the wordmark beside it and the
+/// tagline under them — the one page that speaks as the product rather than as a project.
+fn empty_state(s: &State) -> El {
+    use crate::mark::{self, Surface};
+    let body = col()
+        .key("empty-column")
+        .w(theme::MEASURE)
+        .pt(120.0)
+        .gap(0.0)
+        .child(
+            row()
+                .key("empty-lockup")
+                .w_full()
+                .gap(18.0)
+                .center_y()
+                .child(mark::compact(104.0, Surface::Ground).key("empty-mark"))
+                .child(
+                    col()
+                        .key("empty-words")
+                        .gap(8.0)
+                        .shrink()
+                        .child(mark::wordmark(34.0, theme::text()).key("empty-wordmark"))
+                        .child(
+                            text("Your project. Your captain. Your machine.")
+                                .key("empty-tagline")
+                                .font(theme::BODY)
+                                .color(theme::muted()),
+                        ),
+                ),
+        );
+    col()
+        .key("empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::ground())
+        .child(
+            col()
+                .key("empty-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(column(vec![body])),
+        )
+        .child(composer(s))
+}
+
+/// The mark, drawn for proof: the empty state's lockup at the top of the column, then the
+/// compact mark at every size the window uses, on both surfaces it is drawn on, then the
+/// wordmark. This is the plate the brand's claims are measured on.
+fn mark_page() -> El {
+    use crate::mark::{self, Surface};
+    let mut body = col()
+        .key("mark-column")
+        .w(theme::MEASURE)
+        .pt(40.0)
+        .pb(24.0)
+        .gap(0.0)
+        .child(
+            row()
+                .key("mark-lockup")
+                .w_full()
+                .gap(16.0)
+                .center_y()
+                .child(mark::compact(96.0, Surface::Ground).key("mark-lockup-mark"))
+                .child(
+                    col()
+                        .key("mark-lockup-words")
+                        .gap(6.0)
+                        .shrink()
+                        .child(mark::wordmark(30.0, theme::text()).key("mark-lockup-wordmark"))
+                        .child(
+                            text("Your project. Your captain. Your machine.")
+                                .key("mark-tagline")
+                                .font(theme::SMALL)
+                                .color(theme::muted()),
+                        ),
+                ),
+        );
+
+    let mut sizes = row()
+        .key("mark-sizes")
+        .w_full()
+        .pt(28.0)
+        .gap(20.0)
+        .center_y();
+    for size in [64.0, 48.0, 32.0, 24.0, 16.0] {
+        sizes = sizes.child(
+            col()
+                .key(format!("mark-size-{size}"))
+                .gap(6.0)
+                .shrink()
+                .child(mark::compact(size, Surface::Ground).key(format!("mark-at-{size}")))
+                .child(
+                    text(format!("{size}"))
+                        .key(format!("mark-size-{size}-label"))
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                ),
+        );
+    }
+    body = body.child(sizes);
+
+    let mut cream = row()
+        .key("mark-cream")
+        .w_full()
+        .pt(24.0)
+        .gap(20.0)
+        .center_y()
+        .fill(theme::text())
+        .radius(10.0)
+        .px(18.0)
+        .py(16.0);
+    for size in [96.0, 64.0, 32.0, 16.0] {
+        cream = cream.child(mark::compact(size, Surface::Cream).key(format!("mark-cream-{size}")));
+    }
+    body = body.child(cream);
+
+    let mut words = col().key("mark-wordmarks").w_full().pt(28.0).gap(10.0);
+    for height in [40.0, 28.0, 18.0] {
+        words = words.child(mark::wordmark(height, theme::text()).key(format!("wordmark-{height}")));
+    }
+    body = body.child(words);
+
+    col()
+        .key("mark")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::ground())
+        .child(
+            col()
+                .key("mark-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(column(vec![body])),
+        )
+}
+
 /// The page: what needs the person, a captain's conversation, or one of the issues that
 /// captain filed.
 fn page(s: &State) -> El {
     match &s.page {
         Page::Issue(id) => issue_page(s, id),
+        Page::Mark => mark_page(),
         Page::Thread => thread(s),
         Page::Home => home(s),
     }
@@ -770,6 +931,11 @@ fn composer(s: &State) -> El {
 /// everything it waits on the person for — each row answers in place: pressing it quotes the
 /// row into the composer — then what is still running.
 fn home(s: &State) -> El {
+    // Nothing to show at all: the window says who it is rather than showing empty bands.
+    // A daemon that failed to answer is not nothing — its error is the page.
+    if s.snapshot.project.is_none() && s.error.is_none() {
+        return empty_state(s);
+    }
     let waiting: Vec<(&'static str, String)> = s.waiting();
     let held_back = waiting.len().saturating_sub(theme::HOME_WAITING);
     let mut waiting_rows = col().key("home-waiting").w_full().gap(4.0);

@@ -169,6 +169,9 @@ pub enum Page {
     Home,
     Thread,
     Issue(String),
+    /// The mark's own page: the lockup the empty state draws, and the plate every size and
+    /// both surfaces are proven on. Nothing a person reaches by clicking.
+    Mark,
 }
 
 /// One thing the palette can do: open the conversation with a captain.
