@@ -512,12 +512,12 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
         body = body.child(col().key("setup-omp-status").w_full().gap(4.0)
             .child(text("Settings saved.").key("setup-omp-saved").font(theme::SMALL).color(theme::text()))
             .child(text(notice.problem).key("setup-omp-problem").font(theme::SMALL).color(theme::danger()).wrap())
-            .child(text("Fix this binary:").key("setup-omp-fix").font(theme::SMALL).color(theme::muted()))
-            .child(text(notice.bin.clone()).key("setup-omp-bin").font(theme::SMALL).color(theme::text()).wrap())
-            .child(row().key("setup-omp-version-row").gap(4.0)
-                .child(text("Expected version:").key("setup-omp-version-label").font(theme::SMALL).color(theme::muted()))
+            .child(row().key("setup-omp-instruction").w_full().pl(1.0).gap(4.0)
+                .child(text("Fix").key("setup-omp-fix").font(theme::SMALL).color(theme::muted()))
+                .child(text(notice.bin.clone()).key("setup-omp-bin").font(theme::SMALL).color(theme::text()).shrink().min_w(0.0).wrap())
+                .child(text("for version").key("setup-omp-version-label").font(theme::SMALL).color(theme::muted()))
                 .child(text(notice.expected_version.clone()).key("setup-omp-version").font(theme::SMALL).color(theme::text()).wrap()))
-            .child(text("Save this step again to recheck.").key("setup-omp-retry").font(theme::SMALL).color(theme::muted()).wrap()));
+            .child(text("Save this step again to recheck.").key("setup-omp-retry").pl(1.0).font(theme::SMALL).color(theme::muted()).wrap()));
     }
     if let Some(error) = &flow.error && !matches!(error.field.as_deref(), Some("context_window" | "max_output_tokens")) {
         body = body.child(text(error.message()).key("setup-error").font(theme::BODY).color(theme::danger()).wrap());
