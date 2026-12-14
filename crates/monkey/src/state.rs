@@ -500,6 +500,18 @@ impl State {
         }
     }
 
+    /// What to do next about the error, when the daemon's own words give no instruction.
+    pub fn error_hint(&self) -> Option<&'static str> {
+        let error = self.error.as_deref()?.to_lowercase();
+        let says_what_to_do = [
+            "run ", "start ", "write ", "create ", "config", "check ", "add ", "install ",
+            "connect", "set ",
+        ]
+        .iter()
+        .any(|word| error.contains(word));
+        (!says_what_to_do).then_some("Check that monkeyd is running, then try again.")
+    }
+
     /// Opens or closes the menu under an issue's status.
     pub fn toggle_status_menu(&mut self) {
         self.status_menu = !self.status_menu;

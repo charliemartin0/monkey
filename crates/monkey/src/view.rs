@@ -30,6 +30,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .fill(theme::ground())
                 .child(header(s))
+                .child(col().key("error-slot").w_full().shrink().children(error_strip(s)))
                 .child(page(s)),
         );
     if s.palette.is_some() {
@@ -274,7 +275,9 @@ fn header(s: &State) -> El {
             text(title)
                 .key("page-title")
                 .font(theme::LABEL)
-                .color(theme::text()),
+                .color(theme::text())
+                .shrink()
+                .truncate_middle(),
         )
         .child(spacer())
         .child(header_action(s))
@@ -286,12 +289,67 @@ fn header_action(s: &State) -> El {
             .key("header-error")
             .font(theme::SMALL)
             .color(theme::danger())
+            .pl(theme::INSET)
+            .max_w(360.0)
             .truncate_middle(),
         None => text("")
             .key("header-quiet")
             .font(theme::SMALL)
             .color(theme::muted()),
     }
+}
+
+/// A daemon error, in full, under the header: it wraps instead of running across the window, and
+/// it can be dismissed. When the daemon's own words give no next step, the strip adds one.
+fn error_strip(s: &State) -> Option<El> {
+    let error = s.error.as_deref()?;
+    let mut words = col()
+        .key("error-words")
+        .w_full()
+        .max_w(theme::MEASURE)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(error.to_string())
+                .key("error-text")
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        );
+    if let Some(hint) = s.error_hint() {
+        words = words.child(
+            text(hint)
+                .key("error-hint")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    Some(
+        row()
+            .key("error-strip")
+            .w_full()
+            .shrink()
+            .gap(12.0)
+            .px(theme::INSET)
+            .py(8.0)
+            .fill(theme::danger().alpha(0.08))
+            .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
+            .child(words)
+            .child(spacer())
+            .child(
+                text("Dismiss")
+                    .key("error-dismiss")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink()
+                    .px(6.0)
+                    .py(2.0)
+                    .on_press(|s: &mut State| s.error = None),
+            ),
+    )
 }
 
 /// The page: the content, on the panel.
@@ -385,6 +443,7 @@ fn issue_page(s: &State, id: &str) -> El {
                 .key("status-menu")
                 .w_full()
                 .gap(1.0)
+                .modal(true, |s: &mut State| s.status_menu = false)
                 .children(
                     Status::ALL
                         .into_iter()

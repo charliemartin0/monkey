@@ -320,6 +320,87 @@ fn boxed(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
 }
 
 #[test]
+fn a_tap_outside_the_status_menu_closes_it() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    click(&mut runtime, "captain-c1-caret");
+    click(&mut runtime, "issue-01m9scn0001");
+    click(&mut runtime, "issue-status");
+    assert!(runtime.state.status_menu, "the menu is open");
+
+    click(&mut runtime, "issue-title");
+    assert!(!runtime.state.status_menu, "a tap anywhere outside closes it");
+    assert_eq!(runtime.state.page, Page::Issue("01m9scn0001".into()), "and leaves the page");
+}
+
+#[test]
+fn every_element_key_in_the_tree_is_unique() {
+    let mut runtime = runtime_with(Arc::new(Fake::filled()));
+    let unique = |runtime: &Runtime<State>, where_: &str| {
+        let mut seen = std::collections::HashSet::new();
+        for element in runtime.elements() {
+            if element.exiting {
+                continue;
+            }
+            if let Some(key) = element.key.as_deref() {
+                assert!(seen.insert(key.to_string()), "{where_}: {key} appears twice");
+            }
+        }
+    };
+
+    unique(&runtime, "the thread");
+    click(&mut runtime, "captain-c1-caret");
+    unique(&runtime, "the rail with filings");
+    click(&mut runtime, "issue-01m9scn0001");
+    unique(&runtime, "the issue page");
+    click(&mut runtime, "issue-status");
+    unique(&runtime, "the status menu");
+    runtime.key(chord("k"));
+    runtime.frame(0.0);
+    unique(&runtime, "the palette");
+}
+
+#[test]
+fn an_empty_report_gets_the_issue_pages_answer() {
+    let fake = Fake::filled();
+    {
+        let mut held = fake.snapshot.lock().unwrap();
+        let snapshot = held.as_mut().expect("the fixture reads");
+        let entry = snapshot
+            .captains
+            .first_mut()
+            .and_then(|captain| captain.threads.first_mut())
+            .and_then(|thread| thread.entries.iter_mut().find(|entry| entry.id == "e2"))
+            .expect("the captain's entry");
+        entry.parts = vec![PartView::Report {
+            title: "Untitled report".into(),
+            body: "  \n\n ".into(),
+        }];
+    }
+    let runtime = runtime_with(Arc::new(fake));
+    let shown = shown(&runtime);
+    assert!(shown.contains("Untitled report"), "{shown}");
+    assert!(shown.contains("No description yet."), "not an orphaned heading: {shown}");
+}
+
+#[test]
+fn a_daemon_error_is_bounded_and_can_be_dismissed() {
+    let message = "the daemon said nothing useful at all and this line is meant to be far too long for a quiet header to hold without a bound on it";
+    let mut runtime = runtime_with(Arc::new(Fake::broken(message)));
+    let header = boxed(&runtime, "header-error");
+    assert!(header[2] <= 360.0, "the header's error is bounded: {header:?}");
+    let title = boxed(&runtime, "page-title");
+    assert!(header[0] >= title[0] + title[2], "it starts after the title, never on it");
+    assert!(shown(&runtime).contains(message), "the strip carries the whole text");
+    assert!(
+        shown(&runtime).contains("Check that monkeyd is running"),
+        "and a next step when the daemon gave none"
+    );
+
+    click(&mut runtime, "error-dismiss");
+    assert!(!shown(&runtime).contains(message), "dismissed");
+}
+
+#[test]
 fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
     let fake = Fake::filled();
     {
