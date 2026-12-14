@@ -6,9 +6,12 @@
 //! against them keeps working while the vocabulary moves.
 
 use std::sync::Arc;
+use std::thread;
 
-use monkey_app::ports::{EngineError, ModelError, StoreError};
-use monkey_app::{BotRules, Clock, Engine, Live, ProjectStore, UseCaseError, use_cases};
+use monkey_app::ports::{EngineError, ImageError, ModelError, StoreError};
+use monkey_app::{
+    BotRules, Clock, Engine, Image, Live, ProjectStore, UseCaseError, avatar, use_cases,
+};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssueStatus, Plan, Project,
     Thread,
@@ -28,6 +31,10 @@ pub struct Api {
     pub clock: Arc<dyn Clock>,
     /// The turns in flight, written by every turn and read by every live poll.
     pub live: Arc<Live>,
+    /// The image endpoint, when one is configured. It is asked for a picture
+    /// only when a route asks or a bot is created, and it says plainly when it
+    /// has no endpoint to reach.
+    pub image: Arc<dyn Image>,
 }
 
 impl Api {
@@ -60,9 +67,11 @@ impl Api {
             // --- bots -----------------------------------------------------
             ("GET", ["bots"]) => {
                 let bots = use_cases::bots(self.store())?;
-                Ok(Response::ok(&json!({
-                    "bots": bots.iter().map(|bot| self.bot_summary_json(bot)).collect::<Vec<_>>(),
-                })))
+                let bots = bots
+                    .iter()
+                    .map(|bot| self.bot_summary_json(bot))
+                    .collect::<Result<Vec<_>, UseCaseError>>()?;
+                Ok(Response::ok(&json!({ "bots": bots })))
             }
             ("POST", ["bots"]) => {
                 let name = field(&request.body, "name")?;
@@ -77,11 +86,42 @@ impl Api {
                 if let Some(omp) = &self.omp {
                     crate::bots::project(self.store(), omp);
                 }
+                // The bot exists now; the picture lands when it lands. A slow
+                // generation can never overwrite a newer avatar (the store
+                // matches it against the record it started from).
+                self.draw_avatar_in_background(bot.id().clone());
                 Ok(Response::json(201, &self.bot_json(&bot)?))
             }
             ("GET", ["bots", bot]) => {
                 let bot = use_cases::bot(self.store(), bot)?;
                 Ok(Response::ok(&self.bot_json(&bot)?))
+            }
+            ("GET", ["bots", bot, "avatar"]) => {
+                let current = avatar::avatar_bytes(self.store(), bot)?;
+                Ok(Response::bytes(
+                    200,
+                    current.1,
+                    avatar_content_type(current.0.file()),
+                ))
+            }
+            ("POST", ["bots", bot, "avatar"]) => match avatar::generate_avatar(
+                self.store(),
+                &*self.clock,
+                &*self.image,
+                bot,
+            )? {
+                avatar::AvatarGeneration::Written(record) => Ok(Response::json(
+                    201,
+                    &json!({ "avatar": avatar_json(bot, &record) }),
+                )),
+                avatar::AvatarGeneration::Superseded => Ok(Response::error(
+                    409,
+                    "the bot's avatar changed while this one was being drawn; nothing was written",
+                )),
+            },
+            ("DELETE", ["bots", bot, "avatar"]) => {
+                avatar::clear_avatar(self.store(), bot)?;
+                Ok(Response::ok(&json!({ "avatar": Value::Null })))
             }
             ("GET", ["bots", bot, "threads"]) => {
                 let bot = use_cases::bot(self.store(), bot)?;
@@ -178,6 +218,9 @@ impl Api {
             ("POST", ["projects"]) => {
                 let folder = field(&request.body, "folder")?;
                 let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
+                // A project's own bot is created with it, so it is a new bot and
+                // gets its picture the same way any other new bot does.
+                self.draw_avatar_in_background(project.default_bot().clone());
                 Ok(Response::json(201, &self.project_json(&project)?))
             }
             ("GET", ["projects", id]) => {
@@ -498,6 +541,7 @@ impl Api {
                 "id": record.id().as_str(),
                 "name": record.name(),
                 "kind": record.kind().as_str(),
+                "avatar": self.avatar_ref(record.id())?,
                 "threads": threads,
             }));
         }
@@ -512,21 +556,31 @@ impl Api {
         }))
     }
 
-    fn bot_summary_json(&self, bot: &Bot) -> Value {
+    /// The fact of an avatar, never its bytes: whether there is one and where to
+    /// fetch it. One poll of every bot stays cheap.
+    fn avatar_ref(&self, bot: &Id) -> Result<Value, UseCaseError> {
+        Ok(match self.store.avatar(bot)? {
+            Some(record) => avatar_json(bot.as_str(), &record),
+            None => Value::Null,
+        })
+    }
+
+    fn bot_summary_json(&self, bot: &Bot) -> Result<Value, UseCaseError> {
         let catch_up = self.store.catch_up(bot.id()).ok().flatten();
-        json!({
+        Ok(json!({
             "id": bot.id().as_str(),
             "name": bot.name(),
             "kind": bot.kind().as_str(),
             "charter": bot.charter(),
+            "avatar": self.avatar_ref(bot.id())?,
             "catch_up": catch_up.as_ref().map(|known| known.text.clone()),
             "updated_at": catch_up.and_then(|known| known.at).map(stamp_to_string),
-        })
+        }))
     }
 
     fn bot_json(&self, bot: &Bot) -> Result<Value, UseCaseError> {
         let threads = self.threads_json(bot)?;
-        let mut value = self.bot_summary_json(bot);
+        let mut value = self.bot_summary_json(bot)?;
         value["threads"] = json!(
             threads
                 .iter()
@@ -552,6 +606,29 @@ impl Api {
             out.push((thread, project));
         }
         Ok(out)
+    }
+
+    /// Draws one avatar off the request's thread, when this install has an image
+    /// endpoint at all. The bot is already created and readable without one.
+    fn draw_avatar_in_background(&self, bot: Id) {
+        if crate::config::ImageConfig::load(self.store.root())
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let clock = Arc::clone(&self.clock);
+        let image = Arc::clone(&self.image);
+        thread::spawn(move || {
+            let store = &*store as &dyn ProjectStore;
+            if let Err(error) =
+                avatar::generate_avatar(store, &*clock, &*image, bot.as_str())
+            {
+                eprintln!("monkeyd: the avatar for {bot} was not drawn: {error}");
+            }
+        });
     }
 
     fn config_json(&self) -> Value {
@@ -596,6 +673,12 @@ fn failure(error: UseCaseError) -> Response {
         },
         UseCaseError::Engine(engine) => match engine {
             EngineError::Unconfigured(_) => 503,
+            _ => 502,
+        },
+        // An install with no image endpoint is not a broken service: the route
+        // that asked for an avatar says so, plainly, and nothing else changes.
+        UseCaseError::Image(image) => match image {
+            ImageError::Unconfigured(_) => 409,
             _ => 502,
         },
     };
@@ -778,6 +861,11 @@ fn home_json(home: &use_cases::Home) -> Value {
                     "bot": bot.bot.as_str(),
                     "name": bot.name,
                     "kind": bot.kind.as_str(),
+                    "avatar": bot
+                        .avatar
+                        .as_ref()
+                        .map(|record| avatar_json(bot.bot.as_str(), record))
+                        .unwrap_or(Value::Null),
                     "catch_up": bot.catch_up,
                     "updated_at": bot.updated_at.map(stamp_to_string),
                 }))
@@ -856,6 +944,28 @@ fn live_project_json(live: &use_cases::LiveProject) -> Value {
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+/// A bot's avatar as a reader finds it: the record's facts, and the route that
+/// serves the bytes.
+fn avatar_json(bot: &str, avatar: &monkey_domain::Avatar) -> Value {
+    json!({
+        "id": avatar.id().as_str(),
+        "source": avatar.source().as_str(),
+        "file": avatar.file(),
+        "prompt": avatar.prompt(),
+        "model": avatar.model(),
+        "at": stamp_to_string(avatar.at()),
+        "url": format!("/bots/{bot}/avatar"),
+    })
+}
+
+/// The content type an avatar file is served as.
+fn avatar_content_type(file: &str) -> &'static str {
+    match file.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
 }
 
 /// One thread's live view. Always an object: a thread with no turn in flight
