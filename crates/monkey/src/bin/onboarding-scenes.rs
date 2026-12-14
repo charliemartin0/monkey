@@ -28,6 +28,13 @@ fn probe_failed(s: &mut Flow) { s.probe = Some(monkey::onboarding::probe_message
 fn field_error(s: &mut Flow) { s.error = Some(Failure { field: Some("base_url".into()), reason: "invalid_url".into() }); }
 fn active_turn(s: &mut Flow) { s.error = Some(Failure { field: None, reason: "active_turn".into() }); }
 fn overlap(s: &mut Flow) { s.step = Step::Project; s.error = Some(Failure { field: Some("folder".into()), reason: "overlap".into() }); }
+fn needs_reentry(s: &mut Flow) {
+    *s = Flow::new(&json!({"state":"rerun","step":"engine"}), &json!({
+        "engine":{"model":"legacy/model","base_url":null,"base_url_status":"needs_reentry",
+            "key":{"path":"/state/model.key","set":true,"usable":false}},
+        "image":{}
+    }), true).expect("fixture");
+}
 
 fn main() {
     rune::run(AppSpec {
@@ -39,6 +46,7 @@ fn main() {
             ("probe-model", probe_model), ("probe-rate", probe_rate),
             ("probe-failed", probe_failed), ("field-error", field_error),
             ("active-turn", active_turn), ("overlap", overlap),
+            ("needs-reentry", needs_reentry),
         ],
         families: ("Noto Sans", "Adwaita Mono"),
         ..AppSpec::new("Monkey setup fixtures", (1080.0, 720.0), init, monkey::onboarding::view)

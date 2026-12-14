@@ -53,12 +53,10 @@ impl Failure {
             }
             _ => None,
         };
-        let reason = match value["reason"].as_str() {
-            Some(reason @ ("invalid_url" | "invalid_model" | "absolute_path_required"
-                | "missing" | "insecure" | "empty" | "not_file" | "unreadable"
-                | "invalid_fields" | "active_turn" | "overlap")) => reason,
-            _ => "unknown",
-        };
+        let reason = value["reason"].as_str().filter(|reason| matches!(*reason,
+            "invalid_url" | "invalid_model" | "absolute_path_required" | "missing"
+            | "insecure" | "empty" | "not_file" | "unreadable" | "invalid_fields"
+            | "active_turn" | "overlap")).unwrap_or("unknown");
         Self {
             field,
             reason: reason.to_owned(),
@@ -201,11 +199,13 @@ pub struct Fields {
     pub key_file: TextEdit,
     pub key_status: String,
     status_path: String,
+    pub needs_reentry: bool,
 }
 
 impl Fields {
     fn from_config(value: &Value, engine: bool) -> Self {
         let key = &value["key"];
+        let needs_reentry = engine && value["base_url_status"].as_str() == Some("needs_reentry");
         let key_status = match (key["set"].as_bool(), key["usable"].as_bool()) {
             (Some(false), _) => "Key not set",
             (Some(true), Some(true)) => "Key set and usable",
@@ -213,14 +213,19 @@ impl Fields {
             _ => "Key status unavailable",
         };
         Self {
-            base_url: TextEdit::new(value["base_url"].as_str().unwrap_or_default().to_owned()),
+            base_url: TextEdit::new(if needs_reentry {
+                String::new()
+            } else {
+                value["base_url"].as_str().unwrap_or_default().to_owned()
+            }),
             model: TextEdit::new({
                 let model = value["model"].as_str().unwrap_or_default();
-                if engine { model.strip_prefix("monkey/").unwrap_or(model) } else { model }.to_owned()
+                if engine { model.split_once('/').map_or(model, |(_, id)| id) } else { model }.to_owned()
             }),
             key_file: TextEdit::new(key["path"].as_str().unwrap_or_default().to_owned()),
             key_status: key_status.into(),
             status_path: key["path"].as_str().unwrap_or_default().to_owned(),
+            needs_reentry,
         }
     }
 
@@ -372,8 +377,11 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
                 "Optional. Skip to keep any existing image endpoint."
             } else {
                 "Connect a text model. Enter the path to a local key file, not the key itself."
-            }))
-                .child(field("setup-url", "Endpoint URL", &fields.base_url, base))
+            }));
+            if fields.needs_reentry {
+                body = body.child(label("setup-reentry", "The existing endpoint was configured outside Monkey and must be entered here to continue."));
+            }
+            body = body.child(field("setup-url", "Endpoint URL", &fields.base_url, base))
                 .child(field("setup-model", "Model", &fields.model, model))
                 .child(field("setup-key", "Key file path", &fields.key_file, key))
                 .child(label("setup-key-status", if fields.key_file.text == fields.status_path {
@@ -480,6 +488,24 @@ mod tests {
         assert_eq!(flow.take_action(), Some(Action::Cancel));
         assert!(matches!(fake.writes.as_slice(), [Action::Probe(Section::Engine, _)]));
         assert_eq!(Step::from_bootstrap(&json!({"state":"configured","step":null})), Ok(Step::Configured));
+    }
+
+    #[test]
+    fn legacy_url_reentry_is_explicit_and_never_guessed() {
+        let mut config = config("engine");
+        config["engine"]["base_url_status"] = json!("needs_reentry");
+        config["engine"]["base_url"] = json!("http://should-not-be-shown");
+        config["engine"]["model"] = json!("legacy/model/name");
+        let mut flow = Flow::new(&json!({"state":"rerun","step":"engine"}), &config, true).unwrap();
+        assert!(flow.engine.needs_reentry);
+        assert!(flow.engine.base_url.text.is_empty());
+        assert_eq!(flow.engine.model.text, "model/name");
+        flow.emit(Action::Cancel);
+        assert_eq!(flow.take_action(), Some(Action::Cancel));
+        config["engine"]["base_url_status"] = json!("unknown");
+        let flow = Flow::new(&json!({"state":"rerun","step":"engine"}), &config, true).unwrap();
+        assert!(!flow.engine.needs_reentry);
+        assert_eq!(flow.engine.base_url.text, "http://should-not-be-shown");
     }
 
     #[test]
