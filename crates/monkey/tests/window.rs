@@ -401,6 +401,19 @@ fn a_daemon_error_is_bounded_and_can_be_dismissed() {
 }
 
 #[test]
+fn a_charts_axis_labels_stay_inside_the_chart() {
+    let runtime = runtime_with(Arc::new(Fake::filled()));
+    let chart = boxed(&runtime, "part-e2-2");
+    let ticks = boxed(&runtime, "part-e2-2-ticks");
+    let axis = boxed(&runtime, "part-e2-2-axis");
+    assert!(ticks[1] >= chart[1], "the top tick is inside: {ticks:?} in {chart:?}");
+    assert!(
+        axis[1] + axis[3] <= chart[1] + chart[3],
+        "the bottom labels are inside: {axis:?} in {chart:?}"
+    );
+}
+
+#[test]
 fn the_thread_keeps_the_reading_measure_without_a_plan_beside_it() {
     let fake = Fake::filled();
     {

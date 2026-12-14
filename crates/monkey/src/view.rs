@@ -559,6 +559,7 @@ fn transcript(s: &State) -> El {
                 .pt(20.0)
                 .pb(8.0)
                 .scroll(ScrollSpec::stick_bottom())
+                .scroll_edge_fade(20.0)
                 .shrink()
                 .min_h(0.0)
                 .child(entries.max_w(theme::MEASURE)),
