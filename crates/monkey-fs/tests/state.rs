@@ -946,6 +946,9 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
     assert_eq!(result.questions(), ["Where should the report live?"]);
     assert_eq!(result.report(), Some("reports/crates.md"));
     assert_eq!(stored.branch(), Some("omp/task/dispatch-1"));
+    assert!(!stored.applied(), "an old file has not been applied");
+    assert_eq!(stored.pull(), None);
+    assert_eq!(stored.issue(), None);
     assert_eq!(stored.artifact(), Some("/tmp/agents/dispatch-1.md"));
     assert_eq!(stored.cost(), Some(0.0123));
 
@@ -960,7 +963,26 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
     assert!(text.contains("branch = \"omp/task/dispatch-1\""), "{text}");
     assert!(text.contains("summary = \"Five crates"), "{text}");
     assert!(text.contains("agent = \"dispatch-1\""), "{text}");
+    assert!(!text.contains("applied"), "an unapplied dispatch omits the flag: {text}");
     assert!(reopened.dispatches().unwrap().len() == 1);
+
+    let mut landed = stored;
+    landed
+        .tie(Id::parse("01m9tissue00000000000001").unwrap())
+        .unwrap();
+    landed.mark_applied().unwrap();
+    landed
+        .record_pull("https://github.com/example/repo/pull/7", 7)
+        .unwrap();
+    reopened.save_dispatch(&landed).unwrap();
+    let again = FsStore::open(&root).unwrap().dispatch(&id).unwrap();
+    assert!(again.applied());
+    assert_eq!(
+        again.issue().map(|issue| issue.as_str()),
+        Some("01m9tissue00000000000001")
+    );
+    assert_eq!(again.pull().unwrap().url(), "https://github.com/example/repo/pull/7");
+    assert_eq!(again.pull().unwrap().number(), 7);
 }
 
 #[test]

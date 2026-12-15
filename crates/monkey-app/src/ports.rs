@@ -485,6 +485,45 @@ pub enum ImageError {
     Empty,
 }
 
+/// A draft pull request the landing port opened. The url is what `gh` printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedPull {
+    pub url: String,
+    pub number: u64,
+}
+
+/// Copying a dispatch's branch into the project folder, or opening a draft
+/// from it. The use case decides whether that is allowed; this only does the
+/// git work, and it never marks a pull request ready or merges one.
+pub trait Landing: Send + Sync {
+    /// Copies `branch`'s changes into the project folder. Refuses when one of
+    /// those paths already has uncommitted changes, and names the paths.
+    fn apply(&self, roots: &[String], branch: &str) -> Result<(), LandingError>;
+    /// Pushes `branch` with the machine's existing credentials. A refusal
+    /// changes nothing: no config, no credential helper, no pull request.
+    fn push(&self, roots: &[String], branch: &str) -> Result<(), LandingError>;
+    /// Opens a draft pull request from a branch that is already on the remote,
+    /// or returns the one already open for that head. Never marks it ready.
+    fn open_draft(
+        &self,
+        roots: &[String],
+        branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<OpenedPull, LandingError>;
+}
+
+/// Why a landing did not happen. The dispatch record is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LandingError {
+    #[error("dispatch {id} was already applied")]
+    AlreadyApplied { id: String },
+    #[error("the project has uncommitted changes on paths this dispatch also changes: {paths}")]
+    Dirty { paths: String },
+    #[error("{0}")]
+    Refused(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
     #[error(transparent)]
@@ -497,4 +536,6 @@ pub enum UseCaseError {
     Engine(#[from] EngineError),
     #[error(transparent)]
     Image(#[from] ImageError),
+    #[error(transparent)]
+    Landing(#[from] LandingError),
 }

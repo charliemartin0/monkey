@@ -17,7 +17,8 @@ use crate::live::{self, Activity, Live, LiveView};
 use crate::tail;
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineEvent, ProjectStore, SessionRequest, StoreError, ThreadRef, UseCaseError,
+    EngineEvent, Landing, LandingError, ProjectStore, SessionRequest, StoreError, ThreadRef,
+    UseCaseError,
 };
 use crate::prompt;
 
@@ -1577,6 +1578,177 @@ pub fn dispatches(store: &dyn ProjectStore) -> Result<Vec<Dispatch>, UseCaseErro
 /// One dispatch in full.
 pub fn dispatch(store: &dyn ProjectStore, id: &str) -> Result<Dispatch, UseCaseError> {
     Ok(store.dispatch(&Id::parse(id)?)?)
+}
+
+/// Copies a settled dispatch's branch into its project folder.
+///
+/// The branch stays. A dispatch that did not settle, one already applied, and
+/// one whose paths are dirty are refused, and nothing is written. A failed or
+/// cancelled dispatch is not settled, so it cannot land.
+pub fn apply_dispatch(
+    store: &dyn ProjectStore,
+    landing: &dyn Landing,
+    id: &str,
+) -> Result<Dispatch, UseCaseError> {
+    let mut dispatch = store.dispatch(&Id::parse(id)?)?;
+    ensure_settled(&dispatch, "applied")?;
+    if dispatch.applied() {
+        return Err(LandingError::AlreadyApplied {
+            id: dispatch.id().to_string(),
+        }
+        .into());
+    }
+    let branch = branch_of(&dispatch, "apply")?;
+    let project = project_of(store, &dispatch)?;
+    landing.apply(project.roots(), branch)?;
+    dispatch.mark_applied()?;
+    store.save_dispatch(&dispatch)?;
+    Ok(dispatch)
+}
+
+/// Opens a draft pull request from a settled dispatch's branch.
+///
+/// The work is an issue. A dispatch already tied to one keeps it; otherwise
+/// the issue is filed from the instruction and assigned to the executing bot,
+/// and only after the branch has been pushed. A push the account cannot do
+/// returns the error and leaves the dispatch, the issues, and git config
+/// untouched. A retry returns the recorded draft and does not open another,
+/// and does not file a second issue.
+pub fn open_dispatch_pull(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    landing: &dyn Landing,
+    id: &str,
+) -> Result<Dispatch, UseCaseError> {
+    let mut dispatch = store.dispatch(&Id::parse(id)?)?;
+    if dispatch.pull().is_some() {
+        return Ok(dispatch);
+    }
+    ensure_settled(&dispatch, "opened as a pull request")?;
+    let branch = branch_of(&dispatch, "open a pull request from")?.to_string();
+    let project = project_of(store, &dispatch)?;
+    if let Some(issue) = dispatch.issue() {
+        store.issue(project.id(), issue).map_err(|_| {
+            DomainError::Invalid(format!(
+                "dispatch {} is tied to issue {issue}, which is not in the project",
+                dispatch.id()
+            ))
+        })?;
+    }
+    let bot = store.bot(dispatch.bot())?;
+    if !bot.may_act_in(&project) {
+        return Err(DomainError::Invalid(format!(
+            "bot {} may not file an issue in project {}",
+            bot.id(),
+            project.id()
+        ))
+        .into());
+    }
+    landing.push(project.roots(), &branch)?;
+    let issue = issue_for_pull(store, clock, &project, &dispatch)?;
+    let title = issue_title(dispatch.assignment());
+    let body = pull_body(&dispatch, issue.id().as_str());
+    let opened = landing.open_draft(project.roots(), &branch, &title, &body)?;
+    dispatch.tie(issue.id().clone())?;
+    dispatch.record_pull(opened.url, opened.number)?;
+    store.save_dispatch(&dispatch)?;
+    Ok(dispatch)
+}
+
+fn ensure_settled(dispatch: &Dispatch, verb: &str) -> Result<(), DomainError> {
+    if dispatch.state() != DispatchState::Settled {
+        return Err(DomainError::Invalid(format!(
+            "dispatch {} is {}, so it cannot be {verb}",
+            dispatch.id(),
+            dispatch.state().as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn branch_of<'a>(dispatch: &'a Dispatch, verb: &str) -> Result<&'a str, DomainError> {
+    dispatch.branch().ok_or_else(|| {
+        DomainError::Invalid(format!(
+            "dispatch {} settled without a branch, so there is nothing to {verb}",
+            dispatch.id()
+        ))
+    })
+}
+
+fn project_of(
+    store: &dyn ProjectStore,
+    dispatch: &Dispatch,
+) -> Result<Project, UseCaseError> {
+    let project = dispatch.project().ok_or_else(|| {
+        DomainError::Invalid(format!(
+            "dispatch {} has no project to land in",
+            dispatch.id()
+        ))
+    })?;
+    Ok(store.project(project)?)
+}
+
+/// The issue the draft belongs to. An existing tie is kept. An issue this
+/// dispatch already filed, found by the marker in its body, is kept too, so a
+/// retry after a crash does not file a second one. Otherwise the instruction
+/// becomes a new issue, assigned to the bot that did the work.
+fn issue_for_pull(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &Project,
+    dispatch: &Dispatch,
+) -> Result<Issue, UseCaseError> {
+    if let Some(issue) = dispatch.issue() {
+        return Ok(store.issue(project.id(), issue)?);
+    }
+    let marker = dispatch_marker(dispatch.id());
+    if let Some(found) = store.issues(project.id())?.into_iter().find(|issue| {
+        issue.body().lines().any(|line| line.trim() == marker)
+    }) {
+        return Ok(found);
+    }
+    let title = issue_title(dispatch.assignment());
+    let body = format!("{}\n\n{marker}", dispatch.assignment().trim());
+    create_issue(
+        store,
+        clock,
+        project.id().as_str(),
+        dispatch.bot().as_str(),
+        &title,
+        &body,
+    )
+}
+
+fn dispatch_marker(id: &Id) -> String {
+    format!("Dispatch: {id}")
+}
+
+fn issue_title(assignment: &str) -> String {
+    let line = assignment
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(assignment);
+    let mut cut: String = line.chars().take(80).collect();
+    if cut.chars().count() < line.chars().count() {
+        cut.push('…');
+    }
+    cut
+}
+
+fn pull_body(dispatch: &Dispatch, issue: &str) -> String {
+    let mut body = format!("Issue: {issue}\n");
+    if let Some(result) = dispatch.result() {
+        body.push('\n');
+        body.push_str(result.summary());
+        body.push('\n');
+    }
+    body.push_str(&format!(
+        "\nDispatch {} on {}.\nDraft only: not marked ready, not merged.\n",
+        dispatch.id(),
+        dispatch.branch().unwrap_or("")
+    ));
+    body
 }
 
 /// Marks a dispatch cancelled. The engine handle, when the daemon still has one,
