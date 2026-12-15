@@ -90,6 +90,11 @@ const SCENES: &[Scene] = &[
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
+    ("dispatch-running", monkey::demo::dispatch_running_scene),
+    ("dispatch-settled", monkey::demo::dispatch_settled_scene),
+    ("dispatch-long", monkey::demo::dispatch_long_scene),
+    ("dispatch-failed", monkey::demo::dispatch_failed_scene),
+    ("dispatch-cancelled", monkey::demo::dispatch_cancelled_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {

@@ -998,18 +998,105 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
             crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             match part {
-                PartView::Tool { command, output, .. } => crate::parts::tool(
-                    &key,
-                    command,
-                    output,
-                    s.tool_expanded(&key),
-                    true,
-                ),
+                PartView::Tool { name, command, output, .. } => {
+                    let dispatch = (name == "monkey.dispatch").then(|| {
+                        output.iter().find_map(|line| {
+                            serde_json::from_str::<serde_json::Value>(line).ok()
+                                .and_then(|value| value["id"].as_str().map(str::to_string))
+                        })
+                    }).flatten().and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
+                    if let Some(dispatch) = dispatch {
+                        dispatch_block(s, &key, dispatch)
+                    } else {
+                        crate::parts::tool(&key, command, output, s.tool_expanded(&key), true)
+                    }
+                },
                 other => crate::parts::draw(other, &key),
             }
         });
     }
     block
+}
+
+fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDispatch) -> El {
+    let bot = s.snapshot.bots.iter().find(|bot| bot.id == dispatch.bot)
+        .map(|bot| bot.name.as_str()).unwrap_or(&dispatch.bot);
+    let project = s.snapshot.project_names.iter().find(|(id, _)| id == &dispatch.project)
+        .map(|(_, name)| name.as_str()).unwrap_or(&dispatch.project);
+    let mut block = col().key(key.to_string()).w_full().gap(4.0);
+    let state = match dispatch.state.as_str() {
+        "queued" => "waiting",
+        "running" => "working",
+        other => other,
+    };
+    let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
+    let line = row().key(format!("{key}-dispatch-line")).w_full().min_w(0.0).center_y()
+        .child(text(bot.to_string()).key(format!("{key}-bot")).font(theme::SMALL)
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
+        .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+        .child(text(project.to_string()).key(format!("{key}-project")).font(theme::SMALL)
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
+        .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+        .child(text(state.to_string()).key(format!("{key}-state")).font(theme::SMALL)
+            .color(if danger { theme::danger() } else { theme::muted() }));
+    if danger {
+        block = block.child(line);
+        if let Some(reason) = &dispatch.reason {
+            block = block.child(text(reason.clone()).key(format!("{key}-reason"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        return block;
+    }
+    block = block.child(line);
+    let Some(result) = &dispatch.result else { return block };
+    block = block.child(text(result.summary.clone()).key(format!("{key}-summary"))
+        .font(theme::BODY).color(theme::text()).w_full().wrap());
+    let paths_key = format!("{key}-paths");
+    let paths_open = s.tool_expanded(&paths_key);
+    for (index, path) in result.changed.iter().take(if paths_open { usize::MAX } else { 3 }).enumerate() {
+        let start = path.rfind('/').map_or(0, |index| index + 1);
+        block = block.child(rune::rich(path.clone(), vec![rune::Span::new(start, path.len()).color(theme::text())])
+            .key(format!("{key}-path-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    if result.changed.len() > 3 {
+        let label = if paths_open { "Show less".to_string() } else { format!("+{} more", result.changed.len() - 3) };
+        block = block.child(dispatch_disclosure(&paths_key, &label));
+    }
+    for (index, finding) in result.findings.iter().enumerate() {
+        block = block.child(text(finding.clone()).key(format!("{key}-finding-{index}"))
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    if let Some(report) = &result.report {
+        let report_key = format!("{key}-report");
+        let report_open = s.tool_expanded(&report_key);
+        block = block.child(dispatch_disclosure(&report_key, if report_open { "Hide report" } else { "Show report" }));
+        if report_open {
+            block = block.child(text(report.clone()).key(format!("{key}-report-body"))
+                .font(theme::BODY).color(theme::text()).w_full().wrap());
+        }
+    }
+    if !result.questions.is_empty() {
+        block = block.child(text(format!("Questions are in {bot}’s thread."))
+            .key(format!("{key}-questions")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    block
+}
+
+fn dispatch_disclosure(key: &str, label: &str) -> El {
+    let press = key.to_string();
+    let keyboard = press.clone();
+    text(label.to_string()).key(key.to_string()).font(theme::SMALL).color(theme::muted())
+        .role("button").label(label.to_string()).focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_tool(&press))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(v) if v == " ") {
+                s.toggle_tool(&keyboard);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 /// The captain's attribution line: who is speaking, and — when the entry is the live one —
