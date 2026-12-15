@@ -37,43 +37,19 @@ pub fn poll(
                 continue;
             }
             for url in urls {
-            let url = url;
-            let view = match reader.read(&url) {
-                Ok(view) => view,
-                Err(error) => PullView::Unreadable {
-                    repo: repo_of(&url),
-                    reason: scrub(&error.to_string()),
-                },
-            };
-            let filed = match view {
-                PullView::Unreadable { repo, reason } => {
-                    let key = format!("unreadable:{repo}");
-                    let title = format!("Could not read {repo}");
-                    let detail = format!("{}\n\nAction this?\nwatch:{key}", scrub(&reason));
-                    file_once(
-                        store,
-                        clock,
-                        project.id(),
-                        &mut issue,
-                        &key,
-                        &title,
-                        &detail,
-                    )?
-                }
-                PullView::Read(snapshot) if !snapshot.open => {
-                    unchanged += 1;
-                    false
-                }
-                PullView::Read(snapshot) => {
-                    let mut filed_any = false;
-                    let name = repo_of(&url);
-                    let number = number_of(&url);
-                    for check in &snapshot.failing {
-                        let key = format!("check:{}:{number}:{}", name, check.id);
-                        let title = cut(&format!("CI failed on {name}#{number}: {}", check.name));
-                        let detail =
-                            format!("{}\n\nAction this?\nwatch:{key}", scrub(&check.detail));
-                        if file_once(
+                let view = match reader.read(&url) {
+                    Ok(view) => view,
+                    Err(error) => PullView::Unreadable {
+                        repo: repo_of(&url),
+                        reason: scrub(&error.to_string()),
+                    },
+                };
+                let filed = match view {
+                    PullView::Unreadable { repo, reason } => {
+                        let key = format!("unreadable:{repo}");
+                        let title = format!("Could not read {repo}");
+                        let detail = format!("{}\n\nAction this?\nwatch:{key}", scrub(&reason));
+                        file_once(
                             store,
                             clock,
                             project.id(),
@@ -81,39 +57,63 @@ pub fn poll(
                             &key,
                             &title,
                             &detail,
-                        )? {
-                            filed_any = true;
-                            asked += 1;
-                        }
+                        )?
                     }
-                    for comment in &snapshot.comments {
-                        let key = format!("comment:{}:{number}:{}", name, comment.id);
-                        let title = cut(&format!("New comment on {name}#{number}"));
-                        let who = scrub(&comment.author);
-                        let said = scrub(&comment.body);
-                        let detail = format!("{who}: {said}\n\nAction this?\nwatch:{key}");
-                        if file_once(
-                            store,
-                            clock,
-                            project.id(),
-                            &mut issue,
-                            &key,
-                            &title,
-                            &detail,
-                        )? {
-                            filed_any = true;
-                            asked += 1;
-                        }
-                    }
-                    if !filed_any {
+                    PullView::Read(snapshot) if !snapshot.open => {
                         unchanged += 1;
+                        false
                     }
-                    false
+                    PullView::Read(snapshot) => {
+                        let mut filed_any = false;
+                        let name = repo_of(&url);
+                        let number = number_of(&url);
+                        for check in &snapshot.failing {
+                            let key = format!("check:{}:{number}:{}", name, check.id);
+                            let title =
+                                cut(&format!("CI failed on {name}#{number}: {}", check.name));
+                            let detail =
+                                format!("{}\n\nAction this?\nwatch:{key}", scrub(&check.detail));
+                            if file_once(
+                                store,
+                                clock,
+                                project.id(),
+                                &mut issue,
+                                &key,
+                                &title,
+                                &detail,
+                            )? {
+                                filed_any = true;
+                                asked += 1;
+                            }
+                        }
+                        for comment in &snapshot.comments {
+                            let key = format!("comment:{}:{number}:{}", name, comment.id);
+                            let title = cut(&format!("New comment on {name}#{number}"));
+                            let who = scrub(&comment.author);
+                            let said = scrub(&comment.body);
+                            let detail = format!("{who}: {said}\n\nAction this?\nwatch:{key}");
+                            if file_once(
+                                store,
+                                clock,
+                                project.id(),
+                                &mut issue,
+                                &key,
+                                &title,
+                                &detail,
+                            )? {
+                                filed_any = true;
+                                asked += 1;
+                            }
+                        }
+                        if !filed_any {
+                            unchanged += 1;
+                        }
+                        false
+                    }
+                };
+                if filed {
+                    asked += 1;
                 }
-            };
-            if filed {
-                asked += 1;
-            }
             }
         }
     }
@@ -122,11 +122,7 @@ pub fn poll(
 
 /// The pull request URLs tied to one issue: the one stored on it, and any draft
 /// a dispatch opened for it. The same URL is read once.
-fn linked_urls(
-    dispatches: &[monkey_domain::Dispatch],
-    project: &Id,
-    issue: &Issue,
-) -> Vec<String> {
+fn linked_urls(dispatches: &[monkey_domain::Dispatch], project: &Id, issue: &Issue) -> Vec<String> {
     let mut urls = Vec::new();
     if let Some(url) = issue.pull_request() {
         urls.push(url.to_string());
