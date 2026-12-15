@@ -57,6 +57,43 @@ fn settled_result_disclosures_open_inline_without_repeating_questions() {
     assert!(shown(&runtime).contains("The retry path was examined"));
 }
 
+fn top(runtime: &Runtime<State>, key: &str) -> f32 {
+    runtime.elements().into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .map(|element| element.rect[1])
+        .unwrap_or_else(|| panic!("no element {key} in the tree"))
+}
+
+#[test]
+fn a_dispatch_filed_without_a_turn_reads_at_the_end_of_the_conversation() {
+    let runtime = scene(demo::dispatch_cli_running_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("working"), "{text}");
+    assert!(text.contains("Performance Reviews Quarterly Insights"), "{text}");
+    assert!(top(&runtime, "dispatch-01m9wd0000") > top(&runtime, "entry-turn"),
+        "the fallback group sits under the conversation, not above it");
+}
+
+#[test]
+fn a_failed_dispatch_with_no_result_says_its_state_and_its_reason() {
+    let runtime = scene(demo::dispatch_cli_failed_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("failed"), "{text}");
+    assert!(text.contains("The engine exited before the work began."), "{text}");
+    assert!(!text.contains("Show report"), "{text}");
+    assert!(top(&runtime, "dispatch-01m9wd0000") > top(&runtime, "entry-turn"),
+        "a failed dispatch still has a place in the conversation");
+}
+
+#[test]
+fn an_attached_dispatch_keeps_its_turn_and_is_not_repeated() {
+    let runtime = scene(demo::dispatch_long_scene);
+    let text = shown(&runtime);
+    assert_eq!(text.matches("Reviewed the queue worker").count(), 1, "{text}");
+    assert!(top(&runtime, "part-turn-1") > top(&runtime, "entry-turn"),
+        "the attached dispatch stays inside its turn");
+}
+
 #[test]
 fn short_result_scene_renders_summary() {
     let runtime = scene(demo::dispatch_settled_scene);
