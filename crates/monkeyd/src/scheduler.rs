@@ -44,12 +44,17 @@ pub const SUPERVISE_TICK: Duration = Duration::from_secs(60);
 /// quiet for `idle`. Parking is a kill, not a loss: the conversation is on disk
 /// and the next prompt resumes it.
 pub fn supervise(engine: std::sync::Arc<monkey_omp::OmpEngine>, idle: Duration) {
+    let engine = Arc::downgrade(&engine);
     thread::spawn(move || {
         loop {
+            let Some(engine) = engine.upgrade() else {
+                break;
+            };
             let parked = engine.reap(idle);
             if parked > 0 {
                 eprintln!("monkeyd: parked {parked} engine session(s)");
             }
+            drop(engine);
             thread::sleep(SUPERVISE_TICK);
         }
     });

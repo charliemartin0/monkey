@@ -74,6 +74,7 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         store,
         engine,
         omp: None,
+        binding: None,
         clock: Arc::new(SystemClock),
         live: Arc::new(Live::new()),
         dispatches,

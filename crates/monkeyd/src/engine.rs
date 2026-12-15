@@ -6,8 +6,10 @@
 //! either way.
 
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use monkey_app::{
@@ -27,6 +29,182 @@ pub struct Started {
     pub dispatcher: Option<Arc<dyn Dispatcher>>,
 }
 
+/// A daemon-owned binding. Existing sessions retain their engine while future
+/// opens use the newly installed binding.
+pub struct Binding {
+    current: RwLock<Started>,
+    version: RwLock<VersionStatus>,
+    pub activity: RwLock<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionStatus {
+    Unchecked,
+    Ok,
+    Missing,
+    Incompatible,
+    Timeout,
+    Error,
+}
+
+impl VersionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Incompatible => "incompatible",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl Binding {
+    pub fn new(started: Started, version: VersionStatus) -> Self {
+        Self {
+            current: RwLock::new(started),
+            version: RwLock::new(version),
+            activity: RwLock::new(()),
+        }
+    }
+
+    pub fn version(&self) -> VersionStatus {
+        *self.version.read().expect("engine version lock poisoned")
+    }
+
+    pub fn set_version(&self, version: VersionStatus) {
+        *self.version.write().expect("engine version lock poisoned") = version;
+    }
+
+    pub fn replace(&self, started: Started) {
+        *self.current.write().expect("engine binding lock poisoned") = started;
+    }
+
+    pub fn omp(&self) -> Option<Arc<monkey_omp::OmpEngine>> {
+        self.current
+            .read()
+            .expect("engine binding lock poisoned")
+            .omp
+            .clone()
+    }
+}
+
+pub fn check_version() -> VersionStatus {
+    check_version_at(&omp_bin(), Duration::from_secs(5))
+}
+
+fn check_version_at(bin: &Path, timeout: Duration) -> VersionStatus {
+    let mut output = match tempfile::tempfile() {
+        Ok(file) => file,
+        Err(_) => return VersionStatus::Error,
+    };
+    let copy = match output.try_clone() {
+        Ok(file) => file,
+        Err(_) => return VersionStatus::Error,
+    };
+    let mut command = Command::new(bin);
+    let bin_dir = bin.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let path = bin_dir.map_or_else(
+        || "/usr/local/bin:/usr/bin:/bin".to_string(),
+        |dir| format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display()),
+    );
+    command
+        .arg("--version")
+        .env_clear()
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(copy))
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return VersionStatus::Missing;
+        }
+        Err(_) => return VersionStatus::Error,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !output
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() <= 256)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return VersionStatus::Error;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return VersionStatus::Error,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return VersionStatus::Timeout;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    if output.seek(SeekFrom::Start(0)).is_err() {
+        return VersionStatus::Error;
+    }
+    let mut version = String::new();
+    if output.take(256).read_to_string(&mut version).is_err() {
+        return VersionStatus::Error;
+    }
+    if version.trim() == "omp/19.6.1" {
+        VersionStatus::Ok
+    } else {
+        VersionStatus::Incompatible
+    }
+}
+impl Engine for Binding {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        let engine = self
+            .current
+            .read()
+            .expect("engine binding lock poisoned")
+            .engine
+            .clone();
+        engine.open(request)
+    }
+}
+
+impl Dispatcher for Binding {
+    fn start(
+        &self,
+        request: &monkey_app::DispatchRequest<'_>,
+    ) -> Result<Arc<dyn monkey_app::DispatchRun>, EngineError> {
+        let dispatcher = self
+            .current
+            .read()
+            .expect("engine binding lock poisoned")
+            .dispatcher
+            .clone()
+            .ok_or_else(|| {
+                EngineError::Unconfigured("no engine configured for dispatch".to_string())
+            })?;
+        dispatcher.start(request)
+    }
+}
+
+struct Unavailable;
+
+impl Engine for Unavailable {
+    fn open(&self, _: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Err(EngineError::Unconfigured(
+            "the engine is unavailable; open setup for details".to_string(),
+        ))
+    }
+}
+
+pub fn unavailable() -> Started {
+    Started {
+        engine: Arc::new(Unavailable),
+        omp: None,
+        dispatcher: None,
+    }
+}
+
 /// Reads `[engine]` and starts what it names.
 pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
     match EngineConfig::load(state).map_err(|error| error.to_string())? {
@@ -42,11 +220,10 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
                 work_dir: state.to_path_buf(),
                 ..monkey_omp::EngineConfig::default()
             };
-            let engine = Arc::new(
-                monkey_omp::OmpEngine::start(config).map_err(|error| error.to_string())?,
-            );
-            let dispatcher = monkey_omp::OmpDispatcher::new(&engine)
-                .map_err(|error| error.to_string())?;
+            let engine =
+                Arc::new(monkey_omp::OmpEngine::start(config).map_err(|error| error.to_string())?);
+            let dispatcher =
+                monkey_omp::OmpDispatcher::new(&engine).map_err(|error| error.to_string())?;
             Ok(Started {
                 engine: Arc::clone(&engine) as Arc<dyn Engine>,
                 omp: Some(engine),
@@ -64,11 +241,36 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
     }
 }
 
+pub fn start_managed(
+    state: &Path,
+    selector: &str,
+    key_file: &Path,
+    agent_dir: &Path,
+    overlay: Option<PathBuf>,
+) -> Result<Started, String> {
+    let config = monkey_omp::EngineConfig {
+        bin: omp_bin(),
+        model: selector.to_string(),
+        agent_dir: agent_dir.to_path_buf(),
+        key_file: key_file.to_path_buf(),
+        work_dir: state.to_path_buf(),
+        overlay,
+        ..monkey_omp::EngineConfig::default()
+    };
+    let engine = Arc::new(monkey_omp::OmpEngine::start(config).map_err(|e| e.to_string())?);
+    let dispatcher = monkey_omp::OmpDispatcher::new(&engine).map_err(|e| e.to_string())?;
+    Ok(Started {
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: Some(engine),
+        dispatcher: Some(Arc::new(dispatcher)),
+    })
+}
+
 /// The `omp` executable: `$MONKEY_OMP`, else a bun global install, else `PATH`.
 ///
 /// A daemon has no shell startup file, so the bun install is named explicitly
 /// rather than hoped for.
-fn omp_bin() -> PathBuf {
+pub(crate) fn omp_bin() -> PathBuf {
     if let Some(path) = std::env::var_os("MONKEY_OMP") {
         return PathBuf::from(path);
     }
@@ -163,5 +365,45 @@ fn from_model(error: ModelError) -> EngineError {
     match error {
         ModelError::Unconfigured(message) => EngineError::Unconfigured(message),
         other => EngineError::Failed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn version_check_handles_pinned_incompatible_missing_error_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("omp");
+        let write = |script: &str| {
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        assert_eq!(
+            check_version_at(&binary, Duration::from_millis(100)),
+            VersionStatus::Missing
+        );
+        write("#!/bin/sh\nprintf 'omp/19.6.1\\n'\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Ok
+        );
+        write("#!/bin/sh\nprintf 'omp/99.0.0\\n'\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Incompatible
+        );
+        write("#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_secs(1)),
+            VersionStatus::Error
+        );
+        write("#!/bin/sh\nexec sleep 2\n");
+        assert_eq!(
+            check_version_at(&binary, Duration::from_millis(50)),
+            VersionStatus::Timeout
+        );
     }
 }

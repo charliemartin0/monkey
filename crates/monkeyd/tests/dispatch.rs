@@ -130,6 +130,7 @@ fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
+        binding: None,
         clock,
         live: Arc::new(Live::new()),
         dispatches,

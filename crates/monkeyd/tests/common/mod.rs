@@ -27,10 +27,18 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(state: &Path) -> Daemon {
+        Self::start_with_omp(state, None)
+    }
+
+    pub fn start_with_omp(state: &Path, omp: Option<&Path>) -> Daemon {
         let state = state.to_path_buf();
         let log = state.with_extension("monkeyd.log");
         let file = File::create(&log).expect("log file");
-        let child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        if let Some(omp) = omp {
+            command.env("MONKEY_OMP", omp);
+        }
+        let child = command
             .arg("--state")
             .arg(&state)
             .arg("serve")
@@ -245,8 +253,7 @@ fn answer(stream: TcpStream, requests: &Mutex<Vec<Recorded>>, reply: &Mutex<Stri
         }
     }
     body.truncate(length);
-    let body: serde_json::Value =
-        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     requests.lock().unwrap().push(Recorded { headers, body });
 
     gate.pass();

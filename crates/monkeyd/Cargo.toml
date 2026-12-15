@@ -17,10 +17,13 @@ monkey-fs = { path = "../monkey-fs" }
 monkey-omp = { path = "../monkey-omp" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
 toml = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 ureq = "2"
+url = "2"
+tempfile = "3"
 rpassword = "7"
 base64 = { workspace = true }
 

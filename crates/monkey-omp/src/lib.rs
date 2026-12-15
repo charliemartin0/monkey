@@ -31,24 +31,7 @@ use crate::project::{Projection, draft};
 
 pub use codec::{CodecError, Decoder, Frame as WireFrame, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
 pub use dispatch::{OmpDispatcher, output_schema, parse_result};
-pub use project::{
-    Projection as RosterProjection, ask_kind, draft as ask_draft, is_dismissed,
-};
-
-/// Provider keys that must never reach the child: a stray one silently moved a
-/// session to another provider in the spike.
-const STRIPPED_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "XAI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GROQ_API_KEY",
-    "MISTRAL_API_KEY",
-    "CEREBRAS_API_KEY",
-];
+pub use project::{Projection as RosterProjection, ask_kind, draft as ask_draft, is_dismissed};
 
 /// Everything the adapter needs to start a child.
 #[derive(Debug, Clone)]
@@ -251,10 +234,7 @@ impl Engine for OmpEngine {
 
 /// The folder a session works in: the project's first root.
 fn project_root(roots: &[String]) -> Option<PathBuf> {
-    roots
-        .iter()
-        .map(PathBuf::from)
-        .find(|root| root.is_dir())
+    roots.iter().map(PathBuf::from).find(|root| root.is_dir())
 }
 
 /// Reads the key file (refusing a file other users can read), finds the
@@ -263,7 +243,8 @@ fn project_root(roots: &[String]) -> Option<PathBuf> {
 fn prepare(config: &EngineConfig) -> Result<Prepared, EngineError> {
     if config.model.trim().is_empty() {
         return Err(EngineError::Unconfigured(
-            "no engine model: write [engine] model = \"provider/model-id\" in config.toml".to_string(),
+            "no engine model: write [engine] model = \"provider/model-id\" in config.toml"
+                .to_string(),
         ));
     }
     if config.agent_dir.as_os_str().is_empty() {
@@ -280,9 +261,7 @@ fn prepare(config: &EngineConfig) -> Result<Prepared, EngineError> {
     let key = read_key(&config.key_file)?;
     let key_envs = key_envs(&config.agent_dir)?;
 
-    let overlay = config
-        .agent_dir
-        .join("monkey-law.yml");
+    let overlay = config.agent_dir.join("monkey-law.yml");
     fs::write(&overlay, LAW_OVERLAY).map_err(|error| {
         EngineError::Unconfigured(format!("cannot write {}: {error}", overlay.display()))
     })?;
@@ -312,17 +291,25 @@ fn prepare(config: &EngineConfig) -> Result<Prepared, EngineError> {
         ),
         ("PI_NO_SYNC_OUTPUT".to_string(), "1".to_string()),
         ("PI_NO_TITLE".to_string(), "1".to_string()),
+        ("OTEL_SDK_DISABLED".to_string(), "true".to_string()),
     ];
+    for name in ["HOME", "TZ"] {
+        if let Ok(value) = std::env::var(name) {
+            env.push((name.to_string(), value));
+        }
+    }
     for name in key_envs {
         env.push((name, key.clone()));
     }
-    if let Some(dir) = config.bin.parent() {
-        let path = std::env::var("PATH").unwrap_or_default();
-        env.push((
-            "PATH".to_string(),
-            format!("{}:{path}", dir.to_string_lossy()),
-        ));
-    }
+    let bin_dir = config
+        .bin
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let path = bin_dir.map_or_else(
+        || "/usr/local/bin:/usr/bin:/bin".to_string(),
+        |dir| format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display()),
+    );
+    env.push(("PATH".to_string(), path));
     Ok(Prepared {
         bin: config.bin.clone(),
         args,
@@ -465,22 +452,30 @@ fn key_envs(agent_dir: &Path) -> Result<Vec<String>, EngineError> {
         if key.trim() != "apiKey" {
             continue;
         }
-        let value = value.trim().trim_matches(['"', '\'']).trim_start_matches('$');
+        let value = value
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim_start_matches('$');
         if value.is_empty() {
             continue;
         }
-        let valid = value
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| {
-                byte == b'_'
-                    || byte.is_ascii_alphanumeric()
-                        && !(index == 0 && byte.is_ascii_digit())
-            });
-        if !valid {
+        let valid = value.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphanumeric() && !(index == 0 && byte.is_ascii_digit())
+        });
+        if !valid
+            || value.starts_with("PI_")
+            || value.starts_with("OMP_")
+            || value.starts_with("LD_")
+            || value.starts_with("DYLD_")
+            || value.starts_with("NODE_")
+            || value.starts_with("BUN_")
+            || matches!(
+                value,
+                "PATH" | "HOME" | "TZ" | "ENV" | "BASH_ENV" | "OTEL_SDK_DISABLED"
+            )
+        {
             return Err(EngineError::Unconfigured(format!(
-                "{} names apiKey {value:?}, which is not an environment variable name; \
-                 a literal key in models.yml would write the secret to disk",
+                "{} names an invalid or reserved apiKey environment variable",
                 path.display()
             )));
         }
@@ -635,25 +630,26 @@ impl OmpSession {
             command.arg("--session-id").arg(&self.session_id);
         }
         command.arg("--append-system-prompt").arg(&self.system);
+        command.env_clear();
         for (name, value) in &self.prepared.env {
             command.env(name, value);
-        }
-        for name in STRIPPED_ENV {
-            command.env_remove(name);
         }
         grouped(&mut command);
         let mut child = command.spawn().map_err(|error| {
             EngineError::Spawn(format!("{}: {error}", self.prepared.bin.display()))
         })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            EngineError::Spawn("the engine gave no stdin".to_string())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            EngineError::Spawn("the engine gave no stdout".to_string())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            EngineError::Spawn("the engine gave no stderr".to_string())
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stdout".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| EngineError::Spawn("the engine gave no stderr".to_string()))?;
         let stdin = Arc::new(Mutex::new(stdin));
         let tail = Arc::new(Mutex::new(String::new()));
         drain(stderr, Arc::clone(&tail));
@@ -737,7 +733,10 @@ impl OmpSession {
         };
         let running = self.running.lock().expect("session lock poisoned");
         let running = running.as_ref().ok_or(EngineError::Closed)?;
-        write_line(&running.stdin, &codec::ui_response(&pending.request, response))
+        write_line(
+            &running.stdin,
+            &codec::ui_response(&pending.request, response),
+        )
     }
 
     fn stderr_tail(&self) -> String {
@@ -753,7 +752,8 @@ impl OmpSession {
 impl Session for OmpSession {
     fn prompt(&self, text: &str) -> Result<(), EngineError> {
         self.touch();
-        self.request("prompt", json!({ "message": text })).map(|_| ())
+        self.request("prompt", json!({ "message": text }))
+            .map(|_| ())
     }
 
     fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
@@ -1031,7 +1031,10 @@ fn handle_dialog(
     }
     if is_dismissed(&ui.method) {
         if matches!(ui.method.as_str(), "form" | "ask") {
-            let _ = write_line(stdin, &codec::ui_response(&ui.id, json!({ "cancelled": true })));
+            let _ = write_line(
+                stdin,
+                &codec::ui_response(&ui.id, json!({ "cancelled": true })),
+            );
         }
         return;
     }
@@ -1042,16 +1045,13 @@ fn handle_dialog(
         *minted += 1;
         Id::parse(format!("ask-{minted}")).expect("a minted ask id is valid")
     });
-    wire.asks
-        .lock()
-        .expect("asks lock poisoned")
-        .insert(
-            ask.as_str().to_string(),
-            Pending {
-                request: ui.id.clone(),
-                kind,
-            },
-        );
+    wire.asks.lock().expect("asks lock poisoned").insert(
+        ask.as_str().to_string(),
+        Pending {
+            request: ui.id.clone(),
+            kind,
+        },
+    );
     if let Some(draft) = draft(ask, ui) {
         let _ = outbox.send(EngineEvent::Ask(draft));
     }
@@ -1076,7 +1076,10 @@ mod tree_tests {
     fn alive(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => {
-                let state = stat.rsplit(')').next().and_then(|rest| rest.trim().chars().next());
+                let state = stat
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.trim().chars().next());
                 state != Some('Z')
             }
             Err(_) => false,
