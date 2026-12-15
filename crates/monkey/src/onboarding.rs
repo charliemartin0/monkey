@@ -292,11 +292,12 @@ pub struct Flow {
     pub pending: Option<Action>,
     pub busy: bool,
     pub omp_notice: Option<OmpNotice>,
+    focus: Option<&'static str>,
 }
 
 impl Flow {
     pub fn new(bootstrap: &Value, config: &Value, rerun: bool) -> Result<Self, &'static str> {
-        Ok(Self {
+        let mut flow = Self {
             step: Step::from_bootstrap(bootstrap)?,
             rerun,
             engine: Fields::from_config(&config["engine"], true),
@@ -307,7 +308,48 @@ impl Flow {
             pending: None,
             busy: false,
             omp_notice: omp_notice(&config["engine"]["omp"]),
-        })
+            focus: None,
+        };
+        flow.focus = flow.first_focus();
+        Ok(flow)
+    }
+
+    /// The field a step puts the keyboard in when it opens: the first one with nothing in it,
+    /// so focus marks where typing goes. A prefilled step keeps focus on its first field.
+    fn first_focus(&self) -> Option<&'static str> {
+        fn empty(fields: &[(&'static str, &TextEdit)]) -> Option<&'static str> {
+            fields
+                .iter()
+                .find(|(_, edit)| edit.text.trim().is_empty())
+                .map(|(key, _)| *key)
+        }
+        match self.step {
+            Step::Engine => Some(
+                empty(&[
+                    ("setup-url", &self.engine.base_url),
+                    ("setup-model", &self.engine.model),
+                    ("setup-context", &self.engine.context_window),
+                    ("setup-output", &self.engine.max_output_tokens),
+                    ("setup-key", &self.engine.key_file),
+                ])
+                .unwrap_or("setup-url"),
+            ),
+            Step::Image => Some(
+                empty(&[
+                    ("setup-url", &self.image.base_url),
+                    ("setup-model", &self.image.model),
+                    ("setup-key", &self.image.key_file),
+                ])
+                .unwrap_or("setup-url"),
+            ),
+            Step::Project => Some("setup-folder"),
+            Step::Configured => None,
+        }
+    }
+
+    /// The focus this step owes the window, once.
+    pub fn take_focus(&mut self) -> Option<&'static str> {
+        self.focus.take()
     }
 
     /// The Cancel control: a request to leave without writing. Busy setup ignores it, as the button does.
@@ -346,6 +388,7 @@ impl Flow {
                 if matches!(action, Action::Save(Section::Engine, _)) {
                     self.omp_notice = omp_notice(&response["engine"]["omp"]);
                 }
+                let before = self.step;
                 self.step = if matches!(action, Action::Save(Section::Engine, _)) && self.omp_notice.is_some() {
                     Step::Engine
                 } else if self.rerun {
@@ -356,8 +399,16 @@ impl Flow {
                 } else {
                     Step::from_bootstrap(&response["bootstrap"])?
                 };
+                // A step that stayed put keeps the person where they were; only a new step
+                // takes the keyboard.
+                if self.step != before {
+                    self.focus = self.first_focus();
+                }
             }
-            Action::Project(_) => self.step = Step::Configured,
+            Action::Project(_) => {
+                self.step = Step::Configured;
+                self.focus = self.first_focus();
+            }
             Action::Cancel | Action::Complete => {}
         }
         Ok(())
@@ -405,6 +456,7 @@ impl Flow {
                 Step::Project => Step::Image,
                 other => other,
             };
+            self.focus = self.first_focus();
         }
     }
 }
@@ -444,7 +496,8 @@ fn field<S: FlowHost>(key: &'static str, title: &'static str, edit: &TextEdit, b
         "setup-url" => "Enter an endpoint URL",
         "setup-model" => "Enter a model ID",
         "setup-key" => "Enter an absolute key file path",
-        "setup-context" | "setup-output" => "Required",
+        "setup-context" => "Enter the model's context window",
+        "setup-output" => "Enter the maximum output size",
         _ => "Enter an absolute folder path",
     };
     col().key(format!("{key}-group")).w_full().gap(4.0)
@@ -488,7 +541,7 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
                 (|s| &mut s.image.base_url, |s| &mut s.image.model, |s| &mut s.image.key_file)
             };
             body = body.child(label("setup-description", if flow.step == Step::Image {
-                "Optional. Skip to keep any existing image endpoint."
+                "Optional. Images use their own key file, separate from the text model's; enter its path, or skip to keep any existing image endpoint."
             } else {
                 "Connect a text model. Enter the path to a local key file, not the key itself."
             }));
@@ -673,6 +726,27 @@ mod tests {
         flow.save();
         assert_eq!(flow.error.as_ref().unwrap().reason, "exceeds_context_window");
         assert!(flow.take_action().is_none());
+    }
+
+    #[test]
+    fn each_step_opens_in_its_first_empty_field() {
+        let mut fresh = config("engine");
+        fresh["engine"] = json!({"key":{"path":"/state/model.key","set":false,"usable":false}});
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &fresh, false).unwrap();
+        assert_eq!(flow.take_focus(), Some("setup-url"));
+        assert_eq!(flow.take_focus(), None, "the request is made once");
+
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &config("engine"), false).unwrap();
+        flow.engine.max_output_tokens = TextEdit::default();
+        assert_eq!(flow.first_focus(), Some("setup-output"), "an empty limit comes before the key path");
+
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"project"}), &config("project"), false).unwrap();
+        assert_eq!(flow.take_focus(), Some("setup-folder"));
+        flow.back();
+        assert_eq!(flow.take_focus(), Some("setup-url"), "going back focuses the step it returns to");
+
+        let flow = Flow::new(&json!({"state":"configured","step":null}), &config("engine"), false).unwrap();
+        assert_eq!(flow.first_focus(), None);
     }
 
     #[test]

@@ -7,9 +7,10 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use monkey_app::{Clock, DispatchRun, Dispatcher, StoreError, UseCaseError, use_cases};
+use monkey_app::{Clock, DispatchRun, Dispatcher, ProjectStore, StoreError, UseCaseError, use_cases};
 use monkey_domain::Dispatch;
 use monkey_fs::FsStore;
 
@@ -18,11 +19,31 @@ pub struct Dispatches {
     clock: Arc<dyn Clock>,
     dispatcher: Option<Arc<dyn Dispatcher>>,
     runs: Mutex<HashMap<String, Arc<dyn DispatchRun>>>,
+    starting: AtomicUsize,
 }
 
 impl Dispatches {
+    pub fn propose_bot(
+        &self,
+        thread: &str,
+        pattern: &str,
+        name: &str,
+        charter: &str,
+        evidence: &[String],
+    ) -> Result<monkey_domain::Proposal, UseCaseError> {
+        use_cases::file_bot_proposal(
+            &*self.store,
+            &*self.clock,
+            thread,
+            pattern,
+            name,
+            charter,
+            evidence,
+        )
+    }
+
     pub fn running(&self) -> usize {
-        self.runs.lock().expect("dispatch lock poisoned").len()
+        self.starting.load(Ordering::SeqCst) + self.runs.lock().expect("dispatch lock poisoned").len()
     }
 
     pub fn new(
@@ -35,7 +56,65 @@ impl Dispatches {
             clock,
             dispatcher,
             runs: Mutex::new(HashMap::new()),
+            starting: AtomicUsize::new(0),
         }
+    }
+
+    pub fn start_promptly(
+        self: &Arc<Self>,
+        bot: &str,
+        project: &str,
+        instruction: &str,
+        thread: &str,
+    ) -> Result<Dispatch, UseCaseError> {
+        let dispatcher = self.dispatcher.clone().ok_or_else(|| {
+            UseCaseError::from(monkey_app::EngineError::Unconfigured(
+                "no engine configured for dispatch".to_string(),
+            ))
+        })?;
+        let dispatch = use_cases::file_dispatch(&*self.store, &*self.clock, bot, project, instruction, Some(thread))?;
+        let this = Arc::clone(self);
+        let filed = dispatch.clone();
+        self.starting.fetch_add(1, Ordering::SeqCst);
+        let spawn = thread::Builder::new()
+            .name(format!("dispatch-{}", dispatch.id()))
+            .spawn(move || {
+                let created = use_cases::launch_dispatch(&*this.store, dispatcher.as_ref(), filed.clone());
+                match created {
+                    Ok(created) => {
+                        if let Some(run) = created.run {
+                            this.runs.lock().expect("dispatch lock poisoned").insert(filed.id().to_string(), Arc::clone(&run));
+                            this.starting.fetch_sub(1, Ordering::SeqCst);
+                            if let Ok(current) = use_cases::dispatch(&*this.store, filed.id().as_str())
+                                && current.state().is_terminal()
+                            {
+                                let _ = run.cancel("dispatch already ended");
+                            }
+                            if let Err(error) = use_cases::drive_dispatch(&*this.store, &*this.clock, &created.dispatch, run.as_ref(), use_cases::DISPATCH_TIMEOUT) {
+                                eprintln!("monkeyd: dispatch {} stopped: {error}", filed.id());
+                            }
+                            this.runs.lock().expect("dispatch lock poisoned").remove(filed.id().as_str());
+                        } else {
+                            this.starting.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(error) => {
+                        let mut failed = filed;
+                        if failed.fail(format!("the engine did not start it: {error}"), None).is_ok() {
+                            let _ = this.store.save_live_dispatch(&failed);
+                        }
+                        this.starting.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        if let Err(error) = spawn {
+            self.starting.fetch_sub(1, Ordering::SeqCst);
+            let mut failed = dispatch.clone();
+            failed.fail(format!("cannot start the dispatch thread: {error}"), None)?;
+            self.store.save_live_dispatch(&failed)?;
+            return Err(UseCaseError::from(StoreError::Failed(format!("cannot start the dispatch thread: {error}"))));
+        }
+        Ok(dispatch)
     }
 
     /// Files one dispatch and drives it on its own thread. The record comes back

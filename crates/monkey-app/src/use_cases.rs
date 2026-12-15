@@ -3,14 +3,14 @@
 //! No filesystem, no HTTP, no clock of its own: everything outside this crate is
 //! a port.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
-    DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan, Project, Proposal, Role, Routine,
-    SessionId, Thread, Timestamp,
+    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueStatus, Part, Plan,
+    Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::live::{self, Activity, Live, LiveView};
@@ -161,9 +161,186 @@ pub fn create_bot(
         }
         .into());
     }
-    let bot = Bot::start(new_id(clock)?, name, kind, charter)?;
+    create_bot_with_id(store, new_id(clock)?, name, kind, charter)
+}
+
+fn create_bot_with_id(
+    store: &dyn ProjectStore,
+    id: Id,
+    name: &str,
+    kind: BotKind,
+    charter: &str,
+) -> Result<Bot, UseCaseError> {
+    if kind == BotKind::Root {
+        return Err(StoreError::Invalid {
+            what: "bot",
+            why: "there is exactly one root bot, and the store creates it".to_string(),
+        }
+        .into());
+    }
+    let bot = Bot::start(id, name, kind, charter)?;
     store.save_bot(&bot)?;
     Ok(bot)
+}
+
+/// Files a proposal from a root thread, citing distinct entries in that thread.
+pub fn file_bot_proposal(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    thread: &str,
+    pattern: &str,
+    name: &str,
+    charter: &str,
+    entries: &[String],
+) -> Result<Proposal, UseCaseError> {
+    let root = store
+        .bots()?
+        .into_iter()
+        .find(Bot::is_root)
+        .ok_or_else(|| StoreError::Failed("root bot missing".into()))?;
+    let thread_id = Id::parse(thread)?;
+    let transcript = store.thread(root.id(), &thread_id)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut evidence = Vec::new();
+    for entry in entries {
+        let citation = entry.trim();
+        if citation.is_empty() {
+            return Err(StoreError::Invalid {
+                what: "proposal",
+                why: "evidence cannot be empty".into(),
+            }
+            .into());
+        }
+        let found = transcript
+            .entries()
+            .iter()
+            .find(|known| {
+                !seen.contains(known.id())
+                    && (known.id().as_str() == citation || known.text().contains(citation))
+            })
+            .ok_or_else(|| StoreError::Invalid {
+                what: "proposal",
+                why: "evidence must cite distinct text entries in the root thread".into(),
+            })?;
+        let entry_id = found.id().clone();
+        seen.insert(entry_id.clone());
+        evidence.push(Evidence::new(
+            EvidenceSource::Thread {
+                thread: thread_id.clone(),
+                entry: entry_id,
+            },
+            found.at(),
+            found.text(),
+        )?);
+    }
+    let ask_id = new_id(clock)?;
+    let proposal = Proposal::start(new_id(clock)?, pattern, evidence, charter, ask_id.clone())?
+        .with_name(name)?;
+    let detail = format!(
+        "{}\n\nEvidence:\n{}",
+        proposal.charter(),
+        proposal
+            .evidence()
+            .iter()
+            .map(|row| {
+                let EvidenceSource::Thread { thread, entry } = &row.source else {
+                    unreachable!("a filed proposal cites thread entries")
+                };
+                format!("{thread}/{entry}: {}", row.line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let ask = Ask::new(
+        ask_id,
+        clock.now(),
+        format!("Create a bot: {}", proposal.name()),
+        Some(detail),
+        vec!["Accept".into()],
+        false,
+    )?;
+    store.save_proposal(root.id(), &proposal)?;
+    store.save_ask(root.id(), &thread_id, &ask)?;
+    Ok(proposal)
+}
+
+static PROPOSAL_DECISION: Mutex<()> = Mutex::new(());
+
+fn decide_proposal(
+    store: &dyn ProjectStore,
+    bot: &Id,
+    thread: &Id,
+    ask: &Id,
+    accept: bool,
+) -> Result<Option<Ask>, UseCaseError> {
+    let _guard = PROPOSAL_DECISION.lock().expect("proposal lock poisoned");
+    let Some(mut proposal) = store.proposals(bot)?.into_iter().find(|item| item.ask() == ask) else {
+        return Ok(None);
+    };
+    let mut stored = store.ask(bot, thread, ask)?;
+    let desired = if accept {
+        ProposalState::Accepted
+    } else {
+        ProposalState::Dismissed
+    };
+    if proposal.state() != ProposalState::Open && proposal.state() != desired {
+        return Err(StoreError::Invalid {
+            what: "proposal",
+            why: "proposal already resolved differently".into(),
+        }
+        .into());
+    }
+    if !accept && proposal.state() == ProposalState::Open {
+        match store.bot(proposal.id()) {
+            Ok(_) => {
+                return Err(StoreError::Invalid {
+                    what: "proposal",
+                    why: "acceptance is already in progress; retry accept".into(),
+                }
+                .into());
+            }
+            Err(StoreError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if accept {
+        match store.bot(proposal.id()) {
+            Ok(existing)
+                if existing.name() == proposal.name()
+                    && existing.charter() == proposal.charter()
+                    && existing.kind() == BotKind::Specialist => {}
+            Ok(_) => {
+                return Err(StoreError::Invalid {
+                    what: "proposal",
+                    why: "bot identity already in use".into(),
+                }
+                .into());
+            }
+            Err(StoreError::NotFound { .. }) => {
+                create_bot_with_id(
+                    store,
+                    proposal.id().clone(),
+                    proposal.name(),
+                    BotKind::Specialist,
+                    proposal.charter(),
+                )?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if proposal.state() == ProposalState::Open {
+        proposal.resolve(desired)?;
+        store.save_proposal(bot, &proposal)?;
+    }
+    if stored.resolution().is_open() {
+        if accept {
+            stored.answer("Accept")?;
+        } else {
+            stored.decline()?;
+        }
+        store.save_ask(bot, thread, &stored)?;
+    }
+    Ok(Some(stored))
 }
 
 pub fn threads(store: &dyn ProjectStore) -> Result<Vec<Thread>, UseCaseError> {
@@ -556,7 +733,24 @@ pub fn answer_ask(
 ) -> Result<Ask, UseCaseError> {
     let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
+    let ask_id = Id::parse(ask)?;
+    if value == "Accept"
+        && let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, true)?
+    {
+        return Ok(decided);
+    }
+    if store
+        .proposals(&bot_id)?
+        .iter()
+        .any(|proposal| proposal.ask() == &ask_id)
+    {
+        return Err(StoreError::Invalid {
+            what: "proposal",
+            why: "answer must be Accept or decline".into(),
+        }
+        .into());
+    }
+    let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
     stored.answer(value)?;
     let value = stored
         .resolution()
@@ -579,7 +773,11 @@ pub fn decline_ask(
 ) -> Result<Ask, UseCaseError> {
     let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
+    let ask_id = Id::parse(ask)?;
+    if let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, false)? {
+        return Ok(decided);
+    }
+    let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
     stored.decline()?;
     let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
     session.decline(stored.id())?;
@@ -1096,6 +1294,18 @@ pub fn create_dispatch(
     instruction: &str,
     thread: Option<&str>,
 ) -> Result<Created, UseCaseError> {
+    let dispatch = file_dispatch(store, clock, bot, project, instruction, thread)?;
+    launch_dispatch(store, dispatcher, dispatch)
+}
+
+pub fn file_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+) -> Result<Dispatch, UseCaseError> {
     let bot = store.bot(&Id::parse(bot)?)?;
     let project = store.project(&Id::parse(project)?)?;
     if !bot.may_act_in(&project) {
@@ -1128,7 +1338,7 @@ pub fn create_dispatch(
         None => None,
     };
 
-    let mut dispatch = Dispatch::start(
+    let dispatch = Dispatch::start(
         new_id(clock)?,
         bot.id().clone(),
         handing,
@@ -1137,7 +1347,22 @@ pub fn create_dispatch(
         clock.now(),
     )?;
     store.save_dispatch(&dispatch)?;
+    Ok(dispatch)
+}
 
+pub fn launch_dispatch(
+    store: &dyn ProjectStore,
+    dispatcher: &dyn Dispatcher,
+    mut dispatch: Dispatch,
+) -> Result<Created, UseCaseError> {
+    if store.dispatch(dispatch.id())?.state().is_terminal() {
+        return Ok(Created { dispatch: store.dispatch(dispatch.id())?, run: None });
+    }
+    let bot = store.bot(dispatch.bot())?;
+    let project_id = dispatch.project().ok_or_else(|| StoreError::Invalid {
+        what: "dispatch", why: "dispatch has no project".to_string()
+    })?;
+    let project = store.project(project_id)?;
     let rules = store.rules(&bot, Some(&project))?;
     let run = match dispatcher.start(&DispatchRequest {
         dispatch: &dispatch,
@@ -1150,7 +1375,7 @@ pub fn create_dispatch(
             // The record is the answer: a dispatch the engine would not start is
             // failed with the reason, not a missing row.
             dispatch.fail(format!("the engine did not start it: {error}"), None)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,
@@ -1160,12 +1385,16 @@ pub fn create_dispatch(
     match DispatchEngine::new(run.session()) {
         Ok(engine) => {
             dispatch.begin(engine)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
+            if dispatch.state().is_terminal() {
+                run.park();
+                return Ok(Created { dispatch, run: None });
+            }
         }
         Err(error) => {
             run.park();
             dispatch.fail(format!("the engine named no session: {error}"), None)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,
@@ -1467,11 +1696,68 @@ pub fn catch_up(
         ));
     }
     if lines.is_empty() {
-        lines.push("Nothing has changed since you were last here.".to_string());
+        lines.push(NOTHING_CHANGED.to_string());
     }
     let text = lines.join("\n");
     store.save_catch_up(bot.id(), &text)?;
     Ok(text)
+}
+
+/// What a catch-up says when its facts hold nothing: the sentence every catch-up
+/// starts with. It is a claim of stillness, not news.
+pub const NOTHING_CHANGED: &str = "Nothing has changed since you were last here.";
+
+fn is_news(catch_up: &str) -> bool {
+    let catch_up = catch_up.trim();
+    !catch_up.is_empty() && catch_up != NOTHING_CHANGED
+}
+
+/// The line home opens with, made to agree with the band beneath it.
+///
+/// A bot's catch-up is rewritten when one of its own turns settles, so a project
+/// bot's turn or a plan at its gate leaves the root's file behind, still saying
+/// nothing has changed while the band under it holds rows. The band is composed
+/// on this read and is the newer truth: a still line takes the band's count.
+fn change_line(stored: String, changed: &HomeChanged) -> String {
+    if is_news(&stored) {
+        return stored;
+    }
+    let bots = changed
+        .bots
+        .iter()
+        .filter(|bot| is_news(&bot.catch_up))
+        .count();
+    let dispatches = changed.dispatches.len();
+    let plans = changed.plans.len();
+    if bots + dispatches + plans == 0 {
+        return stored;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if bots > 0 {
+        parts.push(format!("{bots} {} with news", counted(bots, "bot", "bots")));
+    }
+    if dispatches > 0 {
+        parts.push(format!(
+            "{dispatches} {}",
+            counted(dispatches, "dispatch", "dispatches")
+        ));
+    }
+    if plans > 0 {
+        parts.push(format!("{plans} {} at a gate", counted(plans, "plan", "plans")));
+    }
+    format!("{} since you were last here.", joined(&parts))
+}
+
+fn counted<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+fn joined(parts: &[String]) -> String {
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        n => format!("{} and {}", parts[..n - 1].join(", "), parts[n - 1]),
+    }
 }
 
 fn first_line(text: &str) -> String {
@@ -1585,12 +1871,16 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
     let mut changed = HomeChanged::default();
     for bot in bots.iter().filter(|bot| !bot.is_root()) {
         let known = store.catch_up(bot.id())?;
+        let catch_up = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
         changed.bots.push(HomeBot {
             bot: bot.id().clone(),
             name: bot.name().to_string(),
             kind: bot.kind(),
             avatar: store.avatar(bot.id())?,
-            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            // A bot with nothing to report is not a row: the window draws a row
+            // per non-empty catch-up, and a row that says nothing changed would
+            // put the band's own list against its summary.
+            catch_up: if is_news(&catch_up) { catch_up } else { String::new() },
             updated_at: known.and_then(|known| known.at),
         });
     }
@@ -1662,9 +1952,10 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
 
     let root_line = root.as_ref().map(|root| {
         let known = store.catch_up(root.id()).ok().flatten();
+        let stored = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
         HomeRoot {
             bot: root.id().clone(),
-            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            catch_up: change_line(stored, &changed),
             updated_at: known.and_then(|known| known.at),
         }
     });

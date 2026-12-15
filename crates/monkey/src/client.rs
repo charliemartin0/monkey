@@ -17,6 +17,10 @@ pub struct UnixBackend {
     avatars: Mutex<AvatarCache>,
     bot_send: Mutex<()>,
     root_target: Mutex<Option<(String, Option<String>)>>,
+    /// The dispatches the daemon holds outside any conversation. A thread read filters to
+    /// the handing thread, and `monkeyd dispatch new` without `--thread` has none, so these
+    /// are read from the daemon's own list and kept here for the root conversation.
+    threadless: Mutex<Vec<crate::state::ConversationDispatch>>,
 }
 
 impl UnixBackend {
@@ -29,7 +33,68 @@ impl UnixBackend {
             avatars: Mutex::new(std::collections::BTreeMap::new()),
             bot_send: Mutex::new(()),
             root_target: Mutex::new(None),
+            threadless: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The dispatches filed with no handing thread, for the project this window shows. They
+    /// belong to a project, so they read in the conversation about that project and not in
+    /// another one's.
+    fn read_threadless(&self, project: Option<&str>) -> Result<Vec<crate::state::ConversationDispatch>, String> {
+        let list = self.get("/dispatches")?;
+        Ok(list["dispatches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["thread"].is_null())
+            .filter(|item| item["project"].as_str() == project)
+            .map(conversation_dispatch)
+            .collect())
+    }
+
+    /// Puts those dispatches where the person will see them: the end of the root
+    /// conversation. Everything else in the thread arrives from the thread's own read.
+    fn attach_threadless(&self, snapshot: &mut Snapshot, project: Option<&str>) {
+        let Ok(list) = self.read_threadless(project) else { return };
+        *self.threadless.lock().expect("threadless lock") = list.clone();
+        let Some(root) = snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.kind == crate::state::BotKind::Root)
+        else {
+            return;
+        };
+        // The thread Home shows: the root bot's own, the one the rail opens.
+        let shown = root.thread.clone();
+        let Some(captain) = snapshot
+            .captains
+            .iter_mut()
+            .find(|captain| captain.id == root.id)
+        else {
+            return;
+        };
+        let at = shown
+            .and_then(|id| captain.threads.iter().position(|thread| thread.id == id))
+            .or_else(|| (!captain.threads.is_empty()).then_some(0));
+        let Some(thread) = at.and_then(|at| captain.threads.get_mut(at)) else {
+            return;
+        };
+        for dispatch in list {
+            thread.live.dispatches.insert(dispatch.id.clone(), dispatch);
+        }
+    }
+
+    /// What a poll carries for those dispatches: the last list read, refreshed while any of
+    /// them is still unsettled. A settled one never changes again, so the poll stops asking.
+    fn threadless_for_poll(&self, project: Option<&str>) -> Vec<crate::state::ConversationDispatch> {
+        let mut held = self.threadless.lock().expect("threadless lock");
+        let unsettled = held
+            .iter()
+            .any(|dispatch| !matches!(dispatch.state.as_str(), "settled" | "failed" | "cancelled"));
+        if unsettled && let Ok(fresh) = self.read_threadless(project) {
+            *held = fresh;
+        }
+        held.clone()
     }
 
     /// The project and thread to show, from `--project` or the only project there is.
@@ -133,7 +198,12 @@ impl UnixBackend {
             let threads: Vec<crate::state::ThreadView> = detail
                 .as_ref()
                 .and_then(|detail| detail["threads"].as_array().cloned())
-                .map(|threads| threads.iter().map(thread_view).collect())
+                .map(|threads| threads.iter().map(|thread| {
+                    let thread_id = thread["id"].as_str().unwrap_or_default();
+                    self.get(&format!("/bots/{id}/threads/{thread_id}"))
+                        .map(|full| thread_view(&full))
+                        .unwrap_or_else(|_| thread_view(thread))
+                }).collect())
                 .unwrap_or_default();
             let project = detail
                 .as_ref()
@@ -197,11 +267,11 @@ impl Backend for UnixBackend {
                     let (bots, captains) = self.bot_surface().ok_or(error)?;
                     let mut snapshot = Snapshot { bots, captains, ..Snapshot::default() };
                     if let Ok(home) = self.get("/home") {
-                        let (bands, proposals, asks) = home_view(&home);
+                        let (bands, asks) = home_view(&home);
                         snapshot.home = bands;
-                        snapshot.proposals = proposals;
-                        snapshot.asks = asks;
+                        snapshot.take_asks(asks);
                     }
+                    self.attach_threadless(&mut snapshot, None);
                     return Ok(snapshot);
                 }
                 return Err(error);
@@ -258,7 +328,6 @@ impl Backend for UnixBackend {
             }),
             bots: Vec::new(),
             home: Default::default(),
-            proposals: Vec::new(),
             project_names: self.names.lock().expect("names lock").clone(),
             captains,
             plan,
@@ -275,11 +344,10 @@ impl Backend for UnixBackend {
         }
         // Home's three bands, in the order the route sequences them.
         if let Ok(home) = self.get("/home") {
-            let (bands, proposals, asks) = home_view(&home);
+            let (bands, asks) = home_view(&home);
             snapshot.home = bands;
-            snapshot.proposals = proposals;
             if !asks.is_empty() {
-                snapshot.asks = asks;
+                snapshot.take_asks(asks);
             }
         }
 
@@ -302,6 +370,7 @@ impl Backend for UnixBackend {
                 }
             }
         }
+        self.attach_threadless(&mut snapshot, Some(&project));
         Ok(snapshot)
     }
 
@@ -315,7 +384,19 @@ impl Backend for UnixBackend {
         if let Some((bot, Some(thread))) = root {
             let row = self.get(&format!("/bots/{bot}/threads/{thread}/live"))?;
             let root_live = live_reply(&json!({ "threads": [row] }));
-            if let Some(reading) = root_live.threads.into_iter().next() {
+            if let Some(mut reading) = root_live.threads.into_iter().next() {
+                // A dispatch filed outside a conversation has no row of its own in any
+                // thread read, so the root conversation's reading carries it here.
+                let threadless = self.threadless_for_poll(project.as_deref());
+                if !threadless.is_empty() {
+                    let mut rows = reading.dispatches.take().unwrap_or_default();
+                    for dispatch in threadless {
+                        if !rows.iter().any(|known| known.id == dispatch.id) {
+                            rows.push(dispatch);
+                        }
+                    }
+                    reading.dispatches = Some(rows);
+                }
                 reply.threads.retain(|known| known.thread != reading.thread);
                 reply.captains.retain(|(id, _)| id != &bot);
                 reply.captains.push((bot, reading.status));
@@ -469,6 +550,8 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                     .unwrap_or_default(),
                 context_percent: view["context_percent"].as_u64().map(|p| p as u8),
                 queued: view["queued"].as_u64().unwrap_or(0) as usize,
+                dispatches: thread["dispatches"].as_array()
+                    .map(|items| items.iter().map(conversation_dispatch).collect()),
             })
         })
         .collect();
@@ -542,90 +625,42 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
         entries,
         // Settled, nothing waiting, nothing queued: the `/live` route says otherwise when
         // the engine runs, and a thread the route never names is a resting one.
-        live: crate::state::LiveView::default(),
+        live: crate::state::LiveView {
+            dispatches: thread["dispatches"].as_array().into_iter().flatten()
+                .map(conversation_dispatch).map(|dispatch| (dispatch.id.clone(), dispatch)).collect(),
+            ..Default::default()
+        },
     }
 }
 
-/// `GET /home` as the window's bands: needs (asks then proposals, in the route's order),
-/// changed (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when
-/// the route carries one, is the same rows the project route answers with — this one has the
-/// bot's name on each.
-fn home_view(
-    home: &Value,
-) -> (
-    crate::state::HomeView,
-    Vec<crate::state::ProposalView>,
-    Vec<crate::state::AskView>,
-) {
+fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
+    use crate::state::{ConversationDispatch, ConversationResult};
+    ConversationDispatch {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        project: value["project"].as_str().unwrap_or_default().to_string(),
+        state: value["state"].as_str().unwrap_or_default().to_string(),
+        reason: value["reason"].as_str().map(str::to_string),
+        result: value["result"].as_object().map(|_| ConversationResult {
+            summary: value["result"]["summary"].as_str().unwrap_or_default().to_string(),
+            changed: strings(&value["result"]["changed"]),
+            findings: strings(&value["result"]["findings"]),
+            questions: strings(&value["result"]["questions"]),
+            report: value["result"]["report"].as_str().map(str::to_string),
+        }),
+    }
+}
+
+/// `GET /home` as the window's bands: needs (the route's asks, in its order), changed
+/// (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when the
+/// route carries one, is the same rows the project route answers with — this one has the
+/// bot's name on each. A proposal is one of those asks: it carries `proposal`, and the
+/// window draws it from the ask.
+fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView>) {
     let asks: Vec<crate::state::AskView> = home["needs"]["asks"]
         .as_array()
         .map(|asks| asks.iter().map(ask_view).collect())
         .unwrap_or_default();
-    let mut proposals = Vec::new();
-    let mut needs_proposals = Vec::new();
-    for value in home["needs"]["proposals"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let id = value["id"].as_str().unwrap_or_default().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let ask = value["ask"].as_str().unwrap_or_default().to_string();
-        // The draft's name is the ask's own title, when the route still lists it.
-        let name = asks
-            .iter()
-            .find(|known| known.id == ask)
-            .map(|known| known.question.clone())
-            .unwrap_or_else(|| {
-                value["charter_draft"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            });
-        needs_proposals.push(id.clone());
-        proposals.push(crate::state::ProposalView {
-            id,
-            pattern: value["pattern"].as_str().unwrap_or_default().to_string(),
-            charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
-            name,
-            ask,
-            evidence: value["evidence"]
-                .as_array()
-                .map(|evidence| {
-                    evidence
-                        .iter()
-                        .filter_map(|row| {
-                            let line = row["line"].as_str().unwrap_or_default().trim();
-                            if line.is_empty() {
-                                return None;
-                            }
-                            let at = row["at"].as_str().unwrap_or_default();
-                            Some(if at.is_empty() {
-                                line.to_string()
-                            } else {
-                                format!("{} · {line}", clock_of(at))
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            state: match value["state"].as_str().unwrap_or("open") {
-                "accepted" => crate::state::ProposalState::Accepted {
-                    at: String::new(),
-                },
-                "dismissed" => crate::state::ProposalState::Dismissed {
-                    at: String::new(),
-                },
-                _ => crate::state::ProposalState::Open,
-            },
-        });
-    }
     let bands = crate::state::HomeView {
         root_bot: home["root"]["bot"].as_str().unwrap_or_default().to_string(),
         root_catch_up: home["root"]["catch_up"]
@@ -637,7 +672,6 @@ fn home_view(
             .map(clock_of)
             .unwrap_or_default(),
         needs_asks: asks.iter().map(|ask| ask.id.clone()).collect(),
-        needs_proposals,
         changed_bots: home["changed"]["bots"]
             .as_array()
             .map(|bots| bots.iter().map(catch_up_view).collect())
@@ -655,7 +689,7 @@ fn home_view(
             .map(|threads| threads.iter().map(thread_brief).collect())
             .unwrap_or_default(),
     };
-    (bands, proposals, asks)
+    (bands, asks)
 }
 
 fn catch_up_view(value: &Value) -> crate::state::BotCatchUp {
@@ -744,6 +778,7 @@ fn part_view(part: &Value) -> crate::state::PartView {
         },
         "tool" => crate::state::PartView::Tool {
             call: part["call"].as_str().unwrap_or_default().to_string(),
+            name: part["name"].as_str().unwrap_or_default().to_string(),
             command: part["command"].as_str().unwrap_or_default().to_string(),
             output: strings(&part["output"]),
             done: part["done"].as_bool().unwrap_or(false),
@@ -865,8 +900,54 @@ fn ask_view(ask: &Value) -> crate::state::AskView {
         approval: ask["approval"].as_bool().unwrap_or(false),
         opened_at: asked_at(ask),
         resolution,
+        proposal: proposal_view(&ask["proposal"]),
         question,
     }
+}
+
+/// The proposal an ask carries, when it carries one. The name is the draft's own; an older
+/// file without one still reads, and the pattern stands in for it.
+fn proposal_view(value: &Value) -> Option<crate::state::ProposalView> {
+    if !value.is_object() {
+        return None;
+    }
+    let pattern = value["pattern"].as_str().unwrap_or_default().to_string();
+    let name = value["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&pattern)
+        .to_string();
+    Some(crate::state::ProposalView {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        name,
+        charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
+        evidence: value["evidence"]
+            .as_array()
+            .map(|evidence| {
+                evidence
+                    .iter()
+                    .filter_map(|row| {
+                        let line = row["line"].as_str().unwrap_or_default().trim();
+                        if line.is_empty() {
+                            return None;
+                        }
+                        Some(crate::state::CitationView {
+                            line: line.to_string(),
+                            thread: row["thread"].as_str().unwrap_or_default().to_string(),
+                            at: row["at"]
+                                .as_str()
+                                .map(crate::state::hhmm)
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        state: crate::state::ProposalState::parse(
+            value["state"].as_str().unwrap_or("open"),
+        ),
+        pattern,
+    })
 }
 
 /// The clock reading a person says: "10:14" out of the wire's ISO moment. Until the route
@@ -885,6 +966,20 @@ mod avatar_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn dispatches_and_tool_identity_survive_transcript_and_live_projection() {
+        let record = json!({"id":"d1","bot":"b1","project":"p1","state":"settled",
+            "reason":null,"result":{"summary":"Finished","changed":["a.rs"],"findings":["Found"],
+            "questions":["Question"],"report":"Long report"}});
+        let thread = thread_view(&json!({"id":"t1","entries":[{"id":"e1","role":"captain",
+            "parts":[{"kind":"tool","call":"c1","name":"monkey.dispatch","command":"",
+            "output":["{\"id\":\"d1\",\"state\":\"queued\"}"]}]}],"dispatches":[record.clone()]}));
+        assert!(matches!(&thread.entries[0].parts[0], crate::state::PartView::Tool { name, .. } if name == "monkey.dispatch"));
+        assert_eq!(thread.live.dispatches["d1"].result.as_ref().unwrap().summary, "Finished");
+        let live = live_reply(&json!({"threads":[{"id":"t1","live":{},"dispatches":[record]}]}));
+        assert_eq!(live.threads[0].dispatches.as_ref().unwrap()[0].result.as_ref().unwrap().report.as_deref(), Some("Long report"));
+    }
 
     #[test]
     fn projectless_root_live_uses_the_same_thread_row_parser() {
@@ -941,6 +1036,48 @@ mod avatar_tests {
     }
 
     #[test]
+    fn a_poll_carries_threadless_dispatches_until_they_settle() {
+        let path = std::env::temp_dir().join(format!("monkey-threadless-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let live = r#"{"id":"t1","bot":"root","status":"idle","open_asks":0,"live":{},"dispatches":[]}"#;
+            let running = r#"{"dispatches":[{"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"running","result":null}]}"#;
+            let failed = r#"{"dispatches":[{"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"failed","reason":"the engine exited","result":null}]}"#;
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+                ("GET /dispatches ", running),
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+                ("GET /dispatches ", failed),
+                // Settled: the poll stops asking the daemon for it.
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.root_target.lock().unwrap() = Some(("root".into(), Some("t1".into())));
+        *backend.threadless.lock().unwrap() = vec![crate::state::ConversationDispatch {
+            id: "d-cli".into(), bot: "b1".into(), state: "queued".into(), ..Default::default()
+        }];
+        let first = backend.poll_live(false).unwrap();
+        assert_eq!(first.threads[0].dispatches.as_ref().unwrap()[0].state, "running");
+        let second = backend.poll_live(false).unwrap();
+        let settled = &second.threads[0].dispatches.as_ref().unwrap()[0];
+        assert_eq!(settled.state, "failed");
+        assert_eq!(settled.reason.as_deref(), Some("the engine exited"));
+        backend.poll_live(false).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn snapshot_reads_root_thread_when_there_are_no_projects() {
         let path = std::env::temp_dir().join(format!("monkey-root-snapshot-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
@@ -950,7 +1087,12 @@ mod avatar_tests {
                 ("GET /projects ", r#"{"projects":[]}"#),
                 ("GET /bots ", r#"{"bots":[{"id":"root","name":"Renamed","kind":"root"}]}"#),
                 ("GET /bots/root ", r#"{"threads":[{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}]}]}"#),
+                ("GET /bots/root/threads/t1 ", r#"{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}],"dispatches":[]}"#),
                 ("GET /home ", r#"{"root":{"bot":"root"}}"#),
+                ("GET /dispatches ", r#"{"dispatches":[
+                    {"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"failed","reason":"the engine exited","result":null},
+                    {"id":"d-handed","bot":"b1","thread":"t9","project":null,"state":"running","result":null}
+                ]}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = String::new();
@@ -963,6 +1105,12 @@ mod avatar_tests {
         assert!(snapshot.project.is_none());
         assert_eq!(snapshot.bots[0].thread.as_deref(), Some("t1"));
         assert_eq!(snapshot.captains[0].threads[0].entries[0].id, "e1");
+        // A dispatch with no handing thread has no row in any thread read: the daemon's own
+        // list is where the root conversation finds it. One handed to another thread stays
+        // with that thread.
+        let dispatches = &snapshot.captains[0].threads[0].live.dispatches;
+        assert_eq!(dispatches["d-cli"].reason.as_deref(), Some("the engine exited"));
+        assert!(!dispatches.contains_key("d-handed"));
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

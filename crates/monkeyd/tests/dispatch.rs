@@ -9,7 +9,7 @@ use monkey_app::ports::{
     DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, Session,
     SessionRequest,
 };
-use monkey_app::{Clock, Live, use_cases};
+use monkey_app::{Clock, Live, ProjectStore, use_cases};
 use monkey_domain::DispatchResult;
 use monkey_fs::FsStore;
 use monkeyd::Dispatches;
@@ -63,6 +63,20 @@ impl Dispatcher for FakeDispatcher {
             receiver: Arc::clone(&self.receiver),
             script: Arc::clone(&self.script),
         }))
+    }
+}
+
+struct GatedDispatcher {
+    inner: Arc<FakeDispatcher>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Dispatcher for GatedDispatcher {
+    fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        self.entered.send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        self.inner.start(request)
     }
 }
 
@@ -190,6 +204,345 @@ fn until_dispatch(api: &Api, id: &str, done: impl Fn(&Value) -> bool) -> Value {
         assert!(Instant::now() < deadline, "the dispatch never said it: {value}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn root_turn_host_call_files_and_projects_dispatch_results() {
+    use monkeyd::engine::{Binding, Started, VersionStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let store = Arc::clone(&fixture.api.store);
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.bot == *root.id())
+        .unwrap()
+        .thread;
+    let engine_dir = tmp.path().join("engine");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    std::fs::write(engine_dir.join("models.yml"), "apiKey: TEST_KEY\n").unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "local-test").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = tmp.path().join("omp-double");
+    std::fs::write(&executable, include_str!("fixtures/host-tool-engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let omp = Arc::new(
+        monkey_omp::OmpEngine::start(monkey_omp::EngineConfig {
+            bin: executable,
+            model: "local/test".into(),
+            agent_dir: engine_dir,
+            key_file: key,
+            work_dir: tmp.path().to_path_buf(),
+            request_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let binding = Arc::new(Binding::new(
+        Started {
+            engine: Arc::clone(&omp) as Arc<dyn Engine>,
+            omp: Some(omp),
+            dispatcher: Some(Arc::clone(&fixture.dispatcher) as Arc<dyn Dispatcher>),
+        },
+        VersionStatus::Ok,
+    ));
+    binding.set_dispatches(&fixture.api.dispatches);
+    let api = Api {
+        store,
+        engine: binding.clone(),
+        omp: None,
+        binding: Some(binding),
+        clock: Arc::new(SystemClock),
+        live: Arc::new(Live::new()),
+        dispatches: Arc::clone(&fixture.api.dispatches),
+        image: Arc::new(monkeyd::Images::new(tmp.path())),
+    };
+    let path = format!("/bots/{}/threads/{}", root.id(), thread);
+    let send = |instruction: &str| {
+        let args =
+            json!({"bot": fixture.bot, "project": fixture.project, "instruction": instruction});
+        let (status, result) = post(
+            &api,
+            &format!("{path}/messages"),
+            json!({"text": args.to_string()}),
+        );
+        assert_eq!(status, 201, "{result}");
+        let transcript = get(&api, &path).1;
+        assert!(transcript["entries"].as_array().unwrap().iter().any(|entry|
+            entry["parts"].as_array().unwrap().iter().any(|part|
+                part["name"] == "monkey.dispatch" && part["output"].as_array().is_some_and(|output| output.iter().any(|line| line.as_str().is_some_and(|line| line.contains("\"id\"")))))), "{transcript}");
+        transcript["dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["assignment"] == instruction)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let failed_id = send("first work");
+    fixture.dispatcher.event(DispatchEvent::Failed {
+        reason: "local failure".into(),
+    });
+    until_dispatch(&api, &failed_id, |d| d["state"] == "failed");
+    let failed = get(&api, &path).1;
+    assert_eq!(
+        failed["dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == failed_id)
+            .unwrap()["reason"],
+        "local failure"
+    );
+
+    let id = send("second work");
+    until_dispatch(&api, &id, |d| d["state"] == "running");
+    let started = get(&api, &path).1;
+    assert_eq!(
+        started["dispatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap()["state"],
+        "running"
+    );
+    let live = get(&api, &format!("{path}/live")).1;
+    assert!(live["dispatches"].as_array().unwrap().iter().any(|d| d["id"] == id && d["state"] == "running"));
+    fixture.dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new("done", vec![], vec!["finding".into()], vec!["Which option?".into()], None).unwrap(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    until_dispatch(&api, &id, |d| d["state"] == "settled");
+    let transcript = get(&api, &path).1;
+    let delivered = transcript["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == id)
+        .unwrap();
+    assert_eq!(delivered["result"]["findings"], json!(["finding"]));
+    assert_eq!(delivered["thread"], thread.as_str());
+    let live = get(&api, &format!("{path}/live")).1;
+    assert!(live["dispatches"].as_array().unwrap().iter().any(|d| d["id"] == id && d["result"]["summary"] == "done"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let asks = use_cases::open_asks(&*api.store).unwrap();
+        if asks.iter().any(|ask| ask.bot.as_str() == fixture.bot && ask.ask.title() == "Which option?") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "dispatch question did not become an ask");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let other_dir = tmp.path().join("other-project");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other = use_cases::create_project(&*api.store, &SystemClock, other_dir.to_str().unwrap()).unwrap();
+    let args = json!({"bot": fixture.bot, "project": other.id().as_str(), "instruction": "not allowed"});
+    let (status, result) = post(&api, &format!("{path}/messages"), json!({"text": args.to_string()}));
+    assert_eq!(status, 201, "{result}");
+    let transcript = get(&api, &path).1;
+    assert_eq!(transcript["dispatches"].as_array().unwrap().len(), 2);
+    assert!(transcript["entries"].as_array().unwrap().iter().any(|entry|
+        entry["parts"].as_array().unwrap().iter().any(|part|
+            part["name"] == "monkey.dispatch" && part["output"].as_array().is_some_and(|lines|
+                lines.iter().any(|line| line.as_str().is_some_and(|line| line.contains("may not act")))))));
+}
+
+#[cfg(unix)]
+#[test]
+fn root_turn_proposals_are_decided_through_their_asks() {
+    use monkey_domain::{Bot, BotKind, Entry, Id, Role, Timestamp};
+    use monkeyd::engine::{Binding, Started, VersionStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let store = Arc::clone(&fixture.api.store);
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.is_root())
+        .unwrap();
+    let thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.bot == *root.id())
+        .unwrap()
+        .thread;
+    for (id, text) in [
+        ("evidence1", "Prepare the weekly release"),
+        ("evidence2", "Prepare the monthly release"),
+    ] {
+        let entry = Entry::new(
+            Id::parse(id).unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            text,
+        )
+        .unwrap();
+        store.append_entry(root.id(), &thread, &entry).unwrap();
+    }
+    let engine_dir = tmp.path().join("engine");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    std::fs::write(engine_dir.join("models.yml"), "apiKey: TEST_KEY\n").unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "local-test").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = tmp.path().join("omp-double");
+    std::fs::write(&executable, include_str!("fixtures/host-tool-engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let omp = Arc::new(
+        monkey_omp::OmpEngine::start(monkey_omp::EngineConfig {
+            bin: executable,
+            model: "local/test".into(),
+            agent_dir: engine_dir,
+            key_file: key,
+            work_dir: tmp.path().to_path_buf(),
+            request_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let binding = Arc::new(Binding::new(
+        Started {
+            engine: Arc::clone(&omp) as Arc<dyn Engine>,
+            omp: Some(omp),
+            dispatcher: Some(Arc::clone(&fixture.dispatcher) as Arc<dyn Dispatcher>),
+        },
+        VersionStatus::Ok,
+    ));
+    binding.set_dispatches(&fixture.api.dispatches);
+    let api = Api {
+        store: Arc::clone(&store),
+        engine: binding.clone(),
+        omp: None,
+        binding: Some(binding),
+        clock: Arc::new(SystemClock),
+        live: Arc::new(Live::new()),
+        dispatches: Arc::clone(&fixture.api.dispatches),
+        image: Arc::new(monkeyd::Images::new(tmp.path())),
+    };
+    let path = format!("/bots/{}/threads/{}", root.id(), thread);
+    let count = store.bots().unwrap().len();
+    let file = |name: &str| {
+        let input = json!({"__tool":"monkey.propose_bot", "pattern":"release", "name":name,
+            "charter":"Prepare releases.", "evidence":["weekly release", "monthly release"]});
+        let (status, turn) = post(
+            &api,
+            &format!("{path}/messages"),
+            json!({"text":input.to_string()}),
+        );
+        assert_eq!(status, 201, "{turn}");
+        let (_, transcript) = get(&api, &path);
+        let ask = transcript["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["proposal"]["name"] == name)
+            .unwrap()
+            .clone();
+        assert!(ask["detail"].as_str().unwrap().contains("weekly release"));
+        assert_eq!(ask["proposal"]["evidence"].as_array().unwrap().len(), 2);
+        assert_eq!(store.bots().unwrap().len(), count);
+        ask
+    };
+    let first = file("Release helper");
+    let second = file("Declined helper");
+    let third = file("Recovered helper");
+    let decline_url = format!("/asks/{}/answer", second["id"].as_str().unwrap());
+    let (status, declined) = post(&api, &decline_url, json!({"decline":true}));
+    assert_eq!(status, 200, "{declined}");
+    assert_eq!(declined["resolution"], "declined");
+    assert_eq!(declined["proposal"]["state"], "dismissed");
+    assert_eq!(store.bots().unwrap().len(), count);
+
+    let accept_url = format!("/asks/{}/answer", first["id"].as_str().unwrap());
+    for _ in 0..2 {
+        let (status, accepted) = post(&api, &accept_url, json!({"answer":"Accept"}));
+        assert_eq!(status, 200, "{accepted}");
+        assert_eq!(accepted["resolution"], "answered");
+        assert_eq!(accepted["proposal"]["state"], "accepted");
+        assert_eq!(store.bots().unwrap().len(), count + 1);
+    }
+    let proposal_id = Id::parse(third["proposal"]["id"].as_str().unwrap()).unwrap();
+    let bot = Bot::start(
+        proposal_id,
+        "Recovered helper",
+        BotKind::Specialist,
+        "Prepare releases.",
+    )
+    .unwrap();
+    store.save_bot(&bot).unwrap();
+    let recover_url = format!("/asks/{}/answer", third["id"].as_str().unwrap());
+    let (status, recovered) = post(&api, &recover_url, json!({"answer":"Accept"}));
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(store.bots().unwrap().len(), count + 2);
+    let (_, transcript) = get(&api, &path);
+    assert!(
+        transcript["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == first["id"] && a["proposal"]["state"] == "accepted")
+    );
+    let reopened = FsStore::open(tmp.path().join("state")).unwrap();
+    assert_eq!(
+        reopened
+            .proposals(root.id())
+            .unwrap()
+            .iter()
+            .filter(|p| p.state().as_str() == "accepted")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn cancelling_queued_work_during_engine_start_keeps_it_cancelled() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = fixture.api.store.bots().unwrap().into_iter().find(|b| b.is_root()).unwrap();
+    let thread = fixture.api.store.threads().unwrap().into_iter().find(|t| t.bot == *root.id()).unwrap().thread;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let dispatcher = Arc::new(GatedDispatcher { inner: fixture.dispatcher.clone(), entered: entered_tx, release: Mutex::new(release_rx) });
+    let service = Arc::new(Dispatches::new(fixture.api.store.clone(), Arc::new(SystemClock), Some(dispatcher)));
+    let filed = service.start_promptly(&fixture.bot, &fixture.project, "queued work", thread.as_str()).unwrap();
+    assert_eq!(filed.state().as_str(), "queued");
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(service.running(), 1);
+    service.cancel(filed.id().as_str(), "stop").unwrap();
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *fixture.script.parked.lock().unwrap() == 0 {
+        assert!(Instant::now() < deadline, "late engine was not parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while service.running() != 0 {
+        assert!(Instant::now() < deadline, "dispatch driver did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fixture.api.store.dispatch(filed.id()).unwrap().state().as_str(), "cancelled");
 }
 
 #[test]

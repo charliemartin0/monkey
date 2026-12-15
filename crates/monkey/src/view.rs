@@ -488,7 +488,7 @@ fn error_strip(s: &State) -> Option<El> {
                             .shrink()
                             .px(6.0)
                             .py(2.0)
-                            .on_press(|s: &mut State| s.error = None),
+                            .on_press(|s: &mut State| s.dismiss_error()),
                     ),
             ),
     )
@@ -936,9 +936,15 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
+    // The page title belongs to the content: the root's conversation is the wordmark, and any
+    // other conversation is named by its bot, so a page with the rail closed still says where
+    // the person is. The name is the daemon's; nothing is derived from an id.
     if s.page == Page::Home {
         entries = entries.child(text("monkey").key("home-heading")
             .font(theme::HEADING).color(theme::text()));
+    } else if let Some(name) = s.conversation_title() {
+        entries = entries.child(text(name).key("conversation-heading")
+            .font(theme::HEADING).color(theme::text()).w_full().wrap());
     }
     let shown = s.shown_thread();
     let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
@@ -956,6 +962,34 @@ fn transcript(s: &State) -> El {
     }
     // The reply in flight follows the transcript. It is never drawn in place of a person's row:
     // that row stays in `said` until the store's own copy replaces it.
+    // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
+    // under, so it keeps the end of the conversation as its own group. A dispatch the
+    // daemon lists is never invisible.
+    if let Some(thread) = shown {
+        let attached: Vec<String> = said
+            .iter()
+            .flat_map(|entry| entry.parts.iter())
+            .filter_map(dispatch_id)
+            .collect();
+        for dispatch in thread
+            .live
+            .dispatches
+            .values()
+            .filter(|dispatch| !attached.contains(&dispatch.id))
+        {
+            entries = entries.child(dispatch_block(
+                s,
+                &format!("dispatch-{}", dispatch.id),
+                dispatch,
+            ));
+        }
+    }
+    // A proposal is an ask, so it reads where it was put: in the conversation it was filed
+    // from, after what has been said there — and last, nearest the composer that answers it.
+    // Its own record stays in that place once decided.
+    for ask in s.proposal_asks() {
+        entries = entries.child(ask_row(s, ask));
+    }
     if let Some(row) = s.live_row() {
         entries = entries.child(live_block(s, &row));
     }
@@ -1013,18 +1047,132 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
             crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             match part {
-                PartView::Tool { command, output, .. } => crate::parts::tool(
-                    &key,
-                    command,
-                    output,
-                    s.tool_expanded(&key),
-                    true,
-                ),
+                PartView::Tool { command, output, .. } => {
+                    let dispatch = dispatch_id(part)
+                        .and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
+                    if let Some(dispatch) = dispatch {
+                        dispatch_block(s, &key, dispatch)
+                    } else {
+                        crate::parts::tool(&key, command, output, s.tool_expanded(&key), true)
+                    }
+                },
                 other => crate::parts::draw(other, &key),
             }
         });
     }
     block
+}
+
+/// The dispatch a tool part filed: `monkey.dispatch` answers with `{"id":"…","state":"…"}`,
+/// and that id is the join key between the part and the daemon's dispatch record.
+fn dispatch_id(part: &PartView) -> Option<String> {
+    let PartView::Tool { name, output, .. } = part else {
+        return None;
+    };
+    if name != "monkey.dispatch" {
+        return None;
+    }
+    output.iter().find_map(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value["id"].as_str().map(str::to_string))
+    })
+}
+
+fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDispatch) -> El {
+    let bot = s.snapshot.bots.iter().find(|bot| bot.id == dispatch.bot)
+        .map(|bot| bot.name.as_str()).unwrap_or(&dispatch.bot);
+    let project = s.snapshot.project_names.iter().find(|(id, _)| id == &dispatch.project)
+        .map(|(_, name)| name.as_str()).unwrap_or(&dispatch.project);
+    // The status line and, once settled, the summary stay tight. Each later group — paths,
+    // findings, the report, where the questions went — is separated by air, not a mark.
+    let mut block = col().key(key.to_string()).w_full().gap(16.0);
+    let state = match dispatch.state.as_str() {
+        "queued" => "waiting",
+        "running" => "working",
+        other => other,
+    };
+    let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
+    let line = row().key(format!("{key}-dispatch-line")).w_full().min_w(0.0).center_y()
+        .child(text(bot.to_string()).key(format!("{key}-bot")).font(theme::SMALL)
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
+        .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+        .child(text(project.to_string()).key(format!("{key}-project")).font(theme::SMALL)
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
+        .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+        .child(text(state.to_string()).key(format!("{key}-state")).font(theme::SMALL)
+            .color(if danger { theme::danger() } else { theme::muted() }));
+    let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0).child(line);
+    if danger {
+        if let Some(reason) = &dispatch.reason {
+            lead = lead.child(text(reason.clone()).key(format!("{key}-reason"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        return block.child(lead);
+    }
+    let Some(result) = &dispatch.result else { return block.child(lead) };
+    lead = lead.child(text(result.summary.clone()).key(format!("{key}-summary"))
+        .font(theme::BODY).color(theme::text()).w_full().wrap());
+    block = block.child(lead);
+    let paths_key = format!("{key}-paths");
+    let paths_open = s.tool_expanded(&paths_key);
+    if !result.changed.is_empty() {
+        let mut paths = col().key(format!("{key}-changed")).w_full().gap(2.0);
+        for (index, path) in result.changed.iter().take(if paths_open { usize::MAX } else { 3 }).enumerate() {
+            let start = path.rfind('/').map_or(0, |index| index + 1);
+            paths = paths.child(rune::rich(path.clone(), vec![rune::Span::new(start, path.len()).color(theme::text())])
+                .key(format!("{key}-path-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        if result.changed.len() > 3 {
+            let label = if paths_open { "Show less".to_string() } else { format!("+{} more", result.changed.len() - 3) };
+            paths = paths.child(quiet_action(&paths_key, &label));
+        }
+        block = block.child(paths);
+    }
+    if !result.findings.is_empty() {
+        let mut findings = col().key(format!("{key}-findings")).w_full().gap(2.0);
+        for (index, finding) in result.findings.iter().enumerate() {
+            findings = findings.child(text(finding.clone()).key(format!("{key}-finding-{index}"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        block = block.child(findings);
+    }
+    if let Some(report) = &result.report {
+        let report_key = format!("{key}-report");
+        let report_open = s.tool_expanded(&report_key);
+        let mut report_group = col().key(format!("{key}-report-group")).w_full().gap(4.0)
+            .child(quiet_action(&report_key, if report_open { "Hide report" } else { "Show report" }));
+        if report_open {
+            report_group = report_group.child(text(report.clone()).key(format!("{key}-report-body"))
+                .font(theme::BODY).color(theme::text()).w_full().min_w(0.0).wrap());
+        }
+        block = block.child(report_group);
+    }
+    if !result.questions.is_empty() {
+        block = block.child(text(format!("Questions are in {bot}’s thread."))
+            .key(format!("{key}-questions")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    block
+}
+
+/// A quiet action: muted cream, no fill, no mark of its own. The banana ring appears only
+/// while it has focus, the same way the window's other text actions do.
+fn quiet_action(key: &str, label: &str) -> El {
+    let press = key.to_string();
+    let keyboard = press.clone();
+    row().key(key.to_string()).shrink().role("button").label(label.to_string())
+        .focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_tool(&press))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(v) if v == " ") {
+                s.toggle_tool(&keyboard);
+                true
+            } else {
+                false
+            }
+        })
+        .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
 }
 
 /// The captain's attribution line: who is speaking, and — when the entry is the live one —
@@ -1398,7 +1546,7 @@ fn bot_page(s: &State, id: &str) -> El {
 
 /// Home: the person's one read, in the three bands `GET /home` sequences.
 ///
-/// Needs first — the engine's asks, then Monkey's proposals, longest-waiting first — because
+/// Needs first — the route's asks, a proposal among them, longest-waiting first — because
 /// they are the only rows the machine cannot finish alone; then what changed, newest first;
 /// then the conversations, the root bot's first. The root bot's catch-up leads the column,
 /// because it is the same sentence its own row carries on the way in.
@@ -1422,11 +1570,9 @@ fn activity(s: &State) -> El {
     }
     let bands = &s.snapshot.home;
     let asks = s.asks_in_order();
-    let proposals = s.proposals_in_order();
     let changed = s.changed();
     let threads = s.threads_in_order();
     let wired = !(asks.is_empty()
-        && proposals.is_empty()
         && changed.is_empty()
         && threads.is_empty()
         && bands.root_catch_up.is_empty());
@@ -1449,7 +1595,7 @@ fn activity(s: &State) -> El {
         );
 
         // --- what needs you -------------------------------------------------
-        let waiting = asks.len() + proposals.len();
+        let waiting = asks.len();
         let held_back = waiting.saturating_sub(theme::HOME_WAITING);
         body = body.child(
             text(if waiting == 0 {
@@ -1476,11 +1622,7 @@ fn activity(s: &State) -> El {
         }
         let mut needs_rows = col().key("home-waiting").w_full().gap(10.0);
         for ask in asks.iter().take(theme::HOME_WAITING) {
-            needs_rows = needs_rows.child(ask_row(ask));
-        }
-        let room = theme::HOME_WAITING.saturating_sub(asks.len().min(theme::HOME_WAITING));
-        for proposal in proposals.iter().take(room) {
-            needs_rows = needs_rows.child(proposal_row(s, proposal));
+            needs_rows = needs_rows.child(ask_row(s, ask));
         }
         if held_back > 0 {
             needs_rows = needs_rows.child(
@@ -1545,7 +1687,7 @@ fn activity(s: &State) -> El {
                 .iter()
                 .find(|ask| ask.id == row_id || ask.question == row_id)
             {
-                waiting_rows = waiting_rows.child(ask_row(ask));
+                waiting_rows = waiting_rows.child(ask_row(s, ask));
             } else {
                 let quoted = row_id.clone();
                 waiting_rows = waiting_rows.child(
@@ -1648,116 +1790,167 @@ fn activity(s: &State) -> El {
         .child(composer(s))
 }
 
-/// A proposal, in the ask's own grammar: one question line, the evidence muted beneath it,
-/// and the two verbs in the place the answers go. Accept and Dismiss are the same act an ask
-/// records — a decision that keeps its place and its clock.
-fn proposal_row(s: &State, proposal: &crate::state::ProposalView) -> El {
+/// A proposal, in the ask's own grammar: the name the bot would carry as the headline, in
+/// cream; the charter it would hold as body prose under it; and the citations that make it
+/// worth believing, muted, the first three in the open and the rest behind one quiet count.
+/// The verbs sit where an ask's answers sit — Accept on the raised step with cream ink,
+/// Decline as quiet text. Banana is nowhere here: it belongs to send, the open item's mark
+/// and focus.
+///
+/// The decision does not move the block: the ask keeps its place and says in one muted line
+/// what became of the bot. A decline is a decision like any other, never the error ink.
+fn proposal_ask(s: &State, ask: &AskView, proposal: &crate::state::ProposalView) -> El {
+    let open = ask.resolution == crate::state::AskResolution::Open;
+    let at = |suffix: &str| format!("proposal-{}-{suffix}", proposal.id);
     let mut block = col()
         .key(format!("proposal-{}", proposal.id))
         .w_full()
         .gap(2.0)
         .child(
-            text(format!("Create a bot: {}", proposal.name))
-                .key(format!("proposal-{}-question", proposal.id))
-                .font(theme::BODY)
-                .color(if proposal.state == crate::state::ProposalState::Open {
-                    theme::text()
-                } else {
-                    theme::muted()
-                })
+            text(proposal.name.clone())
+                .key(at("name"))
+                .font(theme::HEADING)
+                .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
                 .wrap(),
-        )
-        .child(
-            text(first_sentence(&proposal.charter))
-                .key(format!("proposal-{}-charter", proposal.id))
+        );
+    if !proposal.charter.trim().is_empty() {
+        block = block.child(
+            text(proposal.charter.clone())
+                .key(at("charter"))
                 .font(theme::BODY)
                 .color(theme::muted())
                 .pt(2.0)
                 .w_full()
                 .wrap(),
         );
-    for (index, line) in proposal.evidence.iter().enumerate() {
-        block = block.child(
-            text(line.clone())
-                .key(format!("proposal-{}-evidence-{index}", proposal.id))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
     }
-    if !proposal.pattern.is_empty() {
-        block = block.child(
-            text(format!("seen as: {}", proposal.pattern))
-                .key(format!("proposal-{}-pattern", proposal.id))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
+    let more_key = at("more");
+    let expanded = s.tool_expanded(&more_key);
+    let folded = if expanded {
+        proposal.evidence.len()
+    } else {
+        proposal.evidence.len().min(theme::EVIDENCE_FOLD)
+    };
+    if folded > 0 {
+        let mut rows = col().key(at("evidence")).w_full().gap(3.0).pt(6.0);
+        for (index, citation) in proposal.evidence.iter().take(folded).enumerate() {
+            rows = rows.child(citation_row(s, proposal, index, citation));
+        }
+        if proposal.evidence.len() > theme::EVIDENCE_FOLD {
+            let label = if expanded {
+                "Show less".to_string()
+            } else {
+                format!("+{} more", proposal.evidence.len() - theme::EVIDENCE_FOLD)
+            };
+            rows = rows.child(quiet_action(&more_key, &label));
+        }
+        block = block.child(rows);
     }
-    let _ = s;
-    match &proposal.state {
-        crate::state::ProposalState::Open => {
-            let mut verbs = row()
-                .key(format!("proposal-{}-verbs", proposal.id))
+    match ask.resolution_line() {
+        None => block.child(
+            row()
+                .key(at("verbs"))
                 .w_full()
-                .pt(4.0)
+                .pt(8.0)
                 .gap(14.0)
-                .center_y();
-            for (index, (label, accept)) in [("Accept", true), ("Dismiss", false)]
-                .into_iter()
-                .enumerate()
-            {
-                let id = proposal.id.clone();
-                verbs = verbs.child(
-                    text(label.to_string())
-                        .key(format!("proposal-{}-opt-{index}", proposal.id))
-                        .font(theme::LABEL)
-                        .color(theme::muted())
-                        .py(3.0)
-                        .pr(6.0)
-                        .on_press(move |s: &mut State| s.answer_proposal(&id, accept)),
-                );
-            }
-            block = block.child(verbs);
-        }
-        crate::state::ProposalState::Accepted { at } => {
-            block = block.child(record(
-                &format!("proposal-{}-record", proposal.id),
-                format!("Accepted · {} · {at}", proposal.name),
-            ));
-        }
-        crate::state::ProposalState::Dismissed { at } => {
-            block = block.child(record(
-                &format!("proposal-{}-record", proposal.id),
-                format!("Dismissed · {} · {at}", proposal.name),
-            ));
-        }
+                .center_y()
+                .child(ask_verb(&at("accept"), "Accept", "Accept", &ask.id, true))
+                .child(ask_verb(&at("decline"), "Decline", "Decline", &ask.id, false)),
+        ),
+        Some(line) => block.child(
+            text(line)
+                .key(at("record"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(4.0)
+                .w_full()
+                .wrap(),
+        ),
     }
-    block
 }
 
-/// A decision's record, in the same muted line an answered ask leaves.
-fn record(key: &str, line: String) -> El {
-    text(line)
-        .key(key.to_string())
-        .font(theme::SMALL)
-        .color(theme::muted())
-        .pt(2.0)
+/// One citation: the words as they were written there, muted, with where they were said
+/// reduced to a clock — the conversation's own line, and the clock, when it is another one.
+/// A person never reads an id.
+fn citation_row(
+    s: &State,
+    proposal: &crate::state::ProposalView,
+    index: usize,
+    citation: &crate::state::CitationView,
+) -> El {
+    let key = format!("proposal-{}-evidence-{index}", proposal.id);
+    let mut line = row()
+        .key(key.clone())
         .w_full()
-        .wrap()
+        .gap(12.0)
+        .items_start()
+        .child(
+            text(citation.line.clone())
+                .key(format!("{key}-line"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    let source = s.citation_source(citation);
+    if !source.is_empty() {
+        line = line.child(
+            text(source)
+                .key(format!("{key}-source"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink()
+                .min_w(0.0)
+                .max_w(180.0)
+                .truncate_middle(),
+        );
+    }
+    line
 }
 
-/// The first sentence of a paragraph, kept whole: the line under a proposal that says what
-/// the bot would be.
-fn first_sentence(paragraph: &str) -> String {
-    let flat = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.find(". ") {
-        Some(at) => flat[..=at].trim().to_string(),
-        None => flat,
-    }
+/// A verb in an ask's row: Accept on the raised step with cream ink, Decline as quiet text.
+/// Both are focusable controls carrying the one accent as a focus ring — the same ring the
+/// window's other text actions have, and the only banana either of them wears.
+fn ask_verb(key: &str, label: &str, verb: &str, ask: &str, raised: bool) -> El {
+    let action = (ask.to_string(), verb.to_string());
+    let typed = action.clone();
+    let mut control = row()
+        .key(key.to_string())
+        .shrink()
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.answer_ask(&action.0, &action.1))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(v) if v == " ")
+            {
+                s.answer_ask(&typed.0, &typed.1);
+                true
+            } else {
+                false
+            }
+        });
+    control = if raised {
+        control
+            .h(26.0)
+            .px(12.0)
+            .center_y()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::raised())
+    } else {
+        control.py(3.0).pr(6.0)
+    };
+    control.child(
+        text(label.to_string())
+            .key(format!("{key}-label"))
+            .font(theme::LABEL)
+            .color(if raised { theme::text() } else { theme::muted() }),
+    )
 }
 
 /// One row of the changed band: a bot's catch-up, a dispatch in flight, or a plan at its
@@ -1868,11 +2061,11 @@ fn thread_row(s: &State, brief: &crate::state::ThreadBrief) -> El {
         })
 }
 
-/// One ask the engine has put to the person, as one row in home's waiting list: the
-/// question at body size, its detail one line of code, and its options inline as quiet text
-/// actions — never a card, a modal, or a banner, and no colour for the asking: accent
-/// belongs to the send control and the open item's mark, so the ask earns its attention by
-/// being the first thing in the list, not by shouting.
+/// One ask the engine has put to the person, as one row: the question at body size, its
+/// detail one line of code, and its options inline as quiet text actions — never a card, a
+/// modal, or a banner, and no colour for the asking: accent belongs to the send control, the
+/// open item's mark and focus, so the ask earns its attention by being the first thing in the
+/// list, not by shouting.
 ///
 /// Answering happens two ways: an option's own words, tapped; or the person's own words,
 /// typed — pressing the question quotes it into the composer on the conversation the ask
@@ -1880,7 +2073,13 @@ fn thread_row(s: &State, brief: &crate::state::ThreadBrief) -> El {
 /// bash · 10:14", "Denied · 10:14", or the person's own words in quotes — because what the
 /// person allowed is their memory of this conversation, and a row that vanished would erase
 /// it.
-fn ask_row(ask: &AskView) -> El {
+///
+/// One ask is a bot Monkey proposes. It reads in the same place and the same rhythm, with its
+/// own content: the name it would carry, the charter, and the citations behind it.
+fn ask_row(s: &State, ask: &AskView) -> El {
+    if let Some(proposal) = &ask.proposal {
+        return proposal_ask(s, ask, proposal);
+    }
     let mut block = col()
         .key(format!("ask-{}", ask.id))
         .w_full()

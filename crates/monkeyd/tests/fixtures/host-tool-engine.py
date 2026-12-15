@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+import json
+import sys
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+send({"type": "ready", "protocolVersion": 1})
+arguments = None
+tool = "monkey.dispatch"
+for line in sys.stdin:
+    command = json.loads(line)
+    kind = command["type"]
+    if kind == "set_host_tools":
+        tools = command["tools"]
+        ok = {tool["name"] for tool in tools} == {"monkey.dispatch", "monkey.propose_bot"} and all(tool["loadMode"] == "essential" for tool in tools)
+        send({"type": "response", "id": command["id"], "command": kind, "success": ok, "data": {}})
+    elif kind == "prompt":
+        arguments = json.loads(command["message"])
+        tool = arguments.pop("__tool", "monkey.dispatch")
+        send({"type": "response", "id": command["id"], "command": kind, "success": True, "data": {}})
+        send({"type": "agent_start"})
+        send({"type": "tool_execution_start", "toolName": tool, "toolCallId": "call1", "args": arguments})
+        send({"type": "host_tool_call", "id": "host1", "toolCallId": "call1", "toolName": tool, "arguments": arguments})
+    elif kind == "host_tool_result":
+        send({"type": "tool_execution_end", "toolName": tool, "toolCallId": "call1", "result": command["result"], "isError": command.get("isError", False)})
+        send({"type": "message_end", "messageId": "msg1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Dispatch requested."}]}})
+        send({"type": "session_settled"})
+    elif kind in ("get_state", "get_session_stats"):
+        send({"type": "response", "id": command["id"], "command": kind, "success": True, "data": {}})

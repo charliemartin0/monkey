@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use crate::state::{
     Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, Cue, Cues,
     DispatchView, EntryView, HomeView, IssueView, LiveView, Page, PartView, PlanGateView, PlanView,
-    ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status, ThreadBrief,
-    ThreadView, TurnState,
+    CitationView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status,
+    ThreadBrief, ThreadView, TurnState,
 };
 
 /// The id of the thread whose turn the fixture drives, and of the entry the stream writes
@@ -110,7 +110,6 @@ pub fn snapshot() -> Snapshot {
                 .to_string(),
             root_updated: "14:31".to_string(),
             needs_asks: vec!["15f4503e91d50e6e".to_string()],
-            needs_proposals: vec!["prop-1".to_string()],
             changed_bots: vec![
                 BotCatchUp {
                     bot: "jo".to_string(),
@@ -174,20 +173,6 @@ pub fn snapshot() -> Snapshot {
                 },
             ],
         },
-        proposals: vec![ProposalView {
-            id: "prop-1".to_string(),
-            pattern: "release-notes-every-friday".to_string(),
-            charter: "Writes the release note from what landed, not from what was planned. It \
-                      reads the merged pull requests and the issues they closed."
-                .to_string(),
-            name: "release-notes writer".to_string(),
-            ask: "ask-prop-1".to_string(),
-            evidence: vec![
-                "14:02 · wrote the release note by hand in the root thread".to_string(),
-                "11:48 · asked PyLines for the line count to put in it".to_string(),
-            ],
-            state: ProposalState::Open,
-        }],
         project_names: vec![(
             "brk1".to_string(),
             "Aleksandra Wiśniewska-Kowalczyk".to_string(),
@@ -672,6 +657,7 @@ fn asks() -> Vec<AskView> {
         approval: true,
         opened_at: "10:14".to_string(),
         resolution: AskResolution::Open,
+        proposal: None,
     }]
 }
 
@@ -849,6 +835,7 @@ pub fn answered_scene(state: &mut State) {
             answer: "Deny".to_string(),
             at: "10:15".to_string(),
         },
+        proposal: None,
     });
     state.snapshot.asks.push(AskView {
         id: "16a001f3c2b71e22".to_string(),
@@ -863,6 +850,7 @@ pub fn answered_scene(state: &mut State) {
             answer: "Hold it at three until the soak ends".to_string(),
             at: "10:17".to_string(),
         },
+        proposal: None,
     });
     if let Some(jo) = state
         .snapshot
@@ -894,6 +882,90 @@ pub fn home_scene(state: &mut State) {
     state.thread = "worst-thread".to_string();
     state.page = Page::Home;
 }
+
+/// A dispatch filed by `monkeyd dispatch new`: the daemon holds it, and no turn of the
+/// conversation carries its id. It reads at the end of the thread, in the same language.
+fn cli_dispatch_scene(state: &mut State, status: &str) {
+    use crate::state::ConversationDispatch;
+    state.page = Page::Home;
+    state.rail_open = false;
+    let dispatch = ConversationDispatch {
+        id: "01m9wd0000".into(), bot: "quality-lead".into(), project: "brk1".into(),
+        state: status.into(),
+        reason: (status == "failed")
+            .then(|| "The engine exited before the work began.".into()),
+        result: None,
+    };
+    let thread = ThreadView {
+        id: "monkey-thread".into(), title: String::new(),
+        entries: vec![
+            EntryView { id: "person".into(), role: "person".into(),
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+            EntryView { id: "turn".into(), role: "captain".into(),
+                parts: vec![PartView::Text("I’ll look at it after lunch.".into())] },
+        ],
+        live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(), name: "monkey".into(), turn: TurnState::Idle, threads: vec![thread],
+    });
+}
+
+pub fn dispatch_cli_running_scene(s: &mut State) { cli_dispatch_scene(s, "running"); }
+pub fn dispatch_cli_failed_scene(s: &mut State) { cli_dispatch_scene(s, "failed"); }
+
+fn dispatch_scene(state: &mut State, status: &str, long: bool) {
+    use crate::state::{ConversationDispatch, ConversationResult};
+    state.page = Page::Home;
+    state.rail_open = false;
+    let result = (status == "settled").then(|| ConversationResult {
+        summary: "Reviewed the queue worker and updated the retry policy.".into(),
+        changed: vec!["crates/queue/src/retry.rs".into(), "crates/queue/src/worker.rs".into(),
+            "tests/retry.rs".into(), "docs/retries.md".into(), "README.md".into()],
+        findings: if long { vec![
+            "Retries now use bounded jitter.".into(), "The queue drains after reconnecting.".into(),
+            "The lease remains valid during a retry.".into(), "No messages were lost in the fixture.".into(),
+            "The staging limit still needs a follow-up.".into(),
+        ] } else { vec!["No messages were lost in the fixture.".into()] },
+        questions: vec!["Should staging use the same limit?".into()],
+        report: long.then(|| "The retry path was examined from ingestion through recovery. ".repeat(30)),
+    });
+    let dispatch = ConversationDispatch {
+        id: "dispatch-1".into(), bot: "quality-lead".into(), project: "brk1".into(),
+        state: status.into(), result,
+        reason: match status {
+            "failed" => Some("The worker could not start in the project folder.".into()),
+            "cancelled" => Some("The work was stopped before it finished.".into()),
+            _ => None,
+        },
+    };
+    let thread = ThreadView {
+        id: "monkey-thread".into(), title: String::new(),
+        entries: vec![
+            EntryView { id: "person".into(), role: "person".into(),
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+            EntryView { id: "turn".into(), role: "captain".into(),
+                parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
+                    call: "call-1".into(), name: "monkey.dispatch".into(), command: String::new(),
+                    output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
+                }] },
+        ],
+        live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(), name: "monkey".into(), turn: TurnState::Idle, threads: vec![thread],
+    });
+}
+
+pub fn dispatch_running_scene(s: &mut State) { dispatch_scene(s, "running", false); }
+pub fn dispatch_settled_scene(s: &mut State) { dispatch_scene(s, "settled", false); }
+pub fn dispatch_long_scene(s: &mut State) { dispatch_scene(s, "settled", true); }
+pub fn dispatch_long_open_scene(s: &mut State) {
+    dispatch_long_scene(s);
+    s.expanded_tools.push("part-turn-1-report".into());
+}
+pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
+pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
 
 pub fn setup_first_boot_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
@@ -1008,15 +1080,200 @@ ask for the diff when the summary is ambiguous, ask for a name when a change has
 ask which audience a change is for when the answer changes the sentence, but it will not ask \
 twice about the same thing and it will not ask for anything it can read for itself.";
 
-/// Home with a proposal in the needs band, among the asks.
-pub fn proposal_scene(state: &mut State) {
+/// The charter a proposal drafts, word for word what the bot would be created with.
+const PROPOSAL_CHARTER: &str = "Writes the release note from what landed, not from what was \
+planned. It reads the merged pull requests and the issues they closed, drafts the paragraph a \
+person would actually read, and never invents a fix.";
+
+/// The conversation a proposal is filed from: the root bot's own thread. Its first line is the
+/// name every citation row carries as its source, because a thread is known by what was said
+/// on it, never by its id.
+fn root_conversation(state: &mut State) {
     state.page = Page::Home;
+    state.thread = "monkey-thread".to_string();
+    if state.snapshot.captains.iter().any(|owner| owner.id == "monkey") {
+        return;
+    }
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".to_string(),
+        name: "monkey".to_string(),
+        turn: TurnState::Idle,
+        threads: vec![ThreadView {
+            id: "monkey-thread".to_string(),
+            title: "Write Friday's release note from what landed".to_string(),
+            entries: vec![
+                EntryView {
+                    id: "root-1".to_string(),
+                    role: "person".to_string(),
+                    parts: vec![PartView::Text(
+                        "Write Friday's release note from what landed.".to_string(),
+                    )],
+                },
+                EntryView {
+                    id: "root-2".to_string(),
+                    role: "captain".to_string(),
+                    parts: vec![PartView::Text(
+                        "Drafted it from the merge log. If this becomes a Friday habit, it should \
+                         be a bot's job rather than mine."
+                            .to_string(),
+                    )],
+                },
+            ],
+            live: LiveView::default(),
+        }],
+    });
 }
 
-/// The proposal answered: it keeps its place and shows its record.
-pub fn proposal_answered_scene(state: &mut State) {
-    state.page = Page::Home;
-    state.answer_proposal("prop-1", true);
+/// The citations a proposal rests on, as the wire lists them: the words, the conversation they
+/// were said in, and the clock. Five of them, so a scene can show the fold and the whole list.
+fn citations() -> Vec<CitationView> {
+    vec![
+        CitationView {
+            line: "Wrote Friday's release note by hand from the merge log.".to_string(),
+            thread: "monkey-thread".to_string(),
+            at: "14:02".to_string(),
+        },
+        CitationView {
+            line: "Asked PyLines for the line count to put in the note.".to_string(),
+            thread: "monkey-thread".to_string(),
+            at: "11:48".to_string(),
+        },
+        CitationView {
+            line: "Copied last week's note and changed the version numbers.".to_string(),
+            thread: "monkey-thread".to_string(),
+            at: "11:12".to_string(),
+        },
+        CitationView {
+            line: "The release gate was still open when the note went out.".to_string(),
+            thread: "worst-thread".to_string(),
+            at: "10:58".to_string(),
+        },
+        CitationView {
+            line: "Missed the breaking change in the queue retries.".to_string(),
+            thread: "worst-thread".to_string(),
+            at: "10:41".to_string(),
+        },
+    ]
+}
+
+/// The ask Monkey puts when it proposes a bot, as the wire carries it: an ordinary ask whose
+/// `proposal` names the bot. The detail keeps the wire's own shape — the charter, then the
+/// evidence rows under their thread ids — because the window draws the proposal, never that.
+fn proposal_ask(
+    evidence: Vec<CitationView>,
+    decision: Option<(AskResolution, ProposalState)>,
+) -> AskView {
+    let detail = format!(
+        "{PROPOSAL_CHARTER}\n\nEvidence:\n{}",
+        evidence
+            .iter()
+            .map(|citation| format!("{}: {}", citation.thread, citation.line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let (resolution, state_of) = decision.unwrap_or((AskResolution::Open, ProposalState::Open));
+    AskView {
+        id: "ask-prop-1".to_string(),
+        captain: "monkey".to_string(),
+        thread: "monkey-thread".to_string(),
+        question: "Create a bot: Release helper".to_string(),
+        detail: Some(detail),
+        options: vec!["Accept".to_string()],
+        approval: false,
+        opened_at: "14:31".to_string(),
+        resolution,
+        proposal: Some(ProposalView {
+            id: "prop-1".to_string(),
+            name: "Release helper".to_string(),
+            charter: PROPOSAL_CHARTER.to_string(),
+            evidence,
+            state: state_of,
+            pattern: "release".to_string(),
+        }),
+    }
+}
+
+/// The bot the accept created, as the next `/bots` read lists it: a specialist with its charter
+/// and no thread yet, because nobody has spoken to it.
+fn proposed_bot() -> BotView {
+    BotView {
+        id: "prop-1".to_string(),
+        name: "Release helper".to_string(),
+        kind: BotKind::Specialist,
+        charter: PROPOSAL_CHARTER.to_string(),
+        project: None,
+        thread: None,
+        catch_up: String::new(),
+        updated_at: String::new(),
+        avatar: None,
+    }
+}
+
+/// Monkey proposes a bot in the root conversation: the name it would carry as the headline, the
+/// charter under it, and two citations that make the case.
+pub fn proposal_scene(state: &mut State) {
+    root_conversation(state);
+    state
+        .snapshot
+        .asks
+        .push(proposal_ask(citations()[..2].to_vec(), None));
+}
+
+/// The same ask with five citations: three read in the open, the rest behind one quiet count.
+pub fn proposal_more_scene(state: &mut State) {
+    root_conversation(state);
+    state.snapshot.asks.push(proposal_ask(citations(), None));
+}
+
+/// Every citation in the open, from the same ask.
+pub fn proposal_more_open_scene(state: &mut State) {
+    proposal_more_scene(state);
+    state
+        .expanded_tools
+        .push("proposal-prop-1-more".to_string());
+}
+
+/// Accepted: the ask keeps its place and says in one muted line what became of the bot, and the
+/// rail carries the bot the existing bots read now lists.
+pub fn proposal_accepted_scene(state: &mut State) {
+    root_conversation(state);
+    state.snapshot.asks.push(proposal_ask(
+        citations()[..2].to_vec(),
+        Some((
+            AskResolution::Answered {
+                answer: "Accept".to_string(),
+                at: "10:14".to_string(),
+            },
+            ProposalState::Accepted,
+        )),
+    ));
+    state.snapshot.bots.push(proposed_bot());
+    state.rail_open = true;
+}
+
+/// Declined: the same muted record and no danger ink. Declining is a decision, not a fault.
+pub fn proposal_declined_scene(state: &mut State) {
+    root_conversation(state);
+    state.snapshot.asks.push(proposal_ask(
+        citations()[..2].to_vec(),
+        Some((
+            AskResolution::Answered {
+                answer: "Decline".to_string(),
+                at: "10:14".to_string(),
+            },
+            ProposalState::Dismissed,
+        )),
+    ));
+}
+
+/// The answer route refused: nothing was recorded, so the ask is still open and the failure is
+/// the only thing on the page that wears the error ink.
+pub fn proposal_failed_scene(state: &mut State) {
+    proposal_scene(state);
+    state.error = Some(
+        "the daemon did not record that answer: POST /asks/ask-prop-1/answer: connection reset"
+            .to_string(),
+    );
 }
 
 /// One issue, opened from its captain: the emoji title, with a body and no body to spare.
@@ -1036,6 +1293,60 @@ pub fn captains_closed_scene(state: &mut State) {
 /// The rail open: one captain's filings under it.
 pub fn captains_open_scene(state: &mut State) {
     thread_scene(state)
+}
+
+/// A project bot's conversation with the rail closed: the page names its bot. The transcript
+/// is short so the heading is the first thing on the page, as it is on a new conversation.
+pub fn bot_conversation_closed_scene(state: &mut State) {
+    state.thread = "worst-thread".to_string();
+    state.page = Page::Thread;
+    state.rail_open = false;
+    state.expanded.clear();
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "worst-thread")
+    {
+        thread.entries = vec![
+            EntryView {
+                id: "p1".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text("Summarize this project in one line.".into())],
+            },
+            EntryView {
+                id: "c1".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text(
+                    "A queue processor holding p50 under 15 ms, with one nightly job behind the p99."
+                        .into(),
+                )],
+            },
+        ];
+        thread.live = LiveView::default();
+    }
+}
+
+/// Activity where the daemon says nothing changed above rows that did: the sentence is not
+/// drawn beside the evidence that contradicts it.
+pub fn activity_changed_conflict_scene(state: &mut State) {
+    state.page = Page::Activity;
+    quiet_catch_ups(state);
+}
+
+/// The same band with nothing under it: the daemon's sentence is the whole truth and stays.
+pub fn activity_changed_quiet_scene(state: &mut State) {
+    state.page = Page::Activity;
+    state.snapshot.home.changed_dispatches.clear();
+    state.snapshot.home.changed_plans.clear();
+    quiet_catch_ups(state);
+}
+
+fn quiet_catch_ups(state: &mut State) {
+    for catch in &mut state.snapshot.home.changed_bots {
+        catch.catch_up = "Nothing has changed since you were last here.".to_string();
+    }
 }
 
 /// The command palette, open over the conversation.
@@ -1114,6 +1425,7 @@ impl Backend for DemoBackend {
                     tools: thread.live.tools.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
+                    dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                 });
             }
         }
