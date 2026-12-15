@@ -228,6 +228,9 @@ fn valid_name(value: &str) -> bool {
 }
 
 /// One issue: its identity, its title, where it stands, and its body.
+///
+/// `external` is reserved for a future ticket in some other tracker. Nothing
+/// in this crate writes it, and it is not a Jira integration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
     id: Id,
@@ -236,7 +239,9 @@ pub struct Issue {
     status: IssueStatus,
     body: String,
     assignee: Option<Id>,
-    external_ticket: Option<String>,
+    /// Reserved for a future ticket. One field, read as `external` or
+    /// `external_ticket`. Nothing here calls Jira.
+    external: Option<String>,
     pull_request: Option<String>,
     comments: Vec<IssueComment>,
     notices: Vec<PollNotice>,
@@ -258,7 +263,7 @@ impl Issue {
             status: IssueStatus::Todo,
             body: body.into(),
             assignee: None,
-            external_ticket: None,
+            external: None,
             pull_request: None,
             comments: Vec::new(),
             notices: Vec::new(),
@@ -281,7 +286,7 @@ impl Issue {
             status,
             body: body.into(),
             assignee: None,
-            external_ticket: None,
+            external: None,
             pull_request: None,
             comments: Vec::new(),
             notices: Vec::new(),
@@ -319,12 +324,18 @@ impl Issue {
         self.assignee.as_ref()
     }
 
-    /// A ticket key stored for a later slice. Nothing here calls Jira.
-    pub fn external_ticket(&self) -> Option<&str> {
-        self.external_ticket.as_deref()
+    /// A future external ticket id. Always absent until a later slice fills it.
+    pub fn external(&self) -> Option<&str> {
+        self.external.as_deref()
     }
 
-    /// The linked pull request URL, when a later slice has filled it.
+    /// The same reserved id, under the name the create path uses.
+    pub fn external_ticket(&self) -> Option<&str> {
+        self.external()
+    }
+
+    /// The linked pull request URL, when one has been stored. The dispatch's
+    /// own draft lives on the dispatch, not here.
     pub fn pull_request(&self) -> Option<&str> {
         self.pull_request.as_deref()
     }
@@ -342,6 +353,15 @@ impl Issue {
         self.notices.iter().any(|notice| notice.key() == key)
     }
 
+    /// Rebuilds the reserved external id a file stored. Empty is the same as
+    /// absent. This does not call anything.
+    pub fn with_external(mut self, external: Option<String>) -> Issue {
+        self.external = external
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
     /// Moving an issue between the states is always allowed; there is no gate on it.
     pub fn set_status(&mut self, status: IssueStatus) {
         self.status = status;
@@ -354,7 +374,7 @@ impl Issue {
 
     /// Stores a ticket key. Empty clears it. This does not call anything.
     pub fn set_external_ticket(&mut self, ticket: Option<String>) {
-        self.external_ticket = ticket
+        self.external = ticket
             .map(|ticket| ticket.trim().to_string())
             .filter(|ticket| !ticket.is_empty());
     }
@@ -413,6 +433,7 @@ mod tests {
         assert!(issue.assignee().is_none());
         assert!(issue.external_ticket().is_none());
         assert!(issue.pull_request().is_none());
+        assert_eq!(issue.external(), None, "an external ticket is not this slice");
         issue.set_status(IssueStatus::InProgress);
         assert_eq!(issue.status().label(), "In progress");
         issue.set_status(IssueStatus::InReview);

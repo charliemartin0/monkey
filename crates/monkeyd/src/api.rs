@@ -169,6 +169,20 @@ impl Api {
                 let cancelled = self.dispatches.cancel(dispatch, &reason)?;
                 Ok(Response::ok(&dispatch_json(&cancelled)))
             }
+            ("POST", ["dispatches", dispatch, "apply"]) => {
+                let landed =
+                    use_cases::apply_dispatch(self.store(), &crate::landing::GitLanding, dispatch)?;
+                Ok(Response::ok(&dispatch_json(&landed)))
+            }
+            ("POST", ["dispatches", dispatch, "pull"]) => {
+                let landed = use_cases::open_dispatch_pull(
+                    self.store(),
+                    &*self.clock,
+                    &crate::landing::GitLanding,
+                    dispatch,
+                )?;
+                Ok(Response::ok(&dispatch_json(&landed)))
+            }
 
             // --- bots -----------------------------------------------------
             ("GET", ["bots"]) => {
@@ -845,6 +859,7 @@ fn failure(error: UseCaseError) -> Response {
             ImageError::Unconfigured(_) => 409,
             _ => 502,
         },
+        UseCaseError::Landing(_) => 409,
     };
     Response::error(status, error.to_string())
 }
@@ -1032,7 +1047,12 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
         "reason": dispatch.reason(),
         "session": dispatch.engine().map(|engine| engine.session()),
         "agent": dispatch.engine().and_then(|engine| engine.agent()),
+        "applied": dispatch.applied(),
         "issue": dispatch.issue().map(|issue| issue.as_str()),
+        "pull": dispatch.pull().map(|pull| json!({
+            "url": pull.url(),
+            "number": pull.number(),
+        })),
     })
 }
 
@@ -1274,6 +1294,7 @@ fn issue_json(issue: &Issue, asks: &[use_cases::OpenAsk]) -> Value {
         "body": issue.body(),
         "description": issue.description(),
         "assignee": issue.assignee().map(|bot| bot.as_str()),
+        "external": issue.external(),
         "external_ticket": issue.external_ticket(),
         "pull_request": issue.pull_request(),
         "comments": issue.comments().iter().map(comment_json).collect::<Vec<_>>(),

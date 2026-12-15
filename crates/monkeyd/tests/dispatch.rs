@@ -2,6 +2,9 @@
 //! and what home says about it. No engine: a fake dispatcher feeds the events a
 //! real one would report.
 
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -606,6 +609,9 @@ fn a_dispatch_is_filed_settles_into_a_record_and_shows_up_on_home() {
     );
     assert_eq!(settled["result"]["findings"], json!(["monkey-domain has no serde"]));
     assert_eq!(settled["result"]["report"], json!("reports/crates.md"));
+    assert_eq!(settled["applied"], json!(false));
+    assert_eq!(settled["issue"], json!(null));
+    assert_eq!(settled["pull"], json!(null));
 
     // The list carries the same record.
     let (status, listed) = get(&fixture.api, "/dispatches");
@@ -724,4 +730,387 @@ fn a_daemon_with_no_engine_refuses_to_file_work() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn init_repo(root: &Path) {
+    git(root, &["init", "-b", "main"]);
+    git(root, &["config", "user.email", "landing@example.com"]);
+    git(root, &["config", "user.name", "landing"]);
+    fs::write(root.join("notes.txt"), "before\n").unwrap();
+    git(root, &["add", "notes.txt"]);
+    git(root, &["commit", "-m", "before"]);
+}
+
+fn branch_with_changes(root: &Path, branch: &str) {
+    git(root, &["checkout", "-b", branch]);
+    fs::write(root.join("notes.txt"), "after\n").unwrap();
+    fs::write(root.join("extra.txt"), "extra\n").unwrap();
+    git(root, &["add", "notes.txt", "extra.txt"]);
+    git(root, &["commit", "-m", "dispatch"]);
+    git(root, &["checkout", "main"]);
+}
+
+fn save_dispatch(fixture: &Fixture, id: &str, branch: Option<&str>, failed: bool) {
+    use monkey_domain::{Dispatch, DispatchEngine, Id, Timestamp};
+    let parsed = Id::parse(id).unwrap();
+    let mut dispatch = Dispatch::start(
+        parsed,
+        Id::parse(&fixture.bot).unwrap(),
+        None,
+        Some(Id::parse(&fixture.project).unwrap()),
+        "list the crates and write notes.txt",
+        Timestamp::from_millis(1_700_000_000_000),
+    )
+    .unwrap();
+    dispatch
+        .begin(DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap())
+        .unwrap();
+    if failed {
+        dispatch.fail("the engine stopped", None).unwrap();
+    } else {
+        dispatch
+            .settle(
+                DispatchResult::new(
+                    "wrote notes",
+                    vec!["notes.txt".to_string()],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .unwrap(),
+                None,
+                branch.map(str::to_string),
+                None,
+            )
+            .unwrap();
+    }
+    fixture.api.store.save_dispatch(&dispatch).unwrap();
+}
+
+struct GhGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    old: Option<String>,
+}
+
+static GH_LOCK: Mutex<()> = Mutex::new(());
+
+impl GhGuard {
+    fn install(dir: &Path, log: &Path) -> GhGuard {
+        let lock = GH_LOCK.lock().unwrap();
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" = pr ] && [ \"$2\" = list ]; then\n  printf '%s\\n' '[]'\n  exit 0\nfi\n\
+             if [ \"$1\" = pr ] && [ \"$2\" = create ]; then\n\
+             case \" $* \" in\n    *\" --draft \"*) ;;\n    *) echo 'refusing a pull request that is not a draft' >&2; exit 1 ;;\n  esac\n\
+             case \" $* \" in\n    *\" ready \"*|\" merge \"*) echo 'refusing ready or merge' >&2; exit 1 ;;\n    *) ;;\n  esac\n\
+             printf '%s\\n' 'https://github.com/example/repo/pull/7'\n  exit 0\nfi\n\
+             echo \"unexpected gh $*\" >&2\nexit 1\n",
+            log = log.display()
+        );
+        let path = bin.join("gh");
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        let old = std::env::var("PATH").ok();
+        let next = match &old {
+            Some(old) => format!("{}:{old}", bin.display()),
+            None => bin.display().to_string(),
+        };
+        // Rust 1.99 marks env mutation unsafe. Landing tests hold GH_LOCK so
+        // they do not clobber each other's PATH; the prefix only adds `gh`.
+        unsafe { std::env::set_var("PATH", next) };
+        GhGuard { _lock: lock, old }
+    }
+}
+
+impl Drop for GhGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(old) => unsafe { std::env::set_var("PATH", old) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+    }
+}
+
+#[test]
+fn apply_refuses_overlapping_uncommitted_changes_and_names_the_paths() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    fs::write(root.join("notes.txt"), "local\n").unwrap();
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), false);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/apply", json!({}));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("notes.txt"),
+        "{body}"
+    );
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "local\n");
+    assert!(!root.join("extra.txt").exists(), "a refusal writes nothing");
+    let kept = get(&fixture.api, "/dispatches/01m9tland000000000000001").1;
+    assert_eq!(kept["applied"], json!(false));
+    assert_eq!(kept["pull"], json!(null));
+    assert!(
+        !log.exists() || fs::read_to_string(&log).unwrap().is_empty(),
+        "apply does not call gh"
+    );
+}
+
+#[test]
+fn apply_is_idempotent_and_a_second_call_does_not_write() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    let head = git(root, &["rev-parse", "HEAD"]);
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), false);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/apply", json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["applied"], json!(true));
+    assert_eq!(body["pull"], json!(null));
+    assert_eq!(body["issue"], json!(null));
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "after\n");
+    assert_eq!(fs::read_to_string(root.join("extra.txt")).unwrap(), "extra\n");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head, "apply does not commit");
+    assert!(
+        git(root, &["show-ref", "--verify", "refs/heads/omp/task/land"]).contains("refs/heads"),
+        "the branch stays"
+    );
+
+    fs::write(root.join("notes.txt"), "sentinel\n").unwrap();
+    let (status, again) = post(&fixture.api, "/dispatches/01m9tland000000000000001/apply", json!({}));
+    assert_eq!(status, 409, "{again}");
+    assert!(
+        again["error"].as_str().unwrap().contains("already applied"),
+        "{again}"
+    );
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "sentinel\n");
+}
+
+#[test]
+fn a_draft_pull_is_idempotent_against_a_fake_gh_and_files_one_issue() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(root, &["push", "origin", "main"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let config = git(root, &["config", "--local", "--list"]);
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), false);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/pull", json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["pull"]["url"], json!("https://github.com/example/repo/pull/7"));
+    assert_eq!(body["pull"]["number"], json!(7));
+    assert_eq!(body["applied"], json!(false), "a pull does not apply");
+    let issue = body["issue"].as_str().unwrap().to_string();
+    let logged = fs::read_to_string(&log).unwrap();
+    assert_eq!(logged.lines().filter(|line| line.contains("pr create")).count(), 1, "{logged}");
+    assert!(logged.contains("--draft"), "{logged}");
+    assert!(
+        !logged.lines().any(|line| line.starts_with("pr ready") || line.starts_with("pr merge")),
+        "{logged}"
+    );
+
+    let (status, listed) = get(&fixture.api, &format!("/projects/{}/issues", fixture.project));
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["issues"].as_array().unwrap().len(), 1);
+    let filed = &listed["issues"][0];
+    assert_eq!(filed["id"], json!(issue));
+    assert_eq!(filed["bot"], json!(fixture.bot), "assigned to the executing bot");
+    assert_eq!(filed["external"], json!(null), "the external ticket slot stays unused");
+    assert!(filed["body"].as_str().unwrap().contains("list the crates"), "{filed}");
+    assert!(filed["body"].as_str().unwrap().contains("Dispatch: 01m9tland000000000000001"), "{filed}");
+
+    let home = get(&fixture.api, "/home").1;
+    assert_eq!(home["changed"]["dispatches"][0]["issue"], json!(issue));
+    assert_eq!(home["changed"]["dispatches"][0]["pull"]["number"], json!(7));
+
+    let (status, again) = post(&fixture.api, "/dispatches/01m9tland000000000000001/pull", json!({}));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["pull"]["url"], body["pull"]["url"]);
+    assert_eq!(again["pull"]["number"], json!(7));
+    assert_eq!(again["issue"], json!(issue));
+    let logged = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logged.lines().filter(|line| line.contains("pr create")).count(),
+        1,
+        "a retry does not call gh again: {logged}"
+    );
+    assert_eq!(
+        get(&fixture.api, &format!("/projects/{}/issues", fixture.project)).1["issues"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "a retry does not file a second issue"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(root, &["config", "--local", "--list"]), config);
+}
+
+#[test]
+fn a_pull_reuses_an_issue_the_dispatch_is_already_tied_to() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(root, &["push", "origin", "main"]);
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), false);
+    let (status, issue) = post(
+        &fixture.api,
+        &format!("/projects/{}/issues", fixture.project),
+        json!({ "title": "Already filed", "body": "the person filed this" }),
+    );
+    assert_eq!(status, 201, "{issue}");
+    let issue_id = issue["id"].as_str().unwrap().to_string();
+    let mut dispatch = fixture
+        .api
+        .store
+        .dispatch(&monkey_domain::Id::parse("01m9tland000000000000001").unwrap())
+        .unwrap();
+    dispatch
+        .tie(monkey_domain::Id::parse(&issue_id).unwrap())
+        .unwrap();
+    fixture.api.store.save_dispatch(&dispatch).unwrap();
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/pull", json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["issue"], json!(issue_id));
+    assert_eq!(body["pull"]["number"], json!(7));
+    assert_eq!(
+        get(&fixture.api, &format!("/projects/{}/issues", fixture.project)).1["issues"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains(&format!("Issue: {issue_id}")),
+        "the draft is linked to the existing issue: {logged}"
+    );
+    assert!(logged.contains("--draft"), "{logged}");
+}
+
+#[test]
+fn a_pull_the_account_cannot_push_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    let hook = bare.join("hooks").join("pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'fatal: https://x-access-token:ghp_supersecret@github.com/example/repo.git denied' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).unwrap();
+    }
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), false);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/pull", json!({}));
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("cannot push"), "{error}");
+    assert!(!error.contains("ghp_supersecret"), "{error}");
+    let kept = get(&fixture.api, "/dispatches/01m9tland000000000000001").1;
+    assert_eq!(kept["pull"], json!(null));
+    assert_eq!(kept["issue"], json!(null));
+    assert_eq!(kept["applied"], json!(false));
+    assert!(
+        get(&fixture.api, &format!("/projects/{}/issues", fixture.project)).1["issues"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !log.exists() || fs::read_to_string(&log).unwrap().is_empty(),
+        "a refused push does not call gh"
+    );
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "before\n");
+}
+
+#[test]
+fn a_failed_dispatch_cannot_be_applied_or_opened_as_a_pull() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/land");
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/land"), true);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/apply", json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("failed"), "{body}");
+    let (status, body) = post(&fixture.api, "/dispatches/01m9tland000000000000001/pull", json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("failed"), "{body}");
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "before\n");
+    assert!(!root.join("extra.txt").exists());
+    let kept = get(&fixture.api, "/dispatches/01m9tland000000000000001").1;
+    assert_eq!(kept["applied"], json!(false));
+    assert_eq!(kept["pull"], json!(null));
+    assert_eq!(kept["issue"], json!(null));
+    assert!(
+        !log.exists() || fs::read_to_string(&log).unwrap().is_empty(),
+        "a failed dispatch does not call gh"
+    );
 }

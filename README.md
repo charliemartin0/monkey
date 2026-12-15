@@ -292,11 +292,20 @@ not.
 
 **What happens to its worktree branch.** A dispatch's changes are committed to
 `omp/task/<dispatch id>` and left there: the dispatch overlay sets
-`task.isolation.apply: false`, so nothing is merged into the project's working
-tree behind the person's back. The branch — with the engine's patch and the
-agent's `.md` beside omp's session — is the artifact. Applying it is a decision
-for the bot that owns the folder, not for background work; a later slice can
-offer "land this branch" as an issue.
+`task.isolation.apply: false`, so nothing is written to the project folder and
+no pull request is opened until the person chooses, per dispatch. The branch
+stays either way.
+
+`POST /dispatches/:id/apply` copies that branch's changes into the project
+folder and records that it was applied. It refuses a dispatch that is not
+settled, one already applied, and one whose paths already have uncommitted
+changes, and it names those paths. `POST /dispatches/:id/pull` pushes the
+branch with the machine's existing `gh` auth and opens a draft pull request.
+The work is an issue: if the dispatch is not already tied to one, the pull
+files it from the instruction and assigns it to the executing bot, then links
+the draft to it. A retry returns the same draft and does not file a second
+issue. Neither route marks a pull request ready or merges it. A failed or
+cancelled dispatch cannot land.
 
 ## State
 

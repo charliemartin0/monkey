@@ -194,9 +194,21 @@ pub struct DispatchDto {
     /// Why it failed or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The issue this dispatch is working. Absent until a delegation names one.
+    /// The issue this work belongs to, when one has been tied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    /// Whether the branch's changes were copied into the project folder.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub applied: bool,
+    /// The draft pull request opened from the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_number: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A settled dispatch's result, as the output schema promised it.
@@ -614,10 +626,14 @@ pub struct IssueDto {
     /// The bot working it. Absent until a dispatch assigns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
-    /// Stored for a later slice. Nothing in this crate calls Jira.
+    /// Reserved for a future external ticket. `external_ticket` is the same
+    /// value under the older name, read if `external` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ticket: Option<String>,
-    /// The linked pull request URL, filled by a later slice.
+    /// The linked pull request URL the poll reads. A dispatch's own draft is
+    /// stored on the dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -635,7 +651,8 @@ impl IssueDto {
             status: issue.status().as_str().to_string(),
             body: issue.body().to_string(),
             assignee: issue.assignee().map(|bot| bot.to_string()),
-            external_ticket: issue.external_ticket().map(str::to_string),
+            external: issue.external().map(str::to_string),
+            external_ticket: None,
             pull_request: issue.pull_request().map(str::to_string),
             comments: issue
                 .comments()
@@ -672,11 +689,11 @@ impl IssueDto {
         };
         let status = IssueStatus::parse(&self.status).map_err(invalid)?;
         let mut issue = Issue::restore(id, captain, self.title.clone(), status, self.body.clone())
-            .map_err(invalid)?;
+            .map_err(invalid)?
+            .with_external(self.external.clone().or(self.external_ticket.clone()));
         if let Some(assignee) = &self.assignee {
             issue.assign(Id::parse(assignee.clone()).map_err(invalid)?);
         }
-        issue.set_external_ticket(self.external_ticket.clone());
         if let Some(url) = &self.pull_request {
             issue.link_pull_request(url).map_err(invalid)?;
         }

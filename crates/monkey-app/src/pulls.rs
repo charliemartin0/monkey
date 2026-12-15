@@ -29,11 +29,15 @@ pub fn poll(
     let mut asked = 0;
     let mut unchanged = 0;
     let projects = store.projects()?;
+    let dispatches = store.dispatches()?;
     for project in &projects {
         for mut issue in store.issues(project.id())? {
-            let Some(url) = issue.pull_request().map(str::to_string) else {
+            let urls = linked_urls(&dispatches, project.id(), &issue);
+            if urls.is_empty() {
                 continue;
-            };
+            }
+            for url in urls {
+            let url = url;
             let view = match reader.read(&url) {
                 Ok(view) => view,
                 Err(error) => PullView::Unreadable {
@@ -110,9 +114,35 @@ pub fn poll(
             if filed {
                 asked += 1;
             }
+            }
         }
     }
     Ok(PollReport { asked, unchanged })
+}
+
+/// The pull request URLs tied to one issue: the one stored on it, and any draft
+/// a dispatch opened for it. The same URL is read once.
+fn linked_urls(
+    dispatches: &[monkey_domain::Dispatch],
+    project: &Id,
+    issue: &Issue,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(url) = issue.pull_request() {
+        urls.push(url.to_string());
+    }
+    for dispatch in dispatches {
+        if dispatch.project() != Some(project) || dispatch.issue() != Some(issue.id()) {
+            continue;
+        }
+        if let Some(pull) = dispatch.pull() {
+            let url = pull.url().to_string();
+            if !urls.iter().any(|known| known == &url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
 }
 
 /// The open asks a poll filed for one issue, still waiting.
