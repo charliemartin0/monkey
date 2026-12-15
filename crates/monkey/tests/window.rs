@@ -1780,6 +1780,63 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
 
 /// The rail is bots: the route's order, a name, a caret, a glyph — and never a thread title.
 #[test]
+fn a_bot_conversation_names_its_bot_with_the_rail_closed() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_collapsed(Arc::clone(&fake));
+    assert!(!runtime.state.rail_open, "the rail starts closed");
+    runtime
+        .state
+        .open_bot("c2");
+    runtime.update(|_, tx| tx.instant());
+    runtime.frame(0.0);
+
+    let heading = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("conversation-heading"))
+        .and_then(|element| element.text);
+    assert_eq!(heading.as_deref(), Some("reviewer"), "the page names its bot");
+    assert!(!rail_texts(&runtime).contains(&"reviewer".to_string()), "and the rail is closed");
+}
+
+#[test]
+fn the_no_change_sentence_is_dropped_beside_rows_that_changed() {
+    let fake = Arc::new(Fake::railed());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().expect("the fixture reads");
+        snapshot.home.changed_bots[0].catch_up =
+            "Nothing has changed since you were last here.".to_string();
+    }
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.state.goto(Page::Activity);
+    runtime.update(|_, tx| tx.instant());
+    runtime.frame(0.0);
+
+    let band = shown(&runtime);
+    assert!(band.contains("ground the backoff") || band.contains("at its gate"),
+        "the change rows are still drawn:\n{band}");
+    assert!(!band.contains("Nothing has changed since you were last here."),
+        "the verdict is not printed above its contradiction:\n{band}");
+
+    let only_quiet = Arc::new(Fake::railed());
+    {
+        let mut guard = only_quiet.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().expect("the fixture reads");
+        snapshot.home.changed_bots[0].catch_up =
+            "Nothing has changed since you were last here.".to_string();
+        snapshot.home.changed_dispatches.clear();
+        snapshot.home.changed_plans.clear();
+    }
+    let mut runtime = runtime_with(only_quiet);
+    runtime.state.goto(Page::Activity);
+    runtime.update(|_, tx| tx.instant());
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("Nothing has changed since you were last here."),
+        "alone, the sentence is the whole truth and stays");
+}
+
+#[test]
 fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
     let fake = Arc::new(Fake::railed());
     let runtime = runtime_with(Arc::clone(&fake));

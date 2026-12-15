@@ -923,9 +923,15 @@ fn thread(s: &State) -> El {
 
 fn transcript(s: &State) -> El {
     let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
+    // The page title belongs to the content: the root's conversation is the wordmark, and any
+    // other conversation is named by its bot, so a page with the rail closed still says where
+    // the person is. The name is the daemon's; nothing is derived from an id.
     if s.page == Page::Home {
         entries = entries.child(text("monkey").key("home-heading")
             .font(theme::HEADING).color(theme::text()));
+    } else if let Some(name) = s.conversation_title() {
+        entries = entries.child(text(name).key("conversation-heading")
+            .font(theme::HEADING).color(theme::text()).w_full().wrap());
     }
     let shown = s.shown_thread();
     let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
