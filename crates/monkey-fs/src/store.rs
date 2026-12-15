@@ -1077,6 +1077,19 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         None => None,
     };
     let result = dto.result.as_ref().map(|result| result.to_domain()).transpose()?;
+    let pull = match (dto.pull_url, dto.pull_number) {
+        (None, None) => None,
+        (Some(url), Some(number)) => {
+            Some(monkey_domain::DispatchPull::new(url, number).map_err(invalid)?)
+        }
+        _ => {
+            return Err(StoreError::Invalid {
+                what: "dispatch",
+                why: "a pull request needs both a url and a number".to_string(),
+            });
+        }
+    };
+    let issue = dto.issue.as_deref().map(id).transpose()?;
     Dispatch::restore(
         id(&dto.id)?,
         id(&dto.bot)?,
@@ -1092,6 +1105,9 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         result,
         dto.reason,
     )
+    .map_err(invalid)?
+    .with_issue(issue)
+    .with_landing(dto.applied, pull)
     .map_err(invalid)
 }
 
@@ -1121,6 +1137,10 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
             .result()
             .map(crate::dto::DispatchResultDto::from_domain),
         reason: dispatch.reason().map(str::to_string),
+        issue: dispatch.issue().map(|issue| issue.to_string()),
+        applied: dispatch.applied(),
+        pull_url: dispatch.pull().map(|pull| pull.url().to_string()),
+        pull_number: dispatch.pull().map(|pull| pull.number()),
     }
 }
 

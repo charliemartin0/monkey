@@ -194,6 +194,21 @@ pub struct DispatchDto {
     /// Why it failed or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The issue this work belongs to, when one has been tied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    /// Whether the branch's changes were copied into the project folder.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub applied: bool,
+    /// The draft pull request opened from the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_number: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A settled dispatch's result, as the output schema promised it.
@@ -592,6 +607,9 @@ pub struct IssueDto {
     pub status: String,
     #[serde(default)]
     pub body: String,
+    /// Reserved for a future external ticket. Absent in every file this slice writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<String>,
 }
 
 impl IssueDto {
@@ -602,6 +620,7 @@ impl IssueDto {
             title: issue.title().to_string(),
             status: issue.status().as_str().to_string(),
             body: issue.body().to_string(),
+            external: issue.external().map(str::to_string),
         }
     }
 
@@ -617,7 +636,9 @@ impl IssueDto {
             None => fallback.clone(),
         };
         let status = IssueStatus::parse(&self.status).map_err(invalid)?;
-        Issue::restore(id, captain, self.title.clone(), status, self.body.clone()).map_err(invalid)
+        Issue::restore(id, captain, self.title.clone(), status, self.body.clone())
+            .map(|issue| issue.with_external(self.external.clone()))
+            .map_err(invalid)
     }
 }
 

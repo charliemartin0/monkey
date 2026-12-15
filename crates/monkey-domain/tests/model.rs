@@ -226,6 +226,78 @@ fn a_dispatch_runs_to_one_terminal_state_and_never_comes_back() {
     assert!(
         Dispatch::start(id("d2"), id("b1"), None, None, "  ", Timestamp::from_millis(1)).is_err()
     );
+    assert!(!dispatch.applied());
+    assert_eq!(dispatch.pull(), None);
+    assert_eq!(dispatch.issue(), None);
+}
+
+#[test]
+fn a_settled_dispatch_can_be_applied_once_and_can_record_one_draft() {
+    let mut dispatch = Dispatch::start(
+        id("d1"),
+        id("b1"),
+        None,
+        Some(id("p1")),
+        "list the crates",
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    let engine = DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap();
+    dispatch.begin(engine).unwrap();
+    let error = dispatch.mark_applied().unwrap_err();
+    assert!(error.to_string().contains("is running"), "{error}");
+    dispatch
+        .settle(
+            DispatchResult::new("did it", vec![], vec![], vec![], None).unwrap(),
+            None,
+            Some("omp/task/d1".to_string()),
+            None,
+        )
+        .unwrap();
+    dispatch.tie(id("i1")).unwrap();
+    dispatch.tie(id("i1")).unwrap();
+    let error = dispatch.tie(id("i2")).unwrap_err();
+    assert!(error.to_string().contains("already tied"), "{error}");
+    dispatch.mark_applied().unwrap();
+    let error = dispatch.mark_applied().unwrap_err();
+    assert!(error.to_string().contains("already applied"), "{error}");
+    dispatch
+        .record_pull("https://github.com/example/repo/pull/7", 7)
+        .unwrap();
+    dispatch
+        .record_pull("https://github.com/example/repo/pull/7", 7)
+        .unwrap();
+    let error = dispatch
+        .record_pull("https://github.com/example/repo/pull/8", 8)
+        .unwrap_err();
+    assert!(error.to_string().contains("already has pull request"), "{error}");
+    assert!(dispatch.applied());
+    assert_eq!(dispatch.pull().unwrap().number(), 7);
+    assert_eq!(dispatch.issue(), Some(&id("i1")));
+}
+
+#[test]
+fn a_failed_dispatch_cannot_carry_a_landing() {
+    let mut dispatch = Dispatch::start(
+        id("d1"),
+        id("b1"),
+        None,
+        Some(id("p1")),
+        "list the crates",
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    dispatch.fail("the engine stopped", None).unwrap();
+    let error = dispatch.mark_applied().unwrap_err();
+    assert!(error.to_string().contains("is failed"), "{error}");
+    let error = dispatch
+        .record_pull("https://github.com/example/repo/pull/7", 7)
+        .unwrap_err();
+    assert!(error.to_string().contains("is failed"), "{error}");
+    let error = dispatch
+        .with_landing(true, None)
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot carry a landing"), "{error}");
 }
 
 #[test]
