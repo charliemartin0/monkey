@@ -897,7 +897,8 @@ pub fn home_work_fixture_scene(state: &mut State) {
     state.page = Page::Work;
     state.snapshot.home.projects = vec![HomeProject {
         id: "fixture-project".into(), name: "monkey".into(),
-        issues: vec![HomeIssue { id: "fixture-issue".into(), title: "Fix the build".into(), status: "in_review".into() }],
+        issues: vec![HomeIssue { id: "fixture-issue".into(), title: "Fix the build".into(), status: "in_review".into(),
+            assignee: None, dispatch_running: false, pull_request: Some("https://github.com/example/monkey/pull/42".into()) }],
     }];
     state.snapshot.home.suggestions = vec![
         HomeSuggestion { kind: "unworked_issue".into(), project: "fixture-project".into(), issue: "fixture-issue".into(), ask: "fixture-idle".into() },
@@ -911,6 +912,12 @@ pub fn home_work_fixture_scene(state: &mut State) {
         question: question.into(), detail: None, options: options.into_iter().map(str::to_string).collect(),
         approval: false, opened_at: String::new(), resolution: AskResolution::Open, proposal: None,
     }).collect();
+}
+
+pub fn home_dashboard_fixture_scene(state: &mut State) {
+    home_work_fixture_scene(state);
+    state.page = Page::Home;
+    state.rail_open = true;
 }
 
 /// A dispatch filed by `monkeyd dispatch new`: the daemon holds it, and no turn of the

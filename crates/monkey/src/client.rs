@@ -832,6 +832,9 @@ fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView
                     id: issue["id"].as_str()?.to_string(),
                     title: issue["title"].as_str()?.to_string(),
                     status: issue["status"].as_str()?.to_string(),
+                    assignee: issue["assignee"].as_str().map(str::to_string),
+                    dispatch_running: issue["dispatch_running"].as_bool().unwrap_or(false),
+                    pull_request: issue["pull_request"].as_str().map(str::to_string),
                 })).collect(),
             })
         }).collect(),

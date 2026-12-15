@@ -1528,35 +1528,34 @@ fn composer(s: &State) -> El {
                 .color(if ready { theme::ground() } else { theme::muted() }),
         );
 
-    row()
+    let wide = matches!(s.page, Page::Home | Page::Triage);
+    let field_row = row()
+        .key("composer-field")
+        .gap(10.0)
+        .center_y()
+        .pl(14.0)
+        .pr(6.0)
+        .py(7.0)
+        .radius(theme::RADIUS_FIELD)
+        .fill(theme::raised())
+        .child(field)
+        .child(send);
+    let field_row = if wide { field_row.w_full() } else { field_row.w(theme::MEASURE) };
+    let content = col()
+        .key("composer-column")
+        .shrink()
+        .gap(8.0)
+        .children(error_strip(s))
+        .child(field_row)
+        .children(live_meta(s));
+    let content = if wide { content.w_full() } else { content.w(theme::MEASURE) };
+    let outer = row()
         .key("composer")
         .w_full()
         .shrink()
         .pb(24.0)
-        .justify_center()
-        .child(
-            col()
-                .key("composer-column")
-                .w(theme::MEASURE)
-                .shrink()
-                .gap(8.0)
-                .children(error_strip(s))
-                .child(
-            row()
-                .key("composer-field")
-                .w(theme::MEASURE)
-                .gap(10.0)
-                .center_y()
-                .pl(14.0)
-                .pr(6.0)
-                .py(7.0)
-                .radius(theme::RADIUS_FIELD)
-                .fill(theme::raised())
-                .child(field)
-                .child(send),
-                )
-                .children(live_meta(s)),
-        )
+        .child(content);
+    if wide { outer.px(theme::MARGIN) } else { outer.justify_center() }
 }
 
 /// A bot's own page: its name, the kind it is, and its charter — the one paragraph that says
@@ -1657,20 +1656,21 @@ fn bot_page(s: &State, id: &str) -> El {
 fn home(s: &State) -> El {
     let mut body = col()
         .key("home-column")
-        .w(theme::MEASURE)
+        .w_full()
+        .px(theme::MARGIN)
         .pt(32.0)
         .pb(16.0)
-        .child(text("monkey").key("home-heading").font(theme::HEADING).color(theme::text()))
-        .child(text("Welcome back.").key("home-welcome").font(theme::LEAD)
-            .color(theme::text()).pt(24.0).w_full().wrap());
+        .child(crate::mark::wordmark(20.0, theme::text()).key("home-heading").label("monkey"));
+    let mut doors = col().key("home-doors").w_full().pt(32.0).gap(4.0);
     for (key, title, detail, page) in [
         ("work", "See existing work and sessions", "Review work and conversations already underway.", Page::Work),
         ("triage", "Triage a new issue", "Describe an issue to monkey.", Page::Triage),
     ] {
         let keyboard_page = page.clone();
-        body = body.child(col().key(format!("home-door-{key}")).w_full().pt(24.0)
+        doors = doors.child(col().key(format!("home-door-{key}")).w_full().px(12.0).py(10.0)
             .role("button").label(title).focusable(true).tab_always(true)
-            .focus_ring(1.0, 2.0, theme::accent())
+            .hover_fill(theme::raised()).focus_fill(theme::raised())
+            .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
             .on_press(move |s: &mut State| s.goto(page.clone()))
             .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
                 if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
@@ -1680,7 +1680,10 @@ fn home(s: &State) -> El {
             .child(text(title).font(theme::BODY).color(theme::text()).w_full().wrap())
             .child(text(detail).font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap()));
     }
-    body = body.child(row().key("home-add-project").pt(24.0).role("button")
+    body = body.child(doors);
+    body = body.child(col().key("home-add-separator").w_full().pt(16.0)
+        .child(row().w_full().border_sides([1.0, 0.0, 0.0, 0.0], theme::line()).pt(16.0)
+        .child(row().key("home-add-project").role("button")
         .label("Add a project").focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press(|s: &mut State| s.add_project_open = !s.add_project_open)
@@ -1689,7 +1692,7 @@ fn home(s: &State) -> El {
                 s.add_project_open = !s.add_project_open; true
             } else { false }
         })
-        .child(text("Add a project").font(theme::SMALL).color(theme::muted())));
+        .child(text("Add a project").font(theme::BODY).color(theme::muted())))));
     if s.add_project_open {
         body = body.child(text("GitHub repository").font(theme::SMALL).color(theme::muted()).pt(16.0))
             .child(text_input(&s.project_repo, theme::BODY).key("project-repo").label_static("GitHub repository")
@@ -1717,6 +1720,8 @@ fn home(s: &State) -> El {
         body = body.child(text(format!("Project added at {folder}")).key("project-created")
             .font(theme::SMALL).color(theme::muted()).pt(16.0).w_full().wrap());
     }
+    body = body.child(col().key("home-dashboard").w_full().pt(32.0)
+        .child(work_contents(s)));
     col()
         .key("mission-home")
         .w_full()
@@ -1724,23 +1729,25 @@ fn home(s: &State) -> El {
         .min_h(0.0)
         .fill(theme::panel())
         .child(col().key("mission-home-scroll").w_full().grow(1.0).shrink().min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false }).child(column(vec![body])))
+            .scroll(ScrollSpec { stick_bottom: false }).child(body))
         .child(composer(s))
 }
 
-fn work(s: &State) -> El {
-    let mut body = col().key("work-column").w(theme::MEASURE).pt(32.0).pb(24.0)
-        .child(text("Work and sessions").font(theme::HEADING).color(theme::text()))
-        .children(error_strip(s));
+fn work_contents(s: &State) -> El {
+    let mut body = col().key("work-column").w_full().pb(24.0);
     if s.snapshot.home.projects.is_empty() {
-        body = body.child(text("No projects yet.").font(theme::BODY).color(theme::muted()).pt(24.0));
+        body = body.child(text("Work and sessions").font(theme::TITLE).color(theme::text()))
+            .child(text("No projects yet.").font(theme::BODY).color(theme::muted()).pt(16.0));
     }
-    for project in &s.snapshot.home.projects {
+    for (project_index, project) in s.snapshot.home.projects.iter().enumerate() {
         body = body.child(text(project.name.clone()).key(format!("work-project-{}", project.id))
-            .font(theme::LEAD).color(theme::text()).pt(24.0).w_full().wrap());
+            .font(theme::TITLE).color(theme::text()).pt(if project_index == 0 { 0.0 } else { 32.0 }).w_full().wrap());
+        if project.issues.is_empty() {
+            body = body.child(text("No open issues.").font(theme::SMALL).color(theme::muted()).pt(16.0));
+        }
         for issue in &project.issues {
-            body = body.child(row().key(format!("work-issue-{}", issue.id)).w_full().pt(14.0).gap(16.0)
-                .child(text(issue.title.clone()).font(theme::BODY).color(theme::text()).grow(1.0).wrap())
+            body = body.child(row().key(format!("work-issue-{}", issue.id)).w_full().pt(16.0).gap(12.0).center_y()
+                .child(text(issue.title.clone()).font(theme::BODY).color(theme::text()).grow(1.0).min_w(0.0).wrap())
                 .child(text(match issue.status.as_str() {
                     "todo" => "Todo",
                     "in_progress" => "In progress",
@@ -1748,7 +1755,15 @@ fn work(s: &State) -> El {
                     "done" => "Done",
                     "canceled" => "Canceled",
                     other => other,
-                }.to_string()).font(theme::SMALL).color(theme::muted())));
+                }.to_string()).font(theme::SMALL).color(theme::muted()).w(100.0))
+                .child(text(issue.assignee.as_deref().map(|id| {
+                    s.bot(id).map(|bot| bot.name.as_str()).unwrap_or(id)
+                }).unwrap_or("Unassigned").to_string()).font(theme::SMALL).color(theme::muted()).w(140.0).truncate_middle())
+                .child(text(if issue.dispatch_running { "Working" } else { "Not running" })
+                    .font(theme::SMALL).color(theme::muted()).w(85.0)));
+            if let Some(pull) = &issue.pull_request {
+                body = body.child(text(pull.clone()).font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap());
+            }
             for suggestion in s.snapshot.home.suggestions.iter()
                 .filter(|suggestion| suggestion.project == project.id && suggestion.issue == issue.id) {
                 let Some(ask) = s.snapshot.asks.iter().find(|ask| ask.id == suggestion.ask) else { continue };
@@ -1783,35 +1798,50 @@ fn work(s: &State) -> El {
             }
         }
     }
-    if !s.snapshot.home.threads.is_empty() {
-        body = body.child(text("Sessions").font(theme::LEAD).color(theme::text()).pt(28.0));
+    body = body.child(text("Sessions").font(theme::HEADING).color(theme::text()).pt(32.0));
+    if s.snapshot.home.threads.is_empty() {
+        body = body.child(text("No sessions yet.").font(theme::SMALL).color(theme::muted()).pt(16.0));
+    } else {
         for brief in &s.snapshot.home.threads {
             let id = brief.id.clone();
             let keyboard_id = id.clone();
             let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());
-            body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().pt(12.0)
+            let avatar = match s.avatars.get(&brief.bot) {
+                Some((_, image)) if image.size().is_some() => el().size(20.0, 20.0)
+                    .radius(10.0).pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink(),
+                _ => crate::sigil::sigil(&brief.bot),
+            };
+            body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
                 .role("button").label(name.clone()).focusable(true).tab_always(true)
-                .focus_ring(1.0, 2.0, theme::accent())
+                .hover_fill(theme::raised()).focus_fill(theme::raised())
+                .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
                 .on_press(move |s: &mut State| { s.thread = id.clone(); s.goto(Page::Thread); })
                 .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
                     if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
                         s.thread = keyboard_id.clone(); s.goto(Page::Thread); true
                     } else { false }
                 })
-                .child(text(name).font(theme::BODY).color(theme::text())));
+                .child(avatar).child(text(name).font(theme::BODY).color(theme::text())));
         }
     }
+    body
+}
+
+fn work(s: &State) -> El {
+    let body = col().w_full().px(theme::MARGIN).pt(32.0)
+        .children(error_strip(s))
+        .child(work_contents(s));
     col().key("work").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
         .child(col().w_full().grow(1.0).shrink().min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false }).child(column(vec![body])))
+            .scroll(ScrollSpec { stick_bottom: false }).child(body))
 }
 
 fn triage(s: &State) -> El {
-    let body = col().key("triage-column").w(theme::MEASURE).pt(32.0)
+    let body = col().key("triage-column").w_full().px(theme::MARGIN).pt(32.0)
         .child(text("Triage a new issue").font(theme::HEADING).color(theme::text()))
         .child(text("Describe the issue to monkey.").font(theme::BODY).color(theme::muted()).pt(16.0));
     col().key("triage").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
-        .child(col().w_full().grow(1.0).child(column(vec![body])))
+        .child(col().w_full().grow(1.0).child(body))
         .child(composer(s))
 }
 

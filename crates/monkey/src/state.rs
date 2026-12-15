@@ -672,6 +672,9 @@ pub struct HomeIssue {
     pub id: String,
     pub title: String,
     pub status: String,
+    pub assignee: Option<String>,
+    pub dispatch_running: bool,
+    pub pull_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
