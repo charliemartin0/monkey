@@ -260,11 +260,19 @@ impl Api {
                     "cost": use_cases::cost(self.store(), bot.id().as_str(), thread)?
                         .map(cost_json),
                     "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
+                    "dispatches": use_cases::dispatches(self.store())?.iter()
+                        .filter(|dispatch| dispatch.thread() == Some(found.id()))
+                        .map(dispatch_json).collect::<Vec<_>>(),
                 })))
             }
             ("GET", ["bots", bot, "threads", thread, "live"]) => {
                 let live = use_cases::live_thread(self.store(), &self.live, bot, thread)?;
-                Ok(Response::ok(&live_thread_json(&live)))
+                let mut value = live_thread_json(&live);
+                let thread = Id::parse(*thread)?;
+                value["dispatches"] = json!(use_cases::dispatches(self.store())?.iter()
+                    .filter(|dispatch| dispatch.thread() == Some(&thread))
+                    .map(dispatch_json).collect::<Vec<_>>());
+                Ok(Response::ok(&value))
             }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;

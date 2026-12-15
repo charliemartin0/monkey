@@ -1096,6 +1096,18 @@ pub fn create_dispatch(
     instruction: &str,
     thread: Option<&str>,
 ) -> Result<Created, UseCaseError> {
+    let dispatch = file_dispatch(store, clock, bot, project, instruction, thread)?;
+    launch_dispatch(store, dispatcher, dispatch)
+}
+
+pub fn file_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+) -> Result<Dispatch, UseCaseError> {
     let bot = store.bot(&Id::parse(bot)?)?;
     let project = store.project(&Id::parse(project)?)?;
     if !bot.may_act_in(&project) {
@@ -1128,7 +1140,7 @@ pub fn create_dispatch(
         None => None,
     };
 
-    let mut dispatch = Dispatch::start(
+    let dispatch = Dispatch::start(
         new_id(clock)?,
         bot.id().clone(),
         handing,
@@ -1137,7 +1149,22 @@ pub fn create_dispatch(
         clock.now(),
     )?;
     store.save_dispatch(&dispatch)?;
+    Ok(dispatch)
+}
 
+pub fn launch_dispatch(
+    store: &dyn ProjectStore,
+    dispatcher: &dyn Dispatcher,
+    mut dispatch: Dispatch,
+) -> Result<Created, UseCaseError> {
+    if store.dispatch(dispatch.id())?.state().is_terminal() {
+        return Ok(Created { dispatch: store.dispatch(dispatch.id())?, run: None });
+    }
+    let bot = store.bot(dispatch.bot())?;
+    let project_id = dispatch.project().ok_or_else(|| StoreError::Invalid {
+        what: "dispatch", why: "dispatch has no project".to_string()
+    })?;
+    let project = store.project(project_id)?;
     let rules = store.rules(&bot, Some(&project))?;
     let run = match dispatcher.start(&DispatchRequest {
         dispatch: &dispatch,
@@ -1150,7 +1177,7 @@ pub fn create_dispatch(
             // The record is the answer: a dispatch the engine would not start is
             // failed with the reason, not a missing row.
             dispatch.fail(format!("the engine did not start it: {error}"), None)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,
@@ -1160,12 +1187,16 @@ pub fn create_dispatch(
     match DispatchEngine::new(run.session()) {
         Ok(engine) => {
             dispatch.begin(engine)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
+            if dispatch.state().is_terminal() {
+                run.park();
+                return Ok(Created { dispatch, run: None });
+            }
         }
         Err(error) => {
             run.park();
             dispatch.fail(format!("the engine named no session: {error}"), None)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_live_dispatch(&dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,

@@ -255,6 +255,14 @@ through a compare-and-set, so the aborted result the stop causes can never turn
 a cancel into a failure. A daemon that stops mid-dispatch fails what it was
 running, with that reason, at its next boot.
 
+The root bot can also call the host tool `monkey.dispatch` with `bot`, `project`,
+and `instruction` strings. The daemon binds the handing thread itself, checks
+the target bot's project scope, and returns a queued dispatch ID without waiting
+for the engine to start or finish. `GET /bots/:bot/threads/:thread` and its
+`/live` route include a `dispatches` array for that handing thread; each record
+contains the lifecycle state and, on settlement, the typed `result` below. This
+does not change the executing bot's own dispatch list.
+
 **The result is a record, not prose.** The engine is handed this schema and the
 dispatch stores exactly what it yields:
 

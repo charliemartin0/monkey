@@ -87,11 +87,18 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
             }
         }
     };
+    let binding = Arc::new(crate::engine::Binding::new(started, version));
+    let dispatches = Arc::new(crate::dispatch::Dispatches::new(
+        Arc::clone(&store),
+        Arc::clone(&clock),
+        Some(Arc::clone(&binding) as Arc<dyn monkey_app::Dispatcher>),
+    ));
+    binding.set_dispatches(&dispatches);
 
     // A turn the previous daemon left in flight is closed before anyone can read
     // the transcript, and the engine is asked what it was doing when it stopped.
     let store_port: Arc<dyn ProjectStore> = Arc::clone(&store) as Arc<dyn ProjectStore>;
-    let filed = use_cases::reconcile_interrupted(&*store_port, Some(&*started.engine), &*clock)
+    let filed = use_cases::reconcile_interrupted(&*store_port, Some(&*binding), &*clock)
         .map_err(|error| ServerError::Engine(error.to_string()))?;
     if filed > 0 {
         eprintln!("monkeyd: filed {filed} interrupted turn(s)");
@@ -103,24 +110,18 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     if interrupted > 0 {
         eprintln!("monkeyd: failed {interrupted} dispatch(es) the last daemon was running");
     }
-    if let Some(omp) = &started.omp {
+    if let Some(omp) = binding.omp() {
         // One record, two projections: every bot's agent definition is rewritten
         // from its record before anything can spawn it.
-        let written = crate::bots::project(&*store_port, omp);
+        let written = crate::bots::project(&*store_port, &omp);
         eprintln!("monkeyd: projected {written} bot definition(s)");
-        crate::scheduler::supervise(Arc::clone(omp), monkey_omp::EngineConfig::IDLE);
+        crate::scheduler::supervise(Arc::clone(&omp), monkey_omp::EngineConfig::IDLE);
     }
     crate::scheduler::spawn(
         Arc::clone(&store_port),
         Arc::clone(&clock),
         crate::scheduler::TICK,
     );
-    let binding = Arc::new(crate::engine::Binding::new(started, version));
-    let dispatches = Arc::new(crate::dispatch::Dispatches::new(
-        Arc::clone(&store),
-        Arc::clone(&clock),
-        Some(Arc::clone(&binding) as Arc<dyn monkey_app::Dispatcher>),
-    ));
     let api = Arc::new(Api {
         engine: Arc::clone(&binding) as Arc<dyn monkey_app::Engine>,
         omp: None,
