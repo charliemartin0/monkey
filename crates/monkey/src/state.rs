@@ -1433,6 +1433,12 @@ impl State {
         }
     }
 
+    /// The focus the open step owes the window: the first field with nothing in it, so the
+    /// focus mark shows where typing goes the moment a step appears.
+    pub fn take_setup_focus(&mut self) -> Option<&'static str> {
+        self.setup.as_mut().and_then(|flow| flow.take_focus())
+    }
+
     fn apply_setup(&mut self) -> bool {
         let result = self.link.setup_results.lock().expect("setup results lock").pop_front();
         let Some(result) = result else { return false };

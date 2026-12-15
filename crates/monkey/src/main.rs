@@ -198,7 +198,13 @@ fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 
 fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
     let arrived = state.advance(t);
-    let changed = arrived || state.apply();
+    let mut changed = arrived || state.apply();
+    // A step that just opened puts the keyboard in its first empty field, so the focus mark
+    // says where typing goes; the request waits for the field to be drawn.
+    if let Some(key) = state.take_setup_focus() {
+        tx.focus_when_shown(key, true);
+        changed = true;
+    }
     if changed {
         tx.instant();
     }
