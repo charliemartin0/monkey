@@ -1148,6 +1148,13 @@ fn branch(
     }
 }
 
+/// The daemon's own words for a bot with nothing to report (`INITIAL_CATCH_UP` in the store,
+/// and the line its empty catch-up writes). The window repeats them only when they are the
+/// whole band, never beside rows that prove otherwise.
+fn is_no_changes(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("Nothing has changed since you were last here.")
+}
+
 fn read(backend: &dyn Backend) -> Option<Message> {
     Some(match backend.snapshot() {
         Ok(snapshot) => Message::Snapshot(Box::new(snapshot)),
@@ -2031,6 +2038,20 @@ impl State {
         }
     }
 
+    /// The bot whose conversation is on screen, as the daemon named it, when the page is not
+    /// Home. Home keeps the wordmark; every other conversation names its bot, so a page with
+    /// the rail closed still says where the person is.
+    pub fn conversation_title(&self) -> Option<String> {
+        match &self.page {
+            Page::Home | Page::Issue(_) | Page::Mark | Page::Settings => None,
+            Page::Bot(_) | Page::Thread | Page::Activity => self
+                .shown_bot()
+                .map(|bot| bot.name.clone())
+                .or_else(|| self.shown_captain().map(|captain| captain.name.clone()))
+                .filter(|name| !name.trim().is_empty()),
+        }
+    }
+
     /// A bot's project as a name the person reads.
     pub fn project_name(&self, project: &str) -> String {
         match &self.snapshot.project {
@@ -2104,9 +2125,18 @@ impl State {
     /// What changed, in the route's order: each bot's catch-up, then the dispatches in
     /// flight, then the plans at their gates.
     pub fn changed(&self) -> Vec<ChangedRow> {
+        // The daemon's standing sentence for a bot with no news is not news. When the band
+        // carries real rows under it, the sentence is dropped rather than contradicting them;
+        // alone, it stays, because then it is the only true thing to say.
+        let mut quiet = Vec::new();
         let mut rows = Vec::new();
         for catch in &self.snapshot.home.changed_bots {
-            if !catch.catch_up.trim().is_empty() {
+            if catch.catch_up.trim().is_empty() {
+                continue;
+            }
+            if is_no_changes(&catch.catch_up) {
+                quiet.push(ChangedRow::Bot(catch.clone()));
+            } else {
                 rows.push(ChangedRow::Bot(catch.clone()));
             }
         }
@@ -2115,6 +2145,9 @@ impl State {
         }
         for plan in &self.snapshot.home.changed_plans {
             rows.push(ChangedRow::Plan(plan.clone()));
+        }
+        if rows.is_empty() {
+            rows = quiet;
         }
         rows
     }
@@ -2534,6 +2567,35 @@ mod tests {
         }
         assert_eq!(Status::parse("todo"), Status::Todo);
         assert_eq!(Status::parse("in_progress").label(), "In progress");
+    }
+
+    #[test]
+    fn the_no_change_sentence_never_contradicts_the_rows_under_it() {
+        let catch = BotCatchUp {
+            bot: "monkey".into(),
+            name: "Monkey".into(),
+            kind: BotKind::Root,
+            catch_up: "Nothing has changed since you were last here.".into(),
+            updated_at: String::new(),
+        };
+        let mut state = State::new(Link::new(std::sync::Arc::new(crate::demo::DemoBackend::new())));
+        state.snapshot.home.changed_bots = vec![catch.clone()];
+        state.snapshot.home.changed_plans.clear();
+        state.snapshot.home.changed_dispatches = vec![DispatchView {
+            id: "d1".into(),
+            bot: "monkey".into(),
+            assignment: "Summarize this project in one line.".into(),
+            state: "failed".into(),
+            at: "11:25".into(),
+            cost: String::new(),
+        }];
+        let rows = state.changed();
+        assert!(
+            rows.iter().all(|row| !matches!(row, ChangedRow::Bot(_))),
+            "dispatch rows exist, so the verdict is dropped: {rows:?}"
+        );
+        state.snapshot.home.changed_dispatches.clear();
+        assert_eq!(state.changed(), vec![ChangedRow::Bot(catch)]);
     }
 
     #[test]

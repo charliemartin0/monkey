@@ -483,7 +483,7 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
                 (|s| &mut s.image.base_url, |s| &mut s.image.model, |s| &mut s.image.key_file)
             };
             body = body.child(label("setup-description", if flow.step == Step::Image {
-                "Optional. Skip to keep any existing image endpoint."
+                "Optional. Images use their own key file, separate from the text model's; enter its path, or skip to keep any existing image endpoint."
             } else {
                 "Connect a text model. Enter the path to a local key file, not the key itself."
             }));

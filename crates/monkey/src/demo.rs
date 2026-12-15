@@ -1242,6 +1242,60 @@ pub fn captains_open_scene(state: &mut State) {
     thread_scene(state)
 }
 
+/// A project bot's conversation with the rail closed: the page names its bot. The transcript
+/// is short so the heading is the first thing on the page, as it is on a new conversation.
+pub fn bot_conversation_closed_scene(state: &mut State) {
+    state.thread = "worst-thread".to_string();
+    state.page = Page::Thread;
+    state.rail_open = false;
+    state.expanded.clear();
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "worst-thread")
+    {
+        thread.entries = vec![
+            EntryView {
+                id: "p1".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text("Summarize this project in one line.".into())],
+            },
+            EntryView {
+                id: "c1".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text(
+                    "A queue processor holding p50 under 15 ms, with one nightly job behind the p99."
+                        .into(),
+                )],
+            },
+        ];
+        thread.live = LiveView::default();
+    }
+}
+
+/// Activity where the daemon says nothing changed above rows that did: the sentence is not
+/// drawn beside the evidence that contradicts it.
+pub fn activity_changed_conflict_scene(state: &mut State) {
+    state.page = Page::Activity;
+    quiet_catch_ups(state);
+}
+
+/// The same band with nothing under it: the daemon's sentence is the whole truth and stays.
+pub fn activity_changed_quiet_scene(state: &mut State) {
+    state.page = Page::Activity;
+    state.snapshot.home.changed_dispatches.clear();
+    state.snapshot.home.changed_plans.clear();
+    quiet_catch_ups(state);
+}
+
+fn quiet_catch_ups(state: &mut State) {
+    for catch in &mut state.snapshot.home.changed_bots {
+        catch.catch_up = "Nothing has changed since you were last here.".to_string();
+    }
+}
+
 /// The command palette, open over the conversation.
 pub fn palette_scene(state: &mut State) {
     state.open_palette();
