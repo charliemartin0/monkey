@@ -656,8 +656,31 @@ pub struct HomeView {
     pub changed_dispatches: Vec<DispatchView>,
     pub changed_plans: Vec<PlanGateView>,
     pub threads: Vec<ThreadBrief>,
+    pub projects: Vec<HomeProject>,
+    pub suggestions: Vec<HomeSuggestion>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeProject {
+    pub id: String,
+    pub name: String,
+    pub issues: Vec<HomeIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeIssue {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSuggestion {
+    pub kind: String,
+    pub project: String,
+    pub issue: String,
+    pub ask: String,
+}
 /// One row of home's changed band. Three shapes of news, one column, each carrying only what
 /// differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,6 +746,8 @@ fn short_title(title: &str) -> String {
 pub enum Page {
     #[default]
     Home,
+    Work,
+    Triage,
     Activity,
     Settings,
     Thread,
@@ -852,6 +877,9 @@ pub trait Backend: Send + Sync {
     fn send_to_bot(&self, _bot: &str, _thread: Option<&str>, text: &str) -> Result<(), String> {
         self.send(text)
     }
+    fn create_project(&self, _repo: Option<&str>, _folder: Option<&str>) -> Result<String, String> {
+        Err("Adding a project is unavailable".into())
+    }
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
@@ -959,6 +987,7 @@ impl Snapshot {
 
 enum Command {
     Send(String),
+    CreateProject(Option<String>, Option<String>),
     SendToBot(String, Option<String>, String),
     Refresh,
     SetStatus(String, String),
@@ -985,6 +1014,7 @@ pub enum Message {
         kind: LandingKind,
         result: Box<Result<ConversationDispatch, LandingRefusal>>,
     },
+    ProjectCreated(Result<String, String>),
 }
 
 /// The daemon link: a worker thread, so a turn never blocks a frame.
@@ -1055,6 +1085,10 @@ impl Link {
 
     pub fn send(&self, text: String) {
         let _ = self.commands.send(Command::Send(text));
+    }
+
+    pub fn create_project(&self, repo: Option<String>, folder: Option<String>) {
+        let _ = self.commands.send(Command::CreateProject(repo, folder));
     }
 
     pub fn send_to_bot(&self, bot: String, thread: Option<String>, text: String) {
@@ -1148,6 +1182,7 @@ impl Link {
                     }
                     Ok(
                         offloaded @ (Command::Send(_)
+                        | Command::CreateProject(..)
                         | Command::SendToBot(..)
                         | Command::AnswerAsk(..)
                         | Command::ToolOutput(_)
@@ -1319,6 +1354,13 @@ fn offload(
                     }
                 }
             }
+            return;
+        }
+        if let Command::CreateProject(repo, folder) = &command {
+            let result = backend.create_project(repo.as_deref(), folder.as_deref());
+            inbox.lock().expect("inbox lock").push_back(Message::ProjectCreated(result));
+            if let Some(waker) = wake.lock().expect("wake lock").as_ref() { waker(); }
+            let _ = commands.send(Command::Refresh);
             return;
         }
         let result = match command {
@@ -1662,6 +1704,12 @@ pub struct State {
     pub link: Link,
     pub snapshot: Snapshot,
     pub draft: TextEdit,
+    pub add_project_open: bool,
+    pub project_repo: TextEdit,
+    pub project_folder: TextEdit,
+    pub project_adding: bool,
+    pub project_created_folder: Option<String>,
+    awaiting_root_thread: bool,
     pub error: Option<String>,
     /// Whether the error on screen came from something the person asked for. A read that
     /// starts working again clears its own complaint; a refused answer does not, because the
@@ -1739,6 +1787,12 @@ impl State {
             link,
             snapshot: Snapshot::default(),
             draft: TextEdit::default(),
+            add_project_open: false,
+            project_repo: TextEdit::default(),
+            project_folder: TextEdit::default(),
+            project_adding: false,
+            project_created_folder: None,
+            awaiting_root_thread: false,
             error: None,
             error_of_command: false,
             page: Page::default(),
@@ -2247,6 +2301,16 @@ impl State {
         }
     }
 
+    pub fn answer_suggestion(&mut self, id: &str, answer: &str) {
+        self.dismiss_error();
+        let Some(ask) = self.snapshot.asks.iter_mut()
+            .find(|ask| ask.id == id && ask.resolution == AskResolution::Open) else { return };
+        ask.resolution = AskResolution::Answered { answer: answer.to_string(), at: String::new() };
+        if !self.scripted {
+            self.link.answer_ask(id.to_string(), Some(answer.to_string()), false);
+        }
+    }
+
     /// The clock the person reads when they answer now: the fixture's own clock, which is the
     /// same for every run of a scene, so trees and renders stay comparable.
     fn their_now(&self) -> String {
@@ -2327,7 +2391,10 @@ impl State {
 
     /// The thread on screen, once the daemon has named its captains.
     pub fn shown_thread(&self) -> Option<&ThreadView> {
-        if self.page == Page::Home {
+        if self.awaiting_root_thread {
+            return None;
+        }
+        if matches!(self.page, Page::Home | Page::Triage) {
             let root = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)?;
             let thread = root.thread.as_deref()?;
             return self.snapshot.captains.iter().find(|owner| owner.id == root.id)?
@@ -2352,6 +2419,24 @@ impl State {
     /// Goes back to what needs the person.
     pub fn go_home(&mut self) {
         self.goto(Page::Home);
+    }
+
+    pub fn add_project(&mut self) {
+        if self.project_adding { return; }
+        let repo = self.project_repo.text.trim().to_string();
+        let folder = self.project_folder.text.trim().to_string();
+        if repo.is_empty() == folder.is_empty() {
+            self.error = Some("Enter either a GitHub repository or a folder.".into());
+            self.error_of_command = true;
+            return;
+        }
+        self.dismiss_error();
+        self.project_created_folder = None;
+        self.project_adding = true;
+        self.link.create_project(
+            (!repo.is_empty()).then_some(repo),
+            (!folder.is_empty()).then_some(folder),
+        );
     }
 
     /// The window's front door.
@@ -2577,7 +2662,7 @@ impl State {
     /// the rail closed still says where the person is.
     pub fn conversation_title(&self) -> Option<String> {
         match &self.page {
-            Page::Home | Page::Issue(_) | Page::Mark | Page::Settings => None,
+            Page::Home | Page::Work | Page::Triage | Page::Issue(_) | Page::Mark | Page::Settings => None,
             Page::Bot(_) | Page::Thread | Page::Activity => self
                 .shown_bot()
                 .map(|bot| bot.name.clone())
@@ -2792,6 +2877,22 @@ impl State {
             return expired;
         }
         match self.link.take() {
+            Some(Message::ProjectCreated(result)) => {
+                self.project_adding = false;
+                match result {
+                    Ok(folder) => {
+                        self.add_project_open = false;
+                        self.project_created_folder = Some(folder);
+                        self.project_repo = TextEdit::default();
+                        self.project_folder = TextEdit::default();
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.error_of_command = true;
+                    }
+                }
+                true
+            }
             Some(Message::Snapshot(snapshot)) => {
                 let snapshot = *snapshot;
                 let changed = snapshot != self.snapshot;
@@ -2805,7 +2906,13 @@ impl State {
                     .iter()
                     .flat_map(|captain| captain.threads.iter())
                     .any(|thread| thread.id == self.thread);
-                if !known {
+                if self.awaiting_root_thread {
+                    if let Some(thread) = snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
+                        .and_then(|bot| bot.thread.as_ref()) {
+                        self.thread = thread.clone();
+                        self.awaiting_root_thread = false;
+                    }
+                } else if !known {
                     self.thread = snapshot
                         .captains
                         .first()
@@ -2848,6 +2955,9 @@ impl State {
             }
             Some(Message::Failed { error, of_command }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
+                if of_command {
+                    self.awaiting_root_thread = false;
+                }
                 self.error = Some(error);
                 self.error_of_command = of_command;
                 changed || expired
@@ -2904,11 +3014,15 @@ impl State {
         if text.is_empty() {
             return;
         }
-        let target = if self.page == Page::Home {
+        let target = if matches!(self.page, Page::Home | Page::Triage) {
             self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
                 .map(|bot| (bot.id.clone(), bot.thread.clone()))
+        } else if self.page == Page::Thread {
+            self.captain_of(&self.shown_thread_id())
+                .and_then(|owner| self.bot(&owner.id))
+                .map(|bot| (bot.id.clone(), Some(self.shown_thread_id())))
         } else { None };
-        if self.page == Page::Home && target.is_none() {
+        if matches!(self.page, Page::Home | Page::Triage) && target.is_none() {
             self.error = Some("The root bot is not available yet.".to_string());
             return;
         }
@@ -2922,6 +3036,13 @@ impl State {
         // does not carry it yet must not be the frame where it disappears.
         self.show_pending(&text);
         if let Some((bot, thread)) = target {
+            if let Some(id) = &thread {
+                self.thread = id.clone();
+            } else {
+                self.thread.clear();
+                self.awaiting_root_thread = true;
+            }
+            self.goto(Page::Thread);
             self.link.send_to_bot(bot, thread, text);
         } else {
             self.link.send(text);

@@ -1,0 +1,51 @@
+use std::sync::Arc;
+
+use monkey::{demo, state::{AskResolution, Link, Page, State}, view::view};
+use rune::{Env, Runtime};
+
+fn scene(setup: fn(&mut State)) -> Runtime<State> {
+    let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
+    state.snapshot = demo::snapshot();
+    state.fixture = true;
+    state.scripted = true;
+    setup(&mut state);
+    let mut runtime = Runtime::new(state, view, (1080.0, 720.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime
+}
+
+fn shown(runtime: &Runtime<State>) -> String {
+    runtime.elements().into_iter().filter(|element| !element.exiting)
+        .filter_map(|element| element.text).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn home_opens_the_two_doors_without_the_transcript() {
+    let mut runtime = scene(demo::home_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("See existing work and sessions"));
+    assert!(text.contains("Triage a new issue"));
+    assert!(!text.contains("The release gate is open"));
+    runtime.click("home-door-triage");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Triage);
+}
+
+#[test]
+fn fixture_suggestions_remain_under_the_issue_and_answer_in_place() {
+    let mut runtime = scene(demo::home_work_fixture_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("Fix the build"));
+    assert!(text.contains("In review"));
+    assert_eq!(runtime.state.snapshot.home.projects[0].issues[0].status, "in_review");
+    runtime.update(|state, _| state.snapshot.home.projects[0].issues[0].status = "canceled".into());
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("Canceled"));
+    assert_eq!(runtime.state.snapshot.home.projects[0].issues[0].status, "canceled");
+    assert!(text.contains("From the last recorded poll."));
+    runtime.click("work-answer-fixture-idle-1");
+    runtime.frame(0.0);
+    assert!(matches!(&runtime.state.snapshot.asks[0].resolution,
+        AskResolution::Answered { answer, .. } if answer == "Leave it"));
+    assert_eq!(runtime.state.page, Page::Work);
+}

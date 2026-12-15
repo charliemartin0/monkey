@@ -619,6 +619,8 @@ fn page(s: &State) -> El {
         Page::Bot(id) => bot_page(s, id),
         Page::Mark => mark_page(),
         Page::Home => home(s),
+        Page::Work => work(s),
+        Page::Triage => triage(s),
         Page::Activity => activity(s),
         Page::Settings => settings(s),
     }
@@ -1652,22 +1654,165 @@ fn bot_page(s: &State, id: &str) -> El {
         .child(composer(s))
 }
 
-/// Home: the person's one read, in the three bands `GET /home` sequences.
-///
-/// Needs first — the route's asks, a proposal among them, longest-waiting first — because
-/// they are the only rows the machine cannot finish alone; then what changed, newest first;
-/// then the conversations, the root bot's first. The root bot's catch-up leads the column,
-/// because it is the same sentence its own row carries on the way in.
-///
-/// Each band says its caption once, in the eyebrow, and every row under it carries only what
-/// differs: its state, its bot, its age. A repeated caption under each row is noise wearing
-/// the clothes of an explanation.
 fn home(s: &State) -> El {
-    if s.snapshot.project.is_none() && s.snapshot.bots.is_empty() && s.error.is_none() {
-        empty_state(s)
-    } else {
-        thread(s)
+    let mut body = col()
+        .key("home-column")
+        .w(theme::MEASURE)
+        .pt(32.0)
+        .pb(16.0)
+        .child(text("monkey").key("home-heading").font(theme::HEADING).color(theme::text()))
+        .child(text("Welcome back.").key("home-welcome").font(theme::LEAD)
+            .color(theme::text()).pt(24.0).w_full().wrap());
+    for (key, title, detail, page) in [
+        ("work", "See existing work and sessions", "Review work and conversations already underway.", Page::Work),
+        ("triage", "Triage a new issue", "Describe an issue to monkey.", Page::Triage),
+    ] {
+        let keyboard_page = page.clone();
+        body = body.child(col().key(format!("home-door-{key}")).w_full().pt(24.0)
+            .role("button").label(title).focusable(true).tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| s.goto(page.clone()))
+            .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                    s.goto(keyboard_page.clone()); true
+                } else { false }
+            })
+            .child(text(title).font(theme::BODY).color(theme::text()).w_full().wrap())
+            .child(text(detail).font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap()));
     }
+    body = body.child(row().key("home-add-project").pt(24.0).role("button")
+        .label("Add a project").focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.add_project_open = !s.add_project_open)
+        .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                s.add_project_open = !s.add_project_open; true
+            } else { false }
+        })
+        .child(text("Add a project").font(theme::SMALL).color(theme::muted())));
+    if s.add_project_open {
+        body = body.child(text("GitHub repository").font(theme::SMALL).color(theme::muted()).pt(16.0))
+            .child(text_input(&s.project_repo, theme::BODY).key("project-repo").label_static("GitHub repository")
+                .single_line().w_full().h(36.0).color(theme::text())
+                .placeholder("owner/repo", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0], if s.project_repo.focused { theme::accent() } else { theme::line() })
+                .on_edit(|s: &mut State| &mut s.project_repo))
+            .child(text("Or local folder").font(theme::SMALL).color(theme::muted()).pt(16.0))
+            .child(text_input(&s.project_folder, theme::BODY).key("project-folder").label_static("Local folder")
+                .single_line().w_full().h(36.0).color(theme::text())
+                .placeholder("/absolute/path", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0], if s.project_folder.focused { theme::accent() } else { theme::line() })
+                .on_edit(|s: &mut State| &mut s.project_folder))
+            .child(row().key("project-add-submit").pt(16.0).role("button").label("Add project")
+                .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+                .on_press(|s: &mut State| s.add_project())
+                .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                        s.add_project(); true
+                    } else { false }
+                })
+                .child(text(if s.project_adding { "Adding…" } else { "Add project" }).font(theme::BODY).color(theme::text())));
+    }
+    if let Some(folder) = &s.project_created_folder {
+        body = body.child(text(format!("Project added at {folder}")).key("project-created")
+            .font(theme::SMALL).color(theme::muted()).pt(16.0).w_full().wrap());
+    }
+    col()
+        .key("mission-home")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::panel())
+        .child(col().key("mission-home-scroll").w_full().grow(1.0).shrink().min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false }).child(column(vec![body])))
+        .child(composer(s))
+}
+
+fn work(s: &State) -> El {
+    let mut body = col().key("work-column").w(theme::MEASURE).pt(32.0).pb(24.0)
+        .child(text("Work and sessions").font(theme::HEADING).color(theme::text()))
+        .children(error_strip(s));
+    if s.snapshot.home.projects.is_empty() {
+        body = body.child(text("No projects yet.").font(theme::BODY).color(theme::muted()).pt(24.0));
+    }
+    for project in &s.snapshot.home.projects {
+        body = body.child(text(project.name.clone()).key(format!("work-project-{}", project.id))
+            .font(theme::LEAD).color(theme::text()).pt(24.0).w_full().wrap());
+        for issue in &project.issues {
+            body = body.child(row().key(format!("work-issue-{}", issue.id)).w_full().pt(14.0).gap(16.0)
+                .child(text(issue.title.clone()).font(theme::BODY).color(theme::text()).grow(1.0).wrap())
+                .child(text(match issue.status.as_str() {
+                    "todo" => "Todo",
+                    "in_progress" => "In progress",
+                    "in_review" => "In review",
+                    "done" => "Done",
+                    "canceled" => "Canceled",
+                    other => other,
+                }.to_string()).font(theme::SMALL).color(theme::muted())));
+            for suggestion in s.snapshot.home.suggestions.iter()
+                .filter(|suggestion| suggestion.project == project.id && suggestion.issue == issue.id) {
+                let Some(ask) = s.snapshot.asks.iter().find(|ask| ask.id == suggestion.ask) else { continue };
+                let mut line = col().key(format!("work-suggestion-{}", ask.id)).w_full().pt(8.0)
+                    .child(text(ask.question.clone()).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+                if suggestion.kind == "failing_check" {
+                    line = line.child(text("From the last recorded poll.").font(theme::SMALL).color(theme::muted()).w_full().wrap());
+                }
+                if let Some(resolution) = ask.resolution_line() {
+                    line = line.child(text(resolution).font(theme::SMALL).color(theme::muted()).pt(4.0));
+                } else {
+                    let mut options = row().gap(14.0).pt(4.0);
+                    for (index, option) in ask.options.iter().enumerate() {
+                        let id = ask.id.clone();
+                        let value = option.clone();
+                        let key_id = id.clone();
+                        let key_value = value.clone();
+                        options = options.child(row().key(format!("work-answer-{}-{index}", ask.id))
+                            .role("button").label(option.clone()).focusable(true).tab_always(true)
+                            .focus_ring(1.0, 2.0, theme::accent())
+                            .on_press(move |s: &mut State| s.answer_suggestion(&id, &value))
+                            .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                                if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                                    s.answer_suggestion(&key_id, &key_value); true
+                                } else { false }
+                            })
+                            .child(text(option.clone()).font(theme::SMALL).color(theme::muted())));
+                    }
+                    line = line.child(options);
+                }
+                body = body.child(line);
+            }
+        }
+    }
+    if !s.snapshot.home.threads.is_empty() {
+        body = body.child(text("Sessions").font(theme::LEAD).color(theme::text()).pt(28.0));
+        for brief in &s.snapshot.home.threads {
+            let id = brief.id.clone();
+            let keyboard_id = id.clone();
+            let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());
+            body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().pt(12.0)
+                .role("button").label(name.clone()).focusable(true).tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| { s.thread = id.clone(); s.goto(Page::Thread); })
+                .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                        s.thread = keyboard_id.clone(); s.goto(Page::Thread); true
+                    } else { false }
+                })
+                .child(text(name).font(theme::BODY).color(theme::text())));
+        }
+    }
+    col().key("work").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
+        .child(col().w_full().grow(1.0).shrink().min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false }).child(column(vec![body])))
+}
+
+fn triage(s: &State) -> El {
+    let body = col().key("triage-column").w(theme::MEASURE).pt(32.0)
+        .child(text("Triage a new issue").font(theme::HEADING).color(theme::text()))
+        .child(text("Describe the issue to monkey.").font(theme::BODY).color(theme::muted()).pt(16.0));
+    col().key("triage").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
+        .child(col().w_full().grow(1.0).child(column(vec![body])))
+        .child(composer(s))
 }
 
 fn activity(s: &State) -> El {
