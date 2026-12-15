@@ -23,12 +23,17 @@ fn shown(runtime: &Runtime<State>) -> String {
 fn home_opens_the_two_doors_without_the_transcript() {
     let mut runtime = scene(demo::home_scene);
     let text = shown(&runtime);
-    assert!(text.contains("See existing work and sessions"));
-    assert!(text.contains("Triage a new issue"));
+    assert!(!text.contains("See existing work and sessions"));
+    assert!(!text.contains("Triage a new issue"));
     assert!(!text.contains("The release gate is open"));
-    runtime.click("home-door-triage");
+    runtime.update(|state, _| state.rail_open = true);
     runtime.frame(0.0);
-    assert_eq!(runtime.state.page, Page::Triage);
+    runtime.click("home-add-project");
+    runtime.frame(0.0);
+    assert!(runtime.state.add_project_open);
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("project-repo")));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("project-folder")));
+    assert_eq!(runtime.state.page, Page::Home);
 }
 
 #[test]

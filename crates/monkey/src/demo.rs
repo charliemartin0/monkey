@@ -887,6 +887,7 @@ pub fn home_scene(state: &mut State) {
 
 pub fn home_add_project_scene(state: &mut State) {
     home_scene(state);
+    state.rail_open = true;
     state.add_project_open = true;
     state.project_repo = rune::TextEdit::new("charliemartin0/monkey");
 }

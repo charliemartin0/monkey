@@ -554,8 +554,8 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     assert_eq!(runtime.state.shown_thread_id(), "t1");
     assert!(!runtime.state.rail_open && !runtime.state.plan_open);
     assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
-    assert!(shown(&runtime).contains("See existing work and sessions"));
-    assert!(shown(&runtime).contains("Triage a new issue"));
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
     // The sidebars toggle from the palette, and independently: opening one never opens the other.
@@ -624,7 +624,7 @@ fn empty_root_does_not_fall_back_to_another_conversation() {
     let mut runtime = runtime_collapsed(fake);
     runtime.state.thread = "t2".into();
     assert!(runtime.state.shown_thread().is_none());
-    assert!(shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
     assert!(!shown(&runtime).contains("a second thread"));
 }
 
@@ -2463,8 +2463,8 @@ fn an_empty_window_says_who_it_is() {
     });
     runtime.frame(0.05);
 
-    assert!(shown(&runtime).contains("See existing work and sessions"));
-    assert!(shown(&runtime).contains("Triage a new issue"));
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));
     runtime.update(|state, _| state.goto(Page::Activity));
     runtime.frame(0.0);
