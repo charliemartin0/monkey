@@ -31,8 +31,10 @@ Usage:
   monkey --scene NAME --snap OUT.png
   monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png
 
-Scenes: captains, captains-open, thread, home, issue, palette — and the live
-ones: live, live-out, settled, ask, answered.
+Scenes: captains, captains-open, thread, home, issue, palette — the live
+ones: live, live-out, settled, ask, answered — and the proposal ones: proposal,
+proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
+proposal-failed.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -88,10 +90,16 @@ const SCENES: &[Scene] = &[
     ("turns", monkey::demo::turns_scene),
     ("groups", monkey::demo::groups_scene),
     ("proposal", monkey::demo::proposal_scene),
-    ("proposal-answered", monkey::demo::proposal_answered_scene),
+    ("proposal-more", monkey::demo::proposal_more_scene),
+    ("proposal-more-open", monkey::demo::proposal_more_open_scene),
+    ("proposal-accepted", monkey::demo::proposal_accepted_scene),
+    ("proposal-declined", monkey::demo::proposal_declined_scene),
+    ("proposal-failed", monkey::demo::proposal_failed_scene),
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
+    ("streaming-keeps-message", monkey::demo::streaming_keeps_message_scene),
+    ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
     ("bot-conversation-closed", monkey::demo::bot_conversation_closed_scene),
     ("activity-changed-conflict", monkey::demo::activity_changed_conflict_scene),
     ("activity-changed-quiet", monkey::demo::activity_changed_quiet_scene),
@@ -194,7 +202,13 @@ fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 
 fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
     let arrived = state.advance(t);
-    let changed = arrived || state.apply();
+    let mut changed = arrived || state.apply();
+    // A step that just opened puts the keyboard in its first empty field, so the focus mark
+    // says where typing goes; the request waits for the field to be drawn.
+    if let Some(key) = state.take_setup_focus() {
+        tx.focus_when_shown(key, true);
+        changed = true;
+    }
     if changed {
         tx.instant();
     }

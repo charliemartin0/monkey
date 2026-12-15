@@ -116,7 +116,7 @@ fn the_empty_line_is_never_said_over_a_group() {
     let text = shown(&runtime);
     assert!(!text.contains("Nothing said yet."), "{text}");
     assert!(text.contains("working"), "the dispatch group is drawn: {text}");
-    assert!(text.contains("Create a bot"), "and the proposal ask: {text}");
+    assert!(text.contains("release notes"), "and the proposal ask: {text}");
 
     runtime.update(|state, _| {
         for captain in &mut state.snapshot.captains {
@@ -124,7 +124,7 @@ fn the_empty_line_is_never_said_over_a_group() {
                 thread.live.dispatches.clear();
             }
         }
-        state.snapshot.proposals.clear();
+        state.snapshot.asks.retain(|ask| ask.proposal.is_none());
     });
     runtime.frame(0.0);
     let bare = shown(&runtime);

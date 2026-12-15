@@ -328,10 +328,9 @@ impl Backend for UnixBackend {
                     let (bots, captains) = self.bot_surface().ok_or(error)?;
                     let mut snapshot = Snapshot { bots, captains, ..Snapshot::default() };
                     if let Ok(home) = self.get("/home") {
-                        let (bands, proposals, asks) = home_view(&home);
+                        let (bands, asks) = home_view(&home);
                         snapshot.home = bands;
-                        snapshot.proposals = proposals;
-                        snapshot.asks = asks;
+                        snapshot.take_asks(asks);
                     }
                     self.attach_threadless(&mut snapshot, None);
                     return Ok(snapshot);
@@ -390,7 +389,6 @@ impl Backend for UnixBackend {
             }),
             bots: Vec::new(),
             home: Default::default(),
-            proposals: Vec::new(),
             project_names: self.names.lock().expect("names lock").clone(),
             captains,
             plan,
@@ -407,11 +405,10 @@ impl Backend for UnixBackend {
         }
         // Home's three bands, in the order the route sequences them.
         if let Ok(home) = self.get("/home") {
-            let (bands, proposals, asks) = home_view(&home);
+            let (bands, asks) = home_view(&home);
             snapshot.home = bands;
-            snapshot.proposals = proposals;
             if !asks.is_empty() {
-                snapshot.asks = asks;
+                snapshot.take_asks(asks);
             }
         }
 
@@ -715,86 +712,16 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
     }
 }
 
-/// `GET /home` as the window's bands: needs (asks then proposals, in the route's order),
-/// changed (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when
-/// the route carries one, is the same rows the project route answers with — this one has the
-/// bot's name on each.
-fn home_view(
-    home: &Value,
-) -> (
-    crate::state::HomeView,
-    Vec<crate::state::ProposalView>,
-    Vec<crate::state::AskView>,
-) {
+/// `GET /home` as the window's bands: needs (the route's asks, in its order), changed
+/// (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when the
+/// route carries one, is the same rows the project route answers with — this one has the
+/// bot's name on each. A proposal is one of those asks: it carries `proposal`, and the
+/// window draws it from the ask.
+fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView>) {
     let asks: Vec<crate::state::AskView> = home["needs"]["asks"]
         .as_array()
         .map(|asks| asks.iter().map(ask_view).collect())
         .unwrap_or_default();
-    let mut proposals = Vec::new();
-    let mut needs_proposals = Vec::new();
-    for value in home["needs"]["proposals"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let id = value["id"].as_str().unwrap_or_default().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let ask = value["ask"].as_str().unwrap_or_default().to_string();
-        // The draft's name is the ask's own title, when the route still lists it.
-        let name = asks
-            .iter()
-            .find(|known| known.id == ask)
-            .map(|known| known.question.clone())
-            .unwrap_or_else(|| {
-                value["charter_draft"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string()
-            });
-        needs_proposals.push(id.clone());
-        proposals.push(crate::state::ProposalView {
-            id,
-            pattern: value["pattern"].as_str().unwrap_or_default().to_string(),
-            charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
-            name,
-            ask,
-            evidence: value["evidence"]
-                .as_array()
-                .map(|evidence| {
-                    evidence
-                        .iter()
-                        .filter_map(|row| {
-                            let line = row["line"].as_str().unwrap_or_default().trim();
-                            if line.is_empty() {
-                                return None;
-                            }
-                            let at = row["at"].as_str().unwrap_or_default();
-                            Some(if at.is_empty() {
-                                line.to_string()
-                            } else {
-                                format!("{} · {line}", clock_of(at))
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            state: match value["state"].as_str().unwrap_or("open") {
-                "accepted" => crate::state::ProposalState::Accepted {
-                    at: String::new(),
-                },
-                "dismissed" => crate::state::ProposalState::Dismissed {
-                    at: String::new(),
-                },
-                _ => crate::state::ProposalState::Open,
-            },
-        });
-    }
     let bands = crate::state::HomeView {
         root_bot: home["root"]["bot"].as_str().unwrap_or_default().to_string(),
         root_catch_up: home["root"]["catch_up"]
@@ -806,7 +733,6 @@ fn home_view(
             .map(clock_of)
             .unwrap_or_default(),
         needs_asks: asks.iter().map(|ask| ask.id.clone()).collect(),
-        needs_proposals,
         changed_bots: home["changed"]["bots"]
             .as_array()
             .map(|bots| bots.iter().map(catch_up_view).collect())
@@ -824,7 +750,7 @@ fn home_view(
             .map(|threads| threads.iter().map(thread_brief).collect())
             .unwrap_or_default(),
     };
-    (bands, proposals, asks)
+    (bands, asks)
 }
 
 fn catch_up_view(value: &Value) -> crate::state::BotCatchUp {
@@ -1035,8 +961,54 @@ fn ask_view(ask: &Value) -> crate::state::AskView {
         approval: ask["approval"].as_bool().unwrap_or(false),
         opened_at: asked_at(ask),
         resolution,
+        proposal: proposal_view(&ask["proposal"]),
         question,
     }
+}
+
+/// The proposal an ask carries, when it carries one. The name is the draft's own; an older
+/// file without one still reads, and the pattern stands in for it.
+fn proposal_view(value: &Value) -> Option<crate::state::ProposalView> {
+    if !value.is_object() {
+        return None;
+    }
+    let pattern = value["pattern"].as_str().unwrap_or_default().to_string();
+    let name = value["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&pattern)
+        .to_string();
+    Some(crate::state::ProposalView {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        name,
+        charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
+        evidence: value["evidence"]
+            .as_array()
+            .map(|evidence| {
+                evidence
+                    .iter()
+                    .filter_map(|row| {
+                        let line = row["line"].as_str().unwrap_or_default().trim();
+                        if line.is_empty() {
+                            return None;
+                        }
+                        Some(crate::state::CitationView {
+                            line: line.to_string(),
+                            thread: row["thread"].as_str().unwrap_or_default().to_string(),
+                            at: row["at"]
+                                .as_str()
+                                .map(crate::state::hhmm)
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        state: crate::state::ProposalState::parse(
+            value["state"].as_str().unwrap_or("open"),
+        ),
+        pattern,
+    })
 }
 
 /// The clock reading a person says: "10:14" out of the wire's ISO moment. Until the route
