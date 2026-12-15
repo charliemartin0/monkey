@@ -424,6 +424,10 @@ impl ProjectStore for MemoryStore {
     fn proposals(&self, _bot: &Id) -> Result<Vec<Proposal>, StoreError> {
         Ok(Vec::new())
     }
+
+    fn save_proposal(&self, _bot: &Id, _proposal: &Proposal) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// The double, behind either a plain value or an `Arc` the tests share.

@@ -365,6 +365,158 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
                 lines.iter().any(|line| line.as_str().is_some_and(|line| line.contains("may not act")))))));
 }
 
+#[cfg(unix)]
+#[test]
+fn root_turn_proposals_are_decided_through_their_asks() {
+    use monkey_domain::{Bot, BotKind, Entry, Id, Role, Timestamp};
+    use monkeyd::engine::{Binding, Started, VersionStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let store = Arc::clone(&fixture.api.store);
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.is_root())
+        .unwrap();
+    let thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.bot == *root.id())
+        .unwrap()
+        .thread;
+    for (id, text) in [
+        ("evidence1", "Prepare the weekly release"),
+        ("evidence2", "Prepare the monthly release"),
+    ] {
+        let entry = Entry::new(
+            Id::parse(id).unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            text,
+        )
+        .unwrap();
+        store.append_entry(root.id(), &thread, &entry).unwrap();
+    }
+    let engine_dir = tmp.path().join("engine");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    std::fs::write(engine_dir.join("models.yml"), "apiKey: TEST_KEY\n").unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "local-test").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = tmp.path().join("omp-double");
+    std::fs::write(&executable, include_str!("fixtures/host-tool-engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let omp = Arc::new(
+        monkey_omp::OmpEngine::start(monkey_omp::EngineConfig {
+            bin: executable,
+            model: "local/test".into(),
+            agent_dir: engine_dir,
+            key_file: key,
+            work_dir: tmp.path().to_path_buf(),
+            request_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let binding = Arc::new(Binding::new(
+        Started {
+            engine: Arc::clone(&omp) as Arc<dyn Engine>,
+            omp: Some(omp),
+            dispatcher: Some(Arc::clone(&fixture.dispatcher) as Arc<dyn Dispatcher>),
+        },
+        VersionStatus::Ok,
+    ));
+    binding.set_dispatches(&fixture.api.dispatches);
+    let api = Api {
+        store: Arc::clone(&store),
+        engine: binding.clone(),
+        omp: None,
+        binding: Some(binding),
+        clock: Arc::new(SystemClock),
+        live: Arc::new(Live::new()),
+        dispatches: Arc::clone(&fixture.api.dispatches),
+        image: Arc::new(monkeyd::Images::new(tmp.path())),
+    };
+    let path = format!("/bots/{}/threads/{}", root.id(), thread);
+    let count = store.bots().unwrap().len();
+    let file = |name: &str| {
+        let input = json!({"__tool":"monkey.propose_bot", "pattern":"release", "name":name,
+            "charter":"Prepare releases.", "evidence":["weekly release", "monthly release"]});
+        let (status, turn) = post(
+            &api,
+            &format!("{path}/messages"),
+            json!({"text":input.to_string()}),
+        );
+        assert_eq!(status, 201, "{turn}");
+        let (_, transcript) = get(&api, &path);
+        let ask = transcript["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["proposal"]["name"] == name)
+            .unwrap()
+            .clone();
+        assert!(ask["detail"].as_str().unwrap().contains("weekly release"));
+        assert_eq!(ask["proposal"]["evidence"].as_array().unwrap().len(), 2);
+        assert_eq!(store.bots().unwrap().len(), count);
+        ask
+    };
+    let first = file("Release helper");
+    let second = file("Declined helper");
+    let third = file("Recovered helper");
+    let decline_url = format!("/asks/{}/answer", second["id"].as_str().unwrap());
+    let (status, declined) = post(&api, &decline_url, json!({"decline":true}));
+    assert_eq!(status, 200, "{declined}");
+    assert_eq!(declined["resolution"], "declined");
+    assert_eq!(declined["proposal"]["state"], "dismissed");
+    assert_eq!(store.bots().unwrap().len(), count);
+
+    let accept_url = format!("/asks/{}/answer", first["id"].as_str().unwrap());
+    for _ in 0..2 {
+        let (status, accepted) = post(&api, &accept_url, json!({"answer":"Accept"}));
+        assert_eq!(status, 200, "{accepted}");
+        assert_eq!(accepted["resolution"], "answered");
+        assert_eq!(accepted["proposal"]["state"], "accepted");
+        assert_eq!(store.bots().unwrap().len(), count + 1);
+    }
+    let proposal_id = Id::parse(third["proposal"]["id"].as_str().unwrap()).unwrap();
+    let bot = Bot::start(
+        proposal_id,
+        "Recovered helper",
+        BotKind::Specialist,
+        "Prepare releases.",
+    )
+    .unwrap();
+    store.save_bot(&bot).unwrap();
+    let recover_url = format!("/asks/{}/answer", third["id"].as_str().unwrap());
+    let (status, recovered) = post(&api, &recover_url, json!({"answer":"Accept"}));
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(store.bots().unwrap().len(), count + 2);
+    let (_, transcript) = get(&api, &path);
+    assert!(
+        transcript["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == first["id"] && a["proposal"]["state"] == "accepted")
+    );
+    let reopened = FsStore::open(tmp.path().join("state")).unwrap();
+    assert_eq!(
+        reopened
+            .proposals(root.id())
+            .unwrap()
+            .iter()
+            .filter(|p| p.state().as_str() == "accepted")
+            .count(),
+        2
+    );
+}
+
 #[test]
 fn cancelling_queued_work_during_engine_start_keeps_it_cancelled() {
     let tmp = TempDir::new().unwrap();
