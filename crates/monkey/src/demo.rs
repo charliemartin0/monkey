@@ -895,6 +895,37 @@ pub fn home_scene(state: &mut State) {
     state.page = Page::Home;
 }
 
+/// A dispatch filed by `monkeyd dispatch new`: the daemon holds it, and no turn of the
+/// conversation carries its id. It reads at the end of the thread, in the same language.
+fn cli_dispatch_scene(state: &mut State, status: &str) {
+    use crate::state::ConversationDispatch;
+    state.page = Page::Home;
+    state.rail_open = false;
+    let dispatch = ConversationDispatch {
+        id: "01m9wd0000".into(), bot: "quality-lead".into(), project: "brk1".into(),
+        state: status.into(),
+        reason: (status == "failed")
+            .then(|| "The engine exited before the work began.".into()),
+        result: None,
+    };
+    let thread = ThreadView {
+        id: "monkey-thread".into(), title: String::new(),
+        entries: vec![
+            EntryView { id: "person".into(), role: "person".into(),
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+            EntryView { id: "turn".into(), role: "captain".into(),
+                parts: vec![PartView::Text("I’ll look at it after lunch.".into())] },
+        ],
+        live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(), name: "monkey".into(), turn: TurnState::Idle, threads: vec![thread],
+    });
+}
+
+pub fn dispatch_cli_running_scene(s: &mut State) { cli_dispatch_scene(s, "running"); }
+pub fn dispatch_cli_failed_scene(s: &mut State) { cli_dispatch_scene(s, "failed"); }
+
 fn dispatch_scene(state: &mut State, status: &str, long: bool) {
     use crate::state::{ConversationDispatch, ConversationResult};
     state.page = Page::Home;

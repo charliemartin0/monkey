@@ -17,6 +17,10 @@ pub struct UnixBackend {
     avatars: Mutex<AvatarCache>,
     bot_send: Mutex<()>,
     root_target: Mutex<Option<(String, Option<String>)>>,
+    /// The dispatches the daemon holds outside any conversation. A thread read filters to
+    /// the handing thread, and `monkeyd dispatch new` without `--thread` has none, so these
+    /// are read from the daemon's own list and kept here for the root conversation.
+    threadless: Mutex<Vec<crate::state::ConversationDispatch>>,
 }
 
 impl UnixBackend {
@@ -29,7 +33,68 @@ impl UnixBackend {
             avatars: Mutex::new(std::collections::BTreeMap::new()),
             bot_send: Mutex::new(()),
             root_target: Mutex::new(None),
+            threadless: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The dispatches filed with no handing thread, for the project this window shows. They
+    /// belong to a project, so they read in the conversation about that project and not in
+    /// another one's.
+    fn read_threadless(&self, project: Option<&str>) -> Result<Vec<crate::state::ConversationDispatch>, String> {
+        let list = self.get("/dispatches")?;
+        Ok(list["dispatches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["thread"].is_null())
+            .filter(|item| item["project"].as_str() == project)
+            .map(conversation_dispatch)
+            .collect())
+    }
+
+    /// Puts those dispatches where the person will see them: the end of the root
+    /// conversation. Everything else in the thread arrives from the thread's own read.
+    fn attach_threadless(&self, snapshot: &mut Snapshot, project: Option<&str>) {
+        let Ok(list) = self.read_threadless(project) else { return };
+        *self.threadless.lock().expect("threadless lock") = list.clone();
+        let Some(root) = snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.kind == crate::state::BotKind::Root)
+        else {
+            return;
+        };
+        // The thread Home shows: the root bot's own, the one the rail opens.
+        let shown = root.thread.clone();
+        let Some(captain) = snapshot
+            .captains
+            .iter_mut()
+            .find(|captain| captain.id == root.id)
+        else {
+            return;
+        };
+        let at = shown
+            .and_then(|id| captain.threads.iter().position(|thread| thread.id == id))
+            .or_else(|| (!captain.threads.is_empty()).then_some(0));
+        let Some(thread) = at.and_then(|at| captain.threads.get_mut(at)) else {
+            return;
+        };
+        for dispatch in list {
+            thread.live.dispatches.insert(dispatch.id.clone(), dispatch);
+        }
+    }
+
+    /// What a poll carries for those dispatches: the last list read, refreshed while any of
+    /// them is still unsettled. A settled one never changes again, so the poll stops asking.
+    fn threadless_for_poll(&self, project: Option<&str>) -> Vec<crate::state::ConversationDispatch> {
+        let mut held = self.threadless.lock().expect("threadless lock");
+        let unsettled = held
+            .iter()
+            .any(|dispatch| !matches!(dispatch.state.as_str(), "settled" | "failed" | "cancelled"));
+        if unsettled && let Ok(fresh) = self.read_threadless(project) {
+            *held = fresh;
+        }
+        held.clone()
     }
 
     /// The project and thread to show, from `--project` or the only project there is.
@@ -207,6 +272,7 @@ impl Backend for UnixBackend {
                         snapshot.proposals = proposals;
                         snapshot.asks = asks;
                     }
+                    self.attach_threadless(&mut snapshot, None);
                     return Ok(snapshot);
                 }
                 return Err(error);
@@ -307,6 +373,7 @@ impl Backend for UnixBackend {
                 }
             }
         }
+        self.attach_threadless(&mut snapshot, Some(&project));
         Ok(snapshot)
     }
 
@@ -320,7 +387,19 @@ impl Backend for UnixBackend {
         if let Some((bot, Some(thread))) = root {
             let row = self.get(&format!("/bots/{bot}/threads/{thread}/live"))?;
             let root_live = live_reply(&json!({ "threads": [row] }));
-            if let Some(reading) = root_live.threads.into_iter().next() {
+            if let Some(mut reading) = root_live.threads.into_iter().next() {
+                // A dispatch filed outside a conversation has no row of its own in any
+                // thread read, so the root conversation's reading carries it here.
+                let threadless = self.threadless_for_poll(project.as_deref());
+                if !threadless.is_empty() {
+                    let mut rows = reading.dispatches.take().unwrap_or_default();
+                    for dispatch in threadless {
+                        if !rows.iter().any(|known| known.id == dispatch.id) {
+                            rows.push(dispatch);
+                        }
+                    }
+                    reading.dispatches = Some(rows);
+                }
                 reply.threads.retain(|known| known.thread != reading.thread);
                 reply.captains.retain(|(id, _)| id != &bot);
                 reply.captains.push((bot, reading.status));
@@ -985,6 +1064,48 @@ mod avatar_tests {
     }
 
     #[test]
+    fn a_poll_carries_threadless_dispatches_until_they_settle() {
+        let path = std::env::temp_dir().join(format!("monkey-threadless-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let live = r#"{"id":"t1","bot":"root","status":"idle","open_asks":0,"live":{},"dispatches":[]}"#;
+            let running = r#"{"dispatches":[{"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"running","result":null}]}"#;
+            let failed = r#"{"dispatches":[{"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"failed","reason":"the engine exited","result":null}]}"#;
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+                ("GET /dispatches ", running),
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+                ("GET /dispatches ", failed),
+                // Settled: the poll stops asking the daemon for it.
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", live),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.root_target.lock().unwrap() = Some(("root".into(), Some("t1".into())));
+        *backend.threadless.lock().unwrap() = vec![crate::state::ConversationDispatch {
+            id: "d-cli".into(), bot: "b1".into(), state: "queued".into(), ..Default::default()
+        }];
+        let first = backend.poll_live(false).unwrap();
+        assert_eq!(first.threads[0].dispatches.as_ref().unwrap()[0].state, "running");
+        let second = backend.poll_live(false).unwrap();
+        let settled = &second.threads[0].dispatches.as_ref().unwrap()[0];
+        assert_eq!(settled.state, "failed");
+        assert_eq!(settled.reason.as_deref(), Some("the engine exited"));
+        backend.poll_live(false).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn snapshot_reads_root_thread_when_there_are_no_projects() {
         let path = std::env::temp_dir().join(format!("monkey-root-snapshot-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
@@ -996,6 +1117,10 @@ mod avatar_tests {
                 ("GET /bots/root ", r#"{"threads":[{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}]}]}"#),
                 ("GET /bots/root/threads/t1 ", r#"{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}],"dispatches":[]}"#),
                 ("GET /home ", r#"{"root":{"bot":"root"}}"#),
+                ("GET /dispatches ", r#"{"dispatches":[
+                    {"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"failed","reason":"the engine exited","result":null},
+                    {"id":"d-handed","bot":"b1","thread":"t9","project":null,"state":"running","result":null}
+                ]}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = String::new();
@@ -1008,6 +1133,12 @@ mod avatar_tests {
         assert!(snapshot.project.is_none());
         assert_eq!(snapshot.bots[0].thread.as_deref(), Some("t1"));
         assert_eq!(snapshot.captains[0].threads[0].entries[0].id, "e1");
+        // A dispatch with no handing thread has no row in any thread read: the daemon's own
+        // list is where the root conversation finds it. One handed to another thread stays
+        // with that thread.
+        let dispatches = &snapshot.captains[0].threads[0].live.dispatches;
+        assert_eq!(dispatches["d-cli"].reason.as_deref(), Some("the engine exited"));
+        assert!(!dispatches.contains_key("d-handed"));
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }
