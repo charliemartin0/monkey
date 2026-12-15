@@ -10,17 +10,77 @@ use std::thread;
 
 use monkey_app::ports::{EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
-    avatar, use_cases, BotRules, Clock, Engine, Image, Live, ProjectStore, UseCaseError,
+    BotRules, Clock, Engine, Image, Live, ProjectStore, UseCaseError, avatar, use_cases,
 };
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssueStatus, Plan, Project,
     Thread,
 };
-use monkey_fs::dto::stamp_to_string;
 use monkey_fs::FsStore;
-use serde_json::{json, Value};
+use monkey_fs::dto::stamp_to_string;
+use serde_json::{Value, json};
 
 use crate::http::{Request, Response};
+
+static CLONE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn refuse_overlap(store: &dyn ProjectStore, folder: &std::path::Path) -> Result<(), UseCaseError> {
+    for project in store.projects()? {
+        for known in project.roots() {
+            let known = std::path::Path::new(known);
+            if folder.starts_with(known) || known.starts_with(folder) {
+                return Err(invalid("project folder overlaps an existing project"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clone_project(store: &dyn ProjectStore, repo: &str) -> Result<String, UseCaseError> {
+    let _guard = CLONE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let parts: Vec<_> = repo.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || *part == "."
+                || *part == ".."
+                || !part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+    {
+        return Err(invalid("repo must be owner/name"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| invalid("HOME is not set"))?;
+    let root = std::path::PathBuf::from(home).join("Projects");
+    std::fs::create_dir_all(&root).map_err(|_| invalid("could not create projects root"))?;
+    let root = root
+        .canonicalize()
+        .map_err(|_| invalid("could not resolve projects root"))?;
+    let folder = root.join(format!("{}--{}", parts[0], parts[1]));
+    if folder.exists() {
+        return Err(invalid("project destination already exists"));
+    }
+    refuse_overlap(store, &folder)?;
+    let success = std::process::Command::new("gh")
+        .args(["repo", "clone", repo])
+        .arg(&folder)
+        .env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| invalid("could not start gh"))?
+        .success();
+    if !success {
+        return Err(invalid("could not read or clone repository using gh authentication"));
+    }
+    folder
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("project path is not UTF-8"))
+}
 
 pub struct Api {
     pub store: Arc<FsStore>,
@@ -112,7 +172,7 @@ impl Api {
 
             // --- home: the person's one read -----------------------------
             ("GET", ["home"]) => {
-                let home = use_cases::home(self.store(), &self.live)?;
+                let home = use_cases::mission_home(self.store(), &self.live, &*self.clock)?;
                 Ok(Response::ok(&home_json(&home)))
             }
 
@@ -294,11 +354,13 @@ impl Api {
                 let live = use_cases::live_thread(self.store(), &self.live, bot, thread)?;
                 let mut value = live_thread_json(&live);
                 let thread = Id::parse(*thread)?;
-                value["dispatches"] = json!(use_cases::dispatches(self.store())?
-                    .iter()
-                    .filter(|dispatch| dispatch.thread() == Some(&thread))
-                    .map(dispatch_json)
-                    .collect::<Vec<_>>());
+                value["dispatches"] = json!(
+                    use_cases::dispatches(self.store())?
+                        .iter()
+                        .filter(|dispatch| dispatch.thread() == Some(&thread))
+                        .map(dispatch_json)
+                        .collect::<Vec<_>>()
+                );
                 Ok(Response::ok(&value))
             }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
@@ -346,7 +408,24 @@ impl Api {
                 })))
             }
             ("POST", ["projects"]) => {
-                let folder = field(&request.body, "folder")?;
+                let input: Value = serde_json::from_str(&request.body)
+                    .map_err(|_| invalid("body must be JSON"))?;
+                let folder = match (input.get("folder"), input.get("repo")) {
+                    (Some(Value::String(folder)), None)
+                        if std::path::Path::new(folder).is_absolute() =>
+                    {
+                        let canonical = std::fs::canonicalize(folder)
+                            .map_err(|_| invalid("could not resolve project folder"))?;
+                        refuse_overlap(self.store(), &canonical)?;
+                        folder.clone()
+                    }
+                    (None, Some(Value::String(repo))) => clone_project(self.store(), repo)?,
+                    _ => {
+                        return Err(
+                            invalid("provide exactly one of an absolute folder or repo")
+                        );
+                    }
+                };
                 let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
                 // The project's bot exists now, so its agent definition does
                 // too: a dispatch must never name a bot the engine cannot find.
@@ -356,7 +435,9 @@ impl Api {
                 // A project's own bot is created with it, so it is a new bot and
                 // gets its picture the same way any other new bot does.
                 self.draw_avatar_in_background(project.default_bot().clone());
-                Ok(Response::json(201, &self.project_json(&project)?))
+                let mut result = self.project_json(&project)?;
+                result["folder"] = json!(folder);
+                Ok(Response::json(201, &result))
             }
             ("GET", ["projects", id]) => {
                 let project = use_cases::project(self.store(), id)?;
@@ -479,13 +560,15 @@ impl Api {
                 if let Some(threads) = value["threads"].as_array_mut() {
                     for row in threads {
                         let thread = row["id"].as_str().unwrap_or_default();
-                        row["dispatches"] = json!(dispatches
-                            .iter()
-                            .filter(|dispatch| dispatch
-                                .thread()
-                                .is_some_and(|id| id.as_str() == thread))
-                            .map(dispatch_json)
-                            .collect::<Vec<_>>());
+                        row["dispatches"] = json!(
+                            dispatches
+                                .iter()
+                                .filter(|dispatch| dispatch
+                                    .thread()
+                                    .is_some_and(|id| id.as_str() == thread))
+                                .map(dispatch_json)
+                                .collect::<Vec<_>>()
+                        );
                     }
                 }
                 Ok(Response::ok(&value))
@@ -794,17 +877,21 @@ impl Api {
     fn bot_json(&self, bot: &Bot) -> Result<Value, UseCaseError> {
         let threads = self.threads_json(bot)?;
         let mut value = self.bot_summary_json(bot)?;
-        value["threads"] = json!(threads
-            .iter()
-            .map(|(thread, _)| thread_json(thread))
-            .collect::<Vec<_>>());
+        value["threads"] = json!(
+            threads
+                .iter()
+                .map(|(thread, _)| thread_json(thread))
+                .collect::<Vec<_>>()
+        );
         value["rules"] = json!(rules_json(&self.store.rules(bot, None)?));
         let dispatches = use_cases::dispatches(self.store())?;
-        value["dispatches"] = json!(dispatches
-            .iter()
-            .filter(|dispatch| dispatch.bot() == bot.id())
-            .map(dispatch_json)
-            .collect::<Vec<_>>());
+        value["dispatches"] = json!(
+            dispatches
+                .iter()
+                .filter(|dispatch| dispatch.bot() == bot.id())
+                .map(dispatch_json)
+                .collect::<Vec<_>>()
+        );
         Ok(value)
     }
 
@@ -1073,6 +1160,25 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
 /// Home: the three bands, as the window draws them.
 fn home_json(home: &use_cases::Home) -> Value {
     json!({
+        "projects": home.projects.iter().map(|project| json!({
+            "id": project.project.id().as_str(),
+            "name": project.project.name(),
+            "roots": project.project.roots(),
+            "issues": project.issues.iter().map(|row| json!({
+                "id": row.issue.id().as_str(),
+                "title": row.issue.title(),
+                "status": row.issue.status().as_str(),
+                "assignee": row.issue.assignee().map(|id| id.as_str()),
+                "dispatch_running": row.dispatch_running,
+                "pull_request": row.issue.pull_request(),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "suggestions": home.suggestions.iter().map(|suggestion| json!({
+            "kind": suggestion.kind,
+            "project": suggestion.project.as_str(),
+            "issue": suggestion.issue.as_str(),
+            "ask": open_ask_json(&suggestion.ask),
+        })).collect::<Vec<_>>(),
         "root": home.root.as_ref().map(|root| json!({
             "bot": root.bot.as_str(),
             "catch_up": root.catch_up,

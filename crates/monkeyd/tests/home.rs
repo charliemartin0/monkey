@@ -183,6 +183,87 @@ fn fixture(tmp: &TempDir) -> Fixture {
     }
 }
 
+#[test]
+fn mission_home_reuses_asks_and_suppresses_work_in_flight() {
+    use monkey_app::Clock;
+    use monkey_domain::{Ask, Dispatch, DispatchEngine, Issue};
+
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let store = &*f.api.store;
+    let project = Id::parse(&f.project).unwrap();
+    let root = Id::parse(&f.root).unwrap();
+    let root_thread = Id::parse(&f.root_thread).unwrap();
+    let issue_id = Id::parse("mission-issue").unwrap();
+    let mut issue = Issue::new(issue_id.clone(), root.clone(), "Fix build", "").unwrap();
+    issue
+        .link_pull_request("https://github.com/example/repo/pull/1")
+        .unwrap();
+    let ask = Ask::new(
+        Id::parse("poll-ask").unwrap(),
+        SystemClock.now(),
+        "CI failed",
+        Some("watch:check:example/repo:1:build".into()),
+        vec!["Action it".into(), "Leave it".into()],
+        false,
+    )
+    .unwrap();
+    store.save_ask(&root, &root_thread, &ask).unwrap();
+    issue
+        .notice("check:example/repo:1:build", ask.id().clone())
+        .unwrap();
+    store.save_issue(&project, &issue).unwrap();
+    let first = get(&f.api, "/home");
+    let second = get(&f.api, "/home");
+    assert_eq!(first["suggestions"].as_array().unwrap().len(), 2);
+    assert_eq!(second["suggestions"], first["suggestions"]);
+    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 2);
+    assert_eq!(first["suggestions"][1]["ask"]["id"], "poll-ask");
+
+    let mut dispatch = Dispatch::start(
+        Id::parse("dispatch-test").unwrap(),
+        Id::parse(&f.bot).unwrap(),
+        None,
+        Some(project.clone()),
+        "Fix",
+        SystemClock.now(),
+    )
+    .unwrap();
+    dispatch.tie(issue_id).unwrap();
+    dispatch
+        .begin(DispatchEngine::new("session").unwrap())
+        .unwrap();
+    store.save_dispatch(&dispatch).unwrap();
+    let working = get(&f.api, "/home");
+    assert_eq!(
+        working["projects"][0]["issues"][0]["dispatch_running"],
+        true
+    );
+    assert_eq!(working["suggestions"].as_array().unwrap().len(), 1);
+    assert_eq!(working["suggestions"][0]["kind"], "failing_check");
+    let (status, answer) = call(&f.api, "POST", "/asks/poll-ask/answer", r#"{"answer":"Leave it"}"#);
+    assert_eq!(status, 200, "{answer}");
+    assert!(get(&f.api, "/home")["suggestions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn project_create_rejects_ambiguous_and_overlapping_inputs() {
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let root = tmp.path().join("demo");
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for body in [
+        json!({"folder": root, "repo": "example/repo"}),
+        json!({"repo": "../repo"}),
+        json!({"folder": nested}),
+        json!({"folder": "relative"}),
+    ] {
+        let (status, _) = call(&f.api, "POST", "/projects", &body.to_string());
+        assert_ne!(status, 201, "{body}");
+    }
+}
+
 fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
     let response = api.handle(&Request {
         method: method.to_string(),
@@ -258,7 +339,12 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
     assert_eq!(listed[1]["id"], fixture.bot.as_str());
     let root = get(&fixture.api, &format!("/bots/{}", fixture.root));
     assert_eq!(root["threads"][0]["id"], fixture.root_thread.as_str());
-    assert!(root["charter"].as_str().unwrap_or_default().contains("Monkey"));
+    assert!(
+        root["charter"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Monkey")
+    );
 
     // A plan waiting for approval is a line under what changed.
     let (status, plan) = call(
@@ -270,8 +356,7 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
     assert_eq!(status, 201, "{plan}");
     let home = get(&fixture.api, "/home");
     assert_eq!(
-        home["changed"]["plans"][0]["title"],
-        "Ship the bots",
+        home["changed"]["plans"][0]["title"], "Ship the bots",
         "a plan with an open gate is on home"
     );
     assert_eq!(home["changed"]["plans"][0]["gate"], "open");
@@ -295,7 +380,11 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
     let ask = &home["needs"]["asks"][0];
     assert_eq!(ask["title"], "Allow tool: bash");
     assert_eq!(ask["bot"], fixture.root.as_str());
-    assert_eq!(ask["project"], Value::Null, "the root bot's ask has no project");
+    assert_eq!(
+        ask["project"],
+        Value::Null,
+        "the root bot's ask has no project"
+    );
     assert_eq!(ask["thread"], fixture.root_thread.as_str());
     assert_eq!(ask["resolution"], "open");
     assert_eq!(
@@ -318,24 +407,17 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
 
     let home = until(&fixture.api, |home| {
         home["needs"]["asks"].as_array().unwrap().is_empty()
-            && home["root"]["catch_up"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("new entries")
     });
     assert_eq!(home["threads"][0]["open_asks"], 0);
-    assert_eq!(
-        home["threads"][0]["last"]["role"], "captain",
-        "the answer is the last thing said"
-    );
-    assert_eq!(home["threads"][0]["last"]["text"], "you said Approve");
     assert!(
-        home["root"]["catch_up"]
+        home["threads"][0]["last"].is_null(),
+        "home does not expose the previous transcript"
+    );
+    assert!(
+        !home["root"]["catch_up"]
             .as_str()
-            .unwrap_or_default()
-            .contains("you said Approve"),
-        "the root bot's line names its newest entry: {}",
-        home["root"]
+            .unwrap()
+            .contains("you said Approve")
     );
 
     // The turn's cost and entries are the thread's, and the store is the truth.
