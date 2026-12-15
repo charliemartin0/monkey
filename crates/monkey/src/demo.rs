@@ -980,6 +980,59 @@ pub fn setup_configured_boot_scene(state: &mut State) {
     state.page = Page::Home;
 }
 
+/// The frame the live run lost: the person's new message is still in the transcript while the
+/// reply streams under it.
+pub fn streaming_keeps_message_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "worst-thread".to_string();
+    let thread = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "worst-thread")
+        .expect("the fixture thread");
+    thread.entries = vec![
+        EntryView {
+            id: "p1".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Say hello".into())],
+        },
+        EntryView {
+            id: "c1".into(),
+            role: "captain".into(),
+            parts: vec![PartView::Text("Hello from the live stub.".into())],
+        },
+        EntryView {
+            id: "pending-1".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Say hello".into())],
+        },
+    ];
+    thread.live.streaming = true;
+    thread.live.state = TurnState::Working;
+    thread.live.entry = "live-reply".into();
+    thread.live.text = "Hello from".into();
+}
+
+/// The same exchange once the store has both of the person's messages.
+pub fn streaming_settled_message_scene(state: &mut State) {
+    streaming_keeps_message_scene(state);
+    let thread = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "worst-thread")
+        .expect("the fixture thread");
+    thread.entries.push(EntryView {
+        id: "c2".into(),
+        role: "captain".into(),
+        parts: vec![PartView::Text("Hello from the live stub.".into())],
+    });
+    thread.live = LiveView::default();
+}
+
 pub fn setup_settings_rerun_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
         &serde_json::json!({"state":"rerun","step":"engine"}),

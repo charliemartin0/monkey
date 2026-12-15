@@ -14,6 +14,10 @@ pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
         state.status_menu = false;
         return true;
     }
+    if matches!(event.key, Key::Escape) && state.setup.as_ref().is_some_and(|flow| flow.rerun) {
+        state.cancel_setup_rerun();
+        return true;
+    }
     false
 }
 

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use monkey::onboarding::{Action, Failure, Section, Step};
 use monkey::state::{Backend, Link, LiveReply, Page, Snapshot, State, ToolOutput};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
 struct Fake {
@@ -106,4 +106,28 @@ fn configured_launch_and_cancelled_settings_rerun_do_not_write() {
     assert_eq!(rt.state.page, Page::Home);
     assert_eq!(*fake.restarts.lock().unwrap(), 1);
     assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn escape_cancels_a_settings_rerun_and_writes_nothing() {
+    let fake = Arc::new(Fake {
+        bootstrap: json!({"state":"configured","step":null}),
+        calls: Mutex::new(vec![]),
+        restarts: Mutex::new(0),
+    });
+    let mut rt = runtime(fake.clone());
+    rt.click("open-settings");
+    rt.frame(0.0);
+    rt.click("settings-setup");
+    wait(&mut rt.state, |state| state.setup.is_some());
+    rt.frame(0.0);
+    assert!(rt.state.setup.as_ref().unwrap().rerun);
+    // A field has focus on this screen, which is when Escape used to do nothing.
+    rt.click("setup-url");
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.setup.is_none(), "escape leaves the rerun");
+    assert_eq!(rt.state.page, Page::Home);
+    assert!(fake.calls.lock().unwrap().is_empty(), "cancel writes nothing");
 }
