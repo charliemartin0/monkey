@@ -36,6 +36,7 @@ fn the_daemon_creates_a_project_with_its_bot_and_the_state_survives_a_restart() 
         assert!(bot_dir.join("rules.md").is_file());
         assert!(bot_dir.join("notes.md").is_file());
         assert!(bot_dir.join("catch-up.md").is_file());
+        assert_eq!(fs::read_to_string(bot_dir.join("AGENTS.md")).unwrap(), "");
         daemon.stop();
         project
     };
@@ -280,4 +281,37 @@ fn a_project_lists_its_bots_with_their_threads() {
         "the project's first thread"
     );
     assert!(threads[0]["entries"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn posting_agents_sets_the_bots_file_and_reports_it() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "rules");
+    let daemon = Daemon::start(&state);
+    let project = daemon
+        .client()
+        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .unwrap();
+    let bot = project["captains"][0]["id"].as_str().unwrap();
+    let path = state.join("bots").join(bot).join("AGENTS.md");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+    let set = daemon
+        .client()
+        .post(
+            &format!("/bots/{bot}/agents"),
+            &serde_json::json!({ "text": "Prefer small diffs.\n" }),
+        )
+        .unwrap();
+    assert_eq!(set["agents_md"], "Prefer small diffs.\n");
+    assert_eq!(set["kind"], "project");
+    assert!(
+        set["scene"]
+            .as_str()
+            .unwrap()
+            .contains("You work the issue you were assigned"),
+        "{set}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Prefer small diffs.\n");
 }

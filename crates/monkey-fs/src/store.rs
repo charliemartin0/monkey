@@ -8,6 +8,7 @@
 //!     avatar.png          the avatar's bytes, named by avatar.toml
 //!     rules.md            the bot's own rules
 //!     notes.md            the bot's notes
+//!     AGENTS.md           the person's rules for this bot; empty until they write
 //!     catch-up.md         what changed, rewritten by the daemon from facts
 //!     threads/<id>/thread.toml, transcript.jsonl, cost.toml
 //!     asks/<id>.toml      a projectless thread's questions
@@ -28,7 +29,10 @@
 //! folder, live in the bot's folder. A thread's project is where its file lives,
 //! so there is no second place for it to drift.
 //!
-//! `AGENTS.md` is never written here: it stays in the folder it belongs to.
+//! A project's `AGENTS.md` is never written here: it stays in the folder it
+//! belongs to. A bot's own `AGENTS.md` lives in the bot folder. Creating a bot
+//! writes an empty one when the file is missing, and never overwrites text
+//! that is already there.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -80,6 +84,7 @@ impl FsStore {
         };
         store.upgrade_projects()?;
         store.ensure_root_bot()?;
+        store.ensure_agents_files()?;
         Ok(store)
     }
 
@@ -208,6 +213,27 @@ impl FsStore {
         let catch_up = dir.join("catch-up.md");
         if !catch_up.exists() {
             write(&catch_up, INITIAL_CATCH_UP)?;
+        }
+        // Empty until the person writes it. A file that already has text is
+        // theirs; this path never replaces it.
+        let agents = dir.join("AGENTS.md");
+        if !agents.exists() {
+            write(&agents, "")?;
+        }
+        Ok(())
+    }
+
+    /// Existing bots written before `AGENTS.md` was a bot file get an empty one.
+    /// A file that is already there, empty or not, is left alone.
+    fn ensure_agents_files(&self) -> Result<(), StoreError> {
+        for dir in self.bot_dirs()? {
+            if !dir.join("bot.toml").exists() {
+                continue;
+            }
+            let path = dir.join("AGENTS.md");
+            if !path.exists() {
+                write(&path, "")?;
+            }
         }
         Ok(())
     }
@@ -799,7 +825,20 @@ impl ProjectStore for FsStore {
             crew,
             notes: read_text(&dir.join("notes.md"))?.unwrap_or_default(),
             agents,
+            kind: bot.kind().as_str().to_string(),
+            agents_md: read_text(&dir.join("AGENTS.md"))?.unwrap_or_default(),
         })
+    }
+
+    fn save_agents(&self, bot: &Id, text: &str) -> Result<(), StoreError> {
+        let dir = self.bot_dir(bot);
+        if !dir.join("bot.toml").exists() {
+            return Err(StoreError::NotFound {
+                kind: "bot",
+                id: bot.to_string(),
+            });
+        }
+        write(&dir.join("AGENTS.md"), text)
     }
 
     fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError> {

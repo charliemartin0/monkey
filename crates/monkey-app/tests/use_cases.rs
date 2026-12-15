@@ -283,6 +283,11 @@ impl ProjectStore for MemoryStore {
         Ok(self.rules.lock().unwrap().clone())
     }
 
+    fn save_agents(&self, _bot: &Id, text: &str) -> Result<(), StoreError> {
+        self.rules.lock().unwrap().agents_md = text.to_string();
+        Ok(())
+    }
+
     fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError> {
         Ok(self
             .catch_ups
@@ -577,6 +582,7 @@ fn rules() -> BotRules {
         crew: "Stay inside the roots.".into(),
         notes: "The person prefers short answers.".into(),
         agents: vec![("/tmp/demo/AGENTS.md".into(), "Run the tests.".into())],
+        ..BotRules::default()
     }
 }
 

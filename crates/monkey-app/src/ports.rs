@@ -42,6 +42,12 @@ pub struct BotRules {
     pub notes: String,
     /// `AGENTS.md` from each project root, with the path it came from.
     pub agents: Vec<(String, String)>,
+    /// `root`, `project`, or `specialist`. Empty when a caller built rules
+    /// without a kind; the scene is then omitted, not guessed.
+    pub kind: String,
+    /// The bot's own `AGENTS.md`. Empty when the person has not written one.
+    /// Injected after the kind scene, so it wins where the two disagree.
+    pub agents_md: String,
 }
 
 /// A bot's engine tunables: what its generated agent definition grants a
@@ -385,6 +391,9 @@ pub trait ProjectStore: Send + Sync {
     /// The bot's own rules and prose, and the project's when the thread runs in
     /// one, read fresh for the turn.
     fn rules(&self, bot: &Bot, project: Option<&Project>) -> Result<BotRules, StoreError>;
+    /// Writes the bot's own `AGENTS.md`. This is the person's explicit set, so
+    /// it may replace text that is already there. Creating a bot does not.
+    fn save_agents(&self, bot: &Id, text: &str) -> Result<(), StoreError>;
     /// The engine tunables the bot's agent definition is projected from.
     fn tunables(&self, bot: &Id) -> Result<Tunables, StoreError>;
     /// The bot's catch-up as last written, if it has one.
