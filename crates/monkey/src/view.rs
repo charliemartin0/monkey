@@ -941,10 +941,34 @@ fn transcript(s: &State) -> El {
     for entry in said {
         entries = entries.child(entry_block(s, shown, entry, author.as_deref()));
     }
+    // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
+    // under, so it keeps the end of the conversation as its own group. A dispatch the
+    // daemon lists is never invisible.
+    if let Some(thread) = shown {
+        let attached: Vec<String> = said
+            .iter()
+            .flat_map(|entry| entry.parts.iter())
+            .filter_map(dispatch_id)
+            .collect();
+        for dispatch in thread
+            .live
+            .dispatches
+            .values()
+            .filter(|dispatch| !attached.contains(&dispatch.id))
+        {
+            entries = entries.child(dispatch_block(
+                s,
+                &format!("dispatch-{}", dispatch.id),
+                dispatch,
+            ));
+        }
+    }
     // A proposal is an ask, so it reads where it was put: in the conversation it was filed
-    // from, after what has been said there. Its own record stays in that place once decided.
+    // from, after what has been said there — and last, nearest the composer that answers it.
+    // Its own record stays in that place once decided.
     for ask in s.proposal_asks() {
         entries = entries.child(ask_row(s, ask));
+    }
     }
     if let Some(row) = s.live_row() {
         entries = entries.child(live_block(s, &row));
@@ -1003,13 +1027,9 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
             crate::parts::draw_in(part, &key, theme::LEAD)
         } else {
             match part {
-                PartView::Tool { name, command, output, .. } => {
-                    let dispatch = (name == "monkey.dispatch").then(|| {
-                        output.iter().find_map(|line| {
-                            serde_json::from_str::<serde_json::Value>(line).ok()
-                                .and_then(|value| value["id"].as_str().map(str::to_string))
-                        })
-                    }).flatten().and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
+                PartView::Tool { command, output, .. } => {
+                    let dispatch = dispatch_id(part)
+                        .and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
                     if let Some(dispatch) = dispatch {
                         dispatch_block(s, &key, dispatch)
                     } else {
@@ -1021,6 +1041,22 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
         });
     }
     block
+}
+
+/// The dispatch a tool part filed: `monkey.dispatch` answers with `{"id":"…","state":"…"}`,
+/// and that id is the join key between the part and the daemon's dispatch record.
+fn dispatch_id(part: &PartView) -> Option<String> {
+    let PartView::Tool { name, output, .. } = part else {
+        return None;
+    };
+    if name != "monkey.dispatch" {
+        return None;
+    }
+    output.iter().find_map(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value["id"].as_str().map(str::to_string))
+    })
 }
 
 fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDispatch) -> El {

@@ -1696,11 +1696,68 @@ pub fn catch_up(
         ));
     }
     if lines.is_empty() {
-        lines.push("Nothing has changed since you were last here.".to_string());
+        lines.push(NOTHING_CHANGED.to_string());
     }
     let text = lines.join("\n");
     store.save_catch_up(bot.id(), &text)?;
     Ok(text)
+}
+
+/// What a catch-up says when its facts hold nothing: the sentence every catch-up
+/// starts with. It is a claim of stillness, not news.
+pub const NOTHING_CHANGED: &str = "Nothing has changed since you were last here.";
+
+fn is_news(catch_up: &str) -> bool {
+    let catch_up = catch_up.trim();
+    !catch_up.is_empty() && catch_up != NOTHING_CHANGED
+}
+
+/// The line home opens with, made to agree with the band beneath it.
+///
+/// A bot's catch-up is rewritten when one of its own turns settles, so a project
+/// bot's turn or a plan at its gate leaves the root's file behind, still saying
+/// nothing has changed while the band under it holds rows. The band is composed
+/// on this read and is the newer truth: a still line takes the band's count.
+fn change_line(stored: String, changed: &HomeChanged) -> String {
+    if is_news(&stored) {
+        return stored;
+    }
+    let bots = changed
+        .bots
+        .iter()
+        .filter(|bot| is_news(&bot.catch_up))
+        .count();
+    let dispatches = changed.dispatches.len();
+    let plans = changed.plans.len();
+    if bots + dispatches + plans == 0 {
+        return stored;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if bots > 0 {
+        parts.push(format!("{bots} {} with news", counted(bots, "bot", "bots")));
+    }
+    if dispatches > 0 {
+        parts.push(format!(
+            "{dispatches} {}",
+            counted(dispatches, "dispatch", "dispatches")
+        ));
+    }
+    if plans > 0 {
+        parts.push(format!("{plans} {} at a gate", counted(plans, "plan", "plans")));
+    }
+    format!("{} since you were last here.", joined(&parts))
+}
+
+fn counted<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+fn joined(parts: &[String]) -> String {
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        n => format!("{} and {}", parts[..n - 1].join(", "), parts[n - 1]),
+    }
 }
 
 fn first_line(text: &str) -> String {
@@ -1814,12 +1871,16 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
     let mut changed = HomeChanged::default();
     for bot in bots.iter().filter(|bot| !bot.is_root()) {
         let known = store.catch_up(bot.id())?;
+        let catch_up = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
         changed.bots.push(HomeBot {
             bot: bot.id().clone(),
             name: bot.name().to_string(),
             kind: bot.kind(),
             avatar: store.avatar(bot.id())?,
-            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            // A bot with nothing to report is not a row: the window draws a row
+            // per non-empty catch-up, and a row that says nothing changed would
+            // put the band's own list against its summary.
+            catch_up: if is_news(&catch_up) { catch_up } else { String::new() },
             updated_at: known.and_then(|known| known.at),
         });
     }
@@ -1891,9 +1952,10 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
 
     let root_line = root.as_ref().map(|root| {
         let known = store.catch_up(root.id()).ok().flatten();
+        let stored = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
         HomeRoot {
             bot: root.id().clone(),
-            catch_up: known.as_ref().map(|known| known.text.clone()).unwrap_or_default(),
+            catch_up: change_line(stored, &changed),
             updated_at: known.and_then(|known| known.at),
         }
     });
