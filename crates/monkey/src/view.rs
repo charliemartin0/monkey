@@ -1156,7 +1156,83 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         block = block.child(text(format!("Questions are in {bot}’s thread."))
             .key(format!("{key}-questions")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
     }
+    if let Some(landing) = s.landing(dispatch) {
+        block = block.child(landing_group(key, &dispatch.id, &landing));
+    }
     block
+}
+
+/// Apply and Open draft, under the settled groups. Two quiet text actions, the same
+/// weight, neither a fill and neither banana. A landing that has happened is a muted
+/// line in the action's place. A refusal sits under the actions; the action is the retry.
+fn landing_group(key: &str, id: &str, landing: &crate::state::LandingPaint) -> El {
+    let mut group = col().key(format!("{key}-landing")).w_full().gap(4.0);
+    let mut actions = row().key(format!("{key}-actions")).shrink().gap(16.0);
+    let mut any = false;
+    if landing.apply {
+        any = true;
+        actions = actions.child(landing_action(&format!("{key}-apply"), "Apply", id, crate::state::LandingKind::Apply));
+    }
+    if landing.draft {
+        any = true;
+        actions = actions.child(landing_action(&format!("{key}-draft"), "Open draft", id, crate::state::LandingKind::Draft));
+    }
+    if any {
+        group = group.child(actions);
+    }
+    if landing.applied {
+        group = group.child(text("Applied").key(format!("{key}-applied")).font(theme::SMALL).color(theme::muted()));
+    }
+    if let Some(line) = &landing.draft_line {
+        group = group.child(text(line.clone()).key(format!("{key}-draft-line"))
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    if let Some(overlap) = &landing.overlap {
+        group = group.child(overlap_line(key, overlap));
+    } else if let Some(error) = &landing.apply_error {
+        group = group.child(refusal_line(&format!("{key}-apply-refused"), error));
+    }
+    if let Some(error) = &landing.pull_error {
+        group = group.child(refusal_line(&format!("{key}-pull-refused"), error));
+    }
+    group
+}
+
+/// The daemon's sentence, muted, with danger on the path list only.
+fn overlap_line(key: &str, overlap: &crate::state::OverlapSentence) -> El {
+    rune::rich(overlap.text.clone(), vec![
+        rune::Span::new(overlap.paths_at, overlap.text.len()).color(theme::danger()),
+    ]).key(format!("{key}-overlap")).font(theme::SMALL).color(theme::muted()).w_full()
+}
+
+fn refusal_line(key: &str, error: &str) -> El {
+    text(error.to_string()).key(key.to_string()).font(theme::SMALL).color(theme::muted()).w_full().wrap()
+}
+
+/// A landing verb: muted cream, no fill, the banana ring only while it has focus.
+fn landing_action(key: &str, label: &str, id: &str, kind: crate::state::LandingKind) -> El {
+    let press_id = id.to_string();
+    let key_id = press_id.clone();
+    row().key(key.to_string()).shrink().role("button").label(label.to_string())
+        .focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| land(s, &press_id, kind))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(v) if v == " ") {
+                land(s, &key_id, kind);
+                true
+            } else {
+                false
+            }
+        })
+        .child(text(label.to_string()).key(format!("{key}-label")).font(theme::SMALL).color(theme::muted()))
+}
+
+fn land(s: &mut State, id: &str, kind: crate::state::LandingKind) {
+    match kind {
+        crate::state::LandingKind::Apply => s.apply_dispatch(id),
+        crate::state::LandingKind::Draft => s.open_draft(id),
+    }
 }
 
 /// A quiet action: muted cream, no fill, no mark of its own. The banana ring appears only
