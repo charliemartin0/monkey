@@ -99,6 +99,8 @@ const SCENES: &[Scene] = &[
     ("dispatch-long-open", monkey::demo::dispatch_long_open_scene),
     ("dispatch-failed", monkey::demo::dispatch_failed_scene),
     ("dispatch-cancelled", monkey::demo::dispatch_cancelled_scene),
+    ("dispatch-cli-running", monkey::demo::dispatch_cli_running_scene),
+    ("dispatch-cli-failed", monkey::demo::dispatch_cli_failed_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
