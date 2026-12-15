@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey::state::{
-    AskResolution, Backend, BotCatchUp, BotKind, BotView, CaptainView, DispatchView, EntryView,
-    HomeView, IssueView, Link, LiveReply, LiveToolView, Page, PartView, PlanGateView, PlanView,
-    ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status, ThreadBrief,
-    ThreadLive, ThreadView, ToolOutput, TurnState,
+    AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, CitationView,
+    DispatchView, EntryView, HomeView, IssueView, Link, LiveReply, LiveToolView, Page, PartView,
+    PlanGateView, PlanView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State,
+    Status, ThreadBrief, ThreadLive, ThreadView, ToolOutput, TurnState,
 };
 use monkey::theme;
 use monkey::view::view;
@@ -19,6 +19,8 @@ struct Fake {
     statuses: Mutex<Vec<(String, String)>>,
     /// The answer route's calls, as (ask, answer, decline).
     answers: Mutex<Vec<(String, Option<String>, bool)>>,
+    /// What the answer route refuses with, when it refuses: the decision never lands.
+    answer_failure: Mutex<Option<String>>,
     /// How long a send takes to be answered, and how many have finished: the daemon holds a
     /// turn's own connection open while the captain writes.
     send_hold: Mutex<Option<Duration>>,
@@ -35,7 +37,6 @@ impl Fake {
             snapshot: Mutex::new(Ok(Snapshot {
                 bots: Vec::new(),
                 home: Default::default(),
-                proposals: Vec::new(),
                 project_names: Vec::new(),
                 project: Some(ProjectView {
                     id: "p1".into(),
@@ -129,6 +130,7 @@ impl Fake {
             sent: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
+            answer_failure: Mutex::new(None),
             send_hold: Mutex::new(None),
             sends_finished: Mutex::new(0),
             polls: Mutex::new(0),
@@ -188,8 +190,7 @@ impl Fake {
                 root_bot: "c1".to_string(),
                 root_catch_up: "the answer landed".to_string(),
                 root_updated: "14:31".to_string(),
-                needs_asks: Vec::new(),
-                needs_proposals: vec!["prop-1".to_string()],
+                needs_asks: vec!["ask-prop-1".to_string()],
                 changed_bots: vec![BotCatchUp {
                     bot: "c2".to_string(),
                     name: "reviewer".to_string(),
@@ -234,19 +235,42 @@ impl Fake {
                     },
                 ],
             };
-            snapshot.proposals = vec![ProposalView {
-                id: "prop-1".to_string(),
-                pattern: "release-notes-every-friday".to_string(),
-                charter: "Writes the release note from what landed. It reads the merged pull \
-                          requests."
-                    .to_string(),
-                name: "release-notes writer".to_string(),
-                ask: "ask-prop-1".to_string(),
-                evidence: vec![
-                    "14:02 · wrote the release note by hand".to_string(),
-                    "11:48 · asked for the line count".to_string(),
-                ],
-                state: ProposalState::Open,
+            // A proposal is an ask carrying it, in the root conversation it was filed from.
+            snapshot.asks = vec![AskView {
+                id: "ask-prop-1".to_string(),
+                captain: "c1".to_string(),
+                thread: "t1".to_string(),
+                question: "Create a bot: release-notes writer".to_string(),
+                detail: Some(
+                    "Writes the release note from what landed. It reads the merged pull \
+requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the line count"
+                        .to_string(),
+                ),
+                options: vec!["Accept".to_string()],
+                approval: false,
+                opened_at: "14:31".to_string(),
+                resolution: AskResolution::Open,
+                proposal: Some(ProposalView {
+                    id: "prop-1".to_string(),
+                    name: "release-notes writer".to_string(),
+                    charter: "Writes the release note from what landed. It reads the merged pull \
+                              requests."
+                        .to_string(),
+                    evidence: vec![
+                        CitationView {
+                            line: "wrote the release note by hand".to_string(),
+                            thread: "t1".to_string(),
+                            at: "14:02".to_string(),
+                        },
+                        CitationView {
+                            line: "asked for the line count".to_string(),
+                            thread: "t1".to_string(),
+                            at: "11:48".to_string(),
+                        },
+                    ],
+                    state: ProposalState::Open,
+                    pattern: "release-notes-every-friday".to_string(),
+                }),
             }];
         }
         fake
@@ -258,6 +282,7 @@ impl Fake {
             sent: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
+            answer_failure: Mutex::new(None),
             send_hold: Mutex::new(None),
             sends_finished: Mutex::new(0),
             polls: Mutex::new(0),
@@ -369,28 +394,40 @@ impl Backend for Fake {
             answer.map(str::to_string),
             decline,
         ));
+        if let Some(refusal) = self.answer_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        let mut created = None;
         if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
             if let Some(found) = snapshot.asks.iter_mut().find(|known| known.id == ask) {
                 found.resolution = AskResolution::Answered {
                     answer: answer.unwrap_or(if decline { "Decline" } else { "" }).to_string(),
                     at: "10:14".to_string(),
                 };
+                if let Some(proposal) = found.proposal.as_mut() {
+                    proposal.state = if decline {
+                        ProposalState::Dismissed
+                    } else {
+                        ProposalState::Accepted
+                    };
+                    if !decline {
+                        created = Some(proposal.clone());
+                    }
+                }
             }
-            // A proposal resolves through the ask it carries: the same route, the same record.
-            if let Some(proposal) = snapshot
-                .proposals
-                .iter_mut()
-                .find(|proposal| proposal.ask == ask)
-            {
-                proposal.state = if decline {
-                    ProposalState::Dismissed {
-                        at: "10:14".to_string(),
-                    }
-                } else {
-                    ProposalState::Accepted {
-                        at: "10:14".to_string(),
-                    }
-                };
+            // Accepting makes the bot: the `/bots` read that follows carries it on the rail.
+            if let Some(proposal) = created {
+                snapshot.bots.push(BotView {
+                    id: proposal.id.clone(),
+                    name: proposal.name.clone(),
+                    kind: BotKind::Specialist,
+                    charter: proposal.charter.clone(),
+                    project: None,
+                    thread: None,
+                    catch_up: String::new(),
+                    updated_at: String::new(),
+                    avatar: None,
+                });
             }
         }
         Ok(())
@@ -676,6 +713,15 @@ fn a_captains_caret_opens_the_issues_it_filed_and_nothing_else() {
 }
 
 /// The box one element is drawn in.
+/// One drawn element, by its key.
+fn element(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is drawn"))
+}
+
 fn boxed(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
     runtime
         .elements()
@@ -1309,6 +1355,7 @@ fn an_ask() -> monkey::state::AskView {
         approval: true,
         opened_at: "10:14".into(),
         resolution: AskResolution::Open,
+        proposal: None,
     }
 }
 
@@ -1878,83 +1925,147 @@ fn a_bot_with_no_thread_opens_its_charter_not_an_apology() {
     assert_eq!(runtime.state.page, Page::Bot("c3".to_string()));
 }
 
-/// A proposal is the ask's own grammar with two verbs, and answering leaves the record where
-/// the question was.
+/// A proposal is an ask carrying it: the name the bot would take is the headline, the
+/// citations sit under it with their source, and the decision leaves its record where the ask
+/// was — while the rail gains the bot the existing bots read lists.
 #[test]
-fn a_proposal_reads_as_an_ask_and_keeps_its_record() {
+fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
     let fake = Arc::new(Fake::railed());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    click(&mut runtime, "activity-link");
 
-    let question = runtime
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("proposal-prop-1-question"))
-        .expect("the proposal reads in home's needs band");
+    let name = element(&runtime, "proposal-prop-1-name");
     assert_eq!(
-        question.text.as_deref(),
-        Some("Create a bot: release-notes writer"),
-        "one question line"
+        name.text.as_deref(),
+        Some("release-notes writer"),
+        "the draft's own name, never the ask's title"
     );
-    assert_eq!(
-        question.text_size.expect("type")[1],
-        22.0,
-        "at the same body size as an ask"
-    );
-    let shown = texts(&runtime);
+    assert_eq!(name.text_color, Some(theme::text()), "in cream");
+    let style = name.text_style.clone().expect("type");
+    assert_eq!(style.size, 15.0, "the headline sits above the ask's body size");
+    assert_eq!(style.weight, 600.0, "and carries the heading's weight");
+
+    let shown = shown(&runtime);
     assert!(
-        shown.iter().any(|line| line == "14:02 · wrote the release note by hand"),
-        "the evidence, one row each: {shown:?}"
+        shown.contains("Writes the release note from what landed."),
+        "the charter under it: {shown}"
     );
     assert!(
-        shown.iter().any(|line| line.starts_with("Writes the release note")),
-        "and what the bot would be: {shown:?}"
+        shown.contains("wrote the release note by hand"),
+        "the cited line: {shown}"
+    );
+    assert_eq!(
+        element(&runtime, "proposal-prop-1-evidence-0-source")
+            .text
+            .as_deref(),
+        Some("14:02"),
+        "the source is the entry's clock, in the conversation on screen"
+    );
+    assert!(!shown.contains("Evidence:"), "the wire's detail is not drawn: {shown}");
+    assert!(!shown.contains("t1:"), "no raw thread id: {shown}");
+
+    let accept = element(&runtime, "proposal-prop-1-accept");
+    assert_eq!(accept.fill, theme::raised(), "Accept is the raised control");
+    assert_eq!(
+        element(&runtime, "proposal-prop-1-accept-label").text_color,
+        Some(theme::text()),
+        "with a cream label"
+    );
+    assert_eq!(
+        element(&runtime, "proposal-prop-1-decline").fill.a,
+        0.0,
+        "Decline is quiet text with no surface of its own"
     );
 
+    settle(&mut runtime);
     let before = boxed(&runtime, "proposal-prop-1");
-    click(&mut runtime, "proposal-prop-1-opt-0");
+    click(&mut runtime, "proposal-prop-1-accept");
+    settle(&mut runtime);
     let after = boxed(&runtime, "proposal-prop-1");
-    assert_eq!(after[0], before[0], "the row keeps its left edge");
+    assert_eq!(after[0], before[0], "the ask keeps its left edge");
     assert!(
-        (after[1] - before[1]).abs() < 0.5,
-        "and its place: {} → {}",
+        (after[1] - before[1]).abs() <= 16.0,
+        "it keeps its place in the conversation: {} → {}, no more than the verb row it \
+         traded for one line",
         before[1],
         after[1]
     );
-    assert_eq!(
-        runtime.state.snapshot.proposals[0].state,
-        ProposalState::Accepted {
-            at: "10:14".to_string()
-        }
-    );
-    let record = runtime
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("proposal-prop-1-record"))
-        .expect("the record takes the verbs' place");
-    assert_eq!(
-        record.text.as_deref(),
-        Some("Accepted · release-notes writer · 10:14")
-    );
+    let record = element(&runtime, "proposal-prop-1-record");
+    assert_eq!(record.text.as_deref(), Some("Accepted · 10:14"));
+    assert_eq!(record.text_color, Some(theme::muted()), "one muted line");
+    assert!(runtime.elements().into_iter().all(|element| {
+        element.key.as_deref() != Some("proposal-prop-1-decline")
+    }), "the verbs are gone once the decision is made");
 
-    // Dismissing is the other verb, and it records itself the same way.
-    {
-        let mut guard = fake.snapshot.lock().unwrap();
-        guard.as_mut().expect("the fixture reads").proposals[0].state = ProposalState::Open;
-    }
-    runtime.state.link.refresh();
     pump(&mut runtime, |state| {
-        state.snapshot.proposals[0].state == ProposalState::Open
+        state.snapshot.bots.iter().any(|bot| bot.id == "prop-1")
     });
-    click(&mut runtime, "proposal-prop-1-opt-1");
-    let record = runtime
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("proposal-prop-1-record"))
-        .expect("a dismissal records itself too");
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| !element.exiting
+                && element.text.as_deref() == Some("release-notes writer")
+                && element.rect[0] < 200.0),
+        "the new bot arrives on the rail from the bots read"
+    );
     assert_eq!(
-        record.text.as_deref(),
-        Some("Dismissed · release-notes writer · 10:14")
+        fake.answers.lock().unwrap().as_slice(),
+        [(
+            "ask-prop-1".to_string(),
+            Some("Accept".to_string()),
+            false
+        )],
+        "the accept goes out through the ask's own answer route"
+    );
+}
+
+/// Declining is the other verb: no bot is made, and the record never wears the error ink.
+#[test]
+fn a_declined_proposal_is_muted_and_never_danger() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    click(&mut runtime, "proposal-prop-1-decline");
+    let record = element(&runtime, "proposal-prop-1-record");
+    assert_eq!(record.text.as_deref(), Some("Declined · 10:14"));
+    assert_eq!(record.text_color, Some(theme::muted()));
+    assert!(
+        !runtime
+            .state
+            .snapshot
+            .bots
+            .iter()
+            .any(|bot| bot.id == "prop-1"),
+        "a decline creates nothing"
+    );
+}
+
+/// A refused answer is the only thing here that reads as an error: the ask stays open, because
+/// nothing was recorded, and the route's own words are the strip.
+#[test]
+fn a_refused_answer_is_the_only_error() {
+    let fake = Arc::new(Fake::railed());
+    *fake.answer_failure.lock().unwrap() = Some("POST /asks/ask-prop-1/answer: connection reset".into());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    click(&mut runtime, "proposal-prop-1-accept");
+    pump(&mut runtime, |state| {
+        state.error.is_some()
+            && state
+                .snapshot
+                .asks
+                .iter()
+                .any(|ask| ask.id == "ask-prop-1" && ask.resolution == AskResolution::Open)
+    });
+    assert_eq!(
+        runtime.state.error.as_deref(),
+        Some("POST /asks/ask-prop-1/answer: connection reset")
+    );
+    let strip = element(&runtime, "header-error");
+    assert_eq!(strip.text_color, Some(theme::danger()));
+    assert!(element(&runtime, "proposal-prop-1-accept").fill == theme::raised(), "still open to retry");
+    assert_eq!(
+        element(&runtime, "proposal-prop-1-name").text_color,
+        Some(theme::text()),
+        "the proposal is still open"
     );
 }
 

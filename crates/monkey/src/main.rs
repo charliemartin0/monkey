@@ -31,8 +31,10 @@ Usage:
   monkey --scene NAME --snap OUT.png
   monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png
 
-Scenes: captains, captains-open, thread, home, issue, palette — and the live
-ones: live, live-out, settled, ask, answered.
+Scenes: captains, captains-open, thread, home, issue, palette — the live
+ones: live, live-out, settled, ask, answered — and the proposal ones: proposal,
+proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
+proposal-failed.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -86,7 +88,11 @@ const SCENES: &[Scene] = &[
     ("charter", monkey::demo::charter_scene),
     ("charter-long", monkey::demo::charter_long_scene),
     ("proposal", monkey::demo::proposal_scene),
-    ("proposal-answered", monkey::demo::proposal_answered_scene),
+    ("proposal-more", monkey::demo::proposal_more_scene),
+    ("proposal-more-open", monkey::demo::proposal_more_open_scene),
+    ("proposal-accepted", monkey::demo::proposal_accepted_scene),
+    ("proposal-declined", monkey::demo::proposal_declined_scene),
+    ("proposal-failed", monkey::demo::proposal_failed_scene),
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
