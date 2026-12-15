@@ -13,6 +13,26 @@ use crate::state::{AskView, CaptainView, EntryView, IssueView, Page, PartView, P
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
+    if let Some(flow) = &s.setup {
+        return crate::onboarding::view_for::<State>(flow);
+    }
+    if s.setup_loading || (s.setup_error.is_some() && s.page != Page::Settings) {
+        let mut body = col().key("setup-loading").w_full().h_full().fill(theme::ground()).px(theme::MARGIN).pt(44.0);
+        body = body.child(text(if s.setup_loading { "Checking setup…" } else { s.setup_error.as_deref().unwrap_or_default() })
+            .key("setup-loading-message").font(theme::BODY).color(theme::muted()).wrap());
+        if !s.setup_loading {
+            body = body.child(row().key("setup-retry").role("button").label("Try again").focusable(true).tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(|s: &mut State| s.start_bootstrap())
+                .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                        s.start_bootstrap(); true
+                    } else { false }
+                })
+                .child(text("Try again").font(theme::LABEL).color(theme::text())));
+        }
+        return body;
+    }
     let mut screen = row()
         .w_full()
         .h_full()
@@ -65,6 +85,15 @@ fn sidebar_controls(s: &State) -> El {
                 } else { false }
             })
             .child(text(plan_label).font(theme::SMALL).color(theme::muted())))
+        .child(row().key("open-settings").role("button").label("Settings").focusable(true).tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.page = Page::Settings)
+            .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                    s.page = Page::Settings; true
+                } else { false }
+            })
+            .child(text("Settings").font(theme::SMALL).color(theme::muted())))
 }
 
 /// The rail: the mark and the wordmark, then the conversations — a whisper of names on the
@@ -606,7 +635,27 @@ fn page(s: &State) -> El {
         Page::Mark => mark_page(),
         Page::Home => home(s),
         Page::Activity => activity(s),
+        Page::Settings => settings(s),
     }
+}
+
+fn settings(s: &State) -> El {
+    let mut content = col().key("settings-content").w(theme::MEASURE).shrink().pt(44.0).gap(16.0)
+        .child(text("Settings").key("settings-title").font(theme::TITLE).color(theme::text()))
+        .child(text("Review model setup and project settings.").key("settings-description").font(theme::BODY).color(theme::muted()).wrap());
+    if let Some(error) = &s.setup_error {
+        content = content.child(text(error.clone()).key("settings-error").font(theme::BODY).color(theme::danger()).wrap());
+    }
+    content = content.child(row().key("settings-setup").role("button").label("Run setup again").focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.restart_setup())
+        .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                s.restart_setup(); true
+            } else { false }
+        })
+        .child(text("Run setup again").font(theme::LABEL).color(theme::text())));
+    row().key("settings").w_full().grow(1.0).justify_center().child(content)
 }
 
 /// The reading column: the measure, centred in the page, so its margins are felt rather than

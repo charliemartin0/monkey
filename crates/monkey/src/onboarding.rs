@@ -408,15 +408,33 @@ fn label(key: &str, value: impl Into<String>) -> El {
     text(value.into()).key(key.to_owned()).font(theme::BODY).color(theme::text()).wrap()
 }
 
-fn control(key: &'static str, title: &'static str, action: fn(&mut Flow)) -> El {
+pub trait FlowHost: 'static {
+    fn flow(&mut self) -> &mut Flow;
+    fn flow_changed(&mut self) {}
+}
+
+impl FlowHost for Flow {
+    fn flow(&mut self) -> &mut Flow { self }
+}
+
+fn control<S: FlowHost>(key: &'static str, title: &'static str, action: fn(&mut Flow)) -> El {
     let primary = key == "setup-save";
     row().key(key).px(12.0).py(8.0).fill(if primary { theme::raised() } else { theme::clear() })
-        .on_press(action)
+        .role("button").label(title).focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut S| { action(s.flow()); s.flow_changed(); })
+        .on_key(move |s: &mut S, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                action(s.flow());
+                s.flow_changed();
+                true
+            } else { false }
+        })
         .child(text(title).key(format!("{key}-label")).font(theme::LABEL)
             .color(if key == "setup-cancel" { theme::muted() } else { theme::text() }))
 }
 
-fn field(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit) -> El {
+fn field<S: FlowHost>(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit) -> El {
     let placeholder = match key {
         "setup-url" => "Enter an endpoint URL",
         "setup-model" => "Enter a model ID",
@@ -430,10 +448,14 @@ fn field(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut 
             .w_full().h(36.0).color(theme::text()).placeholder(placeholder, theme::muted())
             .input_mode(if matches!(key, "setup-context" | "setup-output") { rune::InputMode::Numeric } else { rune::InputMode::Text })
             .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::line() })
-            .on_edit(bind))
+            .on_edit(move |s: &mut S| bind(s.flow())))
 }
 
 pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
+    view_for::<Flow>(flow)
+}
+
+pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
     let title = match flow.step {
         Step::Engine => "Set up your text model",
         Step::Image => "Set up images",
@@ -469,12 +491,12 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
                 body = body.child(text("The existing endpoint was configured outside Monkey and must be entered here to continue.")
                     .key("setup-reentry").font(theme::SMALL).color(theme::muted()).wrap());
             }
-            body = body.child(field("setup-url", "Endpoint URL", &fields.base_url, base))
-                .child(field("setup-model", "Model", &fields.model, model));
+            body = body.child(field::<S>("setup-url", "Endpoint URL", &fields.base_url, base))
+                .child(field::<S>("setup-model", "Model", &fields.model, model));
             if flow.step == Step::Engine {
                 let limit_field = |key, title, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit, name: &str| {
                     let mut group = col().key(format!("{key}-column")).grow(1.0).shrink().min_w(0.0)
-                        .child(field(key, title, edit, bind));
+                        .child(field::<S>(key, title, edit, bind));
                     if let Some(error) = flow.error.as_ref().filter(|e| e.field.as_deref() == Some(name) && e.reason != "exceeds_context_window") {
                         group = group.child(text(error.message()).key(format!("{key}-error")).font(theme::SMALL).color(theme::danger()).wrap());
                     }
@@ -489,7 +511,7 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
                     body = body.child(text("Output must not exceed the context window.").key("setup-limit-relation").font(theme::SMALL).color(theme::danger()).wrap());
                 }
             }
-            body = body.child(field("setup-key", "Key file path", &fields.key_file, key));
+            body = body.child(field::<S>("setup-key", "Key file path", &fields.key_file, key));
             body = if fields.key_file.text == fields.status_path && fields.key_status == "Key set but not usable" {
                 body.child(row().key("setup-key-status").child(text("Key set but ").key("setup-key-prefix")
                     .font(theme::SMALL).color(theme::muted()))
@@ -502,7 +524,7 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
         }
         Step::Project => {
             body = body.child(label("setup-project-description", "Choose an absolute folder path. A default bot is created with the project."))
-                .child(field("setup-folder", "Project folder", &flow.folder, |s| &mut s.folder));
+                .child(field::<S>("setup-folder", "Project folder", &flow.folder, |s| &mut s.folder));
         }
         Step::Configured => {
             body = body.child(label("setup-configured", "Your setup is configured."));
@@ -530,17 +552,17 @@ pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
     } else {
         let mut actions = row().key("setup-actions").gap(8.0);
         if matches!(flow.step, Step::Image | Step::Project) {
-            actions = actions.child(control("setup-back", "Back", Flow::back));
+            actions = actions.child(control::<S>("setup-back", "Back", Flow::back));
         }
         if matches!(flow.step, Step::Engine | Step::Image) {
-            actions = actions.child(control("setup-test", "Test connection", Flow::probe));
+            actions = actions.child(control::<S>("setup-test", "Test connection", Flow::probe));
         }
         if flow.step == Step::Image {
-            actions = actions.child(control("setup-skip", "Skip images", |s| s.emit(Action::SkipImage)));
+            actions = actions.child(control::<S>("setup-skip", "Skip images", |s| s.emit(Action::SkipImage)));
         }
-        actions = actions.child(control("setup-save", if flow.step == Step::Configured { "Continue" } else { "Save and continue" }, Flow::save));
+        actions = actions.child(control::<S>("setup-save", if flow.step == Step::Configured { "Continue" } else { "Save and continue" }, Flow::save));
         if flow.rerun {
-            actions = actions.child(control("setup-cancel", "Cancel", |s| s.emit(Action::Cancel)));
+            actions = actions.child(control::<S>("setup-cancel", "Cancel", |s| s.emit(Action::Cancel)));
         }
         body = body.child(actions);
     }

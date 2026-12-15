@@ -169,6 +169,21 @@ impl UnixBackend {
 }
 
 impl Backend for UnixBackend {
+    fn setup_bootstrap(&self) -> Result<(Value, Value), crate::onboarding::Failure> {
+        let client = crate::onboarding::Client::new(&self.socket);
+        let bootstrap = client.bootstrap()?;
+        let config = if bootstrap["state"] == "unconfigured" { client.config()? } else { Value::Null };
+        Ok((bootstrap, config))
+    }
+
+    fn setup_restart(&self) -> Result<Value, crate::onboarding::Failure> {
+        crate::onboarding::Client::new(&self.socket).restart()
+    }
+
+    fn setup_action(&self, action: &crate::onboarding::Action) -> Result<Value, crate::onboarding::Failure> {
+        crate::onboarding::Client::new(&self.socket).execute(action)
+    }
+
     fn generate_avatar(&self, bot: &str) -> Result<(), String> {
         self.post(&format!("/bots/{bot}/avatar"), &json!({})).map(|_| ())
     }

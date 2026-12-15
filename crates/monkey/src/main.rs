@@ -87,6 +87,9 @@ const SCENES: &[Scene] = &[
     ("charter-long", monkey::demo::charter_long_scene),
     ("proposal", monkey::demo::proposal_scene),
     ("proposal-answered", monkey::demo::proposal_answered_scene),
+    ("setup-first-boot", monkey::demo::setup_first_boot_scene),
+    ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
+    ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
@@ -160,6 +163,9 @@ fn init() -> State {
 
 fn setup(state: &mut State, waker: Waker) {
     state.link.set_waker(waker);
+    if !state.fixture {
+        state.start_bootstrap();
+    }
     state.link.refresh();
     state.apply();
 }

@@ -546,6 +546,7 @@ pub enum Page {
     #[default]
     Home,
     Activity,
+    Settings,
     Thread,
     Issue(String),
     /// The mark's own page: the lockup the empty state draws, and the plate every size and
@@ -605,6 +606,15 @@ impl Palette {
 
 /// Everything the window needs from the daemon.
 pub trait Backend: Send + Sync {
+    fn setup_bootstrap(&self) -> Result<(serde_json::Value, serde_json::Value), crate::onboarding::Failure> {
+        Err(crate::onboarding::Failure { field: None, reason: "connection".into() })
+    }
+    fn setup_restart(&self) -> Result<serde_json::Value, crate::onboarding::Failure> {
+        Err(crate::onboarding::Failure { field: None, reason: "connection".into() })
+    }
+    fn setup_action(&self, _action: &crate::onboarding::Action) -> Result<serde_json::Value, crate::onboarding::Failure> {
+        Err(crate::onboarding::Failure { field: None, reason: "connection".into() })
+    }
     fn snapshot(&self) -> Result<Snapshot, String>;
     /// The cheap half of a poll: `GET /live`, plus the asks when their count moved. One
     /// request while a turn streams, so the window can read quickly without a full project
@@ -705,6 +715,19 @@ pub struct Link {
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
+}
+
+enum SetupResult {
+    Bootstrap(Result<(serde_json::Value, serde_json::Value), crate::onboarding::Failure>),
+    Restart(Result<serde_json::Value, crate::onboarding::Failure>),
+    Action(crate::onboarding::Action, Result<serde_json::Value, crate::onboarding::Failure>),
+}
+
+enum SetupRequest {
+    Bootstrap,
+    Restart,
+    Action(crate::onboarding::Action),
 }
 
 impl Link {
@@ -718,6 +741,7 @@ impl Link {
             wake,
             commands,
             avatar_failures: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            setup_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         };
         link.start_worker(receiver);
         link
@@ -726,6 +750,24 @@ impl Link {
     /// Wakes the UI when a reading lands.
     pub fn set_waker(&self, waker: Waker) {
         *self.wake.lock().expect("wake lock") = Some(waker);
+    }
+
+    fn setup_request(&self, request: SetupRequest) {
+        let backend = Arc::clone(&self.backend);
+        let results = Arc::clone(&self.setup_results);
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            let result = match request {
+                SetupRequest::Bootstrap => SetupResult::Bootstrap(backend.setup_bootstrap()),
+                SetupRequest::Restart => SetupResult::Restart(backend.setup_restart()),
+                SetupRequest::Action(action) => {
+                    let result = backend.setup_action(&action);
+                    SetupResult::Action(action, result)
+                }
+            };
+            results.lock().expect("setup results lock").push_back(result);
+            if let Some(wake) = wake.lock().expect("wake lock").as_ref() { wake(); }
+        });
     }
 
     pub fn refresh(&self) {
@@ -1151,6 +1193,9 @@ pub struct State {
     pub draft: TextEdit,
     pub error: Option<String>,
     pub page: Page,
+    pub setup: Option<crate::onboarding::Flow>,
+    pub setup_loading: bool,
+    pub setup_error: Option<String>,
     /// The palette, when it is open over the page.
     pub palette: Option<Palette>,
     /// Whether an issue's status menu is open.
@@ -1186,6 +1231,16 @@ pub struct State {
     pub avatar_errors: std::collections::BTreeMap<String, String>,
 }
 
+impl crate::onboarding::FlowHost for State {
+    fn flow(&mut self) -> &mut crate::onboarding::Flow {
+        self.setup.as_mut().expect("setup screen is open")
+    }
+
+    fn flow_changed(&mut self) {
+        self.dispatch_setup();
+    }
+}
+
 impl State {
     pub fn new(link: Link) -> State {
         let wake = Arc::clone(&link.wake);
@@ -1200,6 +1255,9 @@ impl State {
             draft: TextEdit::default(),
             error: None,
             page: Page::default(),
+            setup: None,
+            setup_loading: false,
+            setup_error: None,
             palette: None,
             status_menu: false,
             thread: String::new(),
@@ -1218,6 +1276,80 @@ impl State {
             avatars: std::collections::BTreeMap::new(),
             avatar_ready: std::collections::BTreeSet::new(),
             avatar_errors: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn start_bootstrap(&mut self) {
+        self.setup_loading = true;
+        self.setup_error = None;
+        self.link.setup_request(SetupRequest::Bootstrap);
+    }
+
+    pub fn restart_setup(&mut self) {
+        if !self.setup_loading {
+            self.setup_loading = true;
+            self.setup_error = None;
+            self.link.setup_request(SetupRequest::Restart);
+        }
+    }
+
+    fn apply_setup(&mut self) -> bool {
+        let result = self.link.setup_results.lock().expect("setup results lock").pop_front();
+        let Some(result) = result else { return false };
+        match result {
+            SetupResult::Bootstrap(result) => {
+                self.setup_loading = false;
+                match result {
+                    Ok((bootstrap, config)) => match crate::onboarding::Step::from_bootstrap(&bootstrap) {
+                        Ok(crate::onboarding::Step::Configured) => { self.setup = None; self.page = Page::Home; }
+                        Ok(_) => match crate::onboarding::Flow::new(&bootstrap, &config, false) {
+                            Ok(flow) => self.setup = Some(flow),
+                            Err(error) => self.setup_error = Some(error.into()),
+                        },
+                        Err(error) => self.setup_error = Some(error.into()),
+                    },
+                    Err(error) => self.setup_error = Some(error.message().into()),
+                }
+            }
+            SetupResult::Restart(result) => {
+                self.setup_loading = false;
+                match result {
+                    Ok(reply) => match crate::onboarding::Flow::new(&reply, &reply["config"], true) {
+                        Ok(flow) => self.setup = Some(flow),
+                        Err(error) => self.setup_error = Some(error.into()),
+                    },
+                    Err(error) => self.setup_error = Some(error.message().into()),
+                }
+            }
+            SetupResult::Action(action, result) => {
+                if let Some(flow) = &mut self.setup {
+                    match result {
+                        Ok(reply) => match flow.saved(&action, &reply) {
+                            Ok(()) if matches!(action, crate::onboarding::Action::Project(_)) => {
+                                self.setup = None;
+                                self.page = Page::Home;
+                                self.link.refresh();
+                            }
+                            Ok(()) => {}
+                            Err(error) => flow.failed(crate::onboarding::Failure { field: None, reason: error.into() }),
+                        },
+                        Err(error) => flow.failed(error),
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn dispatch_setup(&mut self) {
+        let Some(action) = self.setup.as_mut().and_then(|flow| flow.take_action()) else { return };
+        match action {
+            crate::onboarding::Action::Cancel | crate::onboarding::Action::Complete => {
+                self.setup = None;
+                self.page = Page::Home;
+                self.link.refresh();
+            }
+            action => self.link.setup_request(SetupRequest::Action(action)),
         }
     }
 
@@ -1923,6 +2055,7 @@ impl State {
     /// Applies whatever the daemon last said. True when anything changed. In a scene run the
     /// fixture owns the state and the link is quiescent, so there is nothing to apply.
     pub fn apply(&mut self) -> bool {
+        let setup_changed = self.apply_setup();
         let mut decoded = false;
         for (id, (_, image)) in &self.avatars {
             if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
@@ -1941,7 +2074,7 @@ impl State {
             }
             _ => false,
         };
-        let expired = expired || avatar_changed;
+        let expired = expired || avatar_changed || setup_changed;
         if self.fixture {
             return expired;
         }
