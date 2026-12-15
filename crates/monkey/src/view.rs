@@ -15,7 +15,20 @@ use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
-        return crate::onboarding::view_for::<State>(flow);
+        let mut screen = crate::onboarding::view_for::<State>(flow);
+        // Escape is Cancel, and only on a rerun. A field may hold focus, so this has to see the
+        // key before the field does; a first run has no Cancel and answers nothing.
+        if flow.rerun {
+            screen = screen.chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Escape) {
+                    s.cancel_setup_rerun();
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        return screen;
     }
     if s.setup_loading || (s.setup_error.is_some() && s.page != Page::Settings) {
         let mut body = col().key("setup-loading").w_full().h_full().fill(theme::ground()).px(theme::MARGIN).pt(44.0);
@@ -950,6 +963,8 @@ fn transcript(s: &State) -> El {
     for entry in said {
         entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
     }
+    // The reply in flight follows the transcript. It is never drawn in place of a person's row:
+    // that row stays in `said` until the store's own copy replaces it.
     // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
     // under, so it keeps the end of the conversation as its own group. A dispatch the
     // daemon lists is never invisible.

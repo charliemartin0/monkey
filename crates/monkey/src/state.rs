@@ -1148,6 +1148,91 @@ fn branch(
     }
 }
 
+/// The words of one entry, when it is prose.
+fn entry_text(entry: &EntryView) -> String {
+    entry
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            PartView::Text(text) => Some(text.trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Keeps a person's row that the latest reading dropped, until that reading carries its own
+/// copy. A streaming reply is drawn after these rows, never instead of them.
+fn merge_streaming_transcript(previous: &Snapshot, next: &mut Snapshot) {
+    for captain in &previous.captains {
+        for old in &captain.threads {
+            let Some(new) = next
+                .captains
+                .iter_mut()
+                .find(|known| known.id == captain.id)
+                .and_then(|known| known.threads.iter_mut().find(|thread| thread.id == old.id))
+            else {
+                continue;
+            };
+            let streaming = new.live.streaming || old.live.streaming;
+            let pending = old.entries.iter().any(|entry| entry.id.starts_with("pending-"));
+            if streaming || pending {
+                new.entries = merged_entries(&old.entries, &new.entries, streaming);
+            }
+        }
+    }
+}
+
+fn merged_entries(old: &[EntryView], new: &[EntryView], streaming: bool) -> Vec<EntryView> {
+    if !streaming {
+        let mut merged = new.to_vec();
+        for entry in old.iter().filter(|entry| entry.id.starts_with("pending-")) {
+            let text = entry_text(entry);
+            let stored_before = old
+                .iter()
+                .filter(|known| known.role == "person" && !known.id.starts_with("pending-") && entry_text(known) == text)
+                .count();
+            let stored_now = new
+                .iter()
+                .filter(|known| known.role == "person" && entry_text(known) == text)
+                .count();
+            if stored_now <= stored_before && !merged.iter().any(|known| known.id == entry.id) {
+                merged.push(entry.clone());
+            }
+        }
+        return merged;
+    }
+    let mut used = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    for entry in old {
+        if let Some(updated) = new.iter().find(|known| known.id == entry.id) {
+            merged.push(updated.clone());
+            used.insert(entry.id.clone());
+            continue;
+        }
+        if entry.role != "person" {
+            continue;
+        }
+        let text = entry_text(entry);
+        if let Some(replacement) = new.iter().find(|known| {
+            known.role == "person"
+                && entry_text(known) == text
+                && !used.contains(&known.id)
+                && !old.iter().any(|earlier| earlier.id == known.id)
+        }) {
+            merged.push(replacement.clone());
+            used.insert(replacement.id.clone());
+        } else {
+            merged.push(entry.clone());
+        }
+    }
+    for entry in new {
+        if !used.contains(&entry.id) && !merged.iter().any(|known| known.id == entry.id) {
+            merged.push(entry.clone());
+        }
+    }
+    merged
+}
+
 /// The daemon's own words for a bot with nothing to report (`INITIAL_CATCH_UP` in the store,
 /// and the line its empty catch-up writes). The window repeats them only when they are the
 /// whole band, never beside rows that prove otherwise.
@@ -1368,6 +1453,8 @@ pub struct State {
     pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
     avatar_ready: std::collections::BTreeSet<String>,
     pub avatar_errors: std::collections::BTreeMap<String, String>,
+    /// Ids for a person's message shown before the store has written it.
+    pending_n: u64,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -1416,6 +1503,7 @@ impl State {
             avatars: std::collections::BTreeMap::new(),
             avatar_ready: std::collections::BTreeSet::new(),
             avatar_errors: std::collections::BTreeMap::new(),
+            pending_n: 0,
         }
     }
 
@@ -2285,7 +2373,13 @@ impl State {
                         .map(|thread| thread.id.clone())
                         .unwrap_or_default();
                 }
+                let previous = self.snapshot.clone();
                 self.snapshot = snapshot;
+                // A live poll and a store read are different copies. The poll can already be
+                // writing the reply while the store copy still lacks the message just sent, and
+                // replacing the transcript wholesale would drop that row for a frame. Keep every
+                // person row the window has already shown until the store's own row replaces it.
+                merge_streaming_transcript(&previous, &mut self.snapshot);
                 self.sync_avatars();
                 if let Some((id, live, entries)) = before
                     && live.streaming
@@ -2376,11 +2470,49 @@ impl State {
             self.submit_scripted(&text);
             return;
         }
+        // The row is the window's until the store's own row arrives. A streaming snapshot that
+        // does not carry it yet must not be the frame where it disappears.
+        self.show_pending(&text);
         if let Some((bot, thread)) = target {
             self.link.send_to_bot(bot, thread, text);
         } else {
             self.link.send(text);
         }
+    }
+
+    /// The person's words, on screen at the moment of send, under an id the store will never use.
+    fn show_pending(&mut self, text: &str) {
+        let thread = self.shown_thread_id();
+        if thread.is_empty() {
+            return;
+        }
+        self.pending_n += 1;
+        let id = format!("pending-{}", self.pending_n);
+        let Some(shown) = self
+            .snapshot
+            .captains
+            .iter_mut()
+            .flat_map(|captain| captain.threads.iter_mut())
+            .find(|known| known.id == thread)
+        else {
+            return;
+        };
+        shown.entries.push(EntryView {
+            id,
+            role: "person".to_string(),
+            parts: vec![PartView::Text(text.to_string())],
+        });
+    }
+
+    /// Escape on a Settings rerun is the Cancel button: leave, and write nothing.
+    pub fn cancel_setup_rerun(&mut self) {
+        if !self.setup.as_ref().is_some_and(|flow| flow.rerun) {
+            return;
+        }
+        if let Some(flow) = &mut self.setup {
+            flow.request_cancel();
+        }
+        self.dispatch_setup();
     }
 
     /// The fixture's message route. Exact about the case the wire must one day carry.
