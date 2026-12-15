@@ -1982,6 +1982,15 @@ pub fn rules(
     Ok(store.rules(&bot, project.as_ref())?)
 }
 
+/// Sets the bot's own `AGENTS.md`. The person asked for this write, so text
+/// that is already there is replaced. Creating a bot does not do that.
+pub fn set_bot_agents(store: &dyn ProjectStore, bot: &str, text: &str) -> Result<(), UseCaseError> {
+    let id = Id::parse(bot)?;
+    store.bot(&id)?;
+    store.save_agents(&id, text)?;
+    Ok(())
+}
+
 /// Whether a plan may be implemented: only an approved plan may.
 pub fn may_implement(plan: &Plan) -> bool {
     matches!(plan.gate(), Gate::Approved)

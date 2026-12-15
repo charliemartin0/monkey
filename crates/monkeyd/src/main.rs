@@ -286,6 +286,18 @@ fn bot(client: &Client, words: &[String]) -> Result<(), String> {
                 )
                 .map_err(|error| error.to_string())?;
             println!("# {}", rules["name"].as_str().unwrap_or(id));
+            let kind = rules["kind"].as_str().unwrap_or("");
+            if !kind.is_empty() {
+                println!("\nkind: {kind}");
+            }
+            let scene = rules["scene"].as_str().unwrap_or("");
+            if !scene.trim().is_empty() {
+                println!("\n## scene\n\n{scene}");
+            }
+            let agents_md = rules["agents_md"].as_str().unwrap_or("");
+            if !agents_md.trim().is_empty() {
+                println!("\n## AGENTS.md\n\n{agents_md}");
+            }
             println!("\n{}", rules["charter"].as_str().unwrap_or(""));
             for section in ["rules", "crew", "notes"] {
                 let text = rules[section].as_str().unwrap_or("");

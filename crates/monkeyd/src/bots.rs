@@ -11,7 +11,18 @@ use monkey_omp::{AgentDefinition, OmpEngine};
 
 /// The definition one bot projects to.
 pub fn definition(bot: &Bot, tunables: &Tunables, rules: &BotRules) -> AgentDefinition {
-    let mut body = format!("# {}\n\n{}\n", bot.name(), bot.charter());
+    let mut body = String::new();
+    let scene = monkey_app::prompt::scene(bot.kind().as_str()).trim();
+    if !scene.is_empty() {
+        body.push_str(scene);
+        body.push_str("\n\n");
+    }
+    body.push_str(&format!("# {}\n\n{}\n", bot.name(), bot.charter()));
+    if !rules.agents_md.trim().is_empty() {
+        body.push_str("\n## AGENTS.md\n\n");
+        body.push_str(rules.agents_md.trim());
+        body.push('\n');
+    }
     if !rules.rules.trim().is_empty() {
         body.push_str("\n## Rules\n\n");
         body.push_str(rules.rules.trim());
@@ -71,4 +82,34 @@ pub fn project(store: &dyn ProjectStore, engine: &OmpEngine) -> usize {
         }
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use monkey_app::{BotRules, Tunables};
+    use monkey_domain::{Bot, BotKind, Id};
+
+    use super::*;
+
+    #[test]
+    fn a_projected_agent_carries_its_kind_scene_and_its_agents_md() {
+        let bot = Bot::start(
+            Id::parse("01m9jp43f1001").unwrap(),
+            "scout",
+            BotKind::Specialist,
+            "Reviews diffs.",
+        )
+        .unwrap();
+        let rules = BotRules {
+            agents_md: "Prefer small diffs.".into(),
+            ..BotRules::default()
+        };
+        let body = definition(&bot, &Tunables::default(), &rules).body;
+        let scene = body
+            .find("You do the narrow job named in your charter")
+            .expect(&body);
+        let agents = body.find("Prefer small diffs.").expect(&body);
+        assert!(scene < agents, "{body}");
+        assert!(body.contains("Reviews diffs."), "{body}");
+    }
 }

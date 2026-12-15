@@ -606,6 +606,17 @@ impl Api {
                 let rules = use_cases::rules(self.store(), bot, project.as_deref())?;
                 Ok(Response::ok(&rules_json(&rules)))
             }
+            // The person's explicit write of this bot's AGENTS.md. Creating a
+            // bot leaves an existing file alone; this route is how they set it.
+            ("POST", ["bots", bot, "agents"]) => {
+                let text = field(&request.body, "text")?;
+                use_cases::set_bot_agents(self.store(), bot, &text)?;
+                if let Some(omp) = self.current_omp() {
+                    crate::bots::project(self.store(), &omp);
+                }
+                let rules = use_cases::rules(self.store(), bot, None)?;
+                Ok(Response::ok(&rules_json(&rules)))
+            }
             _ => Ok(Response::error(
                 404,
                 format!("{method} {} is not a route", request.path),
@@ -860,6 +871,9 @@ fn kind_of(value: &str) -> Result<AnnotationKind, UseCaseError> {
 fn rules_json(rules: &BotRules) -> Value {
     json!({
         "name": rules.name,
+        "kind": rules.kind,
+        "scene": monkey_app::prompt::scene(&rules.kind),
+        "agents_md": rules.agents_md,
         "charter": rules.charter,
         "rules": rules.rules,
         "crew": rules.crew,

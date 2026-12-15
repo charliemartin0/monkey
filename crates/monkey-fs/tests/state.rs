@@ -160,9 +160,14 @@ fn creating_a_project_writes_its_bot_and_keeps_agents_md_out_of_kit_state() {
     assert!(dir.join("plans").is_dir());
 
     let bot_dir = store.root().join("bots").join(made.bot.as_str());
-    for file in ["bot.toml", "rules.md", "notes.md", "catch-up.md"] {
+    for file in ["bot.toml", "rules.md", "notes.md", "catch-up.md", "AGENTS.md"] {
         assert!(bot_dir.join(file).is_file(), "{file} should exist");
     }
+    assert_eq!(
+        fs::read_to_string(bot_dir.join("AGENTS.md")).unwrap(),
+        "",
+        "a new bot starts with an empty AGENTS.md"
+    );
     let record = fs::read_to_string(bot_dir.join("bot.toml")).unwrap();
     assert!(record.contains("kind = \"project\""), "{record}");
     assert!(record.contains("You are demo, the bot for the demo project"), "{record}");
@@ -269,6 +274,33 @@ fn rules_are_read_fresh_every_time() {
     let rules = store.rules(&bot, Some(&project)).unwrap();
     assert_eq!(rules.rules, "Answer in one line.\n");
     assert_eq!(rules.agents[0].1, "New rule.\n");
+    assert_eq!(rules.kind, "project");
+}
+
+#[test]
+fn a_bots_agents_md_is_created_empty_and_existing_text_is_kept() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let made = {
+        let store = FsStore::open(&root).unwrap();
+        created(&store, &tmp, "kept")
+    };
+    let path = root.join("bots").join(made.bot.as_str()).join("AGENTS.md");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    fs::write(&path, "Keep this.\n").unwrap();
+
+    let store = FsStore::open(&root).unwrap();
+    let bot = store.bot(&made.bot).unwrap();
+    store.save_bot(&bot).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Keep this.\n");
+
+    let rules = store.rules(&bot, None).unwrap();
+    assert_eq!(rules.agents_md, "Keep this.\n");
+    assert_eq!(rules.kind, "project");
+
+    store.save_agents(&made.bot, "Set this.\n").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Set this.\n");
+    assert_eq!(store.rules(&bot, None).unwrap().agents_md, "Set this.\n");
 }
 
 #[test]
