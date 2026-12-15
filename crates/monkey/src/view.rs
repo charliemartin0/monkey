@@ -969,7 +969,6 @@ fn transcript(s: &State) -> El {
     for ask in s.proposal_asks() {
         entries = entries.child(ask_row(s, ask));
     }
-    }
     if let Some(row) = s.live_row() {
         entries = entries.child(live_block(s, &row));
     }
