@@ -299,6 +299,9 @@ pub struct AskView {
     /// The turn's clock as the person reads it: "10:14".
     pub opened_at: String,
     pub resolution: AskResolution,
+    /// Set when the question is a bot Monkey proposes. The ask is the decision either way;
+    /// this is what the person reads before making it.
+    pub proposal: Option<ProposalView>,
 }
 
 impl AskView {
@@ -316,11 +319,17 @@ impl AskView {
     /// bash · 10:14", "Denied · 10:14", or a typed answer in quotes with its time. `None`
     /// while it is still open. When the wire has not said when (today's asks route carries
     /// no clock reading), the record stands without one rather than inventing it.
+    ///
+    /// A proposal is answered in the words the decision has, not the ask's: what became of
+    /// the bot, never the verb the route was handed.
     pub fn resolution_line(&self) -> Option<String> {
         match &self.resolution {
             AskResolution::Open => None,
             AskResolution::Answered { answer, at } => {
                 let when = if at.is_empty() { String::new() } else { format!(" · {at}") };
+                if let Some(proposal) = &self.proposal {
+                    return Some(format!("{}{when}", proposal.state.label()));
+                }
                 Some(match (self.approval, answer.as_str()) {
                     (true, answer) if answer.eq_ignore_ascii_case("Deny") => {
                         format!("Denied{when}")
@@ -440,32 +449,66 @@ pub struct BotCatchUp {
     pub updated_at: String,
 }
 
-/// A bot Monkey proposes, with the durable rows behind it. It is drawn in the ask's own
-/// grammar — one question line, the evidence muted beneath, quiet inline actions — because it
-/// is the same thing to the person: something that needs a decision. Two verbs, one row.
+/// A bot Monkey proposes, carried by the ask that decides it. It is drawn in the ask's own
+/// grammar — the name it would carry as the headline, the charter under it, the evidence
+/// muted beneath — because it is the same thing to the person: something that needs a
+/// decision. It is not a second list beside the asks: the ask is the proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProposalView {
+    /// The id the bot is created with when the person accepts.
     pub id: String,
-    /// The pattern key the daemon files it under: it is what a dismissal closes.
-    pub pattern: String,
+    /// The name the draft proposes. It is the headline, never the ask's own title.
+    pub name: String,
     /// The charter Monkey drafted, in full.
     pub charter: String,
-    /// The name the draft proposes, from the ask's own title.
-    pub name: String,
-    /// The ask this proposal resolves through, so an answer is one route call.
-    pub ask: String,
     /// The durable rows behind it: one line each, never a count.
-    pub evidence: Vec<String>,
+    pub evidence: Vec<CitationView>,
     pub state: ProposalState,
+    /// The wire's own pattern key, kept for the record; the window draws nothing from it.
+    pub pattern: String,
 }
 
-/// Where a proposal stands. Answered, it keeps its place and shows its record.
+/// One durable row a proposal points at: what was said, the conversation it was said in, and
+/// when.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CitationView {
+    /// The words as they were written there.
+    pub line: String,
+    /// The thread's id on the wire. The window never prints it: it asks the thread list for
+    /// the line the thread is known by.
+    pub thread: String,
+    /// The entry's clock as the person reads it, or empty when the wire said no time.
+    pub at: String,
+}
+
+/// Where a proposal stands. Answered, it keeps its place and shows its record, in the same
+/// muted line an answered ask leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProposalState {
     #[default]
     Open,
-    Accepted { at: String },
-    Dismissed { at: String },
+    Accepted,
+    Dismissed,
+}
+
+impl ProposalState {
+    /// What became of the proposal, in one word. A decline is a decision like any other:
+    /// it reads in the same muted line, never in the error ink.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProposalState::Open => "Open",
+            ProposalState::Accepted => "Accepted",
+            ProposalState::Dismissed => "Declined",
+        }
+    }
+
+    pub fn parse(text: &str) -> ProposalState {
+        match text {
+            "accepted" => ProposalState::Accepted,
+            "dismissed" => ProposalState::Dismissed,
+            _ => ProposalState::Open,
+        }
+    }
 }
 
 /// One dispatch in flight: what a bot was handed, how it is going, and when it started.
@@ -512,7 +555,6 @@ pub struct HomeView {
     pub root_catch_up: String,
     pub root_updated: String,
     pub needs_asks: Vec<String>,
-    pub needs_proposals: Vec<String>,
     pub changed_bots: Vec<BotCatchUp>,
     pub changed_dispatches: Vec<DispatchView>,
     pub changed_plans: Vec<PlanGateView>,
@@ -550,14 +592,31 @@ pub struct Snapshot {
     pub bots: Vec<BotView>,
     /// Home's bands as `GET /home` sequences them.
     pub home: HomeView,
-    /// The proposals Monkey has raised, for home's needs band.
-    pub proposals: Vec<ProposalView>,
     /// Project ids and the names the person reads, so a bot's page can name its project.
     pub project_names: Vec<(String, String)>,
     pub captains: Vec<CaptainView>,
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
     pub asks: Vec<AskView>,
+}
+
+/// A thread's line cut to a few whole words: a citation's source is a name, not a sentence.
+/// The cut lands between words, so nothing ever reads as a different word than it was.
+fn short_title(title: &str) -> String {
+    const KEEP: usize = 26;
+    let mut short = String::new();
+    for word in title.split_whitespace() {
+        let room = short.is_empty() || short.chars().count() + 1 + word.chars().count() <= KEEP;
+        if !room {
+            short.push('…');
+            break;
+        }
+        if !short.is_empty() {
+            short.push(' ');
+        }
+        short.push_str(word);
+    }
+    short
 }
 
 /// The page the window is on: what needs the person first, or a captain's conversation, or
@@ -709,9 +768,25 @@ impl Snapshot {
             }
         }
         if let Some(asks) = &live.asks {
-            self.asks = asks.clone();
+            self.take_asks(asks.clone());
         }
         *self != before
+    }
+
+    /// Takes one ask read as the list of what the routes carry. A decision the window has
+    /// already recorded is the person's own memory: a route that has stopped listing an
+    /// answered ask does not erase the row it was answered on. The open rows are always the
+    /// route's, so an ask the daemon has reopened is never held shut by the window.
+    pub fn take_asks(&mut self, asks: Vec<AskView>) {
+        let mut kept = asks;
+        for held in &self.asks {
+            if held.resolution != AskResolution::Open
+                && !kept.iter().any(|known| known.id == held.id)
+            {
+                kept.push(held.clone());
+            }
+        }
+        self.asks = kept;
     }
 }
 
@@ -729,7 +804,10 @@ enum Command {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Snapshot(Box<Snapshot>),
-    Failed(String),
+    /// What the daemon said no to: an answer, a send or a status of the person's — which the
+    /// window keeps until they dismiss it or act again — or a read, which the next read that
+    /// works clears.
+    Failed { error: String, of_command: bool },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
 }
@@ -737,7 +815,7 @@ pub enum Message {
 /// The daemon link: a worker thread, so a turn never blocks a frame.
 pub struct Link {
     backend: Arc<dyn Backend>,
-    inbox: Arc<Mutex<Option<Message>>>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
@@ -759,7 +837,7 @@ enum SetupRequest {
 impl Link {
     pub fn new(backend: Arc<dyn Backend>) -> Link {
         let (commands, receiver) = channel();
-        let inbox = Arc::new(Mutex::new(None));
+        let inbox = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let wake = Arc::new(Mutex::new(None));
         let link = Link {
             backend,
@@ -832,7 +910,7 @@ impl Link {
 
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
-        self.inbox.lock().expect("inbox lock").take()
+        self.inbox.lock().expect("inbox lock").pop_front()
     }
 
     /// Runs the daemon calls off the UI thread. Dropping the link ends it.
@@ -857,7 +935,7 @@ impl Link {
                 if let Message::Snapshot(snapshot) = &message {
                     last = Some((**snapshot).clone());
                 }
-                *inbox.lock().expect("inbox lock") = Some(message);
+                inbox.lock().expect("inbox lock").push_back(message);
                 if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
                     wake();
                 }
@@ -865,6 +943,10 @@ impl Link {
             loop {
                 let command = receiver.recv_timeout(wait);
                 let from_tick = matches!(command, Err(RecvTimeoutError::Timeout));
+                // A read the person asked for is delivered even when it says the same thing
+                // as the last one: after a command of theirs, the window may be holding a
+                // record the daemon never wrote, and only this read can take it back.
+                let mut asked = false;
                 let message = match command {
                     // A turn is held open by the daemon for as long as the captain writes, so
                     // a send cannot run on this thread: it would stop the poll that the
@@ -895,7 +977,10 @@ impl Link {
                     Ok(Command::SetStatus(issue, status)) => {
                         branch(&*backend, || backend.set_issue_status(&issue, &status))
                     }
-                    Ok(Command::Refresh) => read(&*backend),
+                    Ok(Command::Refresh) => {
+                        asked = true;
+                        read(&*backend)
+                    }
                     Err(RecvTimeoutError::Timeout) => {
                         tick(&*backend, &mut last, &mut wait, &mut quiet)
                     }
@@ -904,12 +989,13 @@ impl Link {
                 let Some(message) = message else { continue };
                 // A live reading updates the base in place and says for itself whether it
                 // changed, so comparing it to that same base would drop every one of them.
-                let unchanged = match (&message, &last) {
-                    (Message::Snapshot(now), Some(previous)) => {
-                        !from_tick && **now == *previous
-                    }
-                    _ => false,
-                };
+                let unchanged = !asked
+                    && match (&message, &last) {
+                        (Message::Snapshot(now), Some(previous)) => {
+                            !from_tick && **now == *previous
+                        }
+                        _ => false,
+                    };
                 if let Message::Snapshot(snapshot) = &message {
                     last = Some((**snapshot).clone());
                 } else {
@@ -918,7 +1004,7 @@ impl Link {
                 if unchanged {
                     continue;
                 }
-                *inbox.lock().expect("inbox lock") = Some(message);
+                inbox.lock().expect("inbox lock").push_back(message);
                 if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
                     wake();
                 }
@@ -998,7 +1084,7 @@ fn tick(
 /// one full read follows: the store may have moved while the request was open.
 fn offload(
     backend: Arc<dyn Backend>,
-    inbox: Arc<Mutex<Option<Message>>>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
@@ -1033,10 +1119,13 @@ fn offload(
         };
         let message = match result {
             Ok(answer) => answer,
-            Err(error) => Some(Message::Failed(error)),
+            Err(error) => Some(Message::Failed {
+                error,
+                of_command: true,
+            }),
         };
         if let Some(message) = message {
-            *inbox.lock().expect("inbox lock") = Some(message);
+            inbox.lock().expect("inbox lock").push_back(message);
             if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
                 wake();
             }
@@ -1052,14 +1141,20 @@ fn branch(
 ) -> Option<Message> {
     match command() {
         Ok(()) => read(backend),
-        Err(error) => Some(Message::Failed(error)),
+        Err(error) => Some(Message::Failed {
+            error,
+            of_command: true,
+        }),
     }
 }
 
 fn read(backend: &dyn Backend) -> Option<Message> {
     Some(match backend.snapshot() {
         Ok(snapshot) => Message::Snapshot(Box::new(snapshot)),
-        Err(error) => Message::Failed(error),
+        Err(error) => Message::Failed {
+            error,
+            of_command: false,
+        },
     })
 }
 
@@ -1225,6 +1320,10 @@ pub struct State {
     pub snapshot: Snapshot,
     pub draft: TextEdit,
     pub error: Option<String>,
+    /// Whether the error on screen came from something the person asked for. A read that
+    /// starts working again clears its own complaint; a refused answer does not, because the
+    /// decision was never recorded and the person has to know it.
+    pub error_of_command: bool,
     pub page: Page,
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
@@ -1287,6 +1386,7 @@ impl State {
             snapshot: Snapshot::default(),
             draft: TextEdit::default(),
             error: None,
+            error_of_command: false,
             page: Page::default(),
             setup: None,
             setup_loading: false,
@@ -1564,6 +1664,7 @@ impl State {
     /// person's answer, or a decline. Against the real daemon the record is written back
     /// through the answer route too; in a scene the fixture plays it.
     pub fn answer_ask(&mut self, id: &str, answer: &str) {
+        self.dismiss_error();
         let at = self.their_now();
         let decline = answer.eq_ignore_ascii_case("Deny") || answer.eq_ignore_ascii_case("Decline");
         let Some(ask) = self
@@ -1578,6 +1679,15 @@ impl State {
             answer: answer.to_string(),
             at,
         };
+        // A proposal resolves with the ask it rides: accepting makes the bot, declining
+        // makes nothing, and either way the record reads as the decision, not the verb.
+        if let Some(proposal) = &mut ask.proposal {
+            proposal.state = if decline {
+                ProposalState::Dismissed
+            } else {
+                ProposalState::Accepted
+            };
+        }
         let thread = ask.thread.clone();
         for captain in self.snapshot.captains.iter_mut() {
             if captain.threads.iter().any(|known| known.id == thread) {
@@ -1935,39 +2045,41 @@ impl State {
         }
     }
 
-    /// Answers a proposal in place: accept or dismiss, with the clock the record reads. The
-    /// answer goes out through the ask route it carries; a fixture plays it in a scene.
-    pub fn answer_proposal(&mut self, id: &str, accept: bool) {
-        let at = self.their_now();
-        let Some(proposal) = self
-            .snapshot
-            .proposals
-            .iter_mut()
-            .find(|proposal| proposal.id == id && proposal.state == ProposalState::Open)
-        else {
-            return;
-        };
-        proposal.state = if accept {
-            ProposalState::Accepted { at }
-        } else {
-            ProposalState::Dismissed { at }
-        };
-        let ask = proposal.ask.clone();
-        if self.scripted || ask.is_empty() {
-            return;
-        }
-        self.link
-            .answer_ask(ask, accept.then(|| "Accept".to_string()), !accept);
+    /// The proposals the conversation on screen carries. A proposal is an ask, so it is drawn
+    /// where the ask was put — in the root conversation it was filed from — and not in a rail
+    /// or a band of its own. The route's own order, never a sort.
+    pub fn proposal_asks(&self) -> Vec<&AskView> {
+        let thread = self.shown_thread_id();
+        self.snapshot
+            .asks
+            .iter()
+            .filter(|ask| ask.proposal.is_some() && ask.thread == thread)
+            .collect()
     }
 
-    /// The proposals home's needs band names, in the route's order.
-    pub fn proposals_in_order(&self) -> Vec<&ProposalView> {
-        self.snapshot
-            .home
-            .needs_proposals
+    /// Where a cited line was said, as the person knows it: the conversation it is in and the
+    /// entry's clock. A citation from the conversation already on screen needs only the
+    /// clock — naming that conversation again under every row would be noise, and the row
+    /// itself is what the person is reading. An id is never printed; a thread the window has
+    /// not read says nothing rather than a number.
+    pub fn citation_source(&self, citation: &CitationView) -> String {
+        let at = citation.at.trim();
+        if citation.thread == self.shown_thread_id() {
+            return at.to_string();
+        }
+        let thread = self
+            .snapshot
+            .captains
             .iter()
-            .filter_map(|id| self.snapshot.proposals.iter().find(|proposal| &proposal.id == id))
-            .collect()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|known| known.id == citation.thread)
+            .map(|known| known.title.clone())
+            .filter(|title| !title.trim().is_empty());
+        match (thread, at) {
+            (Some(thread), "") => short_title(&thread),
+            (Some(thread), at) => format!("{} · {at}", short_title(&thread)),
+            (None, at) => at.to_string(),
+        }
     }
 
     /// The asks home's needs band draws: the route's open asks in its own order first, then
@@ -2150,12 +2262,17 @@ impl State {
                     });
                 }
                 self.hold_after_settle();
-                let had_error = self.error.take().is_some();
+                let had_error = if self.error_of_command {
+                    false
+                } else {
+                    self.error.take().is_some()
+                };
                 changed || had_error || expired
             }
-            Some(Message::Failed(error)) => {
+            Some(Message::Failed { error, of_command }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
                 self.error = Some(error);
+                self.error_of_command = of_command;
                 changed || expired
             }
             // One live call's whole output, asked for by a person opening its tail. A call
@@ -2215,6 +2332,7 @@ impl State {
             return;
         }
         self.draft = TextEdit::default();
+        self.dismiss_error();
         if self.scripted {
             self.submit_scripted(&text);
             return;
@@ -2310,6 +2428,13 @@ impl State {
         } else {
             self.open_palette();
         }
+    }
+
+    /// Puts the daemon's complaint away. The strip's own control does this, and so does the
+    /// next thing the person asks for: a complaint they have already answered is noise.
+    pub fn dismiss_error(&mut self) {
+        self.error = None;
+        self.error_of_command = false;
     }
 
     /// What to do next about the error, when the daemon's own words give no instruction.

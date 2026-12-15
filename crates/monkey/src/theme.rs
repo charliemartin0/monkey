@@ -127,6 +127,9 @@ pub const HOME_ROWS: usize = 5;
 pub const HOME_WAITING: usize = 5;
 /// How many lines of a tool's output stay visible before the rest is said in one count.
 pub const TOOL_TAIL: usize = 3;
+/// How many citations a proposal shows before the rest waits behind one quiet count. Three
+/// is the fold: enough to see the pattern, short enough to keep the ask's rhythm.
+pub const EVIDENCE_FOLD: usize = 3;
 
 /// The composer field's corners.
 pub const RADIUS_FIELD: f32 = 12.0;
