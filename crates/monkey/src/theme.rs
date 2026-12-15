@@ -95,6 +95,9 @@ pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).family(SANS).lh(22.0)
 pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(18.0);
 /// Meta: an author's name, a section word, a hint: 12/400 on 17.
 pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).family(SANS).lh(17.0);
+/// The person's attribution: the same size as a name, the heavier weight, so "You" reads
+/// as who is speaking and not as a caption.
+pub const YOU: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(17.0);
 /// Code, whether fenced or degraded from a diagram: 12 on 18, the mono family the app carries.
 pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
 /// A section word: 12/500 with a tracking step, so a caption reads apart from a body line.

@@ -100,7 +100,8 @@ fn configured_launch_and_cancelled_settings_rerun_do_not_write() {
     let mut rt = runtime(fake.clone());
     assert!(rt.state.setup.is_none());
     assert_eq!(rt.state.page, Page::Home);
-    rt.click("open-settings");
+    rt.state.open_settings();
+    rt.frame(0.0);
     rt.frame(0.0);
     rt.click("settings-setup");
     wait(&mut rt.state, |s| s.setup.is_some());
@@ -128,7 +129,8 @@ fn a_rerun_leaves_back_to_the_conversation_it_was_opened_from() {
     rt.state.page = Page::Thread;
     rt.frame(0.0);
 
-    rt.click("open-settings");
+    rt.state.open_settings();
+    rt.frame(0.0);
     rt.frame(0.0);
     assert_eq!(rt.state.page, Page::Settings);
     rt.click("settings-setup");
