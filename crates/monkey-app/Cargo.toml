@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 monkey-domain = { path = "../monkey-domain" }
+sha2 = "0.10"
 thiserror = { workspace = true }
 uuid = { workspace = true }
 

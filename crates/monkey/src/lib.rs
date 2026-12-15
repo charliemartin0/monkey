@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod demo;
+pub mod github;
 pub mod mark;
 pub mod markdown;
 pub mod mermaid;

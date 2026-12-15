@@ -48,3 +48,6 @@ the desktop entry is a static text file.
 - **No favicon.** There is no web surface to serve one.
 - **No `monkeyd` unit or service file.** The daemon's install path
   (`/var/lib/otter/monkey`) is described in the README but no package owns it yet.
+- **No registry publish, and no Otter package.** A `vMAJOR.MINOR.PATCH` tag
+  attaches `monkey`, `monkeyd` and `SHA256SUMS` to a GitHub release. That is
+  the release path; it is not a package.

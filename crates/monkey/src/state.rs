@@ -1702,6 +1702,40 @@ pub struct LiveRow {
     pub running: bool,
 }
 
+/// What the window has to say about a published release. It is not a daemon ask:
+/// answering it does not touch the socket, and a decline downloads nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateNotice {
+    #[default]
+    None,
+    /// Said once. A later read does not ask again.
+    Unreachable { message: String },
+    Ask(monkey_app::release::UpdateOffer),
+    /// The download is in flight. A second press does not start another.
+    Staging,
+    Ready { path: String },
+    Refused { message: String },
+}
+
+enum UpdateEvent {
+    Quiet,
+    Unreachable(String),
+    Ask(monkey_app::release::UpdateOffer),
+    Ready(String),
+    Refused(String),
+}
+
+fn deliver_update(
+    inbox: Arc<Mutex<Option<UpdateEvent>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    event: UpdateEvent,
+) {
+    *inbox.lock().expect("update inbox") = Some(event);
+    if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+        wake();
+    }
+}
+
 /// The window state.
 pub struct State {
     pub link: Link,
@@ -1760,6 +1794,11 @@ pub struct State {
     pub avatar_errors: std::collections::BTreeMap<String, String>,
     /// Ids for a person's message shown before the store has written it.
     pending_n: u64,
+    /// The release ask, if this run has one. Not stored, and not from the daemon.
+    pub update: UpdateNotice,
+    update_started: bool,
+    update_inbox: Arc<Mutex<Option<UpdateEvent>>>,
+    releases: Arc<crate::github::GithubRelease>,
     /// A landing the daemon refused, by dispatch id. Not on the wire: a poll does not
     /// carry it, and a later read must not wipe it until the landing itself has moved.
     pub landing_notices: std::collections::BTreeMap<String, LandingNotice>,
@@ -1822,6 +1861,10 @@ impl State {
             avatar_ready: std::collections::BTreeSet::new(),
             avatar_errors: std::collections::BTreeMap::new(),
             pending_n: 0,
+            update: UpdateNotice::None,
+            update_started: false,
+            update_inbox: Arc::new(Mutex::new(None)),
+            releases: Arc::new(crate::github::GithubRelease::new()),
             landing_notices: std::collections::BTreeMap::new(),
             landing_busy: std::collections::BTreeSet::new(),
         }
@@ -1972,6 +2015,110 @@ impl State {
         if dispatch.pull.is_some() {
             self.drop_notice(id, LandingKind::Draft);
         }
+    }
+
+    /// One read of the latest public release, off the frame. A scene run does not
+    /// ask: the fixture is the window, not a build the person is updating.
+    pub fn start_update_check(&mut self) {
+        if self.fixture || self.update_started {
+            return;
+        }
+        self.update_started = true;
+        let index = Arc::clone(&self.releases);
+        let inbox = Arc::clone(&self.update_inbox);
+        let wake = Arc::clone(&self.link.wake);
+        thread::spawn(move || {
+            let event = match monkey_app::release::check(env!("CARGO_PKG_VERSION"), index.as_ref())
+            {
+                Ok(monkey_app::release::UpdateCheck::Quiet) => UpdateEvent::Quiet,
+                Ok(monkey_app::release::UpdateCheck::Ask(offer)) => UpdateEvent::Ask(offer),
+                Err(monkey_app::release::ReleaseError::Unreachable(_)) => UpdateEvent::Unreachable(
+                    "Could not check for an update. The network is down.".to_string(),
+                ),
+                Err(_) => UpdateEvent::Unreachable("Could not check for an update.".to_string()),
+            };
+            deliver_update(inbox, wake, event);
+        });
+    }
+
+    /// Downloads the release the ask named, checks the checksum, and stops.
+    /// Does not replace the running binary. A second press while that runs is ignored.
+    pub fn accept_update(&mut self) {
+        let UpdateNotice::Ask(offer) = &self.update else {
+            return;
+        };
+        let tag = offer.tag.clone();
+        self.update = UpdateNotice::Staging;
+        let index = Arc::clone(&self.releases);
+        let inbox = Arc::clone(&self.update_inbox);
+        let wake = Arc::clone(&self.link.wake);
+        thread::spawn(move || {
+            let dest = monkey_app::release::stage_directory(&tag);
+            let event = match monkey_app::release::answer(
+                monkey_app::release::Choice::Accept,
+                index.as_ref(),
+                &dest,
+            ) {
+                Ok(monkey_app::release::Answered::Ready { path }) => UpdateEvent::Ready(path),
+                Ok(monkey_app::release::Answered::Declined) => UpdateEvent::Quiet,
+                Err(monkey_app::release::StageError::Checksum) => UpdateEvent::Refused(
+                    "The checksum did not match. Nothing was installed.".to_string(),
+                ),
+                Err(monkey_app::release::StageError::Unreachable(_)) => UpdateEvent::Refused(
+                    "Could not download the release. The network is down. Nothing was installed."
+                        .to_string(),
+                ),
+                Err(_) => UpdateEvent::Refused(
+                    "Could not download the release. Nothing was installed.".to_string(),
+                ),
+            };
+            deliver_update(inbox, wake, event);
+        });
+    }
+
+    /// Turns the ask down. The use case fetches nothing and writes nothing.
+    pub fn decline_update(&mut self) {
+        if !matches!(self.update, UpdateNotice::Ask(_)) {
+            return;
+        }
+        let _ = monkey_app::release::answer(
+            monkey_app::release::Choice::Decline,
+            self.releases.as_ref(),
+            &std::env::temp_dir(),
+        );
+        self.update = UpdateNotice::None;
+    }
+
+    pub fn dismiss_update(&mut self) {
+        self.update = UpdateNotice::None;
+    }
+
+    fn apply_update(&mut self) -> bool {
+        let Some(event) = self.update_inbox.lock().expect("update inbox").take() else {
+            return false;
+        };
+        let next = match event {
+            UpdateEvent::Quiet => {
+                if !matches!(self.update, UpdateNotice::None) {
+                    return false;
+                }
+                UpdateNotice::None
+            }
+            UpdateEvent::Unreachable(message) => UpdateNotice::Unreachable { message },
+            UpdateEvent::Ask(offer) => {
+                if !matches!(self.update, UpdateNotice::None) {
+                    return false;
+                }
+                UpdateNotice::Ask(offer)
+            }
+            UpdateEvent::Ready(path) => UpdateNotice::Ready { path },
+            UpdateEvent::Refused(message) => UpdateNotice::Refused { message },
+        };
+        if self.update == next {
+            return false;
+        }
+        self.update = next;
+        true
     }
 
     pub fn start_bootstrap(&mut self) {
@@ -2875,7 +3022,7 @@ impl State {
             }
             _ => false,
         };
-        let expired = expired || avatar_changed || setup_changed;
+        let expired = expired || avatar_changed || setup_changed || self.apply_update();
         if self.fixture {
             return expired;
         }
