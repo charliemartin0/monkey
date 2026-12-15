@@ -199,6 +199,34 @@ impl UnixBackend {
         self.call("POST", path, Some(body.to_string()))
     }
 
+    /// `POST` with no body. Apply and open-draft take none; a JSON object would be a body.
+    fn land(&self, path: &str) -> Result<crate::state::ConversationDispatch, crate::state::LandingRefusal> {
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: monkeyd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let raw = unix_request(&self.socket, &request).map_err(|error| crate::state::LandingRefusal {
+            status: 0,
+            error,
+        })?;
+        let (status, text) = split_response(&raw).map_err(|error| crate::state::LandingRefusal {
+            status: 0,
+            error,
+        })?;
+        let value: Value = if text.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).map_err(|error| crate::state::LandingRefusal {
+                status,
+                error: format!("monkeyd answered with something odd: {error}"),
+            })?
+        };
+        if status == 200 {
+            return Ok(conversation_dispatch(&value));
+        }
+        let error = value.get("error").and_then(Value::as_str).unwrap_or("no reason given").to_string();
+        Err(crate::state::LandingRefusal { status, error })
+    }
+
     fn avatar(&self, id: &str, summary: &Value) -> Option<crate::state::AvatarView> {
         let at = summary["avatar"]["at"].as_str()?;
         let mut cache = self.avatars.lock().expect("avatar cache lock");
@@ -544,6 +572,14 @@ impl Backend for UnixBackend {
         self.post(&format!("/asks/{ask}/answer"), &body)?;
         Ok(())
     }
+
+    fn apply_dispatch(&self, id: &str) -> Result<crate::state::ConversationDispatch, crate::state::LandingRefusal> {
+        self.land(&format!("/dispatches/{id}/apply"))
+    }
+
+    fn open_dispatch_draft(&self, id: &str) -> Result<crate::state::ConversationDispatch, crate::state::LandingRefusal> {
+        self.land(&format!("/dispatches/{id}/pull"))
+    }
 }
 
 impl UnixBackend {
@@ -709,7 +745,17 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
             questions: strings(&value["result"]["questions"]),
             report: value["result"]["report"].as_str().map(str::to_string),
         }),
+        // An old record without these reads as not applied, with no issue and no draft.
+        applied: value["applied"].as_bool().unwrap_or(false),
+        issue: value["issue"].as_str().filter(|issue| !issue.is_empty()).map(str::to_string),
+        pull: conversation_pull(&value["pull"]),
     }
+}
+
+fn conversation_pull(value: &Value) -> Option<crate::state::ConversationPull> {
+    let url = value["url"].as_str().filter(|url| !url.is_empty())?;
+    let number = value["number"].as_u64().filter(|number| *number > 0)?;
+    Some(crate::state::ConversationPull { url: url.to_string(), number })
 }
 
 /// `GET /home` as the window's bands: needs (the route's asks, in its order), changed
@@ -1025,8 +1071,43 @@ fn asked_at(ask: &Value) -> String {
 #[cfg(test)]
 mod avatar_tests {
     use super::*;
+    use crate::state::Backend;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn apply_and_draft_post_with_no_body_and_do_not_poll() {
+        let path = std::env::temp_dir().join(format!("monkey-land-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let applied = r#"{"id":"d1","bot":"b1","state":"settled","applied":true,"issue":null,"pull":null,"result":{"summary":"Done","changed":[],"findings":[],"questions":[]}}"#;
+            let refused = r#"{"error":"cannot push feat/queue: permission denied"}"#;
+            for (expected, status, body) in [
+                ("POST /dispatches/d1/apply ", 200, applied),
+                ("POST /dispatches/d1/pull ", 409, refused),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                assert!(request.contains("Content-Length: 0\r\n"), "no body: {request}");
+                assert!(!request.contains("Content-Type"), "no json body: {request}");
+                let head_end = request.find("\r\n\r\n").unwrap();
+                assert!(request[head_end + 4..].is_empty(), "the post carries no body: {request}");
+                assert!(!request.contains("GET "), "a landing does not poll: {request}");
+                write!(socket, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let applied = backend.apply_dispatch("d1").unwrap();
+        assert!(applied.applied);
+        assert!(applied.pull.is_none(), "apply does not open a draft");
+        let refused = backend.open_dispatch_draft("d1").unwrap_err();
+        assert_eq!(refused.status, 409);
+        assert_eq!(refused.error, "cannot push feat/queue: permission denied");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn dispatches_and_tool_identity_survive_transcript_and_live_projection() {
@@ -1038,6 +1119,16 @@ mod avatar_tests {
             "output":["{\"id\":\"d1\",\"state\":\"queued\"}"]}]}],"dispatches":[record.clone()]}));
         assert!(matches!(&thread.entries[0].parts[0], crate::state::PartView::Tool { name, .. } if name == "monkey.dispatch"));
         assert_eq!(thread.live.dispatches["d1"].result.as_ref().unwrap().summary, "Finished");
+        assert!(!thread.live.dispatches["d1"].applied, "an old record reads as not applied");
+        assert!(thread.live.dispatches["d1"].issue.is_none());
+        assert!(thread.live.dispatches["d1"].pull.is_none());
+        let landed = conversation_dispatch(&json!({"id":"d2","bot":"b1","state":"settled",
+            "applied":true,"issue":"01m9issue","pull":{"url":"https://github.com/acme/repo/pull/7","number":7},
+            "result":{"summary":"Landed","changed":[],"findings":[],"questions":[]}}));
+        assert!(landed.applied);
+        assert_eq!(landed.issue.as_deref(), Some("01m9issue"));
+        assert_eq!(landed.pull.as_ref().map(|pull| pull.number), Some(7));
+        assert_eq!(landed.draft_line().as_deref(), Some("01m9issue · #7"));
         let live = live_reply(&json!({"threads":[{"id":"t1","live":{},"dispatches":[record]}]}));
         assert_eq!(live.threads[0].dispatches.as_ref().unwrap()[0].result.as_ref().unwrap().report.as_deref(), Some("Long report"));
     }

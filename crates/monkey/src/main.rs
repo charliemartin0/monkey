@@ -111,6 +111,12 @@ const SCENES: &[Scene] = &[
     ("dispatch-cancelled", monkey::demo::dispatch_cancelled_scene),
     ("dispatch-cli-running", monkey::demo::dispatch_cli_running_scene),
     ("dispatch-cli-failed", monkey::demo::dispatch_cli_failed_scene),
+    ("dispatch-actions", monkey::demo::dispatch_actions_scene),
+    ("dispatch-applied", monkey::demo::dispatch_applied_scene),
+    ("dispatch-draft", monkey::demo::dispatch_draft_scene),
+    ("dispatch-landed", monkey::demo::dispatch_landed_scene),
+    ("dispatch-apply-refused", monkey::demo::dispatch_apply_refused_scene),
+    ("dispatch-pull-refused", monkey::demo::dispatch_pull_refused_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
