@@ -941,6 +941,10 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
 pub fn dispatch_running_scene(s: &mut State) { dispatch_scene(s, "running", false); }
 pub fn dispatch_settled_scene(s: &mut State) { dispatch_scene(s, "settled", false); }
 pub fn dispatch_long_scene(s: &mut State) { dispatch_scene(s, "settled", true); }
+pub fn dispatch_long_open_scene(s: &mut State) {
+    dispatch_long_scene(s);
+    s.expanded_tools.push("part-turn-1-report".into());
+}
 pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
 pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
 

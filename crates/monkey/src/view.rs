@@ -1023,7 +1023,9 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         .map(|bot| bot.name.as_str()).unwrap_or(&dispatch.bot);
     let project = s.snapshot.project_names.iter().find(|(id, _)| id == &dispatch.project)
         .map(|(_, name)| name.as_str()).unwrap_or(&dispatch.project);
-    let mut block = col().key(key.to_string()).w_full().gap(4.0);
+    // The status line and, once settled, the summary stay tight. Each later group — paths,
+    // findings, the report, where the questions went — is separated by air, not a mark.
+    let mut block = col().key(key.to_string()).w_full().gap(16.0);
     let state = match dispatch.state.as_str() {
         "queued" => "waiting",
         "running" => "working",
@@ -1039,41 +1041,51 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         .child(text(" · ").font(theme::SMALL).color(theme::muted()))
         .child(text(state.to_string()).key(format!("{key}-state")).font(theme::SMALL)
             .color(if danger { theme::danger() } else { theme::muted() }));
+    let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0).child(line);
     if danger {
-        block = block.child(line);
         if let Some(reason) = &dispatch.reason {
-            block = block.child(text(reason.clone()).key(format!("{key}-reason"))
+            lead = lead.child(text(reason.clone()).key(format!("{key}-reason"))
                 .font(theme::SMALL).color(theme::muted()).w_full().wrap());
         }
-        return block;
+        return block.child(lead);
     }
-    block = block.child(line);
-    let Some(result) = &dispatch.result else { return block };
-    block = block.child(text(result.summary.clone()).key(format!("{key}-summary"))
+    let Some(result) = &dispatch.result else { return block.child(lead) };
+    lead = lead.child(text(result.summary.clone()).key(format!("{key}-summary"))
         .font(theme::BODY).color(theme::text()).w_full().wrap());
+    block = block.child(lead);
     let paths_key = format!("{key}-paths");
     let paths_open = s.tool_expanded(&paths_key);
-    for (index, path) in result.changed.iter().take(if paths_open { usize::MAX } else { 3 }).enumerate() {
-        let start = path.rfind('/').map_or(0, |index| index + 1);
-        block = block.child(rune::rich(path.clone(), vec![rune::Span::new(start, path.len()).color(theme::text())])
-            .key(format!("{key}-path-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    if !result.changed.is_empty() {
+        let mut paths = col().key(format!("{key}-changed")).w_full().gap(2.0);
+        for (index, path) in result.changed.iter().take(if paths_open { usize::MAX } else { 3 }).enumerate() {
+            let start = path.rfind('/').map_or(0, |index| index + 1);
+            paths = paths.child(rune::rich(path.clone(), vec![rune::Span::new(start, path.len()).color(theme::text())])
+                .key(format!("{key}-path-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        if result.changed.len() > 3 {
+            let label = if paths_open { "Show less".to_string() } else { format!("+{} more", result.changed.len() - 3) };
+            paths = paths.child(dispatch_action(&paths_key, &label));
+        }
+        block = block.child(paths);
     }
-    if result.changed.len() > 3 {
-        let label = if paths_open { "Show less".to_string() } else { format!("+{} more", result.changed.len() - 3) };
-        block = block.child(dispatch_disclosure(&paths_key, &label));
-    }
-    for (index, finding) in result.findings.iter().enumerate() {
-        block = block.child(text(finding.clone()).key(format!("{key}-finding-{index}"))
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    if !result.findings.is_empty() {
+        let mut findings = col().key(format!("{key}-findings")).w_full().gap(2.0);
+        for (index, finding) in result.findings.iter().enumerate() {
+            findings = findings.child(text(finding.clone()).key(format!("{key}-finding-{index}"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        block = block.child(findings);
     }
     if let Some(report) = &result.report {
         let report_key = format!("{key}-report");
         let report_open = s.tool_expanded(&report_key);
-        block = block.child(dispatch_disclosure(&report_key, if report_open { "Hide report" } else { "Show report" }));
+        let mut report_group = col().key(format!("{key}-report-group")).w_full().gap(4.0)
+            .child(dispatch_action(&report_key, if report_open { "Hide report" } else { "Show report" }));
         if report_open {
-            block = block.child(text(report.clone()).key(format!("{key}-report-body"))
-                .font(theme::BODY).color(theme::text()).w_full().wrap());
+            report_group = report_group.child(text(report.clone()).key(format!("{key}-report-body"))
+                .font(theme::BODY).color(theme::text()).w_full().min_w(0.0).wrap());
         }
+        block = block.child(report_group);
     }
     if !result.questions.is_empty() {
         block = block.child(text(format!("Questions are in {bot}’s thread."))
@@ -1082,11 +1094,13 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
     block
 }
 
-fn dispatch_disclosure(key: &str, label: &str) -> El {
+/// A quiet action: muted cream, no fill, no mark of its own. The banana ring appears only
+/// while it has focus, the same way the window's other text actions do.
+fn dispatch_action(key: &str, label: &str) -> El {
     let press = key.to_string();
     let keyboard = press.clone();
-    text(label.to_string()).key(key.to_string()).font(theme::SMALL).color(theme::muted())
-        .role("button").label(label.to_string()).focusable(true).tab_always(true)
+    row().key(key.to_string()).shrink().role("button").label(label.to_string())
+        .focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press(move |s: &mut State| s.toggle_tool(&press))
         .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
@@ -1097,6 +1111,7 @@ fn dispatch_disclosure(key: &str, label: &str) -> El {
                 false
             }
         })
+        .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
 }
 
 /// The captain's attribution line: who is speaking, and — when the entry is the live one —

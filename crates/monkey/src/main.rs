@@ -93,6 +93,7 @@ const SCENES: &[Scene] = &[
     ("dispatch-running", monkey::demo::dispatch_running_scene),
     ("dispatch-settled", monkey::demo::dispatch_settled_scene),
     ("dispatch-long", monkey::demo::dispatch_long_scene),
+    ("dispatch-long-open", monkey::demo::dispatch_long_open_scene),
     ("dispatch-failed", monkey::demo::dispatch_failed_scene),
     ("dispatch-cancelled", monkey::demo::dispatch_cancelled_scene),
 ];
