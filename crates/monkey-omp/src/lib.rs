@@ -142,7 +142,10 @@ pub struct OmpEngine {
     config: Arc<EngineConfig>,
     prepared: Prepared,
     sessions: Mutex<HashMap<String, Arc<OmpSession>>>,
+    host_dispatch: Mutex<Option<Arc<HostDispatch>>>,
 }
+
+pub type HostDispatch = dyn Fn(&str, &str, &str, &str) -> Result<String, String> + Send + Sync;
 
 impl OmpEngine {
     /// Reads the key, checks the agent directory, writes the law overlay, and
@@ -153,7 +156,15 @@ impl OmpEngine {
             config: Arc::new(config),
             prepared,
             sessions: Mutex::new(HashMap::new()),
+            host_dispatch: Mutex::new(None),
         })
+    }
+
+    pub fn set_host_dispatch(&self, handler: Arc<HostDispatch>) {
+        *self
+            .host_dispatch
+            .lock()
+            .expect("host dispatch lock poisoned") = Some(handler);
     }
 
     /// Parks every session that has been quiet for `idle` and is not working:
@@ -226,6 +237,15 @@ impl Engine for OmpEngine {
             root,
             key.clone(),
             request.prompt.system.clone(),
+            if request.bot.kind() == monkey_domain::BotKind::Root {
+                self.host_dispatch
+                    .lock()
+                    .expect("host dispatch lock poisoned")
+                    .clone()
+                    .map(|handler| (request.thread.id().to_string(), handler))
+            } else {
+                None
+            },
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -509,6 +529,7 @@ pub struct OmpSession {
     closed: Arc<AtomicBool>,
     /// Request ids, so two commands in one millisecond do not collide.
     requests: AtomicU64,
+    host_dispatch: Option<(String, Arc<HostDispatch>)>,
 }
 
 struct Running {
@@ -538,6 +559,7 @@ impl OmpSession {
         project_dir: PathBuf,
         session_id: String,
         system: String,
+        host_dispatch: Option<(String, Arc<HostDispatch>)>,
     ) -> OmpSession {
         let (outbox, inbox) = mpsc::channel();
         OmpSession {
@@ -554,6 +576,7 @@ impl OmpSession {
             last_active: AtomicU64::new(now_ms()),
             closed: Arc::new(AtomicBool::new(false)),
             requests: AtomicU64::new(0),
+            host_dispatch,
         }
     }
 
@@ -660,9 +683,20 @@ impl OmpSession {
         let closed = Arc::clone(&self.closed);
         let writer = Arc::clone(&stdin);
         let reader_closed = Arc::clone(&closed);
+        let host_dispatch = self.host_dispatch.clone();
         thread::Builder::new()
             .name("omp-reader".to_string())
-            .spawn(move || read(stdout, wire, outbox, ready_tx, writer, reader_closed))
+            .spawn(move || {
+                read(
+                    stdout,
+                    wire,
+                    outbox,
+                    ready_tx,
+                    writer,
+                    reader_closed,
+                    host_dispatch,
+                )
+            })
             .map_err(|error| EngineError::Spawn(format!("cannot start the reader: {error}")))?;
 
         match ready_rx.recv_timeout(self.config.ready_timeout) {
@@ -682,6 +716,45 @@ impl OmpSession {
                         format!(": {}", detail.trim())
                     }
                 )));
+            }
+        }
+        if self.host_dispatch.is_some() {
+            let id = "host-tools-registration";
+            let (sender, receiver) = mpsc::channel();
+            self.wire
+                .pending
+                .lock()
+                .expect("pending lock poisoned")
+                .insert(id.to_string(), sender);
+            let definition = json!({ "tools": [{
+                "name": "monkey.dispatch",
+                "description": "Dispatch work to a bot allowed in the target project. Returns the dispatch ID immediately.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "bot": { "type": "string", "description": "Target bot ID" },
+                        "project": { "type": "string", "description": "Target project ID" },
+                        "instruction": { "type": "string", "description": "Work to perform" }
+                    },
+                    "required": ["bot", "project", "instruction"],
+                    "additionalProperties": false
+                }
+            }] });
+            if let Err(error) = write_line(&stdin, &codec::command(id, "set_host_tools", definition)) {
+                self.wire.pending.lock().expect("pending lock poisoned").remove(id);
+                kill_tree(&mut child);
+                return Err(error);
+            }
+            match receiver.recv_timeout(self.config.request_timeout) {
+                Ok(Ok(_)) => {}
+                other => {
+                    self.wire.pending.lock().expect("pending lock poisoned").remove(id);
+                    kill_tree(&mut child);
+                    return Err(EngineError::Spawn(format!(
+                        "cannot register host tool: {other:?}"
+                    )));
+                }
             }
         }
         self.ever_ready.store(true, Ordering::SeqCst);
@@ -943,6 +1016,7 @@ fn read(
     ready: mpsc::Sender<Result<(), EngineError>>,
     stdin: Arc<Mutex<ChildStdin>>,
     closed: Arc<AtomicBool>,
+    host_dispatch: Option<(String, Arc<HostDispatch>)>,
 ) {
     let mut decoder = codec::Decoder::new();
     let mut projection = Projection::new();
@@ -998,6 +1072,10 @@ fn read(
             }
             Frame::Ui(ui) => handle_dialog(&ui, &wire, &outbox, &stdin, &mut minted),
             Frame::Event(value) => {
+                if value.get("type").and_then(Value::as_str) == Some("host_tool_call") {
+                    handle_host_call(value, host_dispatch.clone(), Arc::clone(&stdin));
+                    continue;
+                }
                 for event in projection.event(&value) {
                     let _ = outbox.send(event);
                 }
@@ -1011,6 +1089,50 @@ fn read(
             "the engine exited before saying ready".to_string(),
         )));
     }
+}
+
+fn handle_host_call(
+    value: Value,
+    host: Option<(String, Arc<HostDispatch>)>,
+    stdin: Arc<Mutex<ChildStdin>>,
+) {
+    std::thread::spawn(move || {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let result = (|| {
+            if value.get("toolName").and_then(Value::as_str) != Some("monkey.dispatch") {
+                return Err("unknown host tool".to_string());
+            }
+            let (thread, handler) = host.ok_or_else(|| "host tool unavailable".to_string())?;
+            let args = value
+                .get("arguments")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "arguments must be an object".to_string())?;
+            if args.len() != 3 {
+                return Err("expected bot, project and instruction".to_string());
+            }
+            let field = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| format!("{key} must be a nonempty string"))
+            };
+            handler(
+                &thread,
+                field("bot")?,
+                field("project")?,
+                field("instruction")?,
+            )
+        })();
+        let (text, is_error) = match result {
+            Ok(text) => (text, false),
+            Err(error) => (error, true),
+        };
+        let response = json!({ "type": "host_tool_result", "id": id, "isError": is_error,
+            "result": { "content": [{ "type": "text", "text": text }] } });
+        let _ = write_line(&stdin, &response.to_string());
+    });
 }
 
 fn handle_dialog(

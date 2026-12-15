@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use monkey_app::{
@@ -35,6 +35,7 @@ pub struct Binding {
     current: RwLock<Started>,
     version: RwLock<VersionStatus>,
     pub activity: RwLock<()>,
+    dispatches: RwLock<Weak<crate::dispatch::Dispatches>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +67,15 @@ impl Binding {
             current: RwLock::new(started),
             version: RwLock::new(version),
             activity: RwLock::new(()),
+            dispatches: RwLock::new(Weak::new()),
         }
+    }
+
+    pub fn set_dispatches(&self, dispatches: &Arc<crate::dispatch::Dispatches>) {
+        *self
+            .dispatches
+            .write()
+            .expect("dispatch binding lock poisoned") = Arc::downgrade(dispatches);
     }
 
     pub fn version(&self) -> VersionStatus {
@@ -159,12 +168,21 @@ fn check_version_at(bin: &Path, timeout: Duration) -> VersionStatus {
 }
 impl Engine for Binding {
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
-        let engine = self
-            .current
-            .read()
-            .expect("engine binding lock poisoned")
-            .engine
-            .clone();
+        let current = self.current.read().expect("engine binding lock poisoned");
+        if let Some(omp) = &current.omp {
+            let dispatches = self
+                .dispatches
+                .read()
+                .expect("dispatch binding lock poisoned")
+                .clone();
+            omp.set_host_dispatch(Arc::new(move |thread, bot, project, instruction| {
+                let dispatches = dispatches.upgrade().ok_or_else(|| "dispatch service unavailable".to_string())?;
+                let dispatch = dispatches.start_promptly(bot, project, instruction, thread).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str()}).to_string())
+            }));
+        }
+        let engine = current.engine.clone();
+        drop(current);
         engine.open(request)
     }
 }
