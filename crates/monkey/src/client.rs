@@ -2,10 +2,23 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::state::{Backend, Snapshot};
+
+/// How long after a conversation comes to rest the daemon may still be filing the dispatch
+/// that turn asked for. The record is not in the list when the store first says the turn is
+/// done, so the window keeps asking for a moment rather than waiting for the quiet full read.
+/// Six seconds covers the slowest filing a real run showed (4.8 s) and then closes.
+const DISPATCH_WATCH: Duration = Duration::from_secs(6);
+
+/// Whether a dispatch is still moving: `queued` and `running` are, and a terminal state is
+/// the last word on it.
+fn filing(state: &str) -> bool {
+    !matches!(state, "settled" | "failed" | "cancelled")
+}
 type AvatarCache = std::collections::BTreeMap<String, (String, Option<std::sync::Arc<[u8]>>)>;
 /// The window talks to a local `monkeyd` over its unix socket.
 pub struct UnixBackend {
@@ -21,6 +34,12 @@ pub struct UnixBackend {
     /// the handing thread, and `monkeyd dispatch new` without `--thread` has none, so these
     /// are read from the daemon's own list and kept here for the root conversation.
     threadless: Mutex<Vec<crate::state::ConversationDispatch>>,
+    /// When the conversation was last seen at rest. A turn hands its dispatch to the daemon
+    /// on its way out, so for a moment after the store says the turn is done the list can
+    /// still gain a record: the window keeps reading it inside this window.
+    rested_at: Mutex<Option<Instant>>,
+    /// Whether the last reading had the conversation writing, so one settle is seen once.
+    writing: Mutex<bool>,
 }
 
 impl UnixBackend {
@@ -34,6 +53,10 @@ impl UnixBackend {
             bot_send: Mutex::new(()),
             root_target: Mutex::new(None),
             threadless: Mutex::new(Vec::new()),
+            // The window opens watching: a dispatch filed from a terminal a second before it
+            // started is exactly as easy to miss as one filed by a turn.
+            rested_at: Mutex::new(Some(Instant::now())),
+            writing: Mutex::new(false),
         }
     }
 
@@ -84,17 +107,51 @@ impl UnixBackend {
         }
     }
 
-    /// What a poll carries for those dispatches: the last list read, refreshed while any of
-    /// them is still unsettled. A settled one never changes again, so the poll stops asking.
-    fn threadless_for_poll(&self, project: Option<&str>) -> Vec<crate::state::ConversationDispatch> {
-        let mut held = self.threadless.lock().expect("threadless lock");
-        let unsettled = held
-            .iter()
-            .any(|dispatch| !matches!(dispatch.state.as_str(), "settled" | "failed" | "cancelled"));
-        if unsettled && let Ok(fresh) = self.read_threadless(project) {
-            *held = fresh;
+    /// What a poll carries for those dispatches: the last list read, refreshed while one of
+    /// them is still moving and for [`DISPATCH_WATCH`] after the conversation comes to rest.
+    /// A dispatch the turn filed reaches the daemon a moment after the turn's words settle,
+    /// so the window asks again inside that window instead of waiting for the quiet read.
+    fn threadless_for_poll(
+        &self,
+        project: Option<&str>,
+        writing: bool,
+    ) -> Vec<crate::state::ConversationDispatch> {
+        if std::mem::replace(&mut *self.writing.lock().expect("writing lock"), writing) && !writing {
+            *self.rested_at.lock().expect("rested lock") = Some(Instant::now());
         }
-        held.clone()
+        let held = self.threadless.lock().expect("threadless lock").clone();
+        let watching = self.watching();
+        if !watching && !held.iter().any(|dispatch| filing(&dispatch.state)) {
+            return held;
+        }
+        let Ok(fresh) = self.read_threadless(project) else { return held };
+        // A record seen moving keeps the window open until it settles, so the state it lands
+        // in is never skipped by a quiet tick.
+        if fresh.iter().any(|dispatch| filing(&dispatch.state)) {
+            *self.rested_at.lock().expect("rested lock") = Some(Instant::now());
+        }
+        *self.threadless.lock().expect("threadless lock") = fresh.clone();
+        fresh
+    }
+
+    /// Whether a dispatch may still be filed or is still moving: the window keeps the fast
+    /// cadence while this holds, so a newly filed record surfaces in a beat, not a quiet tick.
+    fn awaiting_dispatch(&self) -> bool {
+        self.watching()
+            || self
+                .threadless
+                .lock()
+                .expect("threadless lock")
+                .iter()
+                .any(|dispatch| filing(&dispatch.state))
+    }
+
+    /// Inside the window after a settle.
+    fn watching(&self) -> bool {
+        self.rested_at
+            .lock()
+            .expect("rested lock")
+            .is_some_and(|at| at.elapsed() < DISPATCH_WATCH)
     }
 
     /// The project and thread to show, from `--project` or the only project there is.
@@ -258,6 +315,10 @@ impl Backend for UnixBackend {
         self.post(&format!("/bots/{bot}/avatar"), &json!({})).map(|_| ())
     }
 
+    fn awaiting_dispatch(&self) -> bool {
+        UnixBackend::awaiting_dispatch(self)
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         let (project, _) = match self.target() {
             Ok(target) => target,
@@ -387,7 +448,7 @@ impl Backend for UnixBackend {
             if let Some(mut reading) = root_live.threads.into_iter().next() {
                 // A dispatch filed outside a conversation has no row of its own in any
                 // thread read, so the root conversation's reading carries it here.
-                let threadless = self.threadless_for_poll(project.as_deref());
+                let threadless = self.threadless_for_poll(project.as_deref(), reading.streaming);
                 if !threadless.is_empty() {
                     let mut rows = reading.dispatches.take().unwrap_or_default();
                     for dispatch in threadless {
@@ -989,6 +1050,8 @@ mod avatar_tests {
             for (expected, body) in [
                 ("GET /projects ", r#"{"projects":[]}"#),
                 ("GET /bots/root/threads/t1/live ", r#"{"id":"t1","bot":"root","captain":"root","status":"working","open_asks":0,"live":{"message_id":"e2","text":"streaming","streaming":true,"settled":false,"context_percent":42,"queued":1,"tools":[{"call_id":"call1","name":"bash","summary":"ls","tail":"one","lines":1,"done":false}]}}"#),
+                // A window just opened is inside the dispatch window, so the list is asked.
+                ("GET /dispatches ", r#"{"dispatches":[]}"#),
                 ("GET /asks ", r#"{"asks":[]}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -1050,7 +1113,7 @@ mod avatar_tests {
                 ("GET /projects ", r#"{"projects":[]}"#),
                 ("GET /bots/root/threads/t1/live ", live),
                 ("GET /dispatches ", failed),
-                // Settled: the poll stops asking the daemon for it.
+                // The watch closed and nothing held is moving: the poll stops asking.
                 ("GET /projects ", r#"{"projects":[]}"#),
                 ("GET /bots/root/threads/t1/live ", live),
             ] {
@@ -1072,7 +1135,62 @@ mod avatar_tests {
         let settled = &second.threads[0].dispatches.as_ref().unwrap()[0];
         assert_eq!(settled.state, "failed");
         assert_eq!(settled.reason.as_deref(), Some("the engine exited"));
+        // The window after a settle is bounded: with it behind us and nothing held still
+        // moving, the next poll asks the daemon nothing about the list.
+        *backend.rested_at.lock().unwrap() = Some(Instant::now() - DISPATCH_WATCH);
         backend.poll_live(false).unwrap();
+        assert!(!backend.awaiting_dispatch());
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A dispatch the turn filed reaches the daemon a moment after the turn's words settle,
+    /// so the record is not in the list the store read at that settle. Nothing is held to
+    /// poll for it yet: the settle itself has to open the window that asks again.
+    #[test]
+    fn a_dispatch_filed_after_its_turn_lands_without_one_being_held() {
+        let path = std::env::temp_dir().join(format!("monkey-settled-dispatch-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let writing = r#"{"id":"t1","bot":"root","status":"working","open_asks":0,"live":{"message_id":"e2","text":"Reviewing.","streaming":true,"settled":false},"dispatches":[]}"#;
+            let idle = r#"{"id":"t1","bot":"root","status":"idle","open_asks":0,"live":{},"dispatches":[]}"#;
+            let queued = r#"{"dispatches":[{"id":"d-cli","bot":"b1","thread":null,"project":null,"state":"queued","result":null}]}"#;
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", writing),
+                // The turn comes to rest: the list is asked at once and does not have it yet.
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", idle),
+                ("GET /dispatches ", r#"{"dispatches":[]}"#),
+                // Still inside the window, the record has been filed.
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", idle),
+                ("GET /dispatches ", queued),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.root_target.lock().unwrap() = Some(("root".into(), Some("t1".into())));
+        // Nothing held, and the window a settle opens is what this proves: start with it shut.
+        *backend.rested_at.lock().unwrap() = Some(Instant::now() - DISPATCH_WATCH);
+
+        let writing = backend.poll_live(false).unwrap();
+        assert!(writing.threads[0].dispatches.as_ref().is_none_or(Vec::is_empty));
+        assert!(!backend.awaiting_dispatch(), "a writing turn has filed nothing yet");
+
+        let settled = backend.poll_live(false).unwrap();
+        assert!(settled.threads[0].dispatches.as_ref().is_none_or(Vec::is_empty));
+
+        let landed = backend.poll_live(false).unwrap();
+        let shown = &landed.threads[0].dispatches.as_ref().unwrap()[0];
+        assert_eq!(shown.id, "d-cli", "a dispatch filed after its turn is polled for, not waited on");
+        assert_eq!(shown.state, "queued");
+        assert!(backend.awaiting_dispatch(), "and a record still moving keeps the window open");
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

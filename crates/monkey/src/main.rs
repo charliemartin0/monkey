@@ -87,6 +87,8 @@ const SCENES: &[Scene] = &[
     ("bots", monkey::demo::bots_scene),
     ("charter", monkey::demo::charter_scene),
     ("charter-long", monkey::demo::charter_long_scene),
+    ("turns", monkey::demo::turns_scene),
+    ("groups", monkey::demo::groups_scene),
     ("proposal", monkey::demo::proposal_scene),
     ("proposal-more", monkey::demo::proposal_more_scene),
     ("proposal-more-open", monkey::demo::proposal_more_open_scene),

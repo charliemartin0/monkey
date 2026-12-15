@@ -447,9 +447,16 @@ fn wait_for(state: &mut State, ready: impl Fn(&State) -> bool) {
 }
 
 fn runtime_with(fake: Arc<Fake>) -> Runtime<State> {
-    let mut runtime = runtime_collapsed(fake);
-    click(&mut runtime, "toggle-rail");
-    click(&mut runtime, "toggle-plan");
+    let mut state = State::new(Link::new(fake));
+    wait_for(&mut state, |state| {
+        state.snapshot.project.is_some() || state.error.is_some()
+    });
+    // Open before the first layout. Setting the flags after a frame left the page
+    // covering the rail; the first frame with them set places the page beside it.
+    state.rail_open = true;
+    state.plan_open = true;
+    let mut runtime = Runtime::new(state, view, (1080.0, 720.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
     runtime
 }
 
@@ -546,11 +553,12 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     assert!(shown(&runtime).contains("monkey"));
     assert!(shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
-    click(&mut runtime, "toggle-rail");
+    // The sidebars toggle from the palette, and independently: opening one never opens the other.
+    run_command(&mut runtime, "Open bots sidebar");
     assert!(runtime.state.rail_open && !runtime.state.plan_open);
-    click(&mut runtime, "toggle-plan");
+    run_command(&mut runtime, "Open plan sidebar");
     assert!(runtime.state.rail_open && runtime.state.plan_open);
-    click(&mut runtime, "toggle-rail");
+    run_command(&mut runtime, "Close bots sidebar");
     assert!(!runtime.state.rail_open && runtime.state.plan_open);
     runtime.state.open_captain("c2");
     runtime.state.go_home();
@@ -609,26 +617,52 @@ fn empty_root_does_not_fall_back_to_another_conversation() {
     assert!(shown(&runtime).contains("Nothing said yet."));
 }
 
+/// Runs the palette command whose label is exactly `label`, the way Enter does.
+fn run_command(runtime: &mut Runtime<State>, label: &str) {
+    runtime.state.open_palette();
+    runtime.frame(0.0);
+    let index = runtime
+        .state
+        .palette
+        .as_ref()
+        .expect("the palette is open")
+        .items(&runtime.state.snapshot.captains, runtime.state.places())
+        .iter()
+        .position(|command| command.label == label)
+        .unwrap_or_else(|| panic!("{label} is a command"));
+    click(runtime, &format!("palette-item-{index}"));
+    assert!(runtime.state.palette.is_none(), "running a command closes the palette");
+}
+
 #[test]
 fn sidebar_controls_work_from_the_keyboard() {
     let mut runtime = runtime_collapsed(Arc::new(Fake::railed()));
-    runtime.key(key(Key::Tab));
+    runtime.state.open_palette();
     runtime.frame(0.0);
-    assert_eq!(runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key).as_deref(), Some("toggle-rail"));
+    click(&mut runtime, "palette-query");
+    // Settings is the first row. Down reaches Activity, and Enter runs it.
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
     runtime.key(key(Key::Enter));
-    runtime.key_up(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Activity);
+    assert!(runtime.state.palette.is_none());
+    // Typing finds a toggle and leaves the captains out of the list.
+    runtime.state.open_palette();
+    runtime.frame(0.0);
+    runtime.update(|state, _| {
+        if let Some(palette) = &mut state.palette {
+            palette.query = rune::TextEdit::new("bots");
+        }
+    });
+    runtime.frame(0.0);
+    let shown = shown(&runtime);
+    assert!(shown.contains("Open bots sidebar"), "{shown}");
+    assert!(!shown.contains("Talk to"), "a command that is not matched is not there: {shown}");
+    runtime.key(key(Key::Enter));
     runtime.frame(0.0);
     assert!(runtime.state.rail_open);
     assert!(!runtime.state.plan_open);
-    runtime.key(key(Key::Tab));
-    runtime.frame(0.0);
-    assert_eq!(runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key).as_deref(), Some("toggle-plan"));
-    runtime.key(key(Key::Text(" ".into())));
-    runtime.frame(0.0);
-    assert!(runtime.state.rail_open && runtime.state.plan_open);
-    runtime.key(key(Key::Text(" ".into())));
-    runtime.frame(0.0);
-    assert!(runtime.state.rail_open && !runtime.state.plan_open);
 }
 
 #[test]
@@ -982,9 +1016,19 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
         .find(|element| element.key.as_deref() == Some("entry-e1") && !element.exiting)
         .expect("the person's entry");
     assert_eq!(theirs.fill.a, 0.0, "text is the only ornament: {}", theirs.fill.hex());
+    let you = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("entry-e1-author") && !element.exiting)
+        .expect("the person's attribution");
+    assert_eq!(you.text.as_deref(), Some("You"), "the person is named, not badged");
     assert!(
-        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-author")),
-        "no badge on the person's own words"
+        you.text_color.is_some_and(|color| color.hex().eq_ignore_ascii_case(&theme::text().hex())),
+        "You is cream, the brighter step"
+    );
+    assert!(
+        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-sigil")),
+        "the person's turn has no sigil"
     );
 
     let author = runtime
@@ -993,6 +1037,14 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
         .find(|element| element.key.as_deref() == Some("entry-e2-author") && !element.exiting)
         .expect("the captain's signature");
     assert_eq!(author.text.as_deref(), Some("monkey"), "the reply is signed by its author");
+    assert!(
+        author.text_color.is_some_and(|color| color.hex().eq_ignore_ascii_case(&theme::muted().hex())),
+        "the bot's name stays muted"
+    );
+    assert!(
+        runtime.elements().into_iter().any(|element| !element.exiting && element.key.as_deref() == Some("entry-e2-sigil")),
+        "the bot's turn leads with its sigil"
+    );
     let captain = runtime
         .elements()
         .into_iter()
@@ -1196,9 +1248,15 @@ fn the_palette_opens_on_ctrl_k_and_offers_the_captains() {
 
     assert!(runtime.state.palette.is_some(), "the palette is open");
     let shown = shown(&runtime);
+    assert!(shown.contains("Settings"), "{shown}");
+    assert!(shown.contains("Activity"), "{shown}");
     assert!(shown.contains("Talk to monkey"), "{shown}");
     assert!(shown.contains("Talk to reviewer"), "{shown}");
     assert!(!shown.contains("New issue"), "a captain files the issues: {shown}");
+    assert!(
+        !runtime.elements().into_iter().any(|element| element.key.as_deref() == Some("sidebar-controls")),
+        "the provisional row is gone"
+    );
 }
 
 #[test]
@@ -1219,13 +1277,18 @@ fn the_window_offers_no_way_to_file_an_issue() {
 fn the_palette_moves_the_selection_and_runs_it() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     open_palette(&mut runtime);
-    runtime.key(key(Key::Down));
+    // The places lead the list, so the reviewer is reached by what was typed, not by counting.
+    runtime.update(|state, _| {
+        if let Some(palette) = &mut state.palette {
+            palette.query = rune::TextEdit::new("reviewer");
+        }
+    });
     runtime.frame(0.0);
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
 
     assert_eq!(runtime.state.page, Page::Thread);
-    assert_eq!(runtime.state.thread, "t2", "the second command is the second captain");
+    assert_eq!(runtime.state.thread, "t2", "the matched command is that captain");
     assert!(shown(&runtime).contains("a second thread") || runtime.state.thread == "t2");
 }
 
@@ -1250,7 +1313,11 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     for label in ["[table:", "[graph:", "[report:"] {
         assert!(!shown.contains(label), "{label} is a part nobody drew: {shown}");
     }
-    for label in ["You", "Captain", "Routine"] {
+    assert!(
+        texts(&runtime).iter().any(|line| line == "You"),
+        "the person's attribution is You, not a card: {shown}"
+    );
+    for label in ["Captain", "Routine"] {
         assert!(
             !texts(&runtime).iter().any(|line| line == label),
             "{label} is a role label, and a message is not a card: {shown}"
