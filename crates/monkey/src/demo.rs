@@ -895,6 +895,29 @@ pub fn home_scene(state: &mut State) {
     state.page = Page::Home;
 }
 
+pub fn setup_first_boot_scene(state: &mut State) {
+    state.setup = Some(crate::onboarding::Flow::new(
+        &serde_json::json!({"state":"unconfigured","step":"engine"}),
+        &serde_json::json!({"engine":{"key":{"path":"/state/model.key","set":false,"usable":false}},"image":{}}),
+        false,
+    ).expect("first boot fixture"));
+}
+
+pub fn setup_configured_boot_scene(state: &mut State) {
+    state.setup = None;
+    state.page = Page::Home;
+}
+
+pub fn setup_settings_rerun_scene(state: &mut State) {
+    state.setup = Some(crate::onboarding::Flow::new(
+        &serde_json::json!({"state":"rerun","step":"engine"}),
+        &serde_json::json!({"engine":{"base_url":"http://127.0.0.1:8080/v1","model":"monkey/example",
+            "limits_status":"set","context_window":32768,"max_output_tokens":4096,
+            "key":{"path":"/state/model.key","set":true,"usable":true}},"image":{}}),
+        true,
+    ).expect("settings fixture"));
+}
+
 /// The rail of bots: the root bot first, a bot per project, specialists beside them — and one
 /// specialist that was created and never spoken to, drawn like any other row.
 pub fn bots_scene(state: &mut State) {
