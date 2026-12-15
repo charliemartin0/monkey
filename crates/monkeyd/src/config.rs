@@ -17,12 +17,13 @@
 //! [image]                                # optional: bot avatars
 //! base_url = "http://127.0.0.1:8081/v1"  # an OpenAI-compatible images API
 //! model = "an-image-model"
-//! # key_file = "image.key"              # defaults to the model's key
+//! # key_file = "image.key"              # the image endpoint's own key
 //! ```
 //!
 //! `[image]` is optional and additive: absent, or with an empty `base_url` or
 //! `model`, means this install generates no avatars, and the route that asks for
-//! one says exactly that.
+//! one says exactly that. Its key is its own — `image.key` under the state root
+//! unless the section names a file — and is never the engine's or the model's.
 //!
 //! The key lives in a file of its own — `model.key` by default — readable only by
 //! its owner. It is never in this file, never in argv, never in a log and never
@@ -162,7 +163,7 @@ pub struct ImageConfig {
     /// The OpenAI-compatible base URL, without a trailing slash.
     pub base_url: String,
     pub model: String,
-    /// The key file, resolved against the state root.
+    /// The image endpoint's own key file, resolved against the state root.
     pub key_file: PathBuf,
 }
 
@@ -189,10 +190,7 @@ impl ImageConfig {
         }
         let key_file = match image.key_file.as_deref() {
             Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
-            _ => match file.model.key_file.as_deref() {
-                Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
-                _ => state_root.join("model.key"),
-            },
+            _ => state_root.join("image.key"),
         };
         Ok(Some(ImageConfig {
             base_url,
@@ -581,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn the_image_key_follows_the_engine_rule_and_falls_back_to_the_models_key() {
+    fn the_image_key_is_its_own_and_never_the_engine_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
         save_config(
@@ -591,23 +589,30 @@ mod tests {
             Some("model.key"),
         )
         .unwrap();
+        save_engine(root, "synthetic/a-model", None, Some("engine.key"), None).unwrap();
         save_image(root, "http://127.0.0.1:8081/v1/", "an-image-model", None).unwrap();
         let image = ImageConfig::load(root).unwrap().unwrap();
-        assert_eq!(image.key_file, root.join("model.key"));
+        assert_eq!(
+            image.key_file,
+            root.join("image.key"),
+            "the image key has a file of its own, whatever the engine names"
+        );
         assert_eq!(
             image.images_url(),
             "http://127.0.0.1:8081/v1/images/generations"
         );
+        let refused = image.read_key().unwrap_err().to_string();
+        assert!(refused.contains("image.key"), "{refused}");
 
         save_image(
             root,
             "http://127.0.0.1:8081/v1",
             "an-image-model",
-            Some("image.key"),
+            Some("pictures.key"),
         )
         .unwrap();
         let image = ImageConfig::load(root).unwrap().unwrap();
-        assert_eq!(image.key_file, root.join("image.key"));
+        assert_eq!(image.key_file, root.join("pictures.key"));
     }
 
     #[test]
