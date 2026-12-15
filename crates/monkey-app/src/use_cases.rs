@@ -14,13 +14,13 @@ use monkey_domain::{
 };
 
 use crate::live::{self, Activity, Live, LiveView};
-use crate::tail;
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
     EngineEvent, Landing, LandingError, ProjectStore, SessionRequest, StoreError, ThreadRef,
     UseCaseError,
 };
 use crate::prompt;
+use crate::tail;
 
 /// How long one turn may take, asks and tool calls included, before monkeyd
 /// files it as interrupted instead of leaving the person waiting forever.
@@ -92,10 +92,9 @@ pub fn create_project(
 ) -> Result<Project, UseCaseError> {
     let root = store.resolve_root(folder)?;
     let existing = store.projects()?;
-    if let Some(project) = existing
-        .iter()
-        .find(|project| project.roots().iter().any(|known| known == &root.path))
-    {
+    if let Some(project) = existing.iter().find(|project| {
+        project.roots().iter().any(|known| known == &root.path)
+    }) {
         return Err(StoreError::AlreadyExists {
             id: project.id().to_string(),
             root: root.path,
@@ -275,7 +274,11 @@ fn decide_proposal(
     accept: bool,
 ) -> Result<Option<Ask>, UseCaseError> {
     let _guard = PROPOSAL_DECISION.lock().expect("proposal lock poisoned");
-    let Some(mut proposal) = store.proposals(bot)?.into_iter().find(|item| item.ask() == ask) else {
+    let Some(mut proposal) = store
+        .proposals(bot)?
+        .into_iter()
+        .find(|item| item.ask() == ask)
+    else {
         return Ok(None);
     };
     let mut stored = store.ask(bot, thread, ask)?;
@@ -441,7 +444,16 @@ pub fn take_turn_live(
     thread: &str,
     text: &str,
 ) -> Result<Turn, UseCaseError> {
-    drive_turn(store, engine, clock, Some(live), bot, thread, text, TURN_TIMEOUT)
+    drive_turn(
+        store,
+        engine,
+        clock,
+        Some(live),
+        bot,
+        thread,
+        text,
+        TURN_TIMEOUT,
+    )
 }
 
 /// One turn, with somewhere to report it while it runs.
@@ -540,7 +552,10 @@ fn drive_turn(
             | EngineEvent::ToolStarted { .. }
             | EngineEvent::ToolUpdate { .. } => {}
             EngineEvent::Subagents(_) => {}
-            EngineEvent::Text { id: engine_id, text } => {
+            EngineEvent::Text {
+                id: engine_id,
+                text,
+            } => {
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -758,8 +773,10 @@ pub fn answer_ask(
         .answer()
         .expect("an answered ask carries its answer")
         .to_string();
-    let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
-    session.answer(stored.id(), &value)?;
+    if !is_status_ask(&stored) {
+        let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
+        session.answer(stored.id(), &value)?;
+    }
     store.save_ask(&bot_id, &thread_id, &stored)?;
     Ok(stored)
 }
@@ -780,10 +797,17 @@ pub fn decline_ask(
     }
     let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
     stored.decline()?;
-    let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
-    session.decline(stored.id())?;
+    if !is_status_ask(&stored) {
+        let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
+        session.decline(stored.id())?;
+    }
     store.save_ask(&bot_id, &thread_id, &stored)?;
     Ok(stored)
+}
+
+fn is_status_ask(ask: &Ask) -> bool {
+    ask.id().as_str().starts_with("home-issue-")
+        || ask.detail().is_some_and(|detail| detail.lines().any(|line| line.starts_with("watch:")))
 }
 
 /// The session a thread already speaks through, without prompting it.
@@ -866,7 +890,8 @@ pub fn project_asks(store: &dyn ProjectStore, project: &str) -> Result<ProjectAs
         }
     }
     asks.open.sort_by_key(|item| item.ask.at());
-    asks.resolved.sort_by_key(|item| std::cmp::Reverse(item.ask.at()));
+    asks.resolved
+        .sort_by_key(|item| std::cmp::Reverse(item.ask.at()));
     asks.resolved.truncate(RECENT_ASKS);
     Ok(asks)
 }
@@ -881,7 +906,11 @@ pub struct AskOwner {
 }
 
 /// The owner of an ask on one project.
-pub fn ask_thread(store: &dyn ProjectStore, project: &str, ask: &str) -> Result<AskOwner, UseCaseError> {
+pub fn ask_thread(
+    store: &dyn ProjectStore,
+    project: &str,
+    ask: &str,
+) -> Result<AskOwner, UseCaseError> {
     let id = Id::parse(project)?;
     let ask_id = Id::parse(ask)?;
     for entry in store.roster(&id)? {
@@ -1337,14 +1366,7 @@ pub fn comment_from_thread(
             kind: "thread",
             id: thread_id.to_string(),
         })?;
-    comment_on_issue(
-        store,
-        clock,
-        project,
-        issue,
-        owner.bot.as_str(),
-        body,
-    )
+    comment_on_issue(store, clock, project, issue, owner.bot.as_str(), body)
 }
 
 /// Stores a ticket key on the issue. Nothing is called.
@@ -1515,7 +1537,8 @@ pub fn create_linked_dispatch(
     thread: Option<&str>,
     issue: &str,
 ) -> Result<Created, UseCaseError> {
-    let dispatch = file_dispatch_linked(store, clock, bot, project, instruction, thread, Some(issue))?;
+    let dispatch =
+        file_dispatch_linked(store, clock, bot, project, instruction, thread, Some(issue))?;
     launch_dispatch(store, dispatcher, dispatch)
 }
 
@@ -1525,11 +1548,15 @@ pub fn launch_dispatch(
     mut dispatch: Dispatch,
 ) -> Result<Created, UseCaseError> {
     if store.dispatch(dispatch.id())?.state().is_terminal() {
-        return Ok(Created { dispatch: store.dispatch(dispatch.id())?, run: None });
+        return Ok(Created {
+            dispatch: store.dispatch(dispatch.id())?,
+            run: None,
+        });
     }
     let bot = store.bot(dispatch.bot())?;
     let project_id = dispatch.project().ok_or_else(|| StoreError::Invalid {
-        what: "dispatch", why: "dispatch has no project".to_string()
+        what: "dispatch",
+        why: "dispatch has no project".to_string(),
     })?;
     let project = store.project(project_id)?;
     let rules = store.rules(&bot, Some(&project))?;
@@ -1557,7 +1584,10 @@ pub fn launch_dispatch(
             dispatch = store.save_live_dispatch(&dispatch)?;
             if dispatch.state().is_terminal() {
                 run.park();
-                return Ok(Created { dispatch, run: None });
+                return Ok(Created {
+                    dispatch,
+                    run: None,
+                });
             }
         }
         Err(error) => {
@@ -1769,12 +1799,7 @@ fn asking_thread(
     let project = dispatch
         .project()
         .map(|project| project.as_str().to_string());
-    let thread = start_thread(
-        store,
-        clock,
-        bot.id().as_str(),
-        project.as_deref(),
-    )?;
+    let thread = start_thread(store, clock, bot.id().as_str(), project.as_deref())?;
     Ok(thread.id().clone())
 }
 
@@ -1885,10 +1910,7 @@ fn branch_of<'a>(dispatch: &'a Dispatch, verb: &str) -> Result<&'a str, DomainEr
     })
 }
 
-fn project_of(
-    store: &dyn ProjectStore,
-    dispatch: &Dispatch,
-) -> Result<Project, UseCaseError> {
+fn project_of(store: &dyn ProjectStore, dispatch: &Dispatch) -> Result<Project, UseCaseError> {
     let project = dispatch.project().ok_or_else(|| {
         DomainError::Invalid(format!(
             "dispatch {} has no project to land in",
@@ -1912,9 +1934,11 @@ fn issue_for_pull(
         return Ok(store.issue(project.id(), issue)?);
     }
     let marker = dispatch_marker(dispatch.id());
-    if let Some(found) = store.issues(project.id())?.into_iter().find(|issue| {
-        issue.body().lines().any(|line| line.trim() == marker)
-    }) {
+    if let Some(found) = store
+        .issues(project.id())?
+        .into_iter()
+        .find(|issue| issue.body().lines().any(|line| line.trim() == marker))
+    {
         return Ok(found);
     }
     let title = issue_title(dispatch.assignment());
@@ -2072,10 +2096,7 @@ pub fn catch_up(
         .filter(|dispatch| dispatch.bot() == bot.id() && dispatch.state().is_terminal())
         .collect();
     if !finished.is_empty() {
-        lines.push(format!(
-            "{} dispatches finished",
-            finished.len()
-        ));
+        lines.push(format!("{} dispatches finished", finished.len()));
     }
     if lines.is_empty() {
         lines.push(NOTHING_CHANGED.to_string());
@@ -2125,7 +2146,10 @@ fn change_line(stored: String, changed: &HomeChanged) -> String {
         ));
     }
     if plans > 0 {
-        parts.push(format!("{plans} {} at a gate", counted(plans, "plan", "plans")));
+        parts.push(format!(
+            "{plans} {} at a gate",
+            counted(plans, "plan", "plans")
+        ));
     }
     format!("{} since you were last here.", joined(&parts))
 }
@@ -2235,6 +2259,137 @@ pub struct Home {
     pub needs: HomeNeeds,
     pub changed: HomeChanged,
     pub threads: Vec<HomeThread>,
+    pub projects: Vec<HomeProject>,
+    pub suggestions: Vec<HomeSuggestion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeProject {
+    pub project: Project,
+    pub issues: Vec<HomeIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeIssue {
+    pub issue: Issue,
+    pub dispatch_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeSuggestion {
+    pub kind: &'static str,
+    pub project: Id,
+    pub issue: Id,
+    pub ask: OpenAsk,
+}
+
+static HOME_ASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn mission_home(
+    store: &dyn ProjectStore,
+    live: &Live,
+    clock: &dyn Clock,
+) -> Result<Home, UseCaseError> {
+    let _guard = HOME_ASK_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut home = home(store, live)?;
+    let Some(root) = home.root.as_ref() else {
+        return Ok(home);
+    };
+    let root_id = root.bot.clone();
+    let threads = store.threads()?;
+    let Some(thread) = threads.iter()
+        .find(|thread| thread.bot == root_id && thread.project.is_none())
+        .or_else(|| threads.iter().find(|thread| thread.bot == root_id))
+    else {
+        return Ok(home);
+    };
+    let mut existing = store.asks(&root_id, &thread.thread)?;
+    home.needs
+        .asks
+        .retain(|ask| ask.bot != root_id || !ask.ask.id().as_str().starts_with("home-issue-"));
+    let mut seen = std::collections::HashSet::new();
+    for project in &home.projects {
+        for row in &project.issues {
+            let issue = &row.issue;
+            let busy = home.changed.dispatches.iter().any(|dispatch| {
+                dispatch.project() == Some(project.project.id())
+                    && dispatch.issue() == Some(issue.id())
+                    && !dispatch.state().is_terminal()
+            });
+            if issue.assignee().is_none() && !busy {
+                let mut hash = 0x6c62272e07bb014262b821756295c58du128;
+                for byte in project.project.id().as_str().bytes().chain([0]).chain(issue.id().as_str().bytes()) {
+                    hash ^= u128::from(byte);
+                    hash = hash.wrapping_mul(0x0000000001000000000000000000013bu128);
+                }
+                let id = Id::parse(format!("home-issue-{hash:032x}"))?;
+                let ask = if let Some(ask) = existing.iter().find(|ask| ask.id() == &id) {
+                    ask.clone()
+                } else {
+                    let ask = Ask::new(
+                        id,
+                        clock.now(),
+                        "Who should work on this issue?",
+                        Some(issue.title().to_string()),
+                        vec!["Assign a bot".into(), "Leave it".into()],
+                        false,
+                    )?;
+                    store.save_ask(&root_id, &thread.thread, &ask)?;
+                    existing.push(ask.clone());
+                    ask
+                };
+                if ask.resolution().is_open() {
+                    let open = OpenAsk {
+                        bot: root_id.clone(),
+                        project: thread.project.clone(),
+                        thread: thread.thread.clone(),
+                        ask,
+                    };
+                    if !home
+                        .needs
+                        .asks
+                        .iter()
+                        .any(|known| known.bot == open.bot && known.ask.id() == open.ask.id())
+                    {
+                        home.needs.asks.push(open.clone());
+                    }
+                    home.suggestions.push(HomeSuggestion {
+                        kind: "unworked_issue",
+                        project: project.project.id().clone(),
+                        issue: issue.id().clone(),
+                        ask: open,
+                    });
+                }
+            }
+            for notice in issue
+                .notices()
+                .iter()
+                .filter(|notice| notice.key().starts_with("check:"))
+            {
+                if let Some(ask) = home
+                    .needs
+                    .asks
+                    .iter()
+                    .find(|ask| ask.bot == root_id && ask.ask.id() == notice.ask())
+                    && seen.insert(notice.ask().clone())
+                {
+                    home.suggestions.push(HomeSuggestion {
+                        kind: "failing_check",
+                        project: project.project.id().clone(),
+                        issue: issue.id().clone(),
+                        ask: ask.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(row) = home.threads.iter_mut().find(|row| row.bot == root_id && row.thread == thread.thread) {
+        row.open_asks = store.asks(&root_id, &thread.thread)?.iter().filter(|ask| ask.resolution().is_open()).count();
+        row.status = live::activity(&live.view(&root_id, &thread.thread), row.open_asks);
+    }
+    Ok(home)
 }
 
 /// Composes home.
@@ -2253,7 +2408,10 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
     let mut changed = HomeChanged::default();
     for bot in bots.iter().filter(|bot| !bot.is_root()) {
         let known = store.catch_up(bot.id())?;
-        let catch_up = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
+        let catch_up = known
+            .as_ref()
+            .map(|known| known.text.clone())
+            .unwrap_or_default();
         changed.bots.push(HomeBot {
             bot: bot.id().clone(),
             name: bot.name().to_string(),
@@ -2262,14 +2420,22 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
             // A bot with nothing to report is not a row: the window draws a row
             // per non-empty catch-up, and a row that says nothing changed would
             // put the band's own list against its summary.
-            catch_up: if is_news(&catch_up) { catch_up } else { String::new() },
+            catch_up: if is_news(&catch_up) {
+                catch_up
+            } else {
+                String::new()
+            },
             updated_at: known.and_then(|known| known.at),
         });
     }
-    changed.bots.sort_by_key(|bot| std::cmp::Reverse(bot.updated_at));
+    changed
+        .bots
+        .sort_by_key(|bot| std::cmp::Reverse(bot.updated_at));
     changed.dispatches = store.dispatches()?;
-    changed.dispatches
+    changed
+        .dispatches
         .sort_by_key(|dispatch| std::cmp::Reverse(dispatch.at()));
+    let mut projects = Vec::new();
     for project in store.projects()? {
         for plan in store.plans(project.id())? {
             if plan.gate() == Gate::Open {
@@ -2281,6 +2447,23 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
                 });
             }
         }
+        let issues = store
+            .issues(project.id())?
+            .into_iter()
+            .filter(|issue| issue.status().is_open())
+            .map(|issue| {
+                let dispatch_running = changed.dispatches.iter().any(|dispatch| {
+                    dispatch.project() == Some(project.id())
+                        && dispatch.issue() == Some(issue.id())
+                        && dispatch.state() == monkey_domain::DispatchState::Running
+                });
+                HomeIssue {
+                    issue,
+                    dispatch_running,
+                }
+            })
+            .collect();
+        projects.push(HomeProject { project, issues });
     }
 
     let mut rows: Vec<HomeThread> = Vec::new();
@@ -2292,24 +2475,10 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
             .filter(|ask| ask.resolution().is_open())
             .count();
         let status = live::activity(&live.view(&named.bot, &named.thread), open_asks);
-        let last = store
-            .thread(&named.bot, &named.thread)?
-            .entries()
-            .last()
-            .map(|entry| {
-                let text = entry.text();
-                let text = if text.trim().is_empty() {
-                    entry.parts().first().map(Part::summary).unwrap_or_default()
-                } else {
-                    text
-                };
-                (entry.at(), entry.role(), first_line(&text))
-            });
+        let last = None;
         rows.push(HomeThread {
             bot: named.bot,
-            bot_kind: bot
-                .map(Bot::kind)
-                .unwrap_or(BotKind::Specialist),
+            bot_kind: bot.map(Bot::kind).unwrap_or(BotKind::Specialist),
             project: named.project,
             thread: named.thread,
             status,
@@ -2334,10 +2503,9 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
 
     let root_line = root.as_ref().map(|root| {
         let known = store.catch_up(root.id()).ok().flatten();
-        let stored = known.as_ref().map(|known| known.text.clone()).unwrap_or_default();
         HomeRoot {
             bot: root.id().clone(),
-            catch_up: change_line(stored, &changed),
+            catch_up: change_line(NOTHING_CHANGED.to_string(), &changed),
             updated_at: known.and_then(|known| known.at),
         }
     });
@@ -2347,6 +2515,8 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
         needs,
         changed,
         threads: rows,
+        projects,
+        suggestions: Vec::new(),
     })
 }
 
