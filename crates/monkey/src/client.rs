@@ -15,6 +15,8 @@ pub struct UnixBackend {
     /// Every project's id and the name the person reads, read once with the target.
     names: Mutex<Vec<(String, String)>>,
     avatars: Mutex<AvatarCache>,
+    bot_send: Mutex<()>,
+    root_target: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl UnixBackend {
@@ -25,6 +27,8 @@ impl UnixBackend {
             resolved: Mutex::new(None),
             names: Mutex::new(Vec::new()),
             avatars: Mutex::new(std::collections::BTreeMap::new()),
+            bot_send: Mutex::new(()),
+            root_target: Mutex::new(None),
         }
     }
 
@@ -157,6 +161,9 @@ impl UnixBackend {
                 turn: crate::state::TurnState::Idle,
             });
         }
+        *self.root_target.lock().expect("root target lock") = bots.iter()
+            .find(|bot| bot.kind == crate::state::BotKind::Root)
+            .map(|bot| (bot.id.clone(), bot.thread.clone()));
         Some((bots, owners))
     }
 }
@@ -167,7 +174,24 @@ impl Backend for UnixBackend {
     }
 
     fn snapshot(&self) -> Result<Snapshot, String> {
-        let (project, _) = self.target()?;
+        let (project, _) = match self.target() {
+            Ok(target) => target,
+            Err(error) => {
+                let projects = self.get("/projects")?;
+                if projects["projects"].as_array().is_some_and(|projects| projects.is_empty()) && self.project.is_none() {
+                    let (bots, captains) = self.bot_surface().ok_or(error)?;
+                    let mut snapshot = Snapshot { bots, captains, ..Snapshot::default() };
+                    if let Ok(home) = self.get("/home") {
+                        let (bands, proposals, asks) = home_view(&home);
+                        snapshot.home = bands;
+                        snapshot.proposals = proposals;
+                        snapshot.asks = asks;
+                    }
+                    return Ok(snapshot);
+                }
+                return Err(error);
+            }
+        };
         let detail = self.get(&format!("/projects/{project}"))?;
         let captains: Vec<crate::state::CaptainView> = detail["captains"]
             .as_array()
@@ -251,26 +275,52 @@ impl Backend for UnixBackend {
             snapshot.apply_live(&live_reply(&live));
         }
         if let Ok(asks) = self.get(&format!("/projects/{project}/asks")) {
-            snapshot.asks = asks["asks"]
+            let project_asks: Vec<crate::state::AskView> = asks["asks"]
                 .as_array()
                 .map(|asks| asks.iter().map(ask_view).collect())
                 .unwrap_or_default();
+            for ask in project_asks {
+                if let Some(existing) = snapshot.asks.iter_mut().find(|known| known.id == ask.id) {
+                    *existing = ask;
+                } else {
+                    snapshot.asks.push(ask);
+                }
+            }
         }
         Ok(snapshot)
     }
 
     fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
-        let (project, _) = self.target()?;
-        let live = self.get(&format!("/projects/{project}/live"))?;
-        let mut reply = live_reply(&live);
+        let project = self.target().ok().map(|(project, _)| project);
+        let mut reply = match &project {
+            Some(project) => live_reply(&self.get(&format!("/projects/{project}/live"))?),
+            None => crate::state::LiveReply::default(),
+        };
+        let root = self.root_target.lock().expect("root target lock").clone();
+        if let Some((bot, Some(thread))) = root {
+            let row = self.get(&format!("/bots/{bot}/threads/{thread}/live"))?;
+            let root_live = live_reply(&json!({ "threads": [row] }));
+            if let Some(reading) = root_live.threads.into_iter().next() {
+                reply.threads.retain(|known| known.thread != reading.thread);
+                reply.captains.retain(|(id, _)| id != &bot);
+                reply.captains.push((bot, reading.status));
+                reply.threads.push(reading);
+            }
+        }
         if fetch_asks {
-            let asks = self.get(&format!("/projects/{project}/asks"))?;
-            reply.asks = Some(
-                asks["asks"]
-                    .as_array()
-                    .map(|asks| asks.iter().map(ask_view).collect())
-                    .unwrap_or_default(),
-            );
+            let mut rows: Vec<crate::state::AskView> = match project {
+                Some(project) => self.get(&format!("/projects/{project}/asks"))?["asks"]
+                    .as_array().map(|asks| asks.iter().map(ask_view).collect()).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if let Ok(global) = self.get("/asks") {
+                for ask in global["asks"].as_array().into_iter().flatten().map(ask_view) {
+                    if !rows.iter().any(|known| known.id == ask.id) {
+                        rows.push(ask);
+                    }
+                }
+            }
+            reply.asks = Some(rows);
         }
         Ok(reply)
     }
@@ -281,6 +331,30 @@ impl Backend for UnixBackend {
             &format!("/projects/{project}/threads/{thread}/messages"),
             &json!({ "text": text }),
         )?;
+        Ok(())
+    }
+
+    fn send_to_bot(&self, bot: &str, thread: Option<&str>, text: &str) -> Result<(), String> {
+        let thread = match thread {
+            Some(thread) => thread.to_string(),
+            None => {
+                let _guard = self.bot_send.lock().expect("bot send lock");
+                let detail = self.get(&format!("/bots/{bot}"))?;
+                match detail["threads"].as_array().and_then(|threads| threads.first())
+                    .and_then(|thread| thread["id"].as_str()) {
+                    Some(thread) => thread.to_string(),
+                    None => self.post(&format!("/bots/{bot}/threads"), &json!({}))?["id"]
+                        .as_str().ok_or("daemon did not return a thread id")?.to_string(),
+                }
+            }
+        };
+        {
+            let mut root = self.root_target.lock().expect("root target lock");
+            if let Some((id, known_thread)) = root.as_mut() && id == bot {
+                *known_thread = Some(thread.clone());
+            }
+        }
+        self.post(&format!("/bots/{bot}/threads/{thread}/messages"), &json!({ "text": text }))?;
         Ok(())
     }
 
@@ -298,8 +372,27 @@ impl Backend for UnixBackend {
     /// speaks JSON and treats a 410 as a failure.
     fn tool_output(&self, call: &str) -> Result<crate::state::ToolOutput, String> {
         let (project, thread) = self.target()?;
+        self.read_tool(&format!("/projects/{project}/threads/{thread}/tools/{call}"), call)
+    }
+
+    fn bot_tool_output(&self, bot: &str, thread: &str, call: &str) -> Result<crate::state::ToolOutput, String> {
+        self.read_tool(&format!("/bots/{bot}/threads/{thread}/tools/{call}"), call)
+    }
+
+    fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
+        let body = match answer {
+            Some(answer) if !decline => json!({ "answer": answer }),
+            _ => json!({ "decline": true }),
+        };
+        self.post(&format!("/asks/{ask}/answer"), &body)?;
+        Ok(())
+    }
+}
+
+impl UnixBackend {
+    fn read_tool(&self, path: &str, call: &str) -> Result<crate::state::ToolOutput, String> {
         let request = format!(
-            "GET /projects/{project}/threads/{thread}/tools/{call} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
         );
         let raw = unix_request(&self.socket, &request)?;
         let (status, text) = split_response(&raw)?;
@@ -313,15 +406,6 @@ impl Backend for UnixBackend {
         }
     }
 
-    fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
-        let (project, _) = self.target()?;
-        let body = match answer {
-            Some(answer) if !decline => json!({ "answer": answer }),
-            _ => json!({ "decline": true }),
-        };
-        self.post(&format!("/projects/{project}/asks/{ask}/answer"), &body)?;
-        Ok(())
-    }
 }
 
 /// `GET /projects/:id/live` answers one poll: per thread, the `status` the wire names and
@@ -786,6 +870,87 @@ mod avatar_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn projectless_root_live_uses_the_same_thread_row_parser() {
+        let path = std::env::temp_dir().join(format!("monkey-root-live-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots/root/threads/t1/live ", r#"{"id":"t1","bot":"root","captain":"root","status":"working","open_asks":0,"live":{"message_id":"e2","text":"streaming","streaming":true,"settled":false,"context_percent":42,"queued":1,"tools":[{"call_id":"call1","name":"bash","summary":"ls","tail":"one","lines":1,"done":false}]}}"#),
+                ("GET /asks ", r#"{"asks":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.root_target.lock().unwrap() = Some(("root".into(), Some("t1".into())));
+        let live = backend.poll_live(true).unwrap();
+        assert_eq!(live.threads[0].thread, "t1");
+        assert_eq!(live.threads[0].entry, "e2");
+        assert_eq!(live.threads[0].text, "streaming");
+        assert_eq!(live.threads[0].tools[0].call, "call1");
+        assert_eq!(live.threads[0].context_percent, Some(42));
+        assert_eq!(live.threads[0].queued, 1);
+        assert_eq!(live.captains, [("root".into(), crate::state::TurnState::Working)]);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_root_creates_and_sends_to_the_same_bot_thread_without_a_project() {
+        let path = std::env::temp_dir().join(format!("monkey-root-test-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /bots/root ", r#"{"threads":[]}"#),
+                ("POST /bots/root/threads ", r#"{"id":"root-thread"}"#),
+                ("POST /bots/root/threads/root-thread/messages ", r#"{}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        backend.send_to_bot("root", None, "hello").unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_reads_root_thread_when_there_are_no_projects() {
+        let path = std::env::temp_dir().join(format!("monkey-root-snapshot-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots ", r#"{"bots":[{"id":"root","name":"Renamed","kind":"root"}]}"#),
+                ("GET /bots/root ", r#"{"threads":[{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}]}]}"#),
+                ("GET /home ", r#"{"root":{"bot":"root"}}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let snapshot = UnixBackend::new(&path, None).snapshot().unwrap();
+        assert!(snapshot.project.is_none());
+        assert_eq!(snapshot.bots[0].thread.as_deref(), Some("t1"));
+        assert_eq!(snapshot.captains[0].threads[0].entries[0].id, "e1");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn avatar_bytes_are_fetched_once_per_bot_and_timestamp() {

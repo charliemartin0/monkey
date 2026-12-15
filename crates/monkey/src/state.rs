@@ -545,6 +545,7 @@ pub struct Snapshot {
 pub enum Page {
     #[default]
     Home,
+    Activity,
     Thread,
     Issue(String),
     /// The mark's own page: the lockup the empty state draws, and the plate every size and
@@ -610,12 +611,18 @@ pub trait Backend: Send + Sync {
     /// read every tick.
     fn poll_live(&self, fetch_asks: bool) -> Result<LiveReply, String>;
     fn send(&self, text: &str) -> Result<(), String>;
+    fn send_to_bot(&self, _bot: &str, _thread: Option<&str>, text: &str) -> Result<(), String> {
+        self.send(text)
+    }
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
     /// One tool call's whole output, while its turn is live. A call whose turn has settled
     /// answers [`ToolOutput::Settled`]: the store holds it, and the transcript is the place.
     fn tool_output(&self, call: &str) -> Result<ToolOutput, String>;
+    fn bot_tool_output(&self, _bot: &str, _thread: &str, call: &str) -> Result<ToolOutput, String> {
+        self.tool_output(call)
+    }
     fn generate_avatar(&self, _bot: &str) -> Result<(), String> {
         Err("Avatar generation is unavailable".into())
     }
@@ -674,10 +681,12 @@ impl Snapshot {
 
 enum Command {
     Send(String),
+    SendToBot(String, Option<String>, String),
     Refresh,
     SetStatus(String, String),
     AnswerAsk(String, Option<String>, bool),
     ToolOutput(String),
+    BotToolOutput(String, String, String),
     GenerateAvatar(String),
 }
 
@@ -727,6 +736,10 @@ impl Link {
         let _ = self.commands.send(Command::Send(text));
     }
 
+    pub fn send_to_bot(&self, bot: String, thread: Option<String>, text: String) {
+        let _ = self.commands.send(Command::SendToBot(bot, thread, text));
+    }
+
     pub fn set_status(&self, issue: String, status: String) {
         let _ = self.commands.send(Command::SetStatus(issue, status));
     }
@@ -739,6 +752,10 @@ impl Link {
     /// opening a tail asks.
     pub fn tool_output(&self, call: String) {
         let _ = self.commands.send(Command::ToolOutput(call));
+    }
+
+    pub fn bot_tool_output(&self, bot: String, thread: String, call: String) {
+        let _ = self.commands.send(Command::BotToolOutput(bot, thread, call));
     }
 
     pub fn generate_avatar(&self, bot: String) {
@@ -788,8 +805,10 @@ impl Link {
                     // one full read.
                     Ok(
                         offloaded @ (Command::Send(_)
+                        | Command::SendToBot(..)
                         | Command::AnswerAsk(..)
                         | Command::ToolOutput(_)
+                        | Command::BotToolOutput(..)
                         | Command::GenerateAvatar(_)),
                     ) => {
                         // A turn is about to open: read at the streaming cadence from the
@@ -867,6 +886,10 @@ fn tick(
     let Some(held) = last.as_mut() else {
         return read(backend);
     };
+    if live.threads.iter().any(|reading| !held.captains.iter().any(|owner|
+        owner.threads.iter().any(|thread| thread.id == reading.thread))) {
+        return read(backend);
+    }
     let was_streaming = held
         .captains
         .iter()
@@ -921,12 +944,16 @@ fn offload(
         }
         let result = match command {
             Command::Send(text) => backend.send(&text).map(|()| None),
+            Command::SendToBot(bot, thread, text) => backend.send_to_bot(&bot, thread.as_deref(), &text).map(|()| None),
             Command::AnswerAsk(ask, answer, decline) => backend
                 .answer_ask(&ask, answer.as_deref(), decline)
                 .map(|()| None),
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
                 .map(|output| Some(Message::ToolOutput(call.clone(), output))),
+            Command::BotToolOutput(bot, thread, call) => backend
+                .bot_tool_output(&bot, &thread, &call)
+                .map(|output| Some(Message::ToolOutput(call, output))),
             _ => Ok(None),
         };
         let message = match result {
@@ -1131,6 +1158,8 @@ pub struct State {
     /// The thread on screen, and the captains whose threads are showing in the rail.
     pub thread: String,
     pub expanded: Vec<String>,
+    pub rail_open: bool,
+    pub plan_open: bool,
     /// The fixture we are driving: in a scene run this is the engine's script (its cues
     /// advance on the frame clock); against a real daemon it is `None` and the link drives
     /// everything. The window does not know which — it only sees arrivals arrive.
@@ -1175,6 +1204,8 @@ impl State {
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
+            rail_open: false,
+            plan_open: false,
             cues: None,
             expanded_tools: Vec::new(),
             expanded_live: Vec::new(),
@@ -1429,7 +1460,14 @@ impl State {
         }
         self.expanded_live.push(call.to_string());
         if !self.live_outputs.contains_key(call) {
-            self.link.tool_output(call.to_string());
+            if self.page == Page::Home {
+                if let Some(bot) = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
+                    && let Some(thread) = &bot.thread {
+                    self.link.bot_tool_output(bot.id.clone(), thread.clone(), call.to_string());
+                }
+            } else {
+                self.link.tool_output(call.to_string());
+            }
         }
     }
 
@@ -1472,6 +1510,12 @@ impl State {
 
     /// The thread on screen, once the daemon has named its captains.
     pub fn shown_thread(&self) -> Option<&ThreadView> {
+        if self.page == Page::Home {
+            let root = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)?;
+            let thread = root.thread.as_deref()?;
+            return self.snapshot.captains.iter().find(|owner| owner.id == root.id)?
+                .threads.iter().find(|known| known.id == thread);
+        }
         self.snapshot
             .captains
             .iter()
@@ -1995,12 +2039,24 @@ impl State {
         if text.is_empty() {
             return;
         }
+        let target = if self.page == Page::Home {
+            self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
+                .map(|bot| (bot.id.clone(), bot.thread.clone()))
+        } else { None };
+        if self.page == Page::Home && target.is_none() {
+            self.error = Some("The root bot is not available yet.".to_string());
+            return;
+        }
         self.draft = TextEdit::default();
         if self.scripted {
             self.submit_scripted(&text);
             return;
         }
-        self.link.send(text);
+        if let Some((bot, thread)) = target {
+            self.link.send_to_bot(bot, thread, text);
+        } else {
+            self.link.send(text);
+        }
     }
 
     /// The fixture's message route. Exact about the case the wire must one day carry.
