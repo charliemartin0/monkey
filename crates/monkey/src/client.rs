@@ -778,7 +778,7 @@ fn no_project() -> String {
 }
 
 
-fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| {
         format!(
@@ -799,7 +799,7 @@ fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
+pub(crate) fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
     let end = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
