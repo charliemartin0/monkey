@@ -88,11 +88,13 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         }
     };
     let binding = Arc::new(crate::engine::Binding::new(started, version));
+    let live = Arc::new(monkey_app::Live::new());
     let dispatches = Arc::new(crate::dispatch::Dispatches::new(
         Arc::clone(&store),
         Arc::clone(&clock),
         Some(Arc::clone(&binding) as Arc<dyn monkey_app::Dispatcher>),
     ));
+    dispatches.bind_live(Arc::clone(&live));
     binding.set_dispatches(&dispatches);
 
     // A turn the previous daemon left in flight is closed before anyone can read
@@ -106,6 +108,8 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     // A dispatch the last daemon was running has no engine behind it now: it is
     // failed with that reason rather than left looking alive forever.
     let interrupted = use_cases::reconcile_dispatches(&*store_port)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
+    use_cases::reconcile_dispatch_journals(&*store_port, &*clock)
         .map_err(|error| ServerError::Engine(error.to_string()))?;
     if interrupted > 0 {
         eprintln!("monkeyd: failed {interrupted} dispatch(es) the last daemon was running");
@@ -134,7 +138,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         binding: Some(binding),
         clock,
         store,
-        live: Arc::new(monkey_app::Live::new()),
+        live,
         dispatches,
         image: Arc::new(crate::image::Images::new(state_root)),
     });

@@ -167,6 +167,9 @@ pub trait DispatchRun: Send + Sync {
     /// The next thing the engine did, waiting at most `wait`. `None` means
     /// nothing arrived yet.
     fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError>;
+    fn progress(&self) -> DispatchProgress {
+        DispatchProgress::default()
+    }
     /// Hands the running agent a new instruction.
     fn steer(&self, text: &str) -> Result<(), EngineError>;
     /// Stops the work at the engine. The record's own state says cancelled.
@@ -175,9 +178,22 @@ pub trait DispatchRun: Send + Sync {
     fn park(&self);
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DispatchProgress {
+    pub text: String,
+    pub tools: Vec<DispatchTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchTool {
+    pub call: String,
+    pub name: String,
+}
+
 /// Something that happened to a dispatch while it ran.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DispatchEvent {
+    Progress(EngineEvent),
     /// The engine spawned the agent, under its own name for it.
     Spawned {
         agent: String,
@@ -225,10 +241,20 @@ pub enum EngineEvent {
     Started,
     /// A piece of the answer as it streams. `id` is the engine's name for the
     /// message this piece belongs to, if it gave one.
-    TextDelta { id: String, text: String },
+    TextDelta {
+        id: String,
+        text: String,
+    },
+    ThinkingDelta {
+        id: String,
+        text: String,
+    },
     /// One finished assistant message, under the same engine id its deltas came
     /// with.
-    Text { id: String, text: String },
+    Text {
+        id: String,
+        text: String,
+    },
     /// A tool started, and is running until [`EngineEvent::Tool`] names the same
     /// call. `summary` is what the engine said it was about to do.
     ToolStarted {
@@ -237,7 +263,10 @@ pub enum EngineEvent {
         summary: String,
     },
     /// What a running tool has printed so far, as a snapshot rather than a piece.
-    ToolUpdate { call: String, output: String },
+    ToolUpdate {
+        call: String,
+        output: String,
+    },
     /// A tool ran: what it was asked to do, and everything it printed.
     Tool {
         call: String,
@@ -253,9 +282,13 @@ pub enum EngineEvent {
     /// Nothing more will happen in this stretch: the turn's answer is complete.
     Settled,
     /// Work that was in flight when the session was resumed did not survive.
-    Interrupted { reason: String },
+    Interrupted {
+        reason: String,
+    },
     /// The turn failed.
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// The shape of a question, so the answer travels back in the form the engine asked in.

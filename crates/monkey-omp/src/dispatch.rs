@@ -20,7 +20,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use monkey_app::{DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, EngineError};
+use monkey_app::{
+    DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
+    EngineError,
+};
 use monkey_domain::DispatchResult;
 use serde_json::{Value, json};
 
@@ -227,6 +230,7 @@ struct Run {
     agent: String,
     /// The subagent id the engine actually used, once the reader saw it.
     spawned: Arc<Mutex<Option<String>>>,
+    progress: Arc<Mutex<DispatchProgress>>,
     overlay: PathBuf,
     outbox: mpsc::Sender<DispatchEvent>,
     inbox: Mutex<mpsc::Receiver<DispatchEvent>>,
@@ -262,6 +266,7 @@ impl Run {
             name: request.dispatch.id().to_string(),
             agent: request.bot.id().to_string(),
             spawned: Arc::new(Mutex::new(None)),
+            progress: Arc::new(Mutex::new(DispatchProgress::default())),
             overlay: dispatcher.overlay.clone(),
             outbox,
             inbox: Mutex::new(inbox),
@@ -308,6 +313,7 @@ impl Run {
                 outbox: run.outbox.clone(),
                 agent: run.agent.clone(),
                 spawned: Arc::clone(&run.spawned),
+                progress: Arc::clone(&run.progress),
             },
         };
         thread::Builder::new()
@@ -414,6 +420,12 @@ impl Run {
 }
 
 impl DispatchRun for Run {
+    fn progress(&self) -> DispatchProgress {
+        self.progress
+            .lock()
+            .expect("progress lock poisoned")
+            .clone()
+    }
     fn session(&self) -> String {
         self.session.clone()
     }
@@ -591,6 +603,7 @@ struct Frames {
     agent: String,
     /// The subagent id the engine actually used, once it said.
     spawned: Arc<Mutex<Option<String>>>,
+    progress: Arc<Mutex<DispatchProgress>>,
 }
 
 impl Frames {
@@ -666,6 +679,55 @@ impl Frames {
             "subagent_event" => {
                 let payload = value.get("payload").unwrap_or(&Value::Null);
                 let event = payload.get("event").unwrap_or(payload);
+                let target = self.spawned.lock().expect("spawned lock poisoned").clone();
+                if payload.get("id").and_then(Value::as_str) == target.as_deref()
+                    && target.is_some()
+                {
+                    let mut progress = self.progress.lock().expect("progress lock poisoned");
+                    match event.get("type").and_then(Value::as_str) {
+                        Some("message_update") => {
+                            let update = event.get("assistantMessageEvent").unwrap_or(&Value::Null);
+                            if let Some(delta) = update.get("delta").and_then(Value::as_str) {
+                                let id = event.get("messageId").and_then(Value::as_str).unwrap_or_default().to_string();
+                                let projected = match update.get("type").and_then(Value::as_str) {
+                                    Some("text_delta") => Some(monkey_app::EngineEvent::TextDelta { id, text: delta.to_string() }),
+                                    Some("thinking_delta") => Some(monkey_app::EngineEvent::ThinkingDelta { id, text: delta.to_string() }),
+                                    _ => None,
+                                };
+                                if let Some(projected) = projected {
+                                    let _ = self.outbox.send(DispatchEvent::Progress(projected));
+                                }
+                                if update.get("type").and_then(Value::as_str) == Some("text_delta") {
+                                progress.text.push_str(delta);
+                                monkey_app::tail::bound_stream(&mut progress.text);
+                                }
+                            }
+                        }
+                        Some("tool_execution_start") if tool(event) != "yield" => {
+                            let call = event
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let name = tool(event);
+                            if progress.tools.len() < 32 && call.len() <= 128 && name.len() <= 128 {
+                                progress.tools.push(DispatchTool {
+                                    call: call.to_string(),
+                                    name: name.to_string(),
+                                });
+                                let _ = self.outbox.send(DispatchEvent::Progress(monkey_app::EngineEvent::ToolStarted { call: call.to_string(), name: name.to_string(), summary: String::new() }));
+                            }
+                        }
+                        Some("tool_execution_end") if tool(event) != "yield" => {
+                            let call = event
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            progress.tools.retain(|tool| tool.call != call);
+                            let _ = self.outbox.send(DispatchEvent::Progress(monkey_app::EngineEvent::Tool { call: call.to_string(), name: String::new(), command: String::new(), output: String::new(), is_error: false }));
+                        }
+                        _ => {}
+                    }
+                }
                 if event.get("type").and_then(Value::as_str) == Some("tool_execution_end")
                     && tool(event) == "yield"
                 {
@@ -916,6 +978,7 @@ mod tests {
                 outbox,
                 agent: "bot1".to_string(),
                 spawned: Arc::new(Mutex::new(None)),
+                progress: Arc::new(Mutex::new(DispatchProgress::default())),
             },
             inbox,
         )
@@ -925,6 +988,35 @@ mod tests {
         inbox
             .recv_timeout(Duration::from_secs(1))
             .expect("an event")
+    }
+
+    #[test]
+    fn child_progress_carries_only_text_and_running_tool_identity() {
+        let (frames, _inbox) = feed();
+        let mut told = Told::default();
+        *frames.spawned.lock().unwrap() = Some("child".into());
+        frames.event(&json!({"type":"subagent_event","payload":{"id":"child","event":{
+            "type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"working"}
+        }}}), &mut told);
+        frames.event(&json!({"type":"subagent_event","payload":{"id":"child","event":{
+            "type":"tool_execution_start","toolCallId":"call1","toolName":"read","args":{"body":"private"}
+        }}}), &mut told);
+        let progress = frames.progress.lock().unwrap().clone();
+        assert_eq!(progress.text, "working");
+        assert_eq!(
+            progress.tools,
+            vec![DispatchTool {
+                call: "call1".into(),
+                name: "read".into()
+            }]
+        );
+        frames.event(
+            &json!({"type":"subagent_event","payload":{"id":"child","event":{
+                "type":"tool_execution_end","toolCallId":"call1","toolName":"read"
+            }}}),
+            &mut told,
+        );
+        assert!(frames.progress.lock().unwrap().tools.is_empty());
     }
 
     #[test]

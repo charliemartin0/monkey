@@ -89,6 +89,12 @@ struct FakeRun {
 }
 
 impl DispatchRun for FakeRun {
+    fn progress(&self) -> monkey_app::DispatchProgress {
+        monkey_app::DispatchProgress {
+            text: "working".to_string(),
+            tools: vec![monkey_app::DispatchTool { call: "call-1".into(), name: "read".into() }],
+        }
+    }
     fn session(&self) -> String {
         "5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22".to_string()
     }
@@ -143,13 +149,15 @@ fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
         Arc::clone(&clock),
         dispatcher,
     ));
+    let live = Arc::new(Live::new());
+    dispatches.bind_live(Arc::clone(&live));
     let api = Arc::new(Api {
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
         binding: None,
         clock,
-        live: Arc::new(Live::new()),
+        live,
         dispatches,
         image: Arc::new(monkeyd::Images::new(store_root)),
     });
@@ -194,6 +202,117 @@ fn filed(api: &Api, fixture: &Fixture, instruction: &str) -> Value {
     );
     assert_eq!(status, 201, "{dispatch}");
     dispatch
+}
+
+#[test]
+fn running_progress_is_visible_and_cancelled_progress_is_not() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let dispatch = filed(&fixture.api, &fixture, "inspect");
+    let id = dispatch["id"].as_str().unwrap();
+    let (_, live) = get(&fixture.api, &format!("/dispatches/{id}"));
+    assert_eq!(live["progress"]["text"], "working");
+    assert_eq!(live["progress"]["tools"][0]["name"], "read");
+    assert!(live["result"].is_null());
+    let (_, cancelled) = post(&fixture.api, &format!("/dispatches/{id}/cancel"), json!({"reason":"stop"}));
+    assert!(cancelled["progress"].is_null());
+    let (_, after) = get(&fixture.api, &format!("/dispatches/{id}"));
+    assert!(after["progress"].is_null());
+    assert!(after["result"].is_null());
+}
+
+#[test]
+fn dispatch_progress_is_in_handing_thread_live_and_home() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = fixture.api.store.bots().unwrap().into_iter().find(|bot| bot.is_root()).unwrap();
+    let thread = fixture.api.store.threads().unwrap().into_iter().find(|named| named.bot == *root.id()).unwrap().thread;
+    let (_, dispatch) = post(&fixture.api, "/dispatches", json!({
+        "bot": fixture.bot, "project": fixture.project, "instruction": "inspect", "thread": thread.as_str()
+    }));
+    let id = dispatch["id"].as_str().unwrap();
+    let base = format!("/bots/{}/threads/{}", root.id(), thread);
+    for path in [base.clone(), format!("{base}/live")] {
+        let (_, value) = get(&fixture.api, &path);
+        let row = value["dispatches"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["progress"]["text"], "working");
+        assert_eq!(row["progress"]["tools"][0]["name"], "read");
+    }
+    let (_, home) = get(&fixture.api, "/home");
+    let row = home["changed"]["dispatches"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row["progress"]["text"], "working");
+    post(&fixture.api, &format!("/dispatches/{id}/cancel"), json!({"reason":"stop"}));
+}
+
+#[test]
+fn executing_thread_streams_work_and_journals_without_reasoning() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let thread = fixture.api.store.threads().unwrap().into_iter().find(|t| t.bot.as_str() == fixture.bot).unwrap().thread;
+    let base = format!("/bots/{}/threads/{}", fixture.bot, thread);
+    let dispatch = filed(&fixture.api, &fixture, "inspect");
+    let id = dispatch["id"].as_str().unwrap();
+    fixture.dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::ThinkingDelta { id: "msg-1".into(), text: "private thought".into() }));
+    fixture.dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::TextDelta { id: "msg-1".into(), text: "doing work".into() }));
+    fixture.dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::ToolStarted { call: "call-1".into(), name: "read".into(), summary: String::new() }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, view) = get(&fixture.api, &format!("{base}/live"));
+        if view["works"].as_array().is_some_and(|works| works.iter().any(|work| work["work"] == id && work["text"] == "doing work" && work["thinking"] == "private thought" && work["tools"][0]["name"] == "read")) { break; }
+        assert!(Instant::now() < deadline, "missing work projection: {view}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, transcript) = get(&fixture.api, &base);
+    assert!(transcript["entries"].as_array().unwrap().iter().any(|entry| entry["work"] == id && entry["role"] == "person"));
+    assert!(!transcript.to_string().contains("private thought"));
+    post(&fixture.api, &format!("/dispatches/{id}/cancel"), json!({"reason":"stop"}));
+    let (_, view) = get(&fixture.api, &format!("{base}/live"));
+    assert!(!view["works"].as_array().unwrap().iter().any(|work| work["work"] == id));
+}
+
+#[test]
+fn typed_result_is_journaled_only_after_settlement() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let thread = fixture.api.store.threads().unwrap().into_iter().find(|t| t.bot.as_str() == fixture.bot).unwrap().thread;
+    let base = format!("/bots/{}/threads/{}", fixture.bot, thread);
+    let dispatch = filed(&fixture.api, &fixture, "inspect");
+    let id = dispatch["id"].as_str().unwrap();
+    fixture.dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::TextDelta { id: "msg-1".into(), text: "partial".into() }));
+    fixture.dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new("finished", vec!["a.rs".into()], vec!["found".into()], vec![], None).unwrap(),
+        branch: None, artifact: None, cost: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, transcript) = get(&fixture.api, &base);
+        if let Some(entry) = transcript["entries"].as_array().unwrap().iter().find(|entry| entry["work"] == id && entry["work_state"] == "settled") {
+            assert_eq!(entry["dispatch_result"]["summary"], "finished");
+            assert_eq!(entry["dispatch_result"]["changed"][0], "a.rs");
+            assert!(!entry.to_string().contains("partial"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing settled journal: {transcript}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn restart_reconciles_a_live_work_journal_to_failed() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let queued = use_cases::file_dispatch(&*fixture.api.store, &SystemClock, &fixture.bot, &fixture.project, "inspect", None).unwrap();
+    let created = use_cases::launch_dispatch(&*fixture.api.store, fixture.dispatcher.as_ref(), queued).unwrap();
+    let thread = use_cases::dispatch_execution_start(&*fixture.api.store, &SystemClock, &created.dispatch).unwrap();
+    assert_eq!(use_cases::reconcile_dispatches(&*fixture.api.store).unwrap(), 1);
+    use_cases::reconcile_dispatch_journals(&*fixture.api.store, &SystemClock).unwrap();
+    let bot = monkey_domain::Id::parse(fixture.bot.clone()).unwrap();
+    let journal = fixture.api.store.thread(&bot, &thread).unwrap();
+    let states: Vec<_> = journal.entries().iter().filter(|entry| entry.work() == Some(created.dispatch.id())).filter_map(|entry| entry.work_state()).collect();
+    assert_eq!(states, ["queued", "running", "failed"]);
+    use_cases::reconcile_dispatch_journals(&*fixture.api.store, &SystemClock).unwrap();
+    let journal = fixture.api.store.thread(&bot, &thread).unwrap();
+    assert_eq!(journal.entries().iter().filter(|entry| entry.work_state() == Some("failed")).count(), 1);
 }
 
 fn until_dispatch(api: &Api, id: &str, done: impl Fn(&Value) -> bool) -> Value {

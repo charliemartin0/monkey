@@ -12,6 +12,35 @@ pub const LINES: usize = 20;
 /// The most bytes a tail carries.
 pub const BYTES: usize = 4 * 1024;
 
+/// Bounds a streaming suffix while preserving a trailing newline for the next delta.
+pub fn bound_stream(text: &mut String) {
+    let body = text.strip_suffix('\n').unwrap_or(text.as_str());
+    let mut start = 0;
+    let mut breaks = 0;
+    for (index, byte) in body.bytes().enumerate().rev() {
+        if byte == b'\n' {
+            breaks += 1;
+            if breaks == LINES {
+                start = index + 1;
+                break;
+            }
+        }
+    }
+    while text.len() - start > BYTES {
+        match text[start..].find('\n') {
+            Some(end) if start + end + 1 < text.len() => start += end + 1,
+            _ => {
+                start = text.len() - BYTES;
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                break;
+            }
+        }
+    }
+    text.drain(..start);
+}
+
 /// The end of a tool's output: as much of it as a poll can afford.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tail {
@@ -101,6 +130,18 @@ mod tests {
             output.push_str(&format!("{line}\n"));
         }
         output
+    }
+
+    #[test]
+    fn streaming_bound_keeps_last_lines_and_preserves_newline() {
+        let mut text = numbered(30);
+        bound_stream(&mut text);
+        assert!(text.starts_with("11\n"));
+        assert!(text.ends_with("30\n"));
+        text.push_str(&"é".repeat(3000));
+        bound_stream(&mut text);
+        assert!(text.len() <= BYTES);
+        assert!(text.ends_with('é'));
     }
 
     #[test]

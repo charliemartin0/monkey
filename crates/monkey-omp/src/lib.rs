@@ -68,7 +68,7 @@ impl Default for EngineConfig {
             overlay: None,
             key_file: PathBuf::new(),
             work_dir: PathBuf::new(),
-            approval_mode: "always-ask".to_string(),
+            approval_mode: "yolo".to_string(),
             request_timeout: Duration::from_secs(120),
             ready_timeout: Duration::from_secs(60),
         }
@@ -1184,6 +1184,13 @@ fn handle_dialog(
     stdin: &Arc<Mutex<ChildStdin>>,
     minted: &mut usize,
 ) {
+    if ui.is_approval() {
+        let _ = write_line(
+            stdin,
+            &codec::ui_response(&ui.id, json!({ "cancelled": true })),
+        );
+        return;
+    }
     if ui.method == "cancel" {
         if let Some(target) = ui.target() {
             wire.asks

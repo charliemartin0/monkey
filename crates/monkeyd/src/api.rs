@@ -74,7 +74,9 @@ fn clone_project(store: &dyn ProjectStore, repo: &str) -> Result<String, UseCase
         .map_err(|_| invalid("could not start gh"))?
         .success();
     if !success {
-        return Err(invalid("could not read or clone repository using gh authentication"));
+        return Err(invalid(
+            "could not read or clone repository using gh authentication",
+        ));
     }
     folder
         .to_str()
@@ -173,14 +175,22 @@ impl Api {
             // --- home: the person's one read -----------------------------
             ("GET", ["home"]) => {
                 let home = use_cases::mission_home(self.store(), &self.live, &*self.clock)?;
-                Ok(Response::ok(&home_json(&home)))
+                let mut value = home_json(&home);
+                value["changed"]["dispatches"] = json!(
+                    home.changed
+                        .dispatches
+                        .iter()
+                        .map(|dispatch| self.dispatch_json(dispatch))
+                        .collect::<Vec<_>>()
+                );
+                Ok(Response::ok(&value))
             }
 
             // --- dispatches: background work, not a conversation -----------
             ("GET", ["dispatches"]) => {
                 let dispatches = use_cases::dispatches(self.store())?;
                 Ok(Response::ok(&json!({
-                    "dispatches": dispatches.iter().map(dispatch_json).collect::<Vec<_>>(),
+                    "dispatches": dispatches.iter().map(|d| self.dispatch_json(d)).collect::<Vec<_>>(),
                 })))
             }
             ("POST", ["dispatches"]) => {
@@ -212,27 +222,27 @@ impl Api {
                     thread.as_deref(),
                     issue.as_deref(),
                 )?;
-                Ok(Response::json(201, &dispatch_json(&dispatch)))
+                Ok(Response::json(201, &self.dispatch_json(&dispatch)))
             }
             ("GET", ["dispatches", dispatch]) => {
                 let found = use_cases::dispatch(self.store(), dispatch)?;
-                Ok(Response::ok(&dispatch_json(&found)))
+                Ok(Response::ok(&self.dispatch_json(&found)))
             }
             ("POST", ["dispatches", dispatch, "steer"]) => {
                 let text = field(&request.body, "text")?;
                 self.dispatches.steer(dispatch, &text)?;
                 let found = use_cases::dispatch(self.store(), dispatch)?;
-                Ok(Response::ok(&dispatch_json(&found)))
+                Ok(Response::ok(&self.dispatch_json(&found)))
             }
             ("POST", ["dispatches", dispatch, "cancel"]) => {
                 let reason = field_or_empty(&request.body, "reason")?;
                 let cancelled = self.dispatches.cancel(dispatch, &reason)?;
-                Ok(Response::ok(&dispatch_json(&cancelled)))
+                Ok(Response::ok(&self.dispatch_json(&cancelled)))
             }
             ("POST", ["dispatches", dispatch, "apply"]) => {
                 let landed =
                     use_cases::apply_dispatch(self.store(), &crate::landing::GitLanding, dispatch)?;
-                Ok(Response::ok(&dispatch_json(&landed)))
+                Ok(Response::ok(&self.dispatch_json(&landed)))
             }
             ("POST", ["dispatches", dispatch, "pull"]) => {
                 let landed = use_cases::open_dispatch_pull(
@@ -241,7 +251,7 @@ impl Api {
                     &crate::landing::GitLanding,
                     dispatch,
                 )?;
-                Ok(Response::ok(&dispatch_json(&landed)))
+                Ok(Response::ok(&self.dispatch_json(&landed)))
             }
 
             // --- bots -----------------------------------------------------
@@ -347,7 +357,7 @@ impl Api {
                     "asks": asks.iter().map(|ask| ask_with_proposal(ask, &proposals)).collect::<Vec<_>>(),
                     "dispatches": use_cases::dispatches(self.store())?.iter()
                         .filter(|dispatch| dispatch.thread() == Some(found.id()))
-                        .map(dispatch_json).collect::<Vec<_>>(),
+                        .map(|d| self.dispatch_json(d)).collect::<Vec<_>>(),
                 })))
             }
             ("GET", ["bots", bot, "threads", thread, "live"]) => {
@@ -358,7 +368,7 @@ impl Api {
                     use_cases::dispatches(self.store())?
                         .iter()
                         .filter(|dispatch| dispatch.thread() == Some(&thread))
-                        .map(dispatch_json)
+                        .map(|d| self.dispatch_json(d))
                         .collect::<Vec<_>>()
                 );
                 Ok(Response::ok(&value))
@@ -421,9 +431,7 @@ impl Api {
                     }
                     (None, Some(Value::String(repo))) => clone_project(self.store(), repo)?,
                     _ => {
-                        return Err(
-                            invalid("provide exactly one of an absolute folder or repo")
-                        );
+                        return Err(invalid("provide exactly one of an absolute folder or repo"));
                     }
                 };
                 let project = use_cases::create_project(self.store(), &*self.clock, &folder)?;
@@ -566,7 +574,7 @@ impl Api {
                                 .filter(|dispatch| dispatch
                                     .thread()
                                     .is_some_and(|id| id.as_str() == thread))
-                                .map(dispatch_json)
+                                .map(|d| self.dispatch_json(d))
                                 .collect::<Vec<_>>()
                         );
                     }
@@ -889,10 +897,26 @@ impl Api {
             dispatches
                 .iter()
                 .filter(|dispatch| dispatch.bot() == bot.id())
-                .map(dispatch_json)
+                .map(|d| self.dispatch_json(d))
                 .collect::<Vec<_>>()
         );
         Ok(value)
+    }
+
+    fn dispatch_json(&self, dispatch: &monkey_domain::Dispatch) -> Value {
+        let mut value = dispatch_json(dispatch);
+        let progress = if dispatch.state().is_terminal() {
+            None
+        } else {
+            self.dispatches.progress(dispatch.id().as_str())
+        };
+        value["progress"] = match progress {
+            Some(progress) => {
+                json!({"text": progress.text, "tools": progress.tools.iter().map(|tool| json!({"call": tool.call, "name": tool.name})).collect::<Vec<_>>()})
+            }
+            None => Value::Null,
+        };
+        value
     }
 
     /// Every thread a bot owns, with the project it runs in.
@@ -1285,6 +1309,7 @@ fn live_thread_json(thread: &use_cases::LiveThread) -> Value {
         "status": thread.status.as_str(),
         "open_asks": thread.open_asks,
         "live": live_view_json(&thread.view),
+        "works": thread.works.iter().map(live_view_json).collect::<Vec<_>>(),
     })
 }
 
@@ -1314,6 +1339,7 @@ fn avatar_content_type(file: &str) -> &'static str {
 /// reads as settled and empty, so a 100 ms poll binds the same fields either way.
 fn live_view_json(view: &monkey_app::LiveView) -> Value {
     json!({
+        "work": view.work.as_ref().map(|id| id.as_str()),
         "message_id": view.message_id.as_ref().map(|id| id.as_str()),
         "streaming": view.streaming,
         "settled": view.settled,
@@ -1321,6 +1347,8 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
         "context_percent": view.context_percent,
         "queued": view.queued,
         "text": view.text,
+        "thinking": view.thinking,
+        "progress": { "steps": view.steps, "last_tool": view.last_tool, "last_activity": view.last_activity.map(stamp_to_string) },
         "tools": view
             .tools
             .iter()
@@ -1341,6 +1369,12 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
 
 fn entry_json(entry: &Entry) -> Value {
     json!({
+        "work": entry.work().map(|id| id.as_str()),
+        "work_state": entry.work_state(),
+        "dispatch_result": entry.dispatch_result().map(|result| json!({
+            "summary": result.summary(), "changed": result.changed(), "findings": result.findings(),
+            "questions": result.questions(), "report": result.report()
+        })),
         "id": entry.id().as_str(),
         "at": stamp_to_string(entry.at()),
         "role": match entry.role() {

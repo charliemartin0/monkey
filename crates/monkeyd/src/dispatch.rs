@@ -6,12 +6,15 @@
 //! losing a handle (a restart, a finished run) never loses the dispatch.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use monkey_app::{Clock, DispatchRun, Dispatcher, ProjectStore, StoreError, UseCaseError, use_cases};
-use monkey_domain::Dispatch;
+use monkey_app::{
+    Clock, DispatchEvent, DispatchRun, Dispatcher, EngineError, Live, ProjectStore, StoreError, UseCaseError, use_cases,
+};
+use monkey_domain::{Dispatch, Id};
 use monkey_fs::FsStore;
 
 pub struct Dispatches {
@@ -20,6 +23,33 @@ pub struct Dispatches {
     dispatcher: Option<Arc<dyn Dispatcher>>,
     runs: Mutex<HashMap<String, Arc<dyn DispatchRun>>>,
     starting: AtomicUsize,
+    live: Mutex<Option<Arc<Live>>>,
+    locations: Mutex<HashMap<String, (Id, Id)>>,
+    journal_start: Mutex<()>,
+}
+
+struct ObservedRun<'a> {
+    run: &'a dyn DispatchRun,
+    live: Option<Arc<Live>>,
+    clock: &'a dyn Clock,
+    bot: &'a Id,
+    thread: &'a Id,
+    work: &'a Id,
+}
+
+impl DispatchRun for ObservedRun<'_> {
+    fn session(&self) -> String { self.run.session() }
+    fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
+        let event = self.run.next(wait)?;
+        if let (Some(live), Some(DispatchEvent::Progress(progress))) = (&self.live, &event) {
+            live.observe_work(self.bot, self.thread, self.work, progress, self.clock.now());
+        }
+        Ok(event)
+    }
+    fn progress(&self) -> monkey_app::DispatchProgress { self.run.progress() }
+    fn steer(&self, text: &str) -> Result<(), EngineError> { self.run.steer(text) }
+    fn cancel(&self, reason: &str) -> Result<(), EngineError> { self.run.cancel(reason) }
+    fn park(&self) { self.run.park() }
 }
 
 impl Dispatches {
@@ -72,7 +102,22 @@ impl Dispatches {
     }
 
     pub fn running(&self) -> usize {
-        self.starting.load(Ordering::SeqCst) + self.runs.lock().expect("dispatch lock poisoned").len()
+        self.starting.load(Ordering::SeqCst)
+            + self.runs.lock().expect("dispatch lock poisoned").len()
+    }
+
+    pub fn progress(&self, id: &str) -> Option<monkey_app::DispatchProgress> {
+        let run = self
+            .runs
+            .lock()
+            .expect("dispatch lock poisoned")
+            .get(id)
+            .cloned()?;
+        let record = use_cases::dispatch(&*self.store, id).ok()?;
+        if record.state().is_terminal() {
+            return None;
+        }
+        Some(run.progress())
     }
 
     pub fn new(
@@ -86,7 +131,50 @@ impl Dispatches {
             dispatcher,
             runs: Mutex::new(HashMap::new()),
             starting: AtomicUsize::new(0),
+            live: Mutex::new(None),
+            locations: Mutex::new(HashMap::new()),
+            journal_start: Mutex::new(()),
         }
+    }
+
+    pub fn bind_live(&self, live: Arc<Live>) {
+        *self.live.lock().expect("live lock poisoned") = Some(live);
+    }
+
+    fn begin_journal(&self, dispatch: &Dispatch) -> Result<Id, UseCaseError> {
+        let _guard = self.journal_start.lock().expect("journal lock poisoned");
+        use_cases::dispatch_execution_start(&*self.store, &*self.clock, dispatch)
+    }
+
+    fn drive(&self, dispatch: &Dispatch, run: &dyn DispatchRun) -> Result<Dispatch, UseCaseError> {
+        let current = self.store.dispatch(dispatch.id())?;
+        let thread = match self.begin_journal(&current) {
+            Ok(thread) => thread,
+            Err(error) => {
+                eprintln!("monkeyd: cannot journal dispatch {}: {error}", dispatch.id());
+                return use_cases::drive_dispatch(&*self.store, &*self.clock, dispatch, run, use_cases::DISPATCH_TIMEOUT);
+            }
+        };
+        let live = self.live.lock().expect("live lock poisoned").clone();
+        {
+            let mut locations = self.locations.lock().expect("dispatch locations lock poisoned");
+            if !self.store.dispatch(dispatch.id())?.state().is_terminal() {
+                if let Some(live) = &live {
+                    live.begin_work(dispatch.bot(), &thread, dispatch.id(), self.clock.now());
+                }
+                locations.insert(dispatch.id().to_string(), (dispatch.bot().clone(), thread.clone()));
+            }
+        }
+        let observed = ObservedRun { run, live: live.clone(), clock: &*self.clock, bot: dispatch.bot(), thread: &thread, work: dispatch.id() };
+        let result = use_cases::drive_dispatch(&*self.store, &*self.clock, &current, &observed, use_cases::DISPATCH_TIMEOUT);
+        if let Some(live) = &live {
+            live.end_work(dispatch.bot(), &thread, dispatch.id());
+        }
+        self.locations.lock().expect("dispatch locations lock poisoned").remove(dispatch.id().as_str());
+        if !current.state().is_terminal() && let Ok(ended) = &result {
+            use_cases::dispatch_execution_status(&*self.store, &*self.clock, ended, &thread)?;
+        }
+        result
     }
 
     pub fn start_promptly(
@@ -117,28 +205,42 @@ impl Dispatches {
         let spawn = thread::Builder::new()
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
-                let created = use_cases::launch_dispatch(&*this.store, dispatcher.as_ref(), filed.clone());
+                let created =
+                    use_cases::launch_dispatch(&*this.store, dispatcher.as_ref(), filed.clone());
                 match created {
                     Ok(created) => {
                         if let Some(run) = created.run {
-                            this.runs.lock().expect("dispatch lock poisoned").insert(filed.id().to_string(), Arc::clone(&run));
+                            this.runs
+                                .lock()
+                                .expect("dispatch lock poisoned")
+                                .insert(filed.id().to_string(), Arc::clone(&run));
                             this.starting.fetch_sub(1, Ordering::SeqCst);
-                            if let Ok(current) = use_cases::dispatch(&*this.store, filed.id().as_str())
+                            if let Ok(current) =
+                                use_cases::dispatch(&*this.store, filed.id().as_str())
                                 && current.state().is_terminal()
                             {
                                 let _ = run.cancel("dispatch already ended");
                             }
-                            if let Err(error) = use_cases::drive_dispatch(&*this.store, &*this.clock, &created.dispatch, run.as_ref(), use_cases::DISPATCH_TIMEOUT) {
+                            if let Err(error) = this.drive(&created.dispatch, run.as_ref()) {
                                 eprintln!("monkeyd: dispatch {} stopped: {error}", filed.id());
                             }
-                            this.runs.lock().expect("dispatch lock poisoned").remove(filed.id().as_str());
+                            this.runs
+                                .lock()
+                                .expect("dispatch lock poisoned")
+                                .remove(filed.id().as_str());
                         } else {
+                            if let Err(error) = this.begin_journal(&created.dispatch) {
+                                eprintln!("monkeyd: cannot journal dispatch {}: {error}", filed.id());
+                            }
                             this.starting.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
                     Err(error) => {
                         let mut failed = filed;
-                        if failed.fail(format!("the engine did not start it: {error}"), None).is_ok() {
+                        if failed
+                            .fail(format!("the engine did not start it: {error}"), None)
+                            .is_ok()
+                        {
                             let _ = this.store.save_live_dispatch(&failed);
                         }
                         this.starting.fetch_sub(1, Ordering::SeqCst);
@@ -150,7 +252,9 @@ impl Dispatches {
             let mut failed = dispatch.clone();
             failed.fail(format!("cannot start the dispatch thread: {error}"), None)?;
             self.store.save_live_dispatch(&failed)?;
-            return Err(UseCaseError::from(StoreError::Failed(format!("cannot start the dispatch thread: {error}"))));
+            return Err(UseCaseError::from(StoreError::Failed(format!(
+                "cannot start the dispatch thread: {error}"
+            ))));
         }
         Ok(dispatch)
     }
@@ -192,6 +296,9 @@ impl Dispatches {
             )?,
         };
         let Some(run) = created.run else {
+            if let Err(error) = self.begin_journal(&created.dispatch) {
+                eprintln!("monkeyd: cannot journal dispatch {}: {error}", created.dispatch.id());
+            }
             return Ok(created.dispatch);
         };
         let dispatch = created.dispatch;
@@ -204,13 +311,7 @@ impl Dispatches {
         thread::Builder::new()
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
-                let ended = use_cases::drive_dispatch(
-                    &*this.store,
-                    &*this.clock,
-                    &driving,
-                    run.as_ref(),
-                    use_cases::DISPATCH_TIMEOUT,
-                );
+                let ended = this.drive(&driving, run.as_ref());
                 if let Err(error) = ended {
                     eprintln!("monkeyd: dispatch {} stopped: {error}", driving.id());
                 }
@@ -255,6 +356,11 @@ impl Dispatches {
         // failed task result, and a driver that wrote that over a cancellation
         // the person just made would turn a cancel into a failure.
         let cancelled = use_cases::cancel_dispatch(&*self.store, id, reason)?;
+        if let Some((bot, thread)) = self.locations.lock().expect("dispatch locations lock poisoned").get(id).cloned()
+            && let Some(live) = self.live.lock().expect("live lock poisoned").as_ref()
+        {
+            live.end_work(&bot, &thread, cancelled.id());
+        }
         let run = self
             .runs
             .lock()

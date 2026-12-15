@@ -529,6 +529,19 @@ pub struct EntryDto {
     pub at: String,
     pub role: String,
     pub parts: Vec<PartDto>,
+    /// The work the entry belongs to, when one is named. Absent in transcripts
+    /// written before entries carried work, and in entries outside any work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    /// The state the work reached, on the entry that journals it. A
+    /// machine-readable token chosen by the caller; absent on ordinary entries
+    /// and on rows written before entries carried a state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_state: Option<String>,
+    /// The typed result the work yielded, on the entry that ends it. Absent on
+    /// ordinary entries and on rows written before entries carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_result: Option<DispatchResultDto>,
 }
 
 /// One part of an entry on disk. The tag is the part's kind.
@@ -796,6 +809,9 @@ impl EntryDto {
             at: stamp_to_string(entry.at()),
             role: role_to_str(entry.role()).to_string(),
             parts: entry.parts().iter().map(part_from_domain).collect(),
+            work: entry.work().map(|work| work.to_string()),
+            work_state: entry.work_state().map(str::to_string),
+            dispatch_result: entry.dispatch_result().map(DispatchResultDto::from_domain),
         }
     }
 
@@ -814,7 +830,22 @@ impl EntryDto {
             .iter()
             .map(part_to_domain)
             .collect::<Result<Vec<_>, _>>()?;
-        Entry::from_parts(id, at, role, parts).map_err(invalid_entry)
+        let work = match &self.work {
+            Some(work) => Some(Id::parse(work.clone()).map_err(invalid_entry)?),
+            None => None,
+        };
+        let result = match &self.dispatch_result {
+            Some(result) => Some(result.to_domain()?),
+            None => None,
+        };
+        Entry::from_parts(id, at, role, parts)
+            .map(|entry| {
+                entry
+                    .with_work(work)
+                    .with_work_state(self.work_state.clone())
+                    .with_dispatch_result(result)
+            })
+            .map_err(invalid_entry)
     }
 }
 

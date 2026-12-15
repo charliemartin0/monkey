@@ -4,7 +4,7 @@
 //! report are others. The data belongs to the entry; drawing it belongs to the
 //! window.
 
-use crate::{DomainError, Id, SessionId, Timestamp};
+use crate::{DispatchResult, DomainError, Id, SessionId, Timestamp};
 
 /// Who wrote an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,12 +163,21 @@ impl Part {
 }
 
 /// One line of a transcript: identity, time, who wrote it, and its parts.
+///
+/// It may also name the work it belongs to and, for a journal row, the state
+/// that work reached and the typed result it yielded. That is not part of the
+/// entry's identity: a thread holds more than one live turn, and the work id is
+/// how a reader tells which one an entry came from. An entry written outside any
+/// such work, or before entries named it, carries none of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     id: Id,
     at: Timestamp,
     role: Role,
     parts: Vec<Part>,
+    work: Option<Id>,
+    work_state: Option<String>,
+    dispatch_result: Option<DispatchResult>,
 }
 
 impl Entry {
@@ -200,6 +209,9 @@ impl Entry {
             at,
             role,
             parts,
+            work: None,
+            work_state: None,
+            dispatch_result: None,
         })
     }
 
@@ -217,6 +229,48 @@ impl Entry {
 
     pub fn parts(&self) -> &[Part] {
         &self.parts
+    }
+
+    /// The work this entry belongs to, when it belongs to one. It is minted by
+    /// the caller that starts the work, never by the entry.
+    pub fn work(&self) -> Option<&Id> {
+        self.work.as_ref()
+    }
+
+    /// Names the work the entry belongs to. `None` leaves it outside any work,
+    /// which is the same as an entry read from a file that stored none.
+    pub fn with_work(mut self, work: Option<Id>) -> Entry {
+        self.work = work;
+        self
+    }
+
+    /// The state the work reached when this entry is its journal row, as the
+    /// caller wrote it: a machine-readable token such as `running`. The entry
+    /// never reads a rule into it.
+    pub fn work_state(&self) -> Option<&str> {
+        self.work_state.as_deref()
+    }
+
+    /// Records the work's state on the entry. Surrounding whitespace is dropped,
+    /// and an empty state is the same as none.
+    pub fn with_work_state(mut self, state: Option<String>) -> Entry {
+        self.work_state = state
+            .map(|state| state.trim().to_string())
+            .filter(|state| !state.is_empty());
+        self
+    }
+
+    /// The full typed result the work yielded, when this entry is the row that
+    /// ends it. The summary is in the parts; this is the record itself.
+    pub fn dispatch_result(&self) -> Option<&DispatchResult> {
+        self.dispatch_result.as_ref()
+    }
+
+    /// Carries the work's typed yield on the entry. `None` leaves it a line
+    /// with only its own parts.
+    pub fn with_dispatch_result(mut self, result: Option<DispatchResult>) -> Entry {
+        self.dispatch_result = result;
+        self
     }
 
     /// Every text part, joined. Non-text parts are not invented into text.
