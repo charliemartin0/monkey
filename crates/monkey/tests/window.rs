@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use monkey::state::{
     AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, CitationView,
-    DispatchView, EntryView, HomeView, IssueView, Link, LiveReply, LiveToolView, Page, PartView,
+    ConversationDispatch, ConversationResult, DispatchView, EntryView, HomeView, IssueView, Link,
+    LiveReply, LiveToolView, Page, PartView,
     PlanGateView, PlanView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State,
     Status, ThreadBrief, ThreadLive, ThreadView, ToolOutput, TurnState,
 };
@@ -2463,4 +2464,63 @@ fn an_empty_window_says_who_it_is() {
         !shown.iter().any(|line| line == "WAITING ON YOU"),
         "no empty band on the empty state: {shown:?}"
     );
+}
+
+/// Apply and Open draft post on their own. The answer updates the column. It does not
+/// become the window's error strip, and it does not do the other landing.
+#[test]
+fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() {
+    let fake = Arc::new(Fake::filled());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = &mut guard.as_mut().unwrap().captains[0].threads[0];
+        thread.entries.push(EntryView {
+            id: "dispatch-turn".into(),
+            role: "captain".into(),
+            parts: vec![PartView::Tool {
+                call: "call".into(),
+                name: "monkey.dispatch".into(),
+                command: String::new(),
+                output: vec![r#"{"id":"d1","state":"settled"}"#.into()],
+                done: true,
+            }],
+        });
+        thread.live.dispatches.insert("d1".into(), ConversationDispatch {
+            id: "d1".into(),
+            bot: "c1".into(),
+            project: "p1".into(),
+            state: "settled".into(),
+            result: Some(ConversationResult {
+                summary: "Reviewed the queue.".into(),
+                ..ConversationResult::default()
+            }),
+            ..ConversationDispatch::default()
+        });
+    }
+    let mut runtime = runtime_collapsed(Arc::clone(&fake));
+    runtime.update(|state, _| {
+        state.page = Page::Thread;
+        state.thread = "t1".into();
+    });
+    runtime.frame(0.0);
+    let polls = *fake.polls.lock().unwrap();
+    runtime.click("part-dispatch-turn-0-apply");
+    wait_for(&mut runtime.state, |state| {
+        state.landing_notices.get("d1").and_then(|notice| notice.apply.as_deref())
+            == Some("apply is unavailable for d1")
+    });
+    runtime.update(|state, tx| {
+        state.apply();
+        tx.instant();
+    });
+    runtime.frame(0.0);
+    let shown = texts(&runtime);
+    assert!(shown.iter().any(|line| line == "apply is unavailable for d1"), "{shown:?}");
+    assert!(shown.iter().any(|line| line == "Apply"), "the action is the retry");
+    assert!(shown.iter().any(|line| line == "Open draft"), "apply does not open a draft");
+    assert!(runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("header-error")),
+        "a landing refusal is not the window error");
+    assert!(!fake.snapshot.lock().unwrap().as_ref().unwrap().captains[0].threads[0]
+        .live.dispatches["d1"].applied, "the refusal leaves applied false");
+    assert!(*fake.polls.lock().unwrap() - polls < 3, "opening the action did not start a poll");
 }

@@ -895,6 +895,7 @@ fn cli_dispatch_scene(state: &mut State, status: &str) {
         reason: (status == "failed")
             .then(|| "The engine exited before the work began.".into()),
         result: None,
+        ..ConversationDispatch::default()
     };
     let thread = ThreadView {
         id: "monkey-thread".into(), title: String::new(),
@@ -933,6 +934,9 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
     let dispatch = ConversationDispatch {
         id: "dispatch-1".into(), bot: "quality-lead".into(), project: "brk1".into(),
         state: status.into(), result,
+        applied: false,
+        issue: None,
+        pull: None,
         reason: match status {
             "failed" => Some("The worker could not start in the project folder.".into()),
             "cancelled" => Some("The work was stopped before it finished.".into()),
@@ -966,6 +970,63 @@ pub fn dispatch_long_open_scene(s: &mut State) {
 }
 pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
 pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
+
+fn settled_dispatch(state: &mut State) -> &mut crate::state::ConversationDispatch {
+    dispatch_scene(state, "settled", false);
+    state.snapshot.captains.last_mut()
+        .and_then(|captain| captain.threads.last_mut())
+        .and_then(|thread| thread.live.dispatches.get_mut("dispatch-1"))
+        .expect("the settled scene's dispatch")
+}
+
+/// A settled result with both actions still to take.
+pub fn dispatch_actions_scene(state: &mut State) {
+    dispatch_scene(state, "settled", false);
+}
+
+/// Applied, and the draft still to open.
+pub fn dispatch_applied_scene(state: &mut State) {
+    settled_dispatch(state).applied = true;
+}
+
+/// A draft is open. Apply is still there.
+pub fn dispatch_draft_scene(state: &mut State) {
+    let dispatch = settled_dispatch(state);
+    dispatch.issue = Some("01m9issue".into());
+    dispatch.pull = Some(crate::state::ConversationPull {
+        url: "https://github.com/charliemartin0/monkey/pull/7".into(),
+        number: 7,
+    });
+}
+
+/// Both landings done: two muted lines, no actions.
+pub fn dispatch_landed_scene(state: &mut State) {
+    let dispatch = settled_dispatch(state);
+    dispatch.applied = true;
+    dispatch.issue = Some("01m9issue".into());
+    dispatch.pull = Some(crate::state::ConversationPull {
+        url: "https://github.com/charliemartin0/monkey/pull/7".into(),
+        number: 7,
+    });
+}
+
+/// The project already changed two paths this dispatch also changes.
+pub fn dispatch_apply_refused_scene(state: &mut State) {
+    dispatch_scene(state, "settled", false);
+    state.landing_notices.insert("dispatch-1".into(), crate::state::LandingNotice {
+        apply: Some("the project has uncommitted changes on paths this dispatch also changes: src/retry.rs, docs/retries.md".into()),
+        pull: None,
+    });
+}
+
+/// The daemon refused the draft. The same action is the retry.
+pub fn dispatch_pull_refused_scene(state: &mut State) {
+    dispatch_scene(state, "settled", false);
+    state.landing_notices.insert("dispatch-1".into(), crate::state::LandingNotice {
+        apply: None,
+        pull: Some("cannot push feat/queue: permission denied".into()),
+    });
+}
 
 pub fn setup_first_boot_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
@@ -1094,6 +1155,9 @@ pub fn turns_scene(state: &mut State) {
         project: "queue".into(),
         state: "settled".into(),
         reason: None,
+        applied: false,
+        issue: None,
+        pull: None,
         result: Some(ConversationResult {
             summary: "Reviewed the queue worker and left the retry limit where the soak put it.".into(),
             ..ConversationResult::default()
@@ -1181,6 +1245,7 @@ pub fn groups_scene(state: &mut State) {
         state: "running".into(),
         reason: None,
         result: None,
+        ..ConversationDispatch::default()
     };
     let mut thread = ThreadView {
         id: "groups-thread".into(),

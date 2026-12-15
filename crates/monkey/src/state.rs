@@ -204,6 +204,103 @@ pub struct ConversationDispatch {
     pub state: String,
     pub reason: Option<String>,
     pub result: Option<ConversationResult>,
+    /// Whether the branch's changes were copied into the project folder. An old
+    /// record that never carried the field reads as not applied.
+    pub applied: bool,
+    /// The issue the draft belongs to, once one has been tied.
+    pub issue: Option<String>,
+    /// The draft, once one is open. The url is kept and never drawn: the column
+    /// shows the number.
+    pub pull: Option<ConversationPull>,
+}
+
+/// A draft the daemon opened. The number is the forge's. The url is not drawn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConversationPull {
+    pub url: String,
+    pub number: u64,
+}
+
+impl ConversationDispatch {
+    /// Landing is offered on a settled result only. Running, failed and cancelled
+    /// have nothing to land. A missing branch is not a reason to hide the actions:
+    /// the daemon refuses, and that refusal is what the window shows.
+    pub fn offers_landing(&self) -> bool {
+        self.state == "settled" && self.result.is_some()
+    }
+
+    /// The issue id and the draft's number, never the url.
+    pub fn draft_line(&self) -> Option<String> {
+        let pull = self.pull.as_ref()?;
+        let number = format!("#{}", pull.number);
+        match self.issue.as_deref().filter(|issue| !issue.is_empty()) {
+            Some(issue) => Some(format!("{issue} · {number}")),
+            None => Some(number),
+        }
+    }
+}
+
+/// Which landing the person asked for. The two are independent: doing one does
+/// not do the other, and neither runs on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingKind {
+    Apply,
+    Draft,
+}
+
+/// Why a landing did not happen, in the daemon's words and the status it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingRefusal {
+    pub status: u16,
+    pub error: String,
+}
+
+/// A refusal the column is still showing. Already applied is not one of these:
+/// that answer is the Applied line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LandingNotice {
+    pub apply: Option<String>,
+    pub pull: Option<String>,
+}
+
+/// The daemon's overlapping-paths sentence, split so only the path list is danger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapSentence {
+    pub text: String,
+    pub paths_at: usize,
+}
+
+const OVERLAP_LEAD: &str =
+    "the project has uncommitted changes on paths this dispatch also changes: ";
+
+/// The overlapping-paths refusal, when the daemon's sentence is that one.
+/// Anything else is shown whole, in the daemon's words.
+pub fn overlap_sentence(error: &str) -> Option<OverlapSentence> {
+    let paths = error.strip_prefix(OVERLAP_LEAD)?;
+    if paths.is_empty() {
+        return None;
+    }
+    Some(OverlapSentence {
+        text: error.to_string(),
+        paths_at: OVERLAP_LEAD.len(),
+    })
+}
+
+fn already_applied(error: &str) -> bool {
+    error.contains("was already applied")
+}
+
+/// What the column draws under a settled result. The view does not decide which
+/// dispatch gets it; this is that decision, already made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingPaint {
+    pub apply: bool,
+    pub draft: bool,
+    pub applied: bool,
+    pub draft_line: Option<String>,
+    pub overlap: Option<OverlapSentence>,
+    pub apply_error: Option<String>,
+    pub pull_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -772,6 +869,21 @@ pub trait Backend: Send + Sync {
     fn awaiting_dispatch(&self) -> bool {
         false
     }
+    /// `POST /dispatches/:id/apply` with no body. The answer is the dispatch, or the
+    /// daemon's refusal. It does not poll, and it does not open a draft.
+    fn apply_dispatch(&self, id: &str) -> Result<ConversationDispatch, LandingRefusal> {
+        Err(LandingRefusal {
+            status: 0,
+            error: format!("apply is unavailable for {id}"),
+        })
+    }
+    /// `POST /dispatches/:id/pull` with no body. Independent of apply.
+    fn open_dispatch_draft(&self, id: &str) -> Result<ConversationDispatch, LandingRefusal> {
+        Err(LandingRefusal {
+            status: 0,
+            error: format!("a draft is unavailable for {id}"),
+        })
+    }
 }
 
 /// What the tool route says: the output in full, or that the turn has settled and the store
@@ -854,6 +966,8 @@ enum Command {
     ToolOutput(String),
     BotToolOutput(String, String, String),
     GenerateAvatar(String),
+    /// Apply or open a draft. The answer is the dispatch, so this does not refresh.
+    Land(String, LandingKind),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -865,6 +979,12 @@ pub enum Message {
     Failed { error: String, of_command: bool },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
+    /// A landing the person asked for. The dispatch is the answer; nothing is polled.
+    Landed {
+        id: String,
+        kind: LandingKind,
+        result: Box<Result<ConversationDispatch, LandingRefusal>>,
+    },
 }
 
 /// The daemon link: a worker thread, so a turn never blocks a frame.
@@ -963,6 +1083,12 @@ impl Link {
         let _ = self.commands.send(Command::GenerateAvatar(bot));
     }
 
+    /// Asks the daemon to apply or open a draft. The answer comes back on its own.
+    /// This does not ask for a read: the post is the record. False when the worker is gone.
+    pub fn land(&self, id: String, kind: LandingKind) -> bool {
+        self.commands.send(Command::Land(id, kind)).is_ok()
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").pop_front()
@@ -1008,6 +1134,18 @@ impl Link {
                     // stream is read from, and the person would watch a still window while
                     // the words arrived. Sends and answers run beside the poll, then ask for
                     // one full read.
+                    Ok(Command::Land(id, kind)) => {
+                        // The post answers with the dispatch. A refresh here would be a poll,
+                        // and a landing does not poll.
+                        land_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            id,
+                            kind,
+                        );
+                        None
+                    }
                     Ok(
                         offloaded @ (Command::Send(_)
                         | Command::SendToBot(..)
@@ -1131,6 +1269,31 @@ fn tick(
     // The base is already updated in place, so the worker's own "unchanged" check would drop
     // every live reading: say here whether there is anything to draw.
     changed.then(|| Message::Snapshot(Box::new(held.clone())))
+}
+
+/// Apply or open a draft beside the poll. The post is the record, so nothing asks the
+/// daemon to read again: a landing does not poll, and it does not change the cadence.
+fn land_offload(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    id: String,
+    kind: LandingKind,
+) {
+    thread::spawn(move || {
+        let result = match kind {
+            LandingKind::Apply => backend.apply_dispatch(&id),
+            LandingKind::Draft => backend.open_dispatch_draft(&id),
+        };
+        inbox.lock().expect("inbox lock").push_back(Message::Landed {
+            id,
+            kind,
+            result: Box::new(result),
+        });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+    });
 }
 
 /// Runs a command the daemon answers only when it is finished — a turn, an answer, a call's
@@ -1291,6 +1454,39 @@ fn merged_entries(old: &[EntryView], new: &[EntryView], streaming: bool) -> Vec<
 /// The daemon's own words for a bot with nothing to report (`INITIAL_CATCH_UP` in the store,
 /// and the line its empty catch-up writes). The window repeats them only when they are the
 /// whole band, never beside rows that prove otherwise.
+fn landing_key(id: &str, kind: LandingKind) -> String {
+    match kind {
+        LandingKind::Apply => format!("{id}:apply"),
+        LandingKind::Draft => format!("{id}:draft"),
+    }
+}
+
+/// Keeps a landing a later read has not caught up with. The window does not
+/// reorder the dispatch map; it only refuses to forget a fact the daemon already
+/// confirmed.
+fn retain_landing(previous: &Snapshot, next: &mut Snapshot) {
+    for captain in &mut next.captains {
+        for thread in &mut captain.threads {
+            for dispatch in thread.live.dispatches.values_mut() {
+                let Some(earlier) = previous.captains.iter().flat_map(|captain| &captain.threads)
+                    .find_map(|thread| thread.live.dispatches.get(&dispatch.id))
+                else {
+                    continue;
+                };
+                if earlier.applied {
+                    dispatch.applied = true;
+                }
+                if dispatch.issue.is_none() {
+                    dispatch.issue.clone_from(&earlier.issue);
+                }
+                if dispatch.pull.is_none() {
+                    dispatch.pull.clone_from(&earlier.pull);
+                }
+            }
+        }
+    }
+}
+
 fn is_no_changes(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("Nothing has changed since you were last here.")
 }
@@ -1552,6 +1748,12 @@ pub struct State {
     update_started: bool,
     update_inbox: Arc<Mutex<Option<UpdateEvent>>>,
     releases: Arc<crate::github::GithubRelease>,
+    /// A landing the daemon refused, by dispatch id. Not on the wire: a poll does not
+    /// carry it, and a later read must not wipe it until the landing itself has moved.
+    pub landing_notices: std::collections::BTreeMap<String, LandingNotice>,
+    /// A landing already in flight, so a second press does not post twice. The action
+    /// stays; it is the retry once the answer is back.
+    landing_busy: std::collections::BTreeSet<String>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -1606,6 +1808,155 @@ impl State {
             update_started: false,
             update_inbox: Arc::new(Mutex::new(None)),
             releases: Arc::new(crate::github::GithubRelease::new()),
+            landing_notices: std::collections::BTreeMap::new(),
+            landing_busy: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// What to draw under a settled result, or nothing when this dispatch is not one.
+    pub fn landing(&self, dispatch: &ConversationDispatch) -> Option<LandingPaint> {
+        if !dispatch.offers_landing() {
+            return None;
+        }
+        let notice = self.landing_notices.get(&dispatch.id);
+        let apply_raw = notice.and_then(|notice| notice.apply.clone());
+        let overlap = apply_raw.as_deref().and_then(overlap_sentence);
+        let apply_error = if overlap.is_some() { None } else { apply_raw };
+        Some(LandingPaint {
+            apply: !dispatch.applied,
+            draft: dispatch.pull.is_none(),
+            applied: dispatch.applied,
+            draft_line: dispatch.draft_line(),
+            overlap,
+            apply_error,
+            pull_error: notice.and_then(|notice| notice.pull.clone()),
+        })
+    }
+
+    /// Copies the branch into the project folder. Does not open a draft.
+    pub fn apply_dispatch(&mut self, id: &str) {
+        self.land(id, LandingKind::Apply);
+    }
+
+    /// Opens a draft from the branch. Does not apply it.
+    pub fn open_draft(&mut self, id: &str) {
+        self.land(id, LandingKind::Draft);
+    }
+
+    fn land(&mut self, id: &str, kind: LandingKind) {
+        let Some(dispatch) = self.dispatch_of(id) else { return };
+        if !dispatch.offers_landing() {
+            return;
+        }
+        let done = match kind {
+            LandingKind::Apply => dispatch.applied,
+            LandingKind::Draft => dispatch.pull.is_some(),
+        };
+        let key = landing_key(id, kind);
+        if done || !self.landing_busy.insert(key.clone()) {
+            return;
+        }
+        if !self.link.land(id.to_string(), kind) {
+            self.landing_busy.remove(&key);
+        }
+    }
+
+    /// Records the daemon's answer. A 409 that says the work was already applied is the
+    /// Applied line, not an error. Anything else stays under the action, and the action
+    /// is the retry.
+    pub fn record_landing(
+        &mut self,
+        id: &str,
+        kind: LandingKind,
+        result: Result<ConversationDispatch, LandingRefusal>,
+    ) {
+        self.landing_busy.remove(&landing_key(id, kind));
+        match (kind, result) {
+            (_, Ok(landed)) => {
+                self.write_dispatch(landed);
+                self.drop_notice(id, kind);
+            }
+            (LandingKind::Apply, Err(refusal)) if already_applied(&refusal.error) => {
+                self.mark_applied(id);
+                self.drop_notice(id, LandingKind::Apply);
+            }
+            (kind, Err(refusal)) => self.set_notice(id, kind, refusal.error),
+        }
+    }
+
+    fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
+        self.snapshot.captains.iter().flat_map(|captain| &captain.threads)
+            .find_map(|thread| thread.live.dispatches.get(id).cloned())
+    }
+
+    fn write_dispatch(&mut self, mut landed: ConversationDispatch) {
+        let id = landed.id.clone();
+        for captain in &mut self.snapshot.captains {
+            for thread in &mut captain.threads {
+                if let Some(held) = thread.live.dispatches.get_mut(&id) {
+                    if landed.result.is_none() {
+                        landed.result.clone_from(&held.result);
+                    }
+                    if landed.state.is_empty() {
+                        landed.state.clone_from(&held.state);
+                    }
+                    *held = landed.clone();
+                }
+            }
+        }
+        self.settle_notice(&id);
+    }
+
+    fn mark_applied(&mut self, id: &str) {
+        for captain in &mut self.snapshot.captains {
+            for thread in &mut captain.threads {
+                if let Some(held) = thread.live.dispatches.get_mut(id) {
+                    held.applied = true;
+                }
+            }
+        }
+        self.drop_notice(id, LandingKind::Apply);
+    }
+
+    fn set_notice(&mut self, id: &str, kind: LandingKind, error: String) {
+        let notice = self.landing_notices.entry(id.to_string()).or_default();
+        match kind {
+            LandingKind::Apply => notice.apply = Some(error),
+            LandingKind::Draft => notice.pull = Some(error),
+        }
+    }
+
+    fn drop_notice(&mut self, id: &str, kind: LandingKind) {
+        let Some(notice) = self.landing_notices.get_mut(id) else { return };
+        match kind {
+            LandingKind::Apply => notice.apply = None,
+            LandingKind::Draft => notice.pull = None,
+        }
+        if notice.apply.is_none() && notice.pull.is_none() {
+            self.landing_notices.remove(id);
+        }
+    }
+
+    /// A poll does not carry refusals. Drop one whose dispatch has since landed,
+    /// and drop one whose dispatch is no longer in the conversation.
+    fn settle_notices(&mut self) {
+        let ids: Vec<String> = self.landing_notices.keys().cloned().collect();
+        for id in ids {
+            self.settle_notice(&id);
+        }
+    }
+
+    /// A landing the daemon has since confirmed needs no refusal under it.
+    fn settle_notice(&mut self, id: &str) {
+        let Some(dispatch) = self.dispatch_of(id) else {
+            self.landing_notices.remove(id);
+            return;
+        };
+        if dispatch.applied {
+            self.drop_notice(id, LandingKind::Apply);
+        }
+        if dispatch.pull.is_some() {
+            self.drop_notice(id, LandingKind::Draft);
         }
     }
 
@@ -2616,6 +2967,10 @@ impl State {
                 // replacing the transcript wholesale would drop that row for a frame. Keep every
                 // person row the window has already shown until the store's own row replaces it.
                 merge_streaming_transcript(&previous, &mut self.snapshot);
+                // A read that started before the post returned must not take a landing back.
+                // Applied only moves to true. An issue and a draft, once named, stay.
+                retain_landing(&previous, &mut self.snapshot);
+                self.settle_notices();
                 self.sync_avatars();
                 if let Some((id, live, entries)) = before
                     && live.streaming
@@ -2676,6 +3031,10 @@ impl State {
                     _ => false,
                 };
                 changed || expired
+            }
+            Some(Message::Landed { id, kind, result }) => {
+                self.record_landing(&id, kind, *result);
+                true
             }
             None => expired,
         }

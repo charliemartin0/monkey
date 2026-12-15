@@ -209,3 +209,177 @@ fn short_result_scene_renders_summary() {
     assert!(shown(&runtime).contains("Reviewed the queue worker"));
     assert!(!shown(&runtime).contains("Show report"));
 }
+
+fn element(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    runtime.elements().into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn labels(runtime: &Runtime<State>) -> Vec<String> {
+    runtime.elements().into_iter().filter(|element| !element.exiting)
+        .filter_map(|element| element.label).collect()
+}
+
+fn ink(runtime: &Runtime<State>, key: &str) -> String {
+    element(runtime, key).text_color.map(|color| color.hex()).unwrap_or_default()
+}
+
+/// The two actions, same weight, no fill, no banana, under the settled groups.
+#[test]
+fn a_settled_result_offers_apply_and_open_draft() {
+    let runtime = scene(demo::dispatch_actions_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("Apply"), "{text}");
+    assert!(text.contains("Open draft"), "{text}");
+    assert!(!text.contains("Applied"), "{text}");
+    let verbs = labels(&runtime);
+    assert!(verbs.contains(&"Apply".to_string()), "{verbs:?}");
+    assert!(verbs.contains(&"Open draft".to_string()), "{verbs:?}");
+    assert!(!verbs.iter().any(|label| label == "Retry" || label.contains("both")), "{verbs:?}");
+    for key in ["part-turn-1-apply", "part-turn-1-draft"] {
+        let action = element(&runtime, key);
+        assert_eq!(action.fill.a, 0.0, "{key} has no fill");
+        assert_eq!(action.role, "button");
+    }
+    for key in ["part-turn-1-apply-label", "part-turn-1-draft-label"] {
+        let color = ink(&runtime, key).to_lowercase();
+        assert!(color.starts_with("#a29d8f"), "{key} is muted, not banana: {color}");
+        assert!(!color.starts_with("#f7ca45"), "{key} is not banana");
+    }
+    let apply = rect(&runtime, "part-turn-1-apply");
+    let draft = rect(&runtime, "part-turn-1-draft");
+    assert!((apply[1] - draft[1]).abs() < 1.0, "the two actions share a line");
+    assert!(top(&runtime, "part-turn-1-apply") > top(&runtime, "part-turn-1-questions"),
+        "the actions sit under the settled groups");
+}
+
+#[test]
+fn running_failed_and_cancelled_do_not_offer_landing() {
+    for fixture in [
+        demo::dispatch_running_scene as fn(&mut State),
+        demo::dispatch_failed_scene,
+        demo::dispatch_cancelled_scene,
+        demo::dispatch_cli_running_scene,
+    ] {
+        let runtime = scene(fixture);
+        let verbs = labels(&runtime);
+        assert!(!verbs.iter().any(|label| label == "Apply" || label == "Open draft"), "{verbs:?}");
+    }
+}
+
+#[test]
+fn applied_only_replaces_the_apply_action_with_a_muted_line() {
+    let runtime = scene(demo::dispatch_applied_scene);
+    let verbs = labels(&runtime);
+    assert!(!verbs.iter().any(|label| label == "Apply"), "{verbs:?}");
+    assert!(verbs.contains(&"Open draft".to_string()));
+    let line = element(&runtime, "part-turn-1-applied");
+    assert_eq!(line.text.as_deref(), Some("Applied"));
+    assert!(ink(&runtime, "part-turn-1-applied").to_lowercase().starts_with("#a29d8f"));
+    assert_eq!(line.fill.a, 0.0);
+}
+
+#[test]
+fn a_draft_names_the_issue_and_the_number_not_the_url() {
+    let runtime = scene(demo::dispatch_draft_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("01m9issue · #7"), "{text}");
+    assert!(!text.contains("github.com"), "{text}");
+    assert!(!text.contains("https://"), "{text}");
+    let verbs = labels(&runtime);
+    assert!(verbs.contains(&"Apply".to_string()));
+    assert!(!verbs.iter().any(|label| label == "Open draft"), "{verbs:?}");
+    assert!(ink(&runtime, "part-turn-1-draft-line").to_lowercase().starts_with("#a29d8f"));
+}
+
+#[test]
+fn both_landings_are_two_muted_lines_and_no_actions() {
+    let runtime = scene(demo::dispatch_landed_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("Applied"), "{text}");
+    assert!(text.contains("01m9issue · #7"), "{text}");
+    assert!(!text.contains("github.com"), "{text}");
+    let verbs = labels(&runtime);
+    assert!(!verbs.iter().any(|label| label == "Apply" || label == "Open draft"), "{verbs:?}");
+    assert!(top(&runtime, "part-turn-1-draft-line") > top(&runtime, "part-turn-1-applied"));
+}
+
+#[test]
+fn a_refused_apply_names_two_paths_with_danger_on_the_list_only() {
+    let runtime = scene(demo::dispatch_apply_refused_scene);
+    let text = shown(&runtime);
+    let sentence = "the project has uncommitted changes on paths this dispatch also changes: src/retry.rs, docs/retries.md";
+    assert!(text.contains(sentence), "{text}");
+    assert_eq!(text.matches(sentence).count(), 1, "one sentence, not two: {text}");
+    let overlap = element(&runtime, "part-turn-1-overlap");
+    assert_eq!(overlap.text.as_deref(), Some(sentence));
+    assert!(ink(&runtime, "part-turn-1-overlap").to_lowercase().starts_with("#a29d8f"),
+        "the sentence itself stays muted");
+    let split = monkey::state::overlap_sentence(sentence).expect("the daemon's sentence");
+    assert_eq!(&split.text[split.paths_at..], "src/retry.rs, docs/retries.md");
+    assert!(!split.text[..split.paths_at].contains("src/retry.rs"));
+    let verbs = labels(&runtime);
+    assert!(verbs.contains(&"Apply".to_string()), "applied stays false, so the action remains");
+    assert!(verbs.contains(&"Open draft".to_string()));
+    assert!(!verbs.iter().any(|label| label == "Retry"));
+    assert!(top(&runtime, "part-turn-1-overlap") > top(&runtime, "part-turn-1-apply"),
+        "the refusal sits under the actions");
+}
+
+#[test]
+fn a_refused_pull_names_the_daemon_error_and_the_action_is_the_retry() {
+    let runtime = scene(demo::dispatch_pull_refused_scene);
+    let text = shown(&runtime);
+    assert!(text.contains("cannot push feat/queue: permission denied"), "{text}");
+    assert!(ink(&runtime, "part-turn-1-pull-refused").to_lowercase().starts_with("#a29d8f"));
+    let verbs = labels(&runtime);
+    assert!(verbs.contains(&"Open draft".to_string()), "{verbs:?}");
+    assert!(verbs.contains(&"Apply".to_string()));
+    assert!(!verbs.iter().any(|label| label == "Retry"), "{verbs:?}");
+    assert!(top(&runtime, "part-turn-1-pull-refused") > top(&runtime, "part-turn-1-draft"));
+}
+
+#[test]
+fn already_applied_is_the_applied_line_not_an_error() {
+    let mut runtime = scene(demo::dispatch_actions_scene);
+    runtime.update(|state, _| {
+        state.record_landing("dispatch-1", monkey::state::LandingKind::Apply, Err(monkey::state::LandingRefusal {
+            status: 409,
+            error: "dispatch dispatch-1 was already applied".into(),
+        }));
+    });
+    runtime.frame(0.0);
+    let text = shown(&runtime);
+    assert!(text.contains("Applied"), "{text}");
+    assert!(!text.contains("was already applied"), "{text}");
+    let verbs = labels(&runtime);
+    assert!(!verbs.iter().any(|label| label == "Apply"), "{verbs:?}");
+    assert!(verbs.contains(&"Open draft".to_string()));
+    let dispatch = runtime.state.snapshot.captains.iter().flat_map(|captain| &captain.threads)
+        .find_map(|thread| thread.live.dispatches.get("dispatch-1")).expect("the dispatch");
+    assert!(dispatch.applied);
+    assert!(dispatch.pull.is_none(), "apply does not open a draft");
+}
+
+/// A missing branch is the daemon's refusal, not a reason to hide the actions.
+#[test]
+fn a_settled_result_with_no_branch_still_shows_the_actions_and_the_refusal() {
+    let mut runtime = scene(demo::dispatch_actions_scene);
+    assert!(labels(&runtime).contains(&"Apply".to_string()));
+    assert!(labels(&runtime).contains(&"Open draft".to_string()));
+    runtime.update(|state, _| {
+        state.record_landing("dispatch-1", monkey::state::LandingKind::Apply, Err(monkey::state::LandingRefusal {
+            status: 400,
+            error: "dispatch dispatch-1 settled without a branch, so there is nothing to apply".into(),
+        }));
+    });
+    runtime.frame(0.0);
+    let text = shown(&runtime);
+    assert!(text.contains("settled without a branch, so there is nothing to apply"), "{text}");
+    assert!(labels(&runtime).contains(&"Apply".to_string()), "the action is the retry");
+    assert!(ink(&runtime, "part-turn-1-apply-refused").to_lowercase().starts_with("#a29d8f"));
+    let dispatch = runtime.state.snapshot.captains.iter().flat_map(|captain| &captain.threads)
+        .find_map(|thread| thread.live.dispatches.get("dispatch-1")).expect("the dispatch");
+    assert!(!dispatch.applied);
+}
