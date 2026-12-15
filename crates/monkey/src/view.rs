@@ -65,8 +65,9 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .min_w(0.0)
-            .fill(theme::ground())
-            .child(sidebar_controls(s))
+            // The conversation is the raised surface. The rail stays on the ground, one step
+            // below it, so the two read as layers and not as one flat sheet.
+            .fill(theme::panel())
             .child(page(s)),
     );
     if s.palette.is_some() {
@@ -75,43 +76,9 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     screen
 }
 
-fn sidebar_controls(s: &State) -> El {
-    let rail_label = if s.rail_open { "Close bots sidebar" } else { "Open bots sidebar" };
-    let plan_label = if s.plan_open { "Close plan sidebar" } else { "Open plan sidebar" };
-    row().key("sidebar-controls").w_full().px(12.0).pt(8.0).gap(12.0)
-        .child(row().key("toggle-rail").role("button").label(rail_label).expanded(s.rail_open)
-            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.rail_open = !s.rail_open)
-            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
-                    s.rail_open = !s.rail_open;
-                    true
-                } else { false }
-            })
-            .child(text(rail_label).font(theme::SMALL).color(theme::muted())))
-        .child(row().key("toggle-plan").role("button").label(plan_label).expanded(s.plan_open)
-            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.plan_open = !s.plan_open)
-            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
-                    s.plan_open = !s.plan_open;
-                    true
-                } else { false }
-            })
-            .child(text(plan_label).font(theme::SMALL).color(theme::muted())))
-        .child(row().key("open-settings").role("button").label("Settings").focusable(true).tab_always(true)
-            .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.open_settings())
-            .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
-                    s.open_settings(); true
-                } else { false }
-            })
-            .child(text("Settings").font(theme::SMALL).color(theme::muted())))
-}
-
 /// The rail: the mark and the wordmark, then the conversations — a whisper of names on the
-/// ground, no border, no fill. The open item's mark is the only ornament the rail carries.
+/// ground, one step below the conversation, with a hairline between them. The open item
+/// carries a graphite step and the banana mark.
 fn rail(s: &State) -> El {
     let mut rows = col()
         .key("rail-rows")
@@ -212,6 +179,8 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
+        .fill(if active { theme::panel() } else { theme::clear() })
+        .hover_fill(theme::panel())
         .on_press(move |s: &mut State| s.open_captain(&id));
     item = item.child(turn_glyph(&format!("captain-{}-turn", captain.id), captain.turn));
     if has_work {
@@ -266,6 +235,8 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
+        .fill(if active { theme::panel() } else { theme::clear() })
+        .hover_fill(theme::panel())
         .on_press(move |s: &mut State| s.open_bot(&id));
     let avatar = match s.avatars.get(&bot.id) {
         Some((_, image)) if image.size().is_some() => el()
@@ -918,7 +889,7 @@ fn thread(s: &State) -> El {
         .shrink()
         .min_h(0.0)
         .min_w(0.0)
-        .fill(theme::ground())
+        .fill(theme::panel())
         .child(transcript(s))
         .child(composer(s));
 
@@ -927,7 +898,7 @@ fn thread(s: &State) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(theme::ground())
+        .fill(theme::panel())
         .child(content);
     if s.plan_open && let Some(plan) = &s.snapshot.plan {
         page = page.child(plan_panel(plan));
@@ -1213,7 +1184,7 @@ fn quiet_action(key: &str, label: &str) -> El {
 fn you_line(key: &str) -> El {
     text("You")
         .key(format!("{key}-author"))
-        .font(theme::SMALL)
+        .font(theme::YOU)
         .color(theme::text())
         .w_full()
         .wrap()
@@ -2222,7 +2193,11 @@ fn palette(s: &State) -> El {
     let Some(palette) = &s.palette else {
         return col();
     };
-    let items = palette.items(&s.snapshot.captains);
+    let items = palette.items(&s.snapshot.captains, s.places());
+    // The first captain, when the places are also showing: a breath before it, so the
+    // destinations read as their own group and Settings is the first thing the eye finds.
+    let first_talk = items.iter().position(|command| command.is_talk());
+    let grouped = first_talk.is_some_and(|at| at > 0);
     let mut card = col()
         .key("palette")
         .w(520.0)
@@ -2267,13 +2242,17 @@ fn palette(s: &State) -> El {
             .gap(8.0)
             .center_y()
             .radius(theme::RADIUS_CONTROL)
-            .fill(if selected { theme::selected() } else { theme::clear() })
+            .fill(if selected { theme::raised() } else { theme::clear() })
+            .hover_fill(theme::raised())
             .on_press(move |s: &mut State| {
                 if let Some(palette) = &mut s.palette {
                     palette.selected = index;
                 }
                 s.run_palette();
             });
+        if grouped && first_talk == Some(index) {
+            item = item.mt(10.0);
+        }
         if selected {
             item = item.child(
                 el()

@@ -637,28 +637,78 @@ pub enum Page {
     Bot(String),
 }
 
-/// One thing the palette can do: open the conversation with a captain.
+/// One thing the palette can do. The window's own places come first, as a group, and the
+/// captains follow in the order they arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    Settings,
+    Activity,
+    ToggleRail,
+    TogglePlan,
+    Talk(String),
+}
+
+/// One row of the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCommand {
-    pub captain: String,
+    pub action: PaletteAction,
     pub label: String,
 }
 
-/// The palette's commands, in the order the captains arrived.
-pub fn commands(captains: &[CaptainView]) -> Vec<PaletteCommand> {
-    captains
-        .iter()
-        .map(|captain| PaletteCommand {
-            captain: captain.id.clone(),
-            label: format!("Talk to {}", captain.name),
-        })
-        .collect()
+impl PaletteCommand {
+    /// A captain, rather than one of the window's own places.
+    pub fn is_talk(&self) -> bool {
+        matches!(self.action, PaletteAction::Talk(_))
+    }
 }
 
-/// The commands whose label holds what was typed, in palette order.
-pub fn matching(query: &str, captains: &[CaptainView]) -> Vec<PaletteCommand> {
+/// Whether the two sidebars are open, so a toggle says what it will do.
+#[derive(Debug, Clone, Copy)]
+pub struct Places {
+    pub rail_open: bool,
+    pub plan_open: bool,
+}
+
+/// The palette's commands: the window's places, then a captain each, in arrival order.
+pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
+    let mut commands = vec![
+        PaletteCommand {
+            action: PaletteAction::Settings,
+            label: "Settings".to_string(),
+        },
+        PaletteCommand {
+            action: PaletteAction::Activity,
+            label: "Activity".to_string(),
+        },
+        PaletteCommand {
+            action: PaletteAction::ToggleRail,
+            label: if places.rail_open {
+                "Close bots sidebar".to_string()
+            } else {
+                "Open bots sidebar".to_string()
+            },
+        },
+        PaletteCommand {
+            action: PaletteAction::TogglePlan,
+            label: if places.plan_open {
+                "Close plan sidebar".to_string()
+            } else {
+                "Open plan sidebar".to_string()
+            },
+        },
+    ];
+    commands.extend(captains.iter().map(|captain| PaletteCommand {
+        action: PaletteAction::Talk(captain.id.clone()),
+        label: format!("Talk to {}", captain.name),
+    }));
+    commands
+}
+
+/// The commands whose label holds what was typed, in palette order. A command that is not
+/// matched is not in the list.
+pub fn matching(query: &str, captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
     let query = query.trim().to_lowercase();
-    commands(captains)
+    commands(captains, places)
         .into_iter()
         .filter(|command| query.is_empty() || command.label.to_lowercase().contains(&query))
         .collect()
@@ -680,8 +730,8 @@ impl Palette {
     }
 
     /// The rows to draw, and which of them is selected after the query changed.
-    pub fn items(&self, captains: &[CaptainView]) -> Vec<PaletteCommand> {
-        matching(&self.query.text, captains)
+    pub fn items(&self, captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
+        matching(&self.query.text, captains, places)
     }
 }
 
@@ -2665,10 +2715,11 @@ impl State {
     /// Moves the palette's selection by `step`, clamped to the rows there are.
     pub fn move_palette(&mut self, step: isize) {
         let captains = self.snapshot.captains.clone();
+        let places = self.places();
         let Some(palette) = &mut self.palette else {
             return;
         };
-        let count = palette.items(&captains).len();
+        let count = palette.items(&captains, places).len();
         if count == 0 {
             palette.selected = 0;
             return;
@@ -2681,10 +2732,17 @@ impl State {
     /// The command under the palette's selection, if the palette is open.
     pub fn chosen(&self) -> Option<PaletteCommand> {
         let palette = self.palette.as_ref()?;
-        let items = palette.items(&self.snapshot.captains);
+        let items = palette.items(&self.snapshot.captains, self.places());
         items
             .get(palette.selected.min(items.len().saturating_sub(1)))
             .cloned()
+    }
+
+    pub fn places(&self) -> Places {
+        Places {
+            rail_open: self.rail_open,
+            plan_open: self.plan_open,
+        }
     }
 
     /// Runs the command under the palette's selection and closes it.
@@ -2693,7 +2751,13 @@ impl State {
             return;
         };
         self.palette = None;
-        self.open_captain(&command.captain);
+        match command.action {
+            PaletteAction::Settings => self.open_settings(),
+            PaletteAction::Activity => self.goto(Page::Activity),
+            PaletteAction::ToggleRail => self.rail_open = !self.rail_open,
+            PaletteAction::TogglePlan => self.plan_open = !self.plan_open,
+            PaletteAction::Talk(id) => self.open_captain(&id),
+        }
     }
 }
 
@@ -2717,13 +2781,31 @@ mod tests {
                 turn: TurnState::Idle,
             },
         ];
-        let labels: Vec<String> = matching("", &captains)
+        let closed = Places { rail_open: false, plan_open: false };
+        let labels: Vec<String> = matching("", &captains, closed)
             .into_iter()
             .map(|command| command.label)
             .collect();
-        assert_eq!(labels, ["Talk to monkey", "Talk to reviewer"]);
-        assert_eq!(matching("review", &captains).len(), 1);
-        assert!(matching("nothing like this", &captains).is_empty());
+        assert_eq!(
+            labels,
+            [
+                "Settings",
+                "Activity",
+                "Open bots sidebar",
+                "Open plan sidebar",
+                "Talk to monkey",
+                "Talk to reviewer",
+            ]
+        );
+        assert_eq!(matching("review", &captains, closed).len(), 1);
+        assert!(matching("nothing like this", &captains, closed).is_empty());
+        assert_eq!(
+            matching("set", &captains, closed)
+                .iter()
+                .map(|command| command.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Settings"]
+        );
     }
 
     #[test]
