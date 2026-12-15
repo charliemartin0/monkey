@@ -153,7 +153,7 @@ fn escape_cancels_a_settings_rerun_and_writes_nothing() {
         restarts: Mutex::new(0),
     });
     let mut rt = runtime(fake.clone());
-    rt.click("open-settings");
+    rt.state.open_settings();
     rt.frame(0.0);
     rt.click("settings-setup");
     wait(&mut rt.state, |state| state.setup.is_some());
