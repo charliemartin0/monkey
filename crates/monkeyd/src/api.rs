@@ -439,7 +439,17 @@ impl Api {
             // --- live -----------------------------------------------------
             ("GET", ["projects", id, "live"]) => {
                 let live = use_cases::live_project(self.store(), &self.live, id)?;
-                Ok(Response::ok(&live_project_json(&live)))
+                let dispatches = use_cases::dispatches(self.store())?;
+                let mut value = live_project_json(&live);
+                if let Some(threads) = value["threads"].as_array_mut() {
+                    for row in threads {
+                        let thread = row["id"].as_str().unwrap_or_default();
+                        row["dispatches"] = json!(dispatches.iter()
+                            .filter(|dispatch| dispatch.thread().is_some_and(|id| id.as_str() == thread))
+                            .map(dispatch_json).collect::<Vec<_>>());
+                    }
+                }
+                Ok(Response::ok(&value))
             }
 
             // --- issues ---------------------------------------------------
