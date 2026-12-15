@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use monkey::demo;
 use monkey::state::{Link, State};
+use monkey::theme;
 use rune::{Env, Runtime};
 
 fn scene(setup: fn(&mut State)) -> Runtime<State> {
@@ -57,6 +58,19 @@ fn settled_result_disclosures_open_inline_without_repeating_questions() {
     assert!(shown(&runtime).contains("The retry path was examined"));
 }
 
+fn rect(runtime: &Runtime<State>, key: &str) -> [f32; 4] {
+    runtime.elements().into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .map(|element| element.rect)
+        .unwrap_or_else(|| panic!("no element {key} in the tree"))
+}
+
+fn gap(runtime: &Runtime<State>, above: &str, below: &str) -> f32 {
+    let above = rect(runtime, above);
+    let below = rect(runtime, below);
+    below[1] - (above[1] + above[3])
+}
+
 fn top(runtime: &Runtime<State>, key: &str) -> f32 {
     runtime.elements().into_iter()
         .find(|element| !element.exiting && element.key.as_deref() == Some(key))
@@ -92,6 +106,51 @@ fn an_attached_dispatch_keeps_its_turn_and_is_not_repeated() {
     assert_eq!(text.matches("Reviewed the queue worker").count(), 1, "{text}");
     assert!(top(&runtime, "part-turn-1") > top(&runtime, "entry-turn"),
         "the attached dispatch stays inside its turn");
+}
+
+#[test]
+fn turn_rhythm_separates_by_air_and_identity_not_a_container() {
+    let runtime = scene(demo::turns_scene);
+    let near = |actual: f32, want: f32, what: &str| {
+        assert!((actual - want).abs() < 1.0, "{what}: {actual} against {want}");
+    };
+    near(gap(&runtime, "part-person-0", "entry-turn-attribution"), theme::TURN_GAP, "the scan gap");
+    near(gap(&runtime, "entry-turn-attribution", "part-turn-0"), theme::ATTR_GAP, "the name on its body");
+    near(gap(&runtime, "entry-person-author", "part-person-0"), theme::ATTR_GAP, "You on its body");
+    near(gap(&runtime, "part-turn-0", "part-turn-1"), theme::TURN_GAP, "a dispatch under its turn");
+    near(gap(&runtime, "entry-turn", "proposal-prop-turns"), theme::TURN_GAP, "a proposal ask");
+    near(gap(&runtime, "proposal-prop-turns", "entry-live-1"), theme::TURN_GAP, "the live turn");
+    assert_eq!(theme::TURN_GAP, theme::PART_GAP * 2.0, "between turns is double the breath inside");
+    const _: () = assert!(theme::ATTR_GAP < theme::PART_GAP);
+
+    let text_of = |key: &str| {
+        runtime.elements().into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+    };
+    let ink = |key: &str| {
+        runtime.elements().into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .and_then(|element| element.text_color)
+            .map(|color| color.hex())
+            .unwrap_or_default()
+    };
+    assert_eq!(text_of("entry-person-author").as_deref(), Some("You"));
+    assert!(ink("entry-person-author").to_lowercase().starts_with("#fff5dc"), "You is cream");
+    assert!(ink("entry-turn-author").to_lowercase().starts_with("#a29d8f"), "the bot stays muted");
+    assert!(ink("part-person-0").to_lowercase().starts_with("#fff5dc"));
+    assert!(ink("part-turn-0").to_lowercase().starts_with("#fff5dc"), "both bodies are cream");
+    assert_eq!(rect(&runtime, "part-person-0")[0], rect(&runtime, "part-turn-0")[0], "one left edge");
+    assert_eq!(rect(&runtime, "entry-person-author")[0], rect(&runtime, "entry-turn-sigil")[0], "the sigil starts where You starts");
+    assert!(runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-person-sigil")));
+    assert!(runtime.elements().into_iter().any(|element| !element.exiting && element.key.as_deref() == Some("entry-live-1-sigil")), "the live turn keeps the sigil");
+    for key in ["entry-person", "entry-turn", "entry-live-1", "proposal-prop-turns"] {
+        let element = runtime.elements().into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is drawn"));
+        assert_eq!(element.fill.a, 0.0, "{key} has no fill");
+        assert!(element.border_color.is_none(), "{key} has no border");
+    }
 }
 
 #[test]

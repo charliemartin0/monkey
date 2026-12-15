@@ -1080,6 +1080,93 @@ ask for the diff when the summary is ambiguous, ask for a name when a change has
 ask which audience a change is for when the answer changes the sentence, but it will not ask \
 twice about the same thing and it will not ask for anything it can read for itself.";
 
+/// One conversation the rhythm is read against: two settled turns, a dispatch under the
+/// bot's turn, a proposal ask for this thread, and a live turn still being written.
+pub fn turns_scene(state: &mut State) {
+    use crate::state::{ConversationDispatch, ConversationResult};
+    state.page = Page::Thread;
+    state.thread = "turns-thread".into();
+    state.rail_open = false;
+    state.plan_open = false;
+    let dispatch = ConversationDispatch {
+        id: "dispatch-turns".into(),
+        bot: "jo".into(),
+        project: "queue".into(),
+        state: "settled".into(),
+        reason: None,
+        result: Some(ConversationResult {
+            summary: "Reviewed the queue worker and left the retry limit where the soak put it.".into(),
+            ..ConversationResult::default()
+        }),
+    };
+    let mut thread = ThreadView {
+        id: "turns-thread".into(),
+        title: String::new(),
+        entries: vec![
+            EntryView {
+                id: "person".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text(
+                    "Hold the soak at twelve thousand connections and tell me which limit gives way first, before Friday's release goes out.".into(),
+                )],
+            },
+            EntryView {
+                id: "turn".into(),
+                role: "captain".into(),
+                parts: vec![
+                    PartView::Text(
+                        "Taking the connection table first, then the retry path. The soak log from yesterday already shows the lease slipping once the table passes nine thousand, and the worker starts parking calls instead of failing them. I want the limit that moves first named in one sentence, with the count beside it, before anyone treats Friday's release as ready. PyLines grounded the ingest numbers so we can hold them against this run rather than against the plan.".into(),
+                    ),
+                    PartView::Tool {
+                        call: "call-turns".into(),
+                        name: "monkey.dispatch".into(),
+                        command: String::new(),
+                        output: vec![r#"{"id":"dispatch-turns","state":"settled"}"#.into()],
+                        done: true,
+                    },
+                ],
+            },
+        ],
+        live: LiveView {
+            entry: "live-1".into(),
+            state: TurnState::Working,
+            text: "The soak is past eight thousand connections, and the retry table is the first thing to move.".into(),
+            streaming: true,
+            ..LiveView::default()
+        },
+    };
+    thread.live.dispatches.insert(dispatch.id.clone(), dispatch);
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(),
+        name: "monkey".into(),
+        turn: TurnState::Working,
+        threads: vec![thread],
+    });
+    state.snapshot.asks.push(AskView {
+        id: "ask-turns".into(),
+        captain: "monkey".into(),
+        thread: "turns-thread".into(),
+        question: "Create a bot for the release note".into(),
+        detail: None,
+        options: vec!["Accept".into(), "Dismiss".into()],
+        approval: false,
+        opened_at: "14:08".into(),
+        resolution: AskResolution::Open,
+        proposal: Some(ProposalView {
+            id: "prop-turns".into(),
+            name: "release notes".into(),
+            charter: "Writes the release note from what landed, not from what was planned.".into(),
+            evidence: vec![CitationView {
+                line: "wrote the note by hand in this thread".into(),
+                thread: "turns-thread".into(),
+                at: "14:02".into(),
+            }],
+            state: ProposalState::Open,
+            pattern: "release-notes".into(),
+        }),
+    });
+}
+
 /// The charter a proposal drafts, word for word what the bot would be created with.
 const PROPOSAL_CHARTER: &str = "Writes the release note from what landed, not from what was \
 planned. It reads the merged pull requests and the issues they closed, drafts the paragraph a \

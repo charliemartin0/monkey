@@ -3,8 +3,9 @@
 //!
 //! No header bar and no borders on the chrome: the rail is a whisper on the ground, the page
 //! is the window itself with one centred column of prose in it, and the composer belongs to
-//! the column — the same width, the same centre. Who is speaking is a muted line of
-//! attribution above the captain's words, never a badge or a card.
+//! the column — the same width, the same centre. Who is speaking is an attribution line,
+//! never a badge or a card: the person's is "You" in cream, with no sigil; the bot's leads
+//! with its own sigil and a muted name. The body stays cream on the one column edge.
 
 use rune::tok::motion;
 use rune::{Cx, El, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
@@ -935,7 +936,7 @@ fn thread(s: &State) -> El {
 }
 
 fn transcript(s: &State) -> El {
-    let mut entries = col().key("entries").w_full().gap(theme::ENTRY_GAP);
+    let mut entries = col().key("entries").w_full().gap(theme::TURN_GAP);
     // The page title belongs to the content: the root's conversation is the wordmark, and any
     // other conversation is named by its bot, so a page with the rail closed still says where
     // the person is. The name is the daemon's; nothing is derived from an id.
@@ -956,9 +957,11 @@ fn transcript(s: &State) -> El {
                 .color(theme::muted()),
         );
     }
-    let author = s.shown_captain().map(|captain| captain.name.clone());
+    let captain = s.shown_captain();
+    let author = captain.map(|captain| captain.name.clone());
+    let bot_id = captain.map(|captain| captain.id.clone());
     for entry in said {
-        entries = entries.child(entry_block(s, shown, entry, author.as_deref()));
+        entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
     }
     // The reply in flight follows the transcript. It is never drawn in place of a person's row:
     // that row stays in `said` until the store's own copy replaces it.
@@ -1014,26 +1017,38 @@ fn transcript(s: &State) -> El {
         )
 }
 
-/// One entry: the person's words come as prose; the captain's words carry a muted line of
-/// attribution above them, the way a letter is signed at the start; a routine is one muted
-/// line. A captain's live entry carries the activity mark beside its attribution — the
-/// entry's id is the join key the engine's stream addresses, so the block that settles is
-/// the block that streamed: same keys, same width, the mark simply stops.
-fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author: Option<&str>) -> El {
+/// One entry: the person's words are signed "You" in cream, with no sigil; the bot's words
+/// are signed with its sigil and a muted name, the way a letter is signed at the start; a
+/// routine is one muted line. The name sits in the body's own margin. A dispatch filed from
+/// the turn takes the same air above it as a turn, so it never reads as another paragraph.
+/// A captain's live entry carries the activity mark beside its attribution — the entry's id
+/// is the join key the engine's stream addresses, so the block that settles is the block
+/// that streamed: same keys, same width, the mark simply stops.
+fn entry_block(
+    s: &State,
+    shown: Option<&ThreadView>,
+    entry: &EntryView,
+    author: Option<&str>,
+    bot_id: Option<&str>,
+) -> El {
     let routine = entry.role == "routine";
+    let person = entry.role == "person";
+    let captain = entry.role == "captain";
     let live = shown.is_some_and(|thread| thread.live.entry == entry.id);
-    let running = live
-        && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
-    let mut block = col()
-        .key(format!("entry-{}", entry.id))
-        .w_full()
-        .gap(theme::PART_GAP);
-    if entry.role == "captain" {
-        block = block.child(attribution(entry, author, live, running));
+    let running = live && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
+    let signed = person || captain;
+    let mut block = col().key(format!("entry-{}", entry.id)).w_full();
+    if captain {
+        block = block.child(attribution(entry, author, bot_id, live, running));
+    } else if person {
+        block = block.child(you_line(&format!("entry-{}", entry.id)));
     }
     for (index, part) in entry.parts.iter().enumerate() {
         let key = format!("part-{}-{index}", entry.id);
-        block = block.child(if routine {
+        let dispatch = dispatch_id(part)
+            .and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
+        let filed = dispatch.is_some();
+        let drawn = if routine {
             match part {
                 crate::state::PartView::Text(line) => text(line.clone())
                     .key(key)
@@ -1043,22 +1058,28 @@ fn entry_block(s: &State, shown: Option<&ThreadView>, entry: &EntryView, author:
                     .wrap(),
                 other => crate::parts::draw(other, &key),
             }
-        } else if entry.role == "person" {
+        } else if person {
             crate::parts::draw_in(part, &key, theme::LEAD)
+        } else if let Some(dispatch) = dispatch {
+            dispatch_block(s, &key, dispatch)
         } else {
             match part {
                 PartView::Tool { command, output, .. } => {
-                    let dispatch = dispatch_id(part)
-                        .and_then(|id| shown.and_then(|thread| thread.live.dispatches.get(&id)));
-                    if let Some(dispatch) = dispatch {
-                        dispatch_block(s, &key, dispatch)
-                    } else {
-                        crate::parts::tool(&key, command, output, s.tool_expanded(&key), true)
-                    }
-                },
+                    crate::parts::tool(&key, command, output, s.tool_expanded(&key), true)
+                }
                 other => crate::parts::draw(other, &key),
             }
-        });
+        };
+        let upper = if filed {
+            theme::TURN_GAP
+        } else if signed && index == 0 {
+            theme::ATTR_GAP
+        } else if index > 0 {
+            theme::PART_GAP
+        } else {
+            0.0
+        };
+        block = block.child(if upper > 0.0 { drawn.mt(upper) } else { drawn });
     }
     block
 }
@@ -1175,33 +1196,55 @@ fn quiet_action(key: &str, label: &str) -> El {
         .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
 }
 
-/// The captain's attribution line: who is speaking, and — when the entry is the live one —
-/// the activity mark at the line's right end: a small dot that breathes while the stream
-/// writes into this block and goes still the moment the turn settles. The dot rides inside
-/// the line's own height, so mounting it moves nothing above or below it, holding it still
-/// moves nothing either, and the line's left edge never travels.
-fn attribution(entry: &EntryView, author: Option<&str>, live: bool, running: bool) -> El {
-    activity_line(&format!("entry-{}", entry.id), author, live, running)
+/// The person's attribution: the word "You", in cream, on the column's edge. No sigil —
+/// the brighter ink is the mark, and a second mark would say the person is a bot.
+fn you_line(key: &str) -> El {
+    text("You")
+        .key(format!("{key}-author"))
+        .font(theme::SMALL)
+        .color(theme::text())
+        .w_full()
+        .wrap()
 }
 
-/// An attribution line under a stable key: who is speaking, and — when the block is a live
-/// one — the activity mark at the line's right end. Shared by the scene path (a hand-built
-/// entry with an id) and the wired path (the daemon's stream, which has no entry id yet).
-fn activity_line(key: &str, author: Option<&str>, live: bool, running: bool) -> El {
+/// The bot's attribution line: its sigil, then who is speaking, and — when the entry is
+/// the live one — the activity mark at the line's right end: a small dot that breathes
+/// while the stream writes into this block and goes still the moment the turn settles.
+/// The dot rides inside the line's own height, so mounting it moves nothing above or below
+/// it, holding it still moves nothing either, and the line's left edge never travels.
+fn attribution(
+    entry: &EntryView,
+    author: Option<&str>,
+    bot_id: Option<&str>,
+    live: bool,
+    running: bool,
+) -> El {
+    activity_line(&format!("entry-{}", entry.id), author, bot_id, live, running)
+}
+
+/// An attribution line under a stable key: the bot's sigil, who is speaking, and — when
+/// the block is a live one — the activity mark at the line's right end. Shared by the
+/// scene path (a hand-built entry with an id) and the wired path (the daemon's stream,
+/// which has no entry id yet). The body under this line starts at the same left edge as
+/// the sigil, not under the name.
+fn activity_line(key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
     let mut line = row()
         .key(format!("{key}-attribution"))
         .w_full()
         .gap(7.0)
-        .center_y()
-        .child(
-            text(author.unwrap_or("the captain"))
-                .key(format!("{key}-author"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        );
+        .center_y();
+    if let Some(id) = bot_id {
+        line = line.child(crate::sigil::sigil(id).key(format!("{key}-sigil")));
+    }
+    line = line.child(
+        text(author.unwrap_or("the captain"))
+            .key(format!("{key}-author"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
     if live {
         let mut mark = canvas_with(move |size, _scale| {
             let [width, height] = size;
@@ -1230,7 +1273,9 @@ fn activity_line(key: &str, author: Option<&str>, live: bool, running: bool) -> 
 /// are one block — same key, same width, same place — and the mark is the only thing that
 /// stops. A daemon that names no entry falls back to keys of the live row's own.
 fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
-    let author = s.shown_captain().map(|captain| captain.name.clone());
+    let captain = s.shown_captain();
+    let author = captain.map(|captain| captain.name.clone());
+    let bot_id = captain.map(|captain| captain.id.clone());
     let base = if row.entry.is_empty() {
         "live-row".to_string()
     } else {
@@ -1239,8 +1284,8 @@ fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
     let mut block = col()
         .key(base.clone())
         .w_full()
-        .gap(theme::PART_GAP)
-        .child(activity_line(&base, author.as_deref(), true, row.running));
+        .child(activity_line(&base, author.as_deref(), bot_id.as_deref(), true, row.running));
+    let mut followed = false;
     if !row.text.trim().is_empty() {
         // The words sit where the stored entry's first part sits, under the same key.
         let key = if row.entry.is_empty() {
@@ -1254,8 +1299,10 @@ fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
                 .font(theme::BODY)
                 .color(theme::text())
                 .w_full()
-                .wrap(),
+                .wrap()
+                .mt(theme::ATTR_GAP),
         );
+        followed = true;
     }
     for (index, tool) in row.tools.iter().enumerate() {
         let line = if tool.name.is_empty() {
@@ -1269,6 +1316,8 @@ fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
             format!("live-tool-{}", tool.call)
         };
         let opened = !tool.call.is_empty() && s.live_expanded(&tool.call);
+        let gap = if followed { theme::PART_GAP } else { theme::ATTR_GAP };
+        followed = true;
         block = block.child(match (opened, s.live_output(&tool.call)) {
             // Opened and answered: the whole output, grown in place beside the tail's top.
             (true, Some(output)) => crate::parts::live_tool(
@@ -1290,7 +1339,7 @@ fn live_block(s: &State, row: &crate::state::LiveRow) -> El {
                 opened,
                 !tool.call.is_empty(),
             ),
-        });
+        }.mt(gap));
     }
     block
 }

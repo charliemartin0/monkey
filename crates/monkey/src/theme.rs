@@ -115,10 +115,15 @@ pub const SIDE_W: f32 = 216.0;
 pub const MEASURE: f32 = 600.0;
 /// The air the reading column keeps on either side, at the least.
 pub const MARGIN: f32 = 28.0;
-/// The gap between one entry and the next: what separates speakers is air, not lines.
-pub const ENTRY_GAP: f32 = 24.0;
-/// The gap between the parts of one entry: one breath, tighter than the one above.
-pub const PART_GAP: f32 = 10.0;
+/// The gap before a turn's attribution: what a scan finds. Exactly double the breath
+/// inside a turn, and a line and a half of body leading, so the boundary is air.
+pub const TURN_GAP: f32 = 32.0;
+/// The gap between the parts of one turn: one breath, half the air between turns.
+/// Less than a body line, so two parts still read as one thought.
+pub const PART_GAP: f32 = 16.0;
+/// The attribution sits in its body's own margin. Smaller than the leading inside a
+/// 12-on-17 name, so the name reads as the turn's first line, not a label in the gap.
+pub const ATTR_GAP: f32 = 4.0;
 /// How many running rows home shows before its rest is said in one line.
 pub const HOME_ROWS: usize = 5;
 /// How many waiting rows home holds on the first fold. The waiting rows are taller than
