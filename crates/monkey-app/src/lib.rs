@@ -6,6 +6,7 @@ pub mod live;
 pub mod ports;
 pub mod prompt;
 pub mod pulls;
+pub mod release;
 pub mod tail;
 pub mod use_cases;
 

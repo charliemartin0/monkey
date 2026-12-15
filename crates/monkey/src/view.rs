@@ -10,7 +10,10 @@
 use rune::tok::motion;
 use rune::{Cx, El, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
-use crate::state::{AskView, CaptainView, EntryView, IssueView, Page, PartView, PlanView, State, Status, ThreadView, TurnState};
+use crate::state::{
+    AskView, CaptainView, EntryView, IssueView, Page, PartView, PlanView, State, Status, ThreadView,
+    TurnState, UpdateNotice,
+};
 use crate::theme;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -68,6 +71,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             // The conversation is the raised surface. The rail stays on the ground, one step
             // below it, so the two read as layers and not as one flat sheet.
             .fill(theme::panel())
+            .children(update_strip(s))
             .child(page(s)),
     );
     if s.palette.is_some() {
@@ -408,6 +412,144 @@ fn ring(x: f32, y: f32, radius: f32, width: f32) -> Vec<[f32; 2]> {
     let mut points = disc(x, y, radius);
     points.extend(disc(x, y, radius - width).into_iter().rev());
     points
+}
+
+/// A published release, said in the ask's own voice and pinned above the column so a
+/// long transcript cannot scroll it away. No card, no fill, no accent: the question is
+/// the ask, and the path is the only thing accepting leaves behind.
+fn update_strip(s: &State) -> Option<El> {
+    let body = match &s.update {
+        UpdateNotice::None => return None,
+        UpdateNotice::Unreachable { message } => col()
+            .key("update")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text(message.clone())
+                    .key("update-unreachable")
+                    .font(theme::SMALL)
+                    .color(theme::danger())
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text("Dismiss")
+                    .key("update-dismiss")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .py(2.0)
+                    .on_press(|s: &mut State| s.dismiss_update()),
+            ),
+        UpdateNotice::Ask(offer) => {
+            let mut block = col().key("update").w_full().gap(2.0).child(
+                text(offer.question.clone())
+                    .key("update-question")
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            );
+            block = block.child(
+                text(offer.detail.clone())
+                    .key("update-detail")
+                    .font(theme::CODE)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+            block.child(
+                row()
+                    .key("update-options")
+                    .w_full()
+                    .pt(2.0)
+                    .gap(14.0)
+                    .child(
+                        text(offer.accept.clone())
+                            .key("update-accept")
+                            .font(theme::LABEL)
+                            .color(theme::muted())
+                            .py(3.0)
+                            .pr(6.0)
+                            .on_press(|s: &mut State| s.accept_update()),
+                    )
+                    .child(
+                        text(offer.decline.clone())
+                            .key("update-decline")
+                            .font(theme::LABEL)
+                            .color(theme::muted())
+                            .py(3.0)
+                            .pr(6.0)
+                            .on_press(|s: &mut State| s.decline_update()),
+                    ),
+            )
+        }
+        UpdateNotice::Staging => col().key("update").w_full().child(
+            text("Downloading the release and checking the checksum.")
+                .key("update-staging")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        ),
+        UpdateNotice::Ready { path } => col()
+            .key("update")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text("Ready to install. The running copy was not replaced.")
+                    .key("update-ready")
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text(path.clone())
+                    .key("update-path")
+                    .font(theme::CODE)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text("Dismiss")
+                    .key("update-dismiss")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .py(2.0)
+                    .on_press(|s: &mut State| s.dismiss_update()),
+            ),
+        UpdateNotice::Refused { message } => col()
+            .key("update")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text(message.clone())
+                    .key("update-refused")
+                    .font(theme::SMALL)
+                    .color(theme::danger())
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text("Dismiss")
+                    .key("update-dismiss")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .py(2.0)
+                    .on_press(|s: &mut State| s.dismiss_update()),
+            ),
+    };
+    Some(
+        row()
+            .key("update-strip")
+            .w_full()
+            .shrink()
+            .pt(20.0)
+            .pb(4.0)
+            .justify_center()
+            .child(col().key("update-column").w(theme::MEASURE).shrink().child(body)),
+    )
 }
 
 /// A daemon error: said in full at the top of the page, with the next step under it and a

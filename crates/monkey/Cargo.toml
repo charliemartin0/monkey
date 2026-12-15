@@ -15,5 +15,7 @@ name = "monkey"
 path = "src/main.rs"
 
 [dependencies]
+monkey-app = { path = "../monkey-app" }
 rune = { workspace = true }
 serde_json = { workspace = true }
+ureq = { workspace = true }
