@@ -23,6 +23,8 @@ struct Fixture {
     project: String,
     thread: String,
     captain: String,
+    root: String,
+    root_thread: String,
     release: Arc<AtomicBool>,
     answered: Arc<Mutex<Option<String>>>,
 }
@@ -49,6 +51,19 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
     });
     let roster = store.roster(project.id()).unwrap();
     let first = roster.first().expect("a project starts with a thread");
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .expect("the store makes the root bot");
+    let root_thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| named.bot == *root.id())
+        .expect("the root bot has a thread")
+        .thread;
     let dispatches = Arc::new(monkeyd::Dispatches::new(
         Arc::clone(&store),
         Arc::new(SystemClock),
@@ -70,6 +85,8 @@ fn fixture(tmp: &TempDir, mode: Mode) -> Fixture {
         project: project.id().as_str().to_string(),
         thread: first.thread.as_str().to_string(),
         captain: first.bot.as_str().to_string(),
+        root: root.id().as_str().to_string(),
+        root_thread: root_thread.as_str().to_string(),
         release,
         answered,
     }
@@ -227,7 +244,10 @@ impl Session for FakeTurn {
             (Mode::Tools, 4) if !self.engine.release.load(Ordering::SeqCst) => {
                 drop(step);
                 std::thread::sleep(wait.min(Duration::from_millis(10)));
-                return Ok(None);
+                return Ok(Some(EngineEvent::TextDelta {
+                    id: "msg-6".to_string(),
+                    text: "working ".to_string(),
+                }));
             }
             (Mode::Tools, 4) => {
                 *step = 5;
@@ -294,6 +314,89 @@ fn a_thread_with_no_turn_is_an_empty_live_answer_not_an_error() {
     assert_eq!(thread["live"]["text"], "");
     assert_eq!(thread["live"]["tools"].as_array().map(Vec::len), Some(0));
     assert_eq!(live["captains"][0]["status"], "idle");
+    let (status, row) = get(
+        &fixture.api,
+        &format!("/bots/{}/threads/{}/live", fixture.captain, fixture.thread),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(row, *thread, "the endpoint is exactly one project row");
+}
+
+#[test]
+fn a_projectless_root_thread_has_live_tool_and_settled_state() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, Mode::Tools);
+    let root = fixture.root.clone();
+    let thread = fixture.root_thread.clone();
+    let path = format!("/bots/{root}/threads/{thread}/live");
+    let (status, initial) = get(&fixture.api, &path);
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial["id"], thread);
+    assert_eq!(initial["bot"], root);
+    assert_eq!(initial["status"], "idle");
+    assert_eq!(initial["live"]["settled"], true);
+
+    let api = Arc::clone(&fixture.api);
+    let send_path = format!("/bots/{root}/threads/{thread}/messages");
+    let turn =
+        std::thread::spawn(move || call(&api, "POST", &send_path, r#"{"text":"count to forty"}"#));
+    let streamed = until(&fixture.api, &path, |row| {
+        row["live"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+            && row["live"]["message_id"].is_string()
+    });
+    assert_eq!(streamed["status"], "working");
+    let tool = &streamed["live"]["tools"][0];
+    assert_eq!(tool["call"], "call_1");
+    assert_eq!(tool["name"], "bash");
+    assert_eq!(tool["summary"], "seq 1 40");
+    assert_eq!(tool["lines"], 40);
+    let message_id = streamed["live"]["message_id"]
+        .as_str()
+        .expect("streaming block has a message id")
+        .to_string();
+
+    fixture.release.store(true, Ordering::SeqCst);
+    let (status, answer) = turn.join().unwrap();
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(answer["entries"][1]["id"], message_id);
+
+    let settled = until(&fixture.api, &path, |row| {
+        row["live"]["settled"] == true && row["status"] == "idle"
+    });
+    assert_eq!(settled["live"]["tools"].as_array().map(Vec::len), Some(0));
+    assert_eq!(settled["live"]["message_id"], Value::Null);
+
+    let (wrong_owner, _) = get(
+        &fixture.api,
+        &format!("/bots/{}/threads/{}/live", fixture.captain, thread),
+    );
+    assert_eq!(wrong_owner, 404);
+    let (missing, _) = get(&fixture.api, "/bots/nope/threads/nope/live");
+    assert_eq!(missing, 404);
+}
+
+#[test]
+fn a_projectless_thread_live_row_reports_open_asks_as_waiting() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, Mode::Ask);
+    let path = format!(
+        "/bots/{}/threads/{}/live",
+        fixture.root, fixture.root_thread
+    );
+    let api = Arc::clone(&fixture.api);
+    let send_path = format!(
+        "/bots/{}/threads/{}/messages",
+        fixture.root, fixture.root_thread
+    );
+    let turn =
+        std::thread::spawn(move || call(&api, "POST", &send_path, r#"{"text":"run echo hi"}"#));
+    let row = until(&fixture.api, &path, |row| row["open_asks"] == 1);
+    assert_eq!(row["status"], "waiting");
+    assert_eq!(row["live"]["settled"], false);
+    fixture.answered.lock().unwrap().replace("Approve".to_string());
+    assert_eq!(turn.join().unwrap().0, 201);
 }
 
 #[test]
