@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use monkey_domain::{
     Ask, Avatar, Bot, Dispatch, DispatchResult, Entry, Id, Issue, Plan, Project, Proposal, Routine,
-    Thread,
-    Timestamp,
+    Thread, Timestamp,
 };
 
 /// Millisecond time. Tests use a clock they control.
@@ -232,10 +231,7 @@ pub enum EngineEvent {
         summary: String,
     },
     /// What a running tool has printed so far, as a snapshot rather than a piece.
-    ToolUpdate {
-        call: String,
-        output: String,
-    },
+    ToolUpdate { call: String, output: String },
     /// A tool ran: what it was asked to do, and everything it printed.
     Tool {
         call: String,
@@ -474,6 +470,51 @@ pub enum ImageError {
     Unreadable(String),
     #[error("the image endpoint answered without a picture")]
     Empty,
+}
+
+/// One failing check on a linked pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCheck {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+}
+
+/// One comment on a linked pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+}
+
+/// What a poll read off one pull request. Closed ones are still a read; the
+/// watcher skips them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullSnapshot {
+    pub open: bool,
+    pub failing: Vec<PullCheck>,
+    pub comments: Vec<PullComment>,
+}
+
+/// What reading a linked pull request came back as. Unreadable is a result,
+/// not a crash: the watcher records it and asks once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullView {
+    Read(PullSnapshot),
+    Unreadable { repo: String, reason: String },
+}
+
+/// Reads one linked pull request. The implementation uses the machine's own
+/// `gh` auth and never puts a token in the result.
+pub trait PullReader: Send + Sync {
+    fn read(&self, url: &str) -> Result<PullView, PullError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PullError {
+    #[error("{0}")]
+    Failed(String),
 }
 
 #[derive(Debug, thiserror::Error)]

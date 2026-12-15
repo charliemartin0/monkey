@@ -223,6 +223,9 @@ pub struct Dispatch {
     cost: Option<f64>,
     result: Option<DispatchResult>,
     reason: Option<String>,
+    /// The issue this dispatch is working, when the person handed it one.
+    /// A later slice fills the pull request URL on that issue.
+    issue: Option<Id>,
 }
 
 impl Dispatch {
@@ -254,6 +257,7 @@ impl Dispatch {
             cost: None,
             result: None,
             reason: None,
+            issue: None,
         })
     }
 
@@ -353,6 +357,28 @@ impl Dispatch {
         self.reason.as_deref()
     }
 
+    /// The issue this dispatch is working, when one was named.
+    pub fn issue(&self) -> Option<&Id> {
+        self.issue.as_ref()
+    }
+
+    /// Links the dispatch to the issue it is working. The same issue twice is
+    /// fine; a different one is not. A later slice fills the pull request URL
+    /// on the issue, not here.
+    pub fn link_issue(&mut self, issue: Id) -> Result<(), DomainError> {
+        if let Some(existing) = &self.issue {
+            if existing != &issue {
+                return Err(DomainError::invalid(format!(
+                    "dispatch {} is already linked to issue {existing}",
+                    self.id
+                )));
+            }
+            return Ok(());
+        }
+        self.issue = Some(issue);
+        Ok(())
+    }
+
     /// Hands the work to the engine: queued becomes running.
     pub fn begin(&mut self, engine: DispatchEngine) -> Result<(), DomainError> {
         self.move_to(DispatchState::Running, &[DispatchState::Queued])?;
@@ -362,7 +388,11 @@ impl Dispatch {
 
     /// Records the subagent the engine spawned for it. Only meaningful while
     /// running; a finished dispatch keeps what it ended with.
-    pub fn bind(&mut self, agent: impl Into<String>, session_file: Option<String>) -> Result<(), DomainError> {
+    pub fn bind(
+        &mut self,
+        agent: impl Into<String>,
+        session_file: Option<String>,
+    ) -> Result<(), DomainError> {
         let agent = agent.into().trim().to_string();
         if agent.is_empty() {
             return Err(DomainError::invalid("a dispatch's agent cannot be empty"));
@@ -410,7 +440,11 @@ impl Dispatch {
     }
 
     /// Ends a dispatch that never settled, with the reason it did not.
-    pub fn fail(&mut self, reason: impl Into<String>, cost: Option<f64>) -> Result<(), DomainError> {
+    pub fn fail(
+        &mut self,
+        reason: impl Into<String>,
+        cost: Option<f64>,
+    ) -> Result<(), DomainError> {
         self.move_to(
             DispatchState::Failed,
             &[DispatchState::Queued, DispatchState::Running],

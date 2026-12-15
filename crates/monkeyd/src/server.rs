@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use monkey_app::{Clock, ProjectStore, use_cases};
+use monkey_app::{use_cases, Clock, ProjectStore};
 use monkey_fs::FsStore;
 
 use crate::api::Api;
@@ -121,6 +121,12 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         Arc::clone(&store_port),
         Arc::clone(&clock),
         crate::scheduler::TICK,
+    );
+    crate::scheduler::spawn_watch(
+        Arc::clone(&store_port),
+        Arc::clone(&clock),
+        Arc::new(crate::pulls::GhPulls),
+        crate::scheduler::PULL_TICK,
     );
     let api = Arc::new(Api {
         engine: Arc::clone(&binding) as Arc<dyn monkey_app::Engine>,

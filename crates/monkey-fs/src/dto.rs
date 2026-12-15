@@ -194,6 +194,9 @@ pub struct DispatchDto {
     /// Why it failed or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The issue this dispatch is working. Absent until a delegation names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
 }
 
 /// A settled dispatch's result, as the output schema promised it.
@@ -582,6 +585,22 @@ pub struct RoutineDto {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct IssueCommentDto {
+    pub id: String,
+    pub bot: String,
+    pub at: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PollNoticeDto {
+    pub key: String,
+    pub ask: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IssueDto {
     pub id: String,
     /// The captain that filed it. Absent in files written before a captain owned its issues;
@@ -592,6 +611,19 @@ pub struct IssueDto {
     pub status: String,
     #[serde(default)]
     pub body: String,
+    /// The bot working it. Absent until a dispatch assigns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Stored for a later slice. Nothing in this crate calls Jira.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ticket: Option<String>,
+    /// The linked pull request URL, filled by a later slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<IssueCommentDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<PollNoticeDto>,
 }
 
 impl IssueDto {
@@ -602,6 +634,28 @@ impl IssueDto {
             title: issue.title().to_string(),
             status: issue.status().as_str().to_string(),
             body: issue.body().to_string(),
+            assignee: issue.assignee().map(|bot| bot.to_string()),
+            external_ticket: issue.external_ticket().map(str::to_string),
+            pull_request: issue.pull_request().map(str::to_string),
+            comments: issue
+                .comments()
+                .iter()
+                .map(|comment| IssueCommentDto {
+                    id: comment.id().to_string(),
+                    bot: comment.bot().to_string(),
+                    at: stamp_to_string(comment.at()),
+                    body: comment.body().to_string(),
+                    dispatch: comment.dispatch().map(|id| id.to_string()),
+                })
+                .collect(),
+            notices: issue
+                .notices()
+                .iter()
+                .map(|notice| PollNoticeDto {
+                    key: notice.key().to_string(),
+                    ask: notice.ask().to_string(),
+                })
+                .collect(),
         }
     }
 
@@ -617,7 +671,41 @@ impl IssueDto {
             None => fallback.clone(),
         };
         let status = IssueStatus::parse(&self.status).map_err(invalid)?;
-        Issue::restore(id, captain, self.title.clone(), status, self.body.clone()).map_err(invalid)
+        let mut issue = Issue::restore(id, captain, self.title.clone(), status, self.body.clone())
+            .map_err(invalid)?;
+        if let Some(assignee) = &self.assignee {
+            issue.assign(Id::parse(assignee.clone()).map_err(invalid)?);
+        }
+        issue.set_external_ticket(self.external_ticket.clone());
+        if let Some(url) = &self.pull_request {
+            issue.link_pull_request(url).map_err(invalid)?;
+        }
+        for comment in &self.comments {
+            let at = stamp_from_string(&comment.at).ok_or_else(|| StoreError::Invalid {
+                what: "issue",
+                why: format!("unknown comment time {:?}", comment.at),
+            })?;
+            let mut built = monkey_domain::IssueComment::new(
+                Id::parse(comment.id.clone()).map_err(invalid)?,
+                Id::parse(comment.bot.clone()).map_err(invalid)?,
+                at,
+                comment.body.clone(),
+            )
+            .map_err(invalid)?;
+            if let Some(dispatch) = &comment.dispatch {
+                built = built.for_dispatch(Id::parse(dispatch.clone()).map_err(invalid)?);
+            }
+            issue.comment(built).map_err(invalid)?;
+        }
+        for notice in &self.notices {
+            issue
+                .notice(
+                    notice.key.clone(),
+                    Id::parse(notice.ask.clone()).map_err(invalid)?,
+                )
+                .map_err(invalid)?;
+        }
+        Ok(issue)
     }
 }
 

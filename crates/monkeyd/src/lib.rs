@@ -12,6 +12,7 @@ pub mod http;
 pub mod image;
 pub mod model;
 pub mod onboarding;
+pub mod pulls;
 pub mod scheduler;
 pub mod server;
 

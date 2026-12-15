@@ -23,6 +23,35 @@ pub struct Dispatches {
 }
 
 impl Dispatches {
+    pub fn file_issue(
+        &self,
+        thread: &str,
+        project: &str,
+        title: &str,
+        description: &str,
+        status: &str,
+    ) -> Result<monkey_domain::Issue, UseCaseError> {
+        use_cases::file_issue_from_root(
+            &*self.store,
+            &*self.clock,
+            thread,
+            project,
+            title,
+            description,
+            status,
+        )
+    }
+
+    pub fn comment_issue(
+        &self,
+        thread: &str,
+        project: &str,
+        issue: &str,
+        body: &str,
+    ) -> Result<monkey_domain::Issue, UseCaseError> {
+        use_cases::comment_from_thread(&*self.store, &*self.clock, thread, project, issue, body)
+    }
+
     pub fn propose_bot(
         &self,
         thread: &str,
@@ -66,13 +95,22 @@ impl Dispatches {
         project: &str,
         instruction: &str,
         thread: &str,
+        issue: Option<&str>,
     ) -> Result<Dispatch, UseCaseError> {
         let dispatcher = self.dispatcher.clone().ok_or_else(|| {
             UseCaseError::from(monkey_app::EngineError::Unconfigured(
                 "no engine configured for dispatch".to_string(),
             ))
         })?;
-        let dispatch = use_cases::file_dispatch(&*self.store, &*self.clock, bot, project, instruction, Some(thread))?;
+        let dispatch = use_cases::file_dispatch_linked(
+            &*self.store,
+            &*self.clock,
+            bot,
+            project,
+            instruction,
+            Some(thread),
+            issue,
+        )?;
         let this = Arc::clone(self);
         let filed = dispatch.clone();
         self.starting.fetch_add(1, Ordering::SeqCst);
@@ -125,21 +163,34 @@ impl Dispatches {
         project: &str,
         instruction: &str,
         thread: Option<&str>,
+        issue: Option<&str>,
     ) -> Result<Dispatch, UseCaseError> {
         let dispatcher = self.dispatcher.as_ref().ok_or_else(|| {
             UseCaseError::from(monkey_app::EngineError::Unconfigured(
                 "no engine: write [engine] model in config.toml to dispatch work".to_string(),
             ))
         })?;
-        let created = use_cases::create_dispatch(
-            &*self.store,
-            &*self.clock,
-            dispatcher.as_ref(),
-            bot,
-            project,
-            instruction,
-            thread,
-        )?;
+        let created = match issue {
+            Some(issue) => use_cases::create_linked_dispatch(
+                &*self.store,
+                &*self.clock,
+                dispatcher.as_ref(),
+                bot,
+                project,
+                instruction,
+                thread,
+                issue,
+            )?,
+            None => use_cases::create_dispatch(
+                &*self.store,
+                &*self.clock,
+                dispatcher.as_ref(),
+                bot,
+                project,
+                instruction,
+                thread,
+            )?,
+        };
         let Some(run) = created.run else {
             return Ok(created.dispatch);
         };

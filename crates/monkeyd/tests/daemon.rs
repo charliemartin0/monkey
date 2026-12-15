@@ -19,7 +19,10 @@ fn the_daemon_creates_a_project_with_its_bot_and_the_state_survives_a_restart() 
         let daemon = Daemon::start(&state);
         let project = daemon
             .client()
-            .post("/projects", &serde_json::json!({ "folder": project_folder }))
+            .post(
+                "/projects",
+                &serde_json::json!({ "folder": project_folder }),
+            )
             .unwrap();
         assert_eq!(project["name"], "otter-notes");
 
@@ -40,7 +43,11 @@ fn the_daemon_creates_a_project_with_its_bot_and_the_state_survives_a_restart() 
     let daemon = Daemon::start(&state);
     let listed = daemon.client().get("/projects").unwrap();
     let listed = listed["projects"].as_array().unwrap();
-    assert_eq!(listed.len(), 1, "the project survived the restart: {listed:?}");
+    assert_eq!(
+        listed.len(),
+        1,
+        "the project survived the restart: {listed:?}"
+    );
     assert_eq!(listed[0]["id"], project["id"]);
     assert_eq!(listed[0]["thread"], project["thread"]);
 }
@@ -53,7 +60,10 @@ fn a_second_daemon_on_the_same_state_refuses_and_leaves_the_first_alone() {
     let daemon = Daemon::start(&state);
     let project = daemon
         .client()
-        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .post(
+            "/projects",
+            &serde_json::json!({ "folder": project_folder }),
+        )
         .unwrap();
 
     let second = Command::new(BIN)
@@ -95,10 +105,17 @@ fn creating_a_project_over_the_cli_prints_it() {
         .arg(&project_folder)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("created cli-made"), "{stdout}");
-    assert!(stdout.contains(project_folder.to_str().unwrap()), "{stdout}");
+    assert!(
+        stdout.contains(project_folder.to_str().unwrap()),
+        "{stdout}"
+    );
 
     let listed = daemon.client().get("/projects").unwrap();
     assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
@@ -112,7 +129,10 @@ fn issues_are_created_listed_and_moved_over_the_socket() {
     let daemon = Daemon::start(&state);
     let client = daemon.client();
     let project = client
-        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .post(
+            "/projects",
+            &serde_json::json!({ "folder": project_folder }),
+        )
         .unwrap();
     let id = project["id"].as_str().unwrap();
 
@@ -146,11 +166,91 @@ fn issues_are_created_listed_and_moved_over_the_socket() {
         .unwrap();
     assert_eq!(moved["status"], "in_progress");
 
+    let reviewed = client
+        .post(
+            &format!("/projects/{id}/issues/{issue}/status"),
+            &serde_json::json!({ "status": "in_review" }),
+        )
+        .unwrap();
+    assert_eq!(reviewed["status"], "in_review");
+    let canceled = client
+        .post(
+            &format!("/projects/{id}/issues/{issue}/status"),
+            &serde_json::json!({ "status": "canceled" }),
+        )
+        .unwrap();
+    assert_eq!(canceled["status"], "canceled");
+
     let refused = client.post(
         &format!("/projects/{id}/issues/{issue}/status"),
         &serde_json::json!({ "status": "blocked" }),
     );
-    assert!(refused.is_err(), "three statuses, no others");
+    assert!(refused.is_err(), "unknown statuses are still refused");
+}
+
+#[test]
+fn an_issue_lists_its_comment_linked_pull_and_poll_asks() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "otter-notes");
+    let daemon = Daemon::start(&state);
+    let client = daemon.client();
+    let project = client
+        .post(
+            "/projects",
+            &serde_json::json!({ "folder": project_folder }),
+        )
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let read = client.get(&format!("/projects/{id}")).unwrap();
+    let bot = read["bots"][0].as_str().unwrap();
+
+    let created = client
+        .post(
+            &format!("/projects/{id}/issues"),
+            &serde_json::json!({
+                "title": "Draw the parts",
+                "description": "A table.",
+                "state": "todo",
+                "external_ticket": "JIRA-1"
+            }),
+        )
+        .unwrap();
+    assert_eq!(created["description"], "A table.");
+    assert_eq!(created["status"], "todo");
+    assert_eq!(created["external_ticket"], "JIRA-1");
+    assert!(created["assignee"].is_null());
+    assert!(created["pull_request"].is_null());
+    assert!(created["comments"].as_array().unwrap().is_empty());
+    assert!(created["asks"].as_array().unwrap().is_empty());
+    let issue = created["id"].as_str().unwrap();
+
+    let commented = client
+        .post(
+            &format!("/projects/{id}/issues/{issue}/comments"),
+            &serde_json::json!({ "bot": bot, "body": "drew the table" }),
+        )
+        .unwrap();
+    assert_eq!(commented["comments"][0]["bot"], bot);
+    assert_eq!(commented["comments"][0]["body"], "drew the table");
+
+    let linked = client
+        .post(
+            &format!("/projects/{id}/issues/{issue}/pull"),
+            &serde_json::json!({ "url": "https://github.com/acme/demo/pull/12?token=ghp_secret" }),
+        )
+        .unwrap();
+    assert_eq!(
+        linked["pull_request"],
+        "https://github.com/acme/demo/pull/12"
+    );
+    assert!(!linked["pull_request"].as_str().unwrap().contains("ghp_"));
+
+    let listed = client.get(&format!("/projects/{id}/issues")).unwrap();
+    let row = &listed["issues"][0];
+    assert_eq!(row["comments"][0]["body"], "drew the table");
+    assert_eq!(row["pull_request"], "https://github.com/acme/demo/pull/12");
+    assert!(row["asks"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -161,7 +261,10 @@ fn a_project_lists_its_bots_with_their_threads() {
     let daemon = Daemon::start(&state);
     let client = daemon.client();
     let project = client
-        .post("/projects", &serde_json::json!({ "folder": project_folder }))
+        .post(
+            "/projects",
+            &serde_json::json!({ "folder": project_folder }),
+        )
         .unwrap();
     let id = project["id"].as_str().unwrap();
 
@@ -172,6 +275,9 @@ fn a_project_lists_its_bots_with_their_threads() {
     assert_eq!(captains[0]["kind"], "project");
     let threads = captains[0]["threads"].as_array().unwrap();
     assert_eq!(threads.len(), 1, "with the thread it answers on");
-    assert_eq!(threads[0]["id"], project["thread"], "the project's first thread");
+    assert_eq!(
+        threads[0]["id"], project["thread"],
+        "the project's first thread"
+    );
     assert!(threads[0]["entries"].as_array().unwrap().is_empty());
 }

@@ -2278,6 +2278,282 @@ fn a_dispatch_only_goes_to_a_bot_that_may_act_in_the_project() {
     assert_eq!(reconciled.reason(), Some("the daemon stopped before it settled"));
 }
 
+fn root_conversation(store: &MemoryStore) -> (Id, Id) {
+    let root = Bot::start(
+        Id::parse("root").unwrap(),
+        "Monkey",
+        BotKind::Root,
+        "holds the person's attention",
+    )
+    .unwrap();
+    store.save_bot(&root).unwrap();
+    let thread = Thread::start(
+        Id::parse("root-thread").unwrap(),
+        root.id().clone(),
+        None,
+        monkey_domain::SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e432").unwrap(),
+    );
+    store.save_thread(&thread).unwrap();
+    (root.id().clone(), thread.id().clone())
+}
+
+struct ScriptedPulls {
+    views: Mutex<Vec<monkey_app::PullView>>,
+}
+
+impl monkey_app::PullReader for ScriptedPulls {
+    fn read(&self, _url: &str) -> Result<monkey_app::PullView, monkey_app::PullError> {
+        Ok(self.views.lock().unwrap().remove(0))
+    }
+}
+
+fn open_pull(failing: Vec<monkey_app::PullCheck>, comments: Vec<monkey_app::PullComment>) -> monkey_app::PullView {
+    monkey_app::PullView::Read(monkey_app::PullSnapshot {
+        open: true,
+        failing,
+        comments,
+    })
+}
+
+#[test]
+fn an_issue_is_filed_with_a_title_description_and_state() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = project.default_bot().to_string();
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &bot,
+        "  Draw the parts  ",
+        "A table and a graph.",
+        IssueStatus::InReview,
+    )
+    .unwrap();
+    assert_eq!(issue.title(), "Draw the parts");
+    assert_eq!(issue.description(), "A table and a graph.");
+    assert_eq!(issue.status(), IssueStatus::InReview);
+    assert!(issue.assignee().is_none(), "a person is not an assignee");
+    assert!(issue.external_ticket().is_none());
+    let stored = use_cases::set_external_ticket(
+        &store,
+        project.id().as_str(),
+        issue.id().as_str(),
+        Some("JIRA-9"),
+    )
+    .unwrap();
+    assert_eq!(stored.external_ticket(), Some("JIRA-9"));
+}
+
+#[test]
+fn a_dispatch_assigns_the_issue_to_the_executing_bot() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let filer = project.default_bot().to_string();
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &filer,
+        "Draw the parts",
+        "the table",
+        IssueStatus::Todo,
+    )
+    .unwrap();
+    let worker = Bot::start(
+        Id::parse("worker").unwrap(),
+        "worker",
+        BotKind::Specialist,
+        "draws the parts",
+    )
+    .unwrap();
+    store.save_bot(&worker).unwrap();
+    let mut stored = store.project(project.id()).unwrap();
+    stored.add_bot(worker.id().clone()).unwrap();
+    store.save_project(&stored).unwrap();
+
+    let dispatch = use_cases::file_dispatch_linked(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        project.id().as_str(),
+        "draw it",
+        None,
+        Some(issue.id().as_str()),
+    )
+    .unwrap();
+    assert_eq!(dispatch.issue(), Some(issue.id()));
+    assert!(dispatch.issue().is_some(), "the seam is the issue id, not a pull url");
+    let assigned = use_cases::issue(&store, project.id().as_str(), issue.id().as_str()).unwrap();
+    assert_eq!(assigned.assignee(), Some(worker.id()));
+    assert_eq!(assigned.status(), IssueStatus::InProgress);
+}
+
+#[test]
+fn a_poll_asks_once_for_a_failing_check_and_not_when_nothing_changed() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let (root, thread) = root_conversation(&store);
+    let bot = project.default_bot().to_string();
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &bot,
+        "Draw the parts",
+        "",
+        IssueStatus::InReview,
+    )
+    .unwrap();
+    use_cases::link_issue_pull_request(
+        &store,
+        project.id().as_str(),
+        issue.id().as_str(),
+        "https://github.com/acme/demo/pull/12",
+    )
+    .unwrap();
+
+    let quiet = ScriptedPulls {
+        views: Mutex::new(vec![open_pull(vec![], vec![])]),
+    };
+    let quiet = monkey_app::pulls::poll(&store, &FixedClock, &quiet).unwrap();
+    assert_eq!(quiet.asked, 0, "nothing changed, so no ask");
+    assert!(store.asks(&root, &thread).unwrap().is_empty());
+
+    let failing = monkey_app::PullCheck {
+        id: "https://github.com/acme/demo/runs/9".into(),
+        name: "build".into(),
+        detail: "build FAILURE".into(),
+    };
+    let reader = ScriptedPulls {
+        views: Mutex::new(vec![
+            open_pull(vec![failing.clone()], vec![]),
+            open_pull(vec![failing], vec![]),
+        ]),
+    };
+    let first = monkey_app::pulls::poll(&store, &FixedClock, &reader).unwrap();
+    assert_eq!(first.asked, 1);
+    let second = monkey_app::pulls::poll(&store, &FixedClock, &reader).unwrap();
+    assert_eq!(second.asked, 0, "the same check does not file a second ask");
+    let asks = store.asks(&root, &thread).unwrap();
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].title().contains("CI failed"));
+    assert!(asks[0].detail().unwrap().contains("Action this?"));
+    assert_eq!(asks[0].options(), &["Action it".to_string(), "Leave it".to_string()]);
+    let read = use_cases::issue(&store, project.id().as_str(), issue.id().as_str()).unwrap();
+    let open = monkey_app::pulls::open_asks_for(&store, &read).unwrap();
+    assert_eq!(open.len(), 1);
+}
+
+#[test]
+fn a_new_comment_asks_once_and_an_unreadable_repo_asks_once() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let (root, thread) = root_conversation(&store);
+    let bot = project.default_bot().to_string();
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &bot,
+        "Draw the parts",
+        "",
+        IssueStatus::Todo,
+    )
+    .unwrap();
+    use_cases::link_issue_pull_request(
+        &store,
+        project.id().as_str(),
+        issue.id().as_str(),
+        "https://github.com/acme/demo/pull/4?token=ghp_secret",
+    )
+    .unwrap();
+    let stored = use_cases::issue(&store, project.id().as_str(), issue.id().as_str()).unwrap();
+    assert!(
+        !stored.pull_request().unwrap().contains("ghp_"),
+        "a token on the url is not stored"
+    );
+
+    let comment = monkey_app::PullComment {
+        id: "c1".into(),
+        author: "ada".into(),
+        body: "looks off".into(),
+    };
+    let reader = ScriptedPulls {
+        views: Mutex::new(vec![
+            open_pull(vec![], vec![comment.clone()]),
+            open_pull(vec![], vec![comment]),
+        ]),
+    };
+    assert_eq!(monkey_app::pulls::poll(&store, &FixedClock, &reader).unwrap().asked, 1);
+    assert_eq!(monkey_app::pulls::poll(&store, &FixedClock, &reader).unwrap().asked, 0);
+    assert_eq!(store.asks(&root, &thread).unwrap().len(), 1);
+
+    let unreadable = ScriptedPulls {
+        views: Mutex::new(vec![
+            monkey_app::PullView::Unreadable {
+                repo: "acme/demo".into(),
+                reason: "token ghp_secret refused".into(),
+            },
+            monkey_app::PullView::Unreadable {
+                repo: "acme/demo".into(),
+                reason: "token ghp_secret refused".into(),
+            },
+        ]),
+    };
+    assert_eq!(
+        monkey_app::pulls::poll(&store, &FixedClock, &unreadable).unwrap().asked,
+        1
+    );
+    assert_eq!(
+        monkey_app::pulls::poll(&store, &FixedClock, &unreadable).unwrap().asked,
+        0,
+        "an unreadable repo is asked once"
+    );
+    let asks = store.asks(&root, &thread).unwrap();
+    assert_eq!(asks.len(), 2);
+    let recorded = asks.iter().find(|ask| ask.title().contains("Could not read")).unwrap();
+    assert!(!recorded.detail().unwrap().contains("ghp_"), "a token is not filed in the ask");
+}
+
+#[test]
+fn a_bot_appends_what_it_did_and_a_person_cannot() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = project.default_bot().to_string();
+    let issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &bot,
+        "Draw",
+        "",
+    )
+    .unwrap();
+    let commented = use_cases::comment_on_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        issue.id().as_str(),
+        &bot,
+        "drew the table",
+    )
+    .unwrap();
+    assert_eq!(commented.comments().len(), 1);
+    assert_eq!(commented.comments()[0].bot().as_str(), bot);
+    assert!(
+        use_cases::comment_on_issue(
+            &store,
+            &FixedClock,
+            project.id().as_str(),
+            issue.id().as_str(),
+            "nobody",
+            "a person said this",
+        )
+        .is_err()
+    );
+}
+
 /// A tiny namespace so the spawn event reads at the call site.
 mod use_cases_dispatch_event {
     use super::DispatchEvent;

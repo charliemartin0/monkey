@@ -527,7 +527,15 @@ fn cancelling_queued_work_during_engine_start_keeps_it_cancelled() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let dispatcher = Arc::new(GatedDispatcher { inner: fixture.dispatcher.clone(), entered: entered_tx, release: Mutex::new(release_rx) });
     let service = Arc::new(Dispatches::new(fixture.api.store.clone(), Arc::new(SystemClock), Some(dispatcher)));
-    let filed = service.start_promptly(&fixture.bot, &fixture.project, "queued work", thread.as_str()).unwrap();
+    let filed = service
+        .start_promptly(
+            &fixture.bot,
+            &fixture.project,
+            "queued work",
+            thread.as_str(),
+            None,
+        )
+        .unwrap();
     assert_eq!(filed.state().as_str(), "queued");
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(service.running(), 1);

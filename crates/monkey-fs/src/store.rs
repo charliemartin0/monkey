@@ -1077,7 +1077,7 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         None => None,
     };
     let result = dto.result.as_ref().map(|result| result.to_domain()).transpose()?;
-    Dispatch::restore(
+    let mut dispatch = Dispatch::restore(
         id(&dto.id)?,
         id(&dto.bot)?,
         dto.thread.as_deref().map(id).transpose()?,
@@ -1092,7 +1092,11 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         result,
         dto.reason,
     )
-    .map_err(invalid)
+    .map_err(invalid)?;
+    if let Some(issue) = dto.issue.as_deref() {
+        dispatch.link_issue(id(issue)?).map_err(invalid)?;
+    }
+    Ok(dispatch)
 }
 
 /// One dispatch as it is written to `dispatches/<id>.toml`.
@@ -1121,6 +1125,7 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
             .result()
             .map(crate::dto::DispatchResultDto::from_domain),
         reason: dispatch.reason().map(str::to_string),
+        issue: dispatch.issue().map(|issue| issue.to_string()),
     }
 }
 

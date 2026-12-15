@@ -37,6 +37,39 @@ pub fn spawn(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration
     thread::spawn(move || run(store, clock, tick));
 }
 
+/// How often open linked pull requests are polled while the daemon is up.
+pub const PULL_TICK: Duration = Duration::from_secs(60);
+
+/// Polls linked pull requests until the process stops. It files asks; it does
+/// not act. A repo it cannot read is recorded by the use case, once.
+pub fn watch(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    reader: Arc<dyn monkey_app::PullReader>,
+    tick: Duration,
+) {
+    loop {
+        match monkey_app::pulls::poll(&*store, &*clock, &*reader) {
+            Ok(report) if report.asked > 0 => {
+                eprintln!("monkeyd: pull watch filed {} ask(s)", report.asked);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("monkeyd: pull watch: {error}"),
+        }
+        thread::sleep(tick);
+    }
+}
+
+/// Starts the pull watch on its own thread. Not a cron: it lives with the daemon.
+pub fn spawn_watch(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    reader: Arc<dyn monkey_app::PullReader>,
+    tick: Duration,
+) {
+    thread::spawn(move || watch(store, clock, reader, tick));
+}
+
 /// How often the supervisor looks for sessions to park.
 pub const SUPERVISE_TICK: Duration = Duration::from_secs(60);
 
