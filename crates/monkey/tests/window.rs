@@ -936,9 +936,19 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
         .find(|element| element.key.as_deref() == Some("entry-e1") && !element.exiting)
         .expect("the person's entry");
     assert_eq!(theirs.fill.a, 0.0, "text is the only ornament: {}", theirs.fill.hex());
+    let you = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("entry-e1-author") && !element.exiting)
+        .expect("the person's attribution");
+    assert_eq!(you.text.as_deref(), Some("You"), "the person is named, not badged");
     assert!(
-        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-author")),
-        "no badge on the person's own words"
+        you.text_color.is_some_and(|color| color.hex().eq_ignore_ascii_case(&theme::text().hex())),
+        "You is cream, the brighter step"
+    );
+    assert!(
+        runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-sigil")),
+        "the person's turn has no sigil"
     );
 
     let author = runtime
@@ -947,6 +957,14 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
         .find(|element| element.key.as_deref() == Some("entry-e2-author") && !element.exiting)
         .expect("the captain's signature");
     assert_eq!(author.text.as_deref(), Some("monkey"), "the reply is signed by its author");
+    assert!(
+        author.text_color.is_some_and(|color| color.hex().eq_ignore_ascii_case(&theme::muted().hex())),
+        "the bot's name stays muted"
+    );
+    assert!(
+        runtime.elements().into_iter().any(|element| !element.exiting && element.key.as_deref() == Some("entry-e2-sigil")),
+        "the bot's turn leads with its sigil"
+    );
     let captain = runtime
         .elements()
         .into_iter()
@@ -1204,7 +1222,11 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     for label in ["[table:", "[graph:", "[report:"] {
         assert!(!shown.contains(label), "{label} is a part nobody drew: {shown}");
     }
-    for label in ["You", "Captain", "Routine"] {
+    assert!(
+        texts(&runtime).iter().any(|line| line == "You"),
+        "the person's attribution is You, not a card: {shown}"
+    );
+    for label in ["Captain", "Routine"] {
         assert!(
             !texts(&runtime).iter().any(|line| line == label),
             "{label} is a role label, and a message is not a card: {shown}"
