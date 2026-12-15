@@ -142,3 +142,27 @@ fn a_rerun_leaves_back_to_the_conversation_it_was_opened_from() {
     assert_eq!(rt.state.thread, "worst-thread");
     assert!(fake.calls.lock().unwrap().is_empty(), "and nothing is written");
 }
+
+#[test]
+fn escape_cancels_a_settings_rerun_and_writes_nothing() {
+    let fake = Arc::new(Fake {
+        bootstrap: json!({"state":"configured","step":null}),
+        calls: Mutex::new(vec![]),
+        restarts: Mutex::new(0),
+    });
+    let mut rt = runtime(fake.clone());
+    rt.click("open-settings");
+    rt.frame(0.0);
+    rt.click("settings-setup");
+    wait(&mut rt.state, |state| state.setup.is_some());
+    rt.frame(0.0);
+    assert!(rt.state.setup.as_ref().unwrap().rerun);
+    // A field has focus on this screen, which is when Escape used to do nothing.
+    rt.click("setup-url");
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.setup.is_none(), "escape leaves the rerun");
+    assert_eq!(rt.state.page, Page::Home);
+    assert!(fake.calls.lock().unwrap().is_empty(), "cancel writes nothing");
+}

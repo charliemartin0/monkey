@@ -98,6 +98,8 @@ const SCENES: &[Scene] = &[
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
+    ("streaming-keeps-message", monkey::demo::streaming_keeps_message_scene),
+    ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
     ("bot-conversation-closed", monkey::demo::bot_conversation_closed_scene),
     ("activity-changed-conflict", monkey::demo::activity_changed_conflict_scene),
     ("activity-changed-quiet", monkey::demo::activity_changed_quiet_scene),
