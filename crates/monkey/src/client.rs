@@ -133,7 +133,12 @@ impl UnixBackend {
             let threads: Vec<crate::state::ThreadView> = detail
                 .as_ref()
                 .and_then(|detail| detail["threads"].as_array().cloned())
-                .map(|threads| threads.iter().map(thread_view).collect())
+                .map(|threads| threads.iter().map(|thread| {
+                    let thread_id = thread["id"].as_str().unwrap_or_default();
+                    self.get(&format!("/bots/{id}/threads/{thread_id}"))
+                        .map(|full| thread_view(&full))
+                        .unwrap_or_else(|_| thread_view(thread))
+                }).collect())
                 .unwrap_or_default();
             let project = detail
                 .as_ref()
@@ -469,6 +474,8 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                     .unwrap_or_default(),
                 context_percent: view["context_percent"].as_u64().map(|p| p as u8),
                 queued: view["queued"].as_u64().unwrap_or(0) as usize,
+                dispatches: thread["dispatches"].as_array()
+                    .map(|items| items.iter().map(conversation_dispatch).collect()),
             })
         })
         .collect();
@@ -542,7 +549,29 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
         entries,
         // Settled, nothing waiting, nothing queued: the `/live` route says otherwise when
         // the engine runs, and a thread the route never names is a resting one.
-        live: crate::state::LiveView::default(),
+        live: crate::state::LiveView {
+            dispatches: thread["dispatches"].as_array().into_iter().flatten()
+                .map(conversation_dispatch).map(|dispatch| (dispatch.id.clone(), dispatch)).collect(),
+            ..Default::default()
+        },
+    }
+}
+
+fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
+    use crate::state::{ConversationDispatch, ConversationResult};
+    ConversationDispatch {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        project: value["project"].as_str().unwrap_or_default().to_string(),
+        state: value["state"].as_str().unwrap_or_default().to_string(),
+        reason: value["reason"].as_str().map(str::to_string),
+        result: value["result"].as_object().map(|_| ConversationResult {
+            summary: value["result"]["summary"].as_str().unwrap_or_default().to_string(),
+            changed: strings(&value["result"]["changed"]),
+            findings: strings(&value["result"]["findings"]),
+            questions: strings(&value["result"]["questions"]),
+            report: value["result"]["report"].as_str().map(str::to_string),
+        }),
     }
 }
 
@@ -744,6 +773,7 @@ fn part_view(part: &Value) -> crate::state::PartView {
         },
         "tool" => crate::state::PartView::Tool {
             call: part["call"].as_str().unwrap_or_default().to_string(),
+            name: part["name"].as_str().unwrap_or_default().to_string(),
             command: part["command"].as_str().unwrap_or_default().to_string(),
             output: strings(&part["output"]),
             done: part["done"].as_bool().unwrap_or(false),
@@ -887,6 +917,20 @@ mod avatar_tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn dispatches_and_tool_identity_survive_transcript_and_live_projection() {
+        let record = json!({"id":"d1","bot":"b1","project":"p1","state":"settled",
+            "reason":null,"result":{"summary":"Finished","changed":["a.rs"],"findings":["Found"],
+            "questions":["Question"],"report":"Long report"}});
+        let thread = thread_view(&json!({"id":"t1","entries":[{"id":"e1","role":"captain",
+            "parts":[{"kind":"tool","call":"c1","name":"monkey.dispatch","command":"",
+            "output":["{\"id\":\"d1\",\"state\":\"queued\"}"]}]}],"dispatches":[record.clone()]}));
+        assert!(matches!(&thread.entries[0].parts[0], crate::state::PartView::Tool { name, .. } if name == "monkey.dispatch"));
+        assert_eq!(thread.live.dispatches["d1"].result.as_ref().unwrap().summary, "Finished");
+        let live = live_reply(&json!({"threads":[{"id":"t1","live":{},"dispatches":[record]}]}));
+        assert_eq!(live.threads[0].dispatches.as_ref().unwrap()[0].result.as_ref().unwrap().report.as_deref(), Some("Long report"));
+    }
+
+    #[test]
     fn projectless_root_live_uses_the_same_thread_row_parser() {
         let path = std::env::temp_dir().join(format!("monkey-root-live-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path).unwrap();
@@ -950,6 +994,7 @@ mod avatar_tests {
                 ("GET /projects ", r#"{"projects":[]}"#),
                 ("GET /bots ", r#"{"bots":[{"id":"root","name":"Renamed","kind":"root"}]}"#),
                 ("GET /bots/root ", r#"{"threads":[{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}]}]}"#),
+                ("GET /bots/root/threads/t1 ", r#"{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}],"dispatches":[]}"#),
                 ("GET /home ", r#"{"root":{"bot":"root"}}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();

@@ -304,6 +304,7 @@ impl Backend for Fake {
                     tools: thread.live.tools.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
+                    dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                 });
             }
         }
@@ -517,6 +518,43 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     runtime.state.open_captain("c2");
     runtime.state.go_home();
     assert_eq!(runtime.state.shown_thread_id(), "t1");
+}
+
+#[test]
+fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
+    use monkey::state::{ConversationDispatch, ConversationResult};
+    let fake = Arc::new(Fake::railed());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = &mut guard.as_mut().unwrap().captains[0].threads[0];
+        thread.entries.push(EntryView {
+            id: "dispatch-turn".into(), role: "captain".into(),
+            parts: vec![PartView::Tool {
+                call: "call".into(), name: "monkey.dispatch".into(), command: String::new(),
+                output: vec![r#"{"id":"d1","state":"queued"}"#.into()], done: true,
+            }],
+        });
+        thread.live.dispatches.insert("d1".into(), ConversationDispatch {
+            id: "d1".into(), bot: "c2".into(), project: "p1".into(), state: "running".into(),
+            ..Default::default()
+        });
+    }
+    let mut runtime = runtime_collapsed(Arc::clone(&fake));
+    assert!(shown(&runtime).contains("working"));
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let dispatch = guard.as_mut().unwrap().captains[0].threads[0].live.dispatches.get_mut("d1").unwrap();
+        dispatch.state = "settled".into();
+        dispatch.result = Some(ConversationResult { summary: "Dispatch finished".into(), ..Default::default() });
+    }
+    wait_for(&mut runtime.state, |state| {
+        state.shown_thread().and_then(|thread| thread.live.dispatches.get("d1"))
+            .is_some_and(|dispatch| dispatch.state == "settled")
+    });
+    runtime.invalidate();
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("Dispatch finished"));
+    assert!(*fake.polls.lock().unwrap() >= 1);
 }
 
 #[test]
@@ -1702,6 +1740,7 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
                 role: "captain".into(),
                 parts: vec![PartView::Tool {
                     call: "call-2".into(),
+                    name: "bash".into(),
                     command: "bash · tail -n 200 /var/log/queue/soak.err".into(),
                     output: (1..=40).map(|n| format!("stored {n}")).collect(),
                     done: true,

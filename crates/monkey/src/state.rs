@@ -112,6 +112,7 @@ pub enum PartView {
     /// is in flight `done` is false and `output` is what has arrived so far.
     Tool {
         call: String,
+        name: String,
         command: String,
         output: Vec<String>,
         done: bool,
@@ -192,6 +193,26 @@ pub struct LiveView {
     /// The daemon's own words for the turn: it is writing, and it has come to rest.
     pub streaming: bool,
     pub settled: bool,
+    pub dispatches: std::collections::BTreeMap<String, ConversationDispatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ConversationDispatch {
+    pub id: String,
+    pub bot: String,
+    pub project: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub result: Option<ConversationResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ConversationResult {
+    pub summary: String,
+    pub changed: Vec<String>,
+    pub findings: Vec<String>,
+    pub questions: Vec<String>,
+    pub report: Option<String>,
 }
 
 /// One tool call in flight as `/live` names it: its id, its name, the one line the daemon
@@ -224,6 +245,7 @@ pub struct ThreadLive {
     pub tools: Vec<LiveToolView>,
     pub context_percent: Option<u8>,
     pub queued: usize,
+    pub dispatches: Option<Vec<ConversationDispatch>>,
 }
 
 /// One cheap poll: the live read, and the ask list when the route says it has moved.
@@ -671,6 +693,10 @@ impl Snapshot {
                 thread.live.tools = reading.tools.clone();
                 thread.live.context_percent = reading.context_percent;
                 thread.live.queued = reading.queued;
+                if let Some(dispatches) = &reading.dispatches {
+                    thread.live.dispatches = dispatches.iter()
+                        .map(|dispatch| (dispatch.id.clone(), dispatch.clone())).collect();
+                }
             }
         }
         for (captain_id, status) in &live.captains {
@@ -939,6 +965,13 @@ fn tick(
         .any(|thread| thread.live.streaming);
     // The ask count moving means the durable list changed: read the list itself.
     let asks_moved = live.asks.is_none() && live.open_asks() != open_asks;
+    let dispatch_added = live.threads.iter().any(|reading| {
+        let Some(dispatches) = &reading.dispatches else { return false };
+        held.captains.iter().flat_map(|captain| &captain.threads)
+            .find(|thread| thread.id == reading.thread)
+            .is_some_and(|thread| dispatches.iter().any(|dispatch|
+                !thread.live.dispatches.contains_key(&dispatch.id)))
+    });
     let changed = held.apply_live(&live);
     *wait = if live.streaming() {
         POLL_STREAMING
@@ -950,7 +983,7 @@ fn tick(
     } else {
         *quiet += 1;
     }
-    if asks_moved || (was_streaming && !live.streaming()) || *quiet >= STORE_EVERY {
+    if asks_moved || dispatch_added || (was_streaming && !live.streaming()) || *quiet >= STORE_EVERY {
         *quiet = 0;
         return read(backend);
     }
@@ -1478,6 +1511,7 @@ impl State {
                     .push(PartView::Tool {
                         // A scene's call has no wire id: nothing asks one for more output.
                         call: String::new(),
+                        name: String::new(),
                         command: command.to_string(),
                         output: Vec::new(),
                         done: false,

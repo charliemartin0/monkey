@@ -895,6 +895,59 @@ pub fn home_scene(state: &mut State) {
     state.page = Page::Home;
 }
 
+fn dispatch_scene(state: &mut State, status: &str, long: bool) {
+    use crate::state::{ConversationDispatch, ConversationResult};
+    state.page = Page::Home;
+    state.rail_open = false;
+    let result = (status == "settled").then(|| ConversationResult {
+        summary: "Reviewed the queue worker and updated the retry policy.".into(),
+        changed: vec!["crates/queue/src/retry.rs".into(), "crates/queue/src/worker.rs".into(),
+            "tests/retry.rs".into(), "docs/retries.md".into(), "README.md".into()],
+        findings: if long { vec![
+            "Retries now use bounded jitter.".into(), "The queue drains after reconnecting.".into(),
+            "The lease remains valid during a retry.".into(), "No messages were lost in the fixture.".into(),
+            "The staging limit still needs a follow-up.".into(),
+        ] } else { vec!["No messages were lost in the fixture.".into()] },
+        questions: vec!["Should staging use the same limit?".into()],
+        report: long.then(|| "The retry path was examined from ingestion through recovery. ".repeat(30)),
+    });
+    let dispatch = ConversationDispatch {
+        id: "dispatch-1".into(), bot: "quality-lead".into(), project: "brk1".into(),
+        state: status.into(), result,
+        reason: match status {
+            "failed" => Some("The worker could not start in the project folder.".into()),
+            "cancelled" => Some("The work was stopped before it finished.".into()),
+            _ => None,
+        },
+    };
+    let thread = ThreadView {
+        id: "monkey-thread".into(), title: String::new(),
+        entries: vec![
+            EntryView { id: "person".into(), role: "person".into(),
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+            EntryView { id: "turn".into(), role: "captain".into(),
+                parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
+                    call: "call-1".into(), name: "monkey.dispatch".into(), command: String::new(),
+                    output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
+                }] },
+        ],
+        live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(), name: "monkey".into(), turn: TurnState::Idle, threads: vec![thread],
+    });
+}
+
+pub fn dispatch_running_scene(s: &mut State) { dispatch_scene(s, "running", false); }
+pub fn dispatch_settled_scene(s: &mut State) { dispatch_scene(s, "settled", false); }
+pub fn dispatch_long_scene(s: &mut State) { dispatch_scene(s, "settled", true); }
+pub fn dispatch_long_open_scene(s: &mut State) {
+    dispatch_long_scene(s);
+    s.expanded_tools.push("part-turn-1-report".into());
+}
+pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
+pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
+
 pub fn setup_first_boot_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
         &serde_json::json!({"state":"unconfigured","step":"engine"}),
@@ -1061,6 +1114,7 @@ impl Backend for DemoBackend {
                     tools: thread.live.tools.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
+                    dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                 });
             }
         }
