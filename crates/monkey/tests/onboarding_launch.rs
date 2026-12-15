@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use monkey::onboarding::{Action, Failure, Section, Step};
 use monkey::state::{Backend, Link, LiveReply, Page, Snapshot, State, ToolOutput};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
 struct Fake {
@@ -65,6 +65,11 @@ fn runtime(fake: Arc<Fake>) -> Runtime<State> {
     state.start_bootstrap();
     wait(&mut state, |s| !s.setup_loading);
     let mut runtime = Runtime::new(state, monkey::view::view, (1080.0, 720.0), Env::new(true, 1.0));
+    // The window's own keys, wired the way the app wires them: a key no control claims falls
+    // through to the window, so setup is reachable with Escape as it is on a real launch.
+    runtime.on_key = Some(|state: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+        monkey::shortcuts::handle(state, event)
+    });
     runtime.frame(0.0);
     runtime
 }
@@ -106,4 +111,34 @@ fn configured_launch_and_cancelled_settings_rerun_do_not_write() {
     assert_eq!(rt.state.page, Page::Home);
     assert_eq!(*fake.restarts.lock().unwrap(), 1);
     assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+/// A rerun was entered to change a binding, not to be moved. Leaving it — by Escape or by
+/// the Cancel control — puts the person back in the conversation they were reading, not in
+/// whichever conversation the window would otherwise default to.
+#[test]
+fn a_rerun_leaves_back_to_the_conversation_it_was_opened_from() {
+    let fake = Arc::new(Fake {
+        bootstrap: json!({"state":"configured","step":null}),
+        calls: Mutex::new(vec![]),
+        restarts: Mutex::new(0),
+    });
+    let mut rt = runtime(fake.clone());
+    rt.state.thread = "worst-thread".to_string();
+    rt.state.page = Page::Thread;
+    rt.frame(0.0);
+
+    rt.click("open-settings");
+    rt.frame(0.0);
+    assert_eq!(rt.state.page, Page::Settings);
+    rt.click("settings-setup");
+    wait(&mut rt.state, |s| s.setup.is_some());
+    rt.frame(0.0);
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.setup.is_none(), "Escape leaves the rerun");
+    assert_eq!(rt.state.page, Page::Thread, "back in the conversation it was opened from");
+    assert_eq!(rt.state.thread, "worst-thread");
+    assert!(fake.calls.lock().unwrap().is_empty(), "and nothing is written");
 }

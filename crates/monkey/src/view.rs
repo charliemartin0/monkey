@@ -88,10 +88,10 @@ fn sidebar_controls(s: &State) -> El {
             .child(text(plan_label).font(theme::SMALL).color(theme::muted())))
         .child(row().key("open-settings").role("button").label("Settings").focusable(true).tab_always(true)
             .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.page = Page::Settings)
+            .on_press(|s: &mut State| s.open_settings())
             .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
                 if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
-                    s.page = Page::Settings; true
+                    s.open_settings(); true
                 } else { false }
             })
             .child(text("Settings").font(theme::SMALL).color(theme::muted())))
@@ -936,7 +936,29 @@ fn transcript(s: &State) -> El {
     }
     let shown = s.shown_thread();
     let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
-    if said.is_empty() {
+    // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
+    // under, so it keeps the end of the conversation as its own group. A dispatch the
+    // daemon lists is never invisible.
+    let alone: Vec<&crate::state::ConversationDispatch> = shown
+        .map(|thread| {
+            let attached: Vec<String> = said
+                .iter()
+                .flat_map(|entry| entry.parts.iter())
+                .filter_map(dispatch_id)
+                .collect();
+            thread
+                .live
+                .dispatches
+                .values()
+                .filter(|dispatch| !attached.contains(&dispatch.id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let proposals = shown.map(|thread| proposals_here(s, &thread.id)).unwrap_or_default();
+    let live = s.live_row();
+    // Nothing said yet is a claim about the whole conversation: a group or a live turn under
+    // it makes the sentence a lie, so it is only said when the column holds nothing else.
+    if said.is_empty() && alone.is_empty() && proposals.is_empty() && live.is_none() {
         entries = entries.child(
             text("Nothing said yet.")
                 .key("empty")
@@ -950,33 +972,18 @@ fn transcript(s: &State) -> El {
     for entry in said {
         entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
     }
-    // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
-    // under, so it keeps the end of the conversation as its own group. A dispatch the
-    // daemon lists is never invisible.
-    if let Some(thread) = shown {
-        let attached: Vec<String> = said
-            .iter()
-            .flat_map(|entry| entry.parts.iter())
-            .filter_map(dispatch_id)
-            .collect();
-        for dispatch in thread
-            .live
-            .dispatches
-            .values()
-            .filter(|dispatch| !attached.contains(&dispatch.id))
-        {
-            entries = entries.child(dispatch_block(
-                s,
-                &format!("dispatch-{}", dispatch.id),
-                dispatch,
-            ));
-        }
-        for proposal in proposals_here(s, &thread.id) {
-            entries = entries.child(proposal_row(s, proposal));
-        }
+    for dispatch in alone {
+        entries = entries.child(dispatch_block(
+            s,
+            &format!("dispatch-{}", dispatch.id),
+            dispatch,
+        ));
     }
-    if let Some(row) = s.live_row() {
-        entries = entries.child(live_block(s, &row));
+    for proposal in proposals {
+        entries = entries.child(proposal_row(s, proposal));
+    }
+    if let Some(row) = &live {
+        entries = entries.child(live_block(s, row));
     }
     col()
         .key("transcript")
@@ -1111,12 +1118,18 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         other => other,
     };
     let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
-    let line = row().key(format!("{key}-dispatch-line")).w_full().min_w(0.0).center_y()
+    let mut line = row().key(format!("{key}-dispatch-line")).w_full().min_w(0.0).center_y()
         .child(text(bot.to_string()).key(format!("{key}-bot")).font(theme::SMALL)
-            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
-        .child(text(" · ").font(theme::SMALL).color(theme::muted()))
-        .child(text(project.to_string()).key(format!("{key}-project")).font(theme::SMALL)
-            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle())
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle());
+    // A bot and the project it works in are often the same word. Said twice it reads as a
+    // stutter, so the eyebrow says it once.
+    if bot != project {
+        line = line
+            .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+            .child(text(project.to_string()).key(format!("{key}-project")).font(theme::SMALL)
+                .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle());
+    }
+    let line = line
         .child(text(" · ").font(theme::SMALL).color(theme::muted()))
         .child(text(state.to_string()).key(format!("{key}-state")).font(theme::SMALL)
             .color(if danger { theme::danger() } else { theme::muted() }));

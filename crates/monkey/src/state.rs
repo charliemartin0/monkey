@@ -658,6 +658,11 @@ pub trait Backend: Send + Sync {
     fn generate_avatar(&self, _bot: &str) -> Result<(), String> {
         Err("Avatar generation is unavailable".into())
     }
+    /// Whether a dispatch may still be being filed, so the poll keeps the streaming cadence
+    /// for a moment after a settle rather than waiting for the quiet tick.
+    fn awaiting_dispatch(&self) -> bool {
+        false
+    }
 }
 
 /// What the tool route says: the output in full, or that the turn has settled and the store
@@ -973,7 +978,7 @@ fn tick(
                 !thread.live.dispatches.contains_key(&dispatch.id)))
     });
     let changed = held.apply_live(&live);
-    *wait = if live.streaming() {
+    *wait = if live.streaming() || backend.awaiting_dispatch() {
         POLL_STREAMING
     } else {
         POLL_QUIET
@@ -1236,6 +1241,9 @@ pub struct State {
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
     pub setup_error: Option<String>,
+    /// The page and conversation the person was reading when they opened Settings. A rerun
+    /// leaves and returns there: setup was entered to change a binding, not to be moved.
+    pub setup_from: Option<(Page, String)>,
     /// The palette, when it is open over the page.
     pub palette: Option<Palette>,
     /// Whether an issue's status menu is open.
@@ -1298,6 +1306,7 @@ impl State {
             setup: None,
             setup_loading: false,
             setup_error: None,
+            setup_from: None,
             palette: None,
             status_menu: false,
             thread: String::new(),
@@ -1323,6 +1332,26 @@ impl State {
         self.setup_loading = true;
         self.setup_error = None;
         self.link.setup_request(SetupRequest::Bootstrap);
+    }
+
+    /// Opens Settings, keeping the conversation the person was reading: a rerun started here
+    /// leaves back to it, and the person is not moved out of a conversation they chose.
+    pub fn open_settings(&mut self) {
+        if self.page != Page::Settings {
+            self.setup_from = Some((self.page.clone(), self.thread.clone()));
+        }
+        self.goto(Page::Settings);
+    }
+
+    /// Escape on a Settings rerun is the Cancel button: leave, and write nothing.
+    pub fn cancel_setup_rerun(&mut self) {
+        if !self.setup.as_ref().is_some_and(|flow| flow.rerun) {
+            return;
+        }
+        if let Some(flow) = &mut self.setup {
+            flow.request_cancel();
+        }
+        self.dispatch_setup();
     }
 
     pub fn restart_setup(&mut self) {
@@ -1385,8 +1414,18 @@ impl State {
         let Some(action) = self.setup.as_mut().and_then(|flow| flow.take_action()) else { return };
         match action {
             crate::onboarding::Action::Cancel | crate::onboarding::Action::Complete => {
+                let rerun = self.setup.as_ref().is_some_and(|flow| flow.rerun);
                 self.setup = None;
-                self.page = Page::Home;
+                // A rerun was entered from somewhere: leaving puts the person back there. A
+                // first run was entered from nothing, and Home is where a configured window
+                // starts.
+                match (rerun, self.setup_from.take()) {
+                    (true, Some((page, thread))) => {
+                        self.thread = thread;
+                        self.goto(page);
+                    }
+                    _ => self.page = Page::Home,
+                }
                 self.link.refresh();
             }
             action => self.link.setup_request(SetupRequest::Action(action)),

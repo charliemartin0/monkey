@@ -1123,6 +1123,56 @@ pub fn turns_scene(state: &mut State) {
     });
 }
 
+/// A conversation whose only rows are groups: no turn has been said on it, but a dispatch
+/// and a proposal ask sit in the column. "Nothing said yet." over them would be a lie.
+pub fn groups_scene(state: &mut State) {
+    use crate::state::ConversationDispatch;
+    state.page = Page::Thread;
+    state.thread = "groups-thread".into();
+    state.rail_open = false;
+    let dispatch = ConversationDispatch {
+        id: "dispatch-groups".into(),
+        bot: "queue".into(),
+        project: "queue".into(),
+        state: "running".into(),
+        reason: None,
+        result: None,
+    };
+    let mut thread = ThreadView {
+        id: "groups-thread".into(),
+        title: String::new(),
+        entries: Vec::new(),
+        live: LiveView::default(),
+    };
+    thread.live.dispatches.insert(dispatch.id.clone(), dispatch);
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(),
+        name: "monkey".into(),
+        turn: TurnState::Idle,
+        threads: vec![thread],
+    });
+    state.snapshot.asks.push(AskView {
+        id: "ask-groups".into(),
+        captain: "monkey".into(),
+        thread: "groups-thread".into(),
+        question: "Create a bot for the release note".into(),
+        detail: None,
+        options: vec!["Accept".into(), "Dismiss".into()],
+        approval: false,
+        opened_at: "14:08".into(),
+        resolution: AskResolution::Open,
+    });
+    state.snapshot.proposals.push(ProposalView {
+        id: "prop-groups".into(),
+        pattern: "release-notes".into(),
+        charter: "Writes the release note from what landed, not from what was planned.".into(),
+        name: "release notes".into(),
+        ask: "ask-groups".into(),
+        evidence: vec!["14:02 · wrote the note by hand".into()],
+        state: ProposalState::Open,
+    });
+}
+
 /// Home with a proposal in the needs band, among the asks.
 pub fn proposal_scene(state: &mut State) {
     state.page = Page::Home;
