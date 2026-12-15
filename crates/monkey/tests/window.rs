@@ -553,7 +553,7 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     assert_eq!(runtime.state.page, Page::Home);
     assert_eq!(runtime.state.shown_thread_id(), "t1");
     assert!(!runtime.state.rail_open && !runtime.state.plan_open);
-    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
+    assert!(!runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
     assert!(!shown(&runtime).contains("See existing work and sessions"));
     assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use monkey::{demo, state::{AskResolution, Link, Page, State}, view::view};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn scene(setup: fn(&mut State)) -> Runtime<State> {
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
@@ -31,9 +31,20 @@ fn home_opens_the_two_doors_without_the_transcript() {
     runtime.click("home-add-project");
     runtime.frame(0.0);
     assert!(runtime.state.add_project_open);
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("project-modal")));
     assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("project-repo")));
     assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("project-folder")));
     assert_eq!(runtime.state.page, Page::Home);
+    runtime.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.project_repo.text, "x", "the repository field receives initial focus");
+    runtime.update(|state, _| state.project_repo = rune::TextEdit::new("owner/repo"));
+    runtime.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    runtime.frame(0.0);
+    assert!(!runtime.state.add_project_open);
+    assert_eq!(runtime.state.project_repo.text, "owner/repo");
+    assert!(!runtime.state.project_adding);
+    assert!(runtime.elements().iter().all(|element| element.exiting || element.key.as_deref() != Some("project-modal")));
 }
 
 #[test]
@@ -70,6 +81,12 @@ fn dashboard_uses_available_width_while_conversation_stays_centered() {
     assert!(rect(&runtime, "composer-field")[2] > 1000.0);
     assert!(shown(&runtime).contains("Unassigned"));
     assert!(shown(&runtime).contains("Not running"));
+    let rail_name = runtime.elements().into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some("bot-quality-lead-name"))
+        .expect("project bot name is drawn");
+    assert_eq!(rail_name.text.as_deref(), Some("Performance Reviews…"));
+    assert!(rail_name.rect[3] <= 40.0, "the rail name takes at most two lines");
+    assert_eq!(runtime.state.bot("quality-lead").unwrap().name, "Performance Reviews Quarterly Insights");
     runtime.update(|state, _| demo::thread_scene(state));
     runtime.frame(0.0);
     assert!((rect(&runtime, "composer-column")[2] - 600.0).abs() < 1.0);

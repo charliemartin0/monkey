@@ -55,7 +55,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(theme::ground())
         .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-            crate::shortcuts::handle(s, event)
+            if s.add_project_open { false } else { crate::shortcuts::handle(s, event) }
         });
     if s.rail_open {
         screen = screen.child(rail(s));
@@ -74,7 +74,9 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .children(update_strip(s))
             .child(page(s)),
     );
-    if s.palette.is_some() {
+    if s.add_project_open {
+        screen = screen.child(project_modal(s));
+    } else if s.palette.is_some() {
         screen = screen.child(palette(s));
     }
     screen
@@ -109,8 +111,6 @@ fn rail(s: &State) -> El {
             }
         }
     }
-    rows = rows.child(project_control(s));
-
     col()
         .key("rail")
         .w(theme::RAIL_W)
@@ -155,6 +155,7 @@ fn rail(s: &State) -> El {
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(rows),
         )
+        .child(project_control(s))
         .child(row().key("activity-link").px(16.0).py(10.0)
             .role("button").label_static("Activity").focusable(true).tab_always(true)
             .focus_ring(1.0, 2.0, theme::accent())
@@ -179,7 +180,8 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
     let mut item = row()
         .key(format!("captain-{}", captain.id))
         .w_full()
-        .h(28.0)
+        .min_h(28.0)
+        .py(4.0)
         .shrink_by(0.0)
         .px(8.0)
         .gap(6.0)
@@ -197,12 +199,13 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         );
     }
     item = item.child(
-        text(captain.name.clone())
+        text(crate::state::short_title(&captain.name))
             .key(format!("captain-{}-name", captain.id))
             .font(theme::LABEL)
             .color(if active { theme::text() } else { theme::muted() })
             .grow(1.0)
-            .truncate_middle(),
+            .min_w(0.0)
+            .wrap(),
     );
     if active {
         item = item.child(
@@ -235,7 +238,8 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
     let mut item = row()
         .key(format!("bot-{}", bot.id))
         .w_full()
-        .h(28.0)
+        .min_h(28.0)
+        .py(4.0)
         .shrink_by(0.0)
         .px(8.0)
         .gap(6.0)
@@ -261,12 +265,13 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         );
     }
     item = item.child(
-        text(bot.name.clone())
+        text(crate::state::short_title(&bot.name))
             .key(format!("bot-{}-name", bot.id))
             .font(theme::LABEL)
             .color(if active { theme::text() } else { theme::muted() })
             .grow(1.0)
-            .truncate_middle(),
+            .min_w(0.0)
+            .wrap(),
     );
     if active {
         item = item.child(
@@ -1802,9 +1807,8 @@ fn home(s: &State) -> El {
         .w_full()
         .px(theme::MARGIN)
         .pt(32.0)
-        .pb(16.0)
-        .child(crate::mark::wordmark(20.0, theme::text()).key("home-heading").label("monkey"));
-    body = body.child(col().key("home-dashboard").w_full().pt(32.0)
+        .pb(16.0);
+    body = body.child(col().key("home-dashboard").w_full()
         .child(work_contents(s)));
     col()
         .key("mission-home")
@@ -1822,41 +1826,65 @@ fn project_control(s: &State) -> El {
         .child(row().key("home-add-project").py(8.0).role("button")
             .label("Add a project").focusable(true).tab_always(true)
             .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.add_project_open = !s.add_project_open)
+            .on_press(|s: &mut State| { s.dismiss_error(); s.add_project_open = true; })
             .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
                 if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
-                    s.add_project_open = !s.add_project_open; true
+                    s.dismiss_error(); s.add_project_open = true; true
                 } else { false }
             }).child(text("Add a project").font(theme::SMALL).color(theme::muted())));
-    if s.add_project_open {
-        control = control.child(text("GitHub repository").font(theme::SMALL).color(theme::muted()).pt(8.0))
-            .child(text_input(&s.project_repo, theme::SMALL).key("project-repo").label_static("GitHub repository")
-                .single_line().w_full().h(32.0).color(theme::text()).placeholder("owner/repo", theme::muted())
-                .border_sides([0.0, 0.0, 1.0, 0.0], if s.project_repo.focused { theme::accent() } else { theme::line() })
-                .on_edit(|s: &mut State| &mut s.project_repo))
-            .child(text("Or local folder").font(theme::SMALL).color(theme::muted()).pt(8.0))
-            .child(text_input(&s.project_folder, theme::SMALL).key("project-folder").label_static("Local folder")
-                .single_line().w_full().h(32.0).color(theme::text()).placeholder("/absolute/path", theme::muted())
-                .border_sides([0.0, 0.0, 1.0, 0.0], if s.project_folder.focused { theme::accent() } else { theme::line() })
-                .on_edit(|s: &mut State| &mut s.project_folder))
-            .child(row().key("project-add-submit").pt(12.0).role("button").label("Add project")
-                .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-                .on_press(|s: &mut State| s.add_project())
-                .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
-                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
-                        s.add_project(); true
-                    } else { false }
-                }).child(text(if s.project_adding { "Adding…" } else { "Add project" }).font(theme::SMALL).color(theme::text())));
-        if let Some(error) = &s.error {
-            control = control.child(text(error.clone()).key("project-add-error").font(theme::SMALL)
-                .color(theme::danger()).pt(8.0).w_full().wrap());
-        }
-    }
     if let Some(folder) = &s.project_created_folder {
         control = control.child(text(format!("Project added at {folder}")).key("project-created")
             .font(theme::SMALL).color(theme::muted()).pt(8.0).w_full().wrap());
     }
     control
+}
+
+fn project_modal(s: &State) -> El {
+    let mut card = col().key("project-modal").w(520.0).shrink().padding(24.0).gap(0.0)
+        .radius(theme::RADIUS_CONTROL).fill(theme::raised()).border(0.5, theme::line())
+        .child(text("Add a project").key("project-modal-title").font(theme::TITLE).color(theme::text()))
+        .child(text("GitHub repository").font(theme::SMALL).color(theme::muted()).pt(20.0))
+            .child(text_input(&s.project_repo, theme::BODY).key("project-repo").label_static("GitHub repository")
+                .single_line().autofocus().w_full().h(36.0).color(theme::text()).placeholder("owner/repo", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line()).focus_border(theme::accent())
+                .on_edit(|s: &mut State| &mut s.project_repo))
+            .child(text("Or local folder").font(theme::SMALL).color(theme::muted()).pt(16.0))
+            .child(text_input(&s.project_folder, theme::BODY).key("project-folder").label_static("Local folder")
+                .single_line().w_full().h(36.0).color(theme::text()).placeholder("/absolute/path", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line()).focus_border(theme::accent())
+                .on_edit(|s: &mut State| &mut s.project_folder));
+    if let Some(error) = &s.error {
+        card = card.child(text(error.clone()).key("project-add-error").font(theme::SMALL)
+            .color(theme::danger()).pt(12.0).w_full().wrap());
+    }
+    card = card.child(row().key("project-modal-actions").pt(20.0).gap(16.0).center_y()
+            .child(row().key("project-add-submit").px(12.0).py(8.0).fill(theme::panel())
+                .radius(theme::RADIUS_CONTROL).role("button").label("Add project")
+                .focusable(true).tab_always(true).focus_fill(theme::ground()).no_focus_ring()
+                .on_press(|s: &mut State| s.add_project())
+                .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                        s.add_project(); true
+                    } else { false }
+                }).child(text(if s.project_adding { "Adding…" } else { "Add project" }).font(theme::LABEL).color(theme::text())))
+            .child(row().key("project-add-cancel").px(8.0).py(8.0).role("button").label("Cancel")
+                .focusable(true).tab_always(true).focus_fill(theme::panel()).no_focus_ring()
+                .on_press(|s: &mut State| s.add_project_open = false)
+                .on_key(|s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
+                        s.add_project_open = false; true
+                    } else { false }
+                }).child(text("Cancel").font(theme::LABEL).color(theme::muted()))));
+    row().key("project-modal-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .justify_center().center_y().fill(theme::ground().alpha(0.6))
+        .modal(true, |s: &mut State| s.add_project_open = false)
+        .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Escape) {
+                s.add_project_open = false;
+                true
+            } else { false }
+        })
+        .child(card)
 }
 
 fn work_contents(s: &State) -> El {

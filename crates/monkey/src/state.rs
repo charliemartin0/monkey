@@ -725,7 +725,7 @@ pub struct Snapshot {
 
 /// A thread's line cut to a few whole words: a citation's source is a name, not a sentence.
 /// The cut lands between words, so nothing ever reads as a different word than it was.
-fn short_title(title: &str) -> String {
+pub(crate) fn short_title(title: &str) -> String {
     const KEEP: usize = 26;
     let mut short = String::new();
     for word in title.split_whitespace() {
