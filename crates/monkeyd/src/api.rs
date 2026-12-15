@@ -251,6 +251,7 @@ impl Api {
                 let bot = use_cases::bot(self.store(), bot)?;
                 let found = use_cases::thread(self.store(), bot.id().as_str(), thread)?;
                 let asks = use_cases::asks(self.store(), bot.id().as_str(), thread)?;
+                let proposals = self.store().proposals(bot.id())?;
                 Ok(Response::ok(&json!({
                     "id": found.id().as_str(),
                     "bot": found.bot().as_str(),
@@ -259,7 +260,7 @@ impl Api {
                     "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
                     "cost": use_cases::cost(self.store(), bot.id().as_str(), thread)?
                         .map(cost_json),
-                    "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
+                    "asks": asks.iter().map(|ask| ask_with_proposal(ask, &proposals)).collect::<Vec<_>>(),
                     "dispatches": use_cases::dispatches(self.store())?.iter()
                         .filter(|dispatch| dispatch.thread() == Some(found.id()))
                         .map(dispatch_json).collect::<Vec<_>>(),
@@ -269,9 +270,13 @@ impl Api {
                 let live = use_cases::live_thread(self.store(), &self.live, bot, thread)?;
                 let mut value = live_thread_json(&live);
                 let thread = Id::parse(*thread)?;
-                value["dispatches"] = json!(use_cases::dispatches(self.store())?.iter()
-                    .filter(|dispatch| dispatch.thread() == Some(&thread))
-                    .map(dispatch_json).collect::<Vec<_>>());
+                value["dispatches"] = json!(
+                    use_cases::dispatches(self.store())?
+                        .iter()
+                        .filter(|dispatch| dispatch.thread() == Some(&thread))
+                        .map(dispatch_json)
+                        .collect::<Vec<_>>()
+                );
                 Ok(Response::ok(&value))
             }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
@@ -399,8 +404,16 @@ impl Api {
             // --- asks -----------------------------------------------------
             ("GET", ["asks"]) => {
                 let open = use_cases::open_asks(self.store())?;
+                let mut proposals = std::collections::HashMap::new();
+                for item in &open {
+                    if !proposals.contains_key(&item.bot) {
+                        proposals.insert(item.bot.clone(), self.store().proposals(&item.bot)?);
+                    }
+                }
                 Ok(Response::ok(&json!({
-                    "asks": open.iter().map(open_ask_json).collect::<Vec<_>>(),
+                    "asks": open.iter().map(|item| {
+                        open_ask_with_proposal(item, proposals.get(&item.bot).map(Vec::as_slice).unwrap_or(&[]))
+                    }).collect::<Vec<_>>(),
                 })))
             }
             // The ask names its own thread, so an answer needs no project in the
@@ -444,9 +457,15 @@ impl Api {
                 if let Some(threads) = value["threads"].as_array_mut() {
                     for row in threads {
                         let thread = row["id"].as_str().unwrap_or_default();
-                        row["dispatches"] = json!(dispatches.iter()
-                            .filter(|dispatch| dispatch.thread().is_some_and(|id| id.as_str() == thread))
-                            .map(dispatch_json).collect::<Vec<_>>());
+                        row["dispatches"] = json!(
+                            dispatches
+                                .iter()
+                                .filter(|dispatch| dispatch
+                                    .thread()
+                                    .is_some_and(|id| id.as_str() == thread))
+                                .map(dispatch_json)
+                                .collect::<Vec<_>>()
+                        );
                     }
                 }
                 Ok(Response::ok(&value))
@@ -616,7 +635,19 @@ impl Api {
                 .ok_or_else(|| invalid("body must include \"answer\" or \"decline\""))?;
             use_cases::answer_ask(self.store(), &*self.engine, bot, thread, ask, answer)?
         };
-        Ok(Response::ok(&ask_json(&answered)))
+        let proposals = self.store().proposals(&Id::parse(bot)?)?;
+        if let Some(proposal) = proposals.iter().find(|proposal| {
+            proposal.ask() == answered.id()
+                && proposal.state() == monkey_domain::ProposalState::Accepted
+        }) {
+            if let Some(omp) = self.current_omp() {
+                crate::bots::project(self.store(), &omp);
+            }
+            if self.store().avatar(proposal.id())?.is_none() {
+                self.draw_avatar_in_background(proposal.id().clone());
+            }
+        }
+        Ok(Response::ok(&ask_with_proposal(&answered, &proposals)))
     }
 
     /// The bot that owns one thread of a project.
@@ -882,9 +913,24 @@ fn ask_json(ask: &Ask) -> Value {
     })
 }
 
+fn ask_with_proposal(ask: &Ask, proposals: &[monkey_domain::Proposal]) -> Value {
+    let mut value = ask_json(ask);
+    if let Some(proposal) = proposals.iter().find(|proposal| proposal.ask() == ask.id()) {
+        value["proposal"] = proposal_json(proposal);
+    }
+    value
+}
+
 /// An ask with where it lives: a person answers it without naming a thread.
 fn open_ask_json(open: &use_cases::OpenAsk) -> Value {
-    let mut ask = ask_json(&open.ask);
+    open_ask_with_proposal(open, &[])
+}
+
+fn open_ask_with_proposal(
+    open: &use_cases::OpenAsk,
+    proposals: &[monkey_domain::Proposal],
+) -> Value {
+    let mut ask = ask_with_proposal(&open.ask, proposals);
     ask["bot"] = json!(open.bot.as_str());
     ask["captain"] = json!(open.bot.as_str());
     ask["project"] = json!(open.project.as_ref().map(|project| project.as_str()));
@@ -902,6 +948,7 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
     json!({
         "id": proposal.id().as_str(),
         "pattern": proposal.pattern(),
+        "name": proposal.name(),
         "charter_draft": proposal.charter(),
         "ask": proposal.ask().as_str(),
         "state": proposal.state().as_str(),
@@ -970,7 +1017,9 @@ fn home_json(home: &use_cases::Home) -> Value {
             "updated_at": root.updated_at.map(stamp_to_string),
         })),
         "needs": {
-            "asks": home.needs.asks.iter().map(open_ask_json).collect::<Vec<_>>(),
+            "asks": home.needs.asks.iter().map(|ask| {
+                open_ask_with_proposal(ask, &home.needs.proposals)
+            }).collect::<Vec<_>>(),
             "proposals": home.needs.proposals.iter().map(proposal_json).collect::<Vec<_>>(),
         },
         "changed": {

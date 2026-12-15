@@ -145,7 +145,7 @@ pub struct OmpEngine {
     host_dispatch: Mutex<Option<Arc<HostDispatch>>>,
 }
 
-pub type HostDispatch = dyn Fn(&str, &str, &str, &str) -> Result<String, String> + Send + Sync;
+pub type HostDispatch = dyn Fn(&str, &str, &Value) -> Result<String, String> + Send + Sync;
 
 impl OmpEngine {
     /// Reads the key, checks the agent directory, writes the law overlay, and
@@ -740,16 +740,41 @@ impl OmpSession {
                     "required": ["bot", "project", "instruction"],
                     "additionalProperties": false
                 }
+            }, {
+                "name": "monkey.propose_bot",
+                "description": "When a process repeats, propose a specialist. Cite at least two distinct root-thread text entries by quoting exact excerpts (or entry IDs). The person must accept before a bot is created.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "name": { "type": "string" },
+                        "charter": { "type": "string" },
+                        "evidence": { "type": "array", "items": { "type": "string" }, "minItems": 2 }
+                    },
+                    "required": ["pattern", "name", "charter", "evidence"],
+                    "additionalProperties": false
+                }
             }] });
-            if let Err(error) = write_line(&stdin, &codec::command(id, "set_host_tools", definition)) {
-                self.wire.pending.lock().expect("pending lock poisoned").remove(id);
+            if let Err(error) =
+                write_line(&stdin, &codec::command(id, "set_host_tools", definition))
+            {
+                self.wire
+                    .pending
+                    .lock()
+                    .expect("pending lock poisoned")
+                    .remove(id);
                 kill_tree(&mut child);
                 return Err(error);
             }
             match receiver.recv_timeout(self.config.request_timeout) {
                 Ok(Ok(_)) => {}
                 other => {
-                    self.wire.pending.lock().expect("pending lock poisoned").remove(id);
+                    self.wire
+                        .pending
+                        .lock()
+                        .expect("pending lock poisoned")
+                        .remove(id);
                     kill_tree(&mut child);
                     return Err(EngineError::Spawn(format!(
                         "cannot register host tool: {other:?}"
@@ -1101,29 +1126,16 @@ fn handle_host_call(
             return;
         };
         let result = (|| {
-            if value.get("toolName").and_then(Value::as_str) != Some("monkey.dispatch") {
-                return Err("unknown host tool".to_string());
-            }
+            let name = value
+                .get("toolName")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "tool name missing".to_string())?;
             let (thread, handler) = host.ok_or_else(|| "host tool unavailable".to_string())?;
             let args = value
                 .get("arguments")
-                .and_then(Value::as_object)
+                .filter(|v| v.is_object())
                 .ok_or_else(|| "arguments must be an object".to_string())?;
-            if args.len() != 3 {
-                return Err("expected bot, project and instruction".to_string());
-            }
-            let field = |key: &str| {
-                args.get(key)
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.trim().is_empty())
-                    .ok_or_else(|| format!("{key} must be a nonempty string"))
-            };
-            handler(
-                &thread,
-                field("bot")?,
-                field("project")?,
-                field("instruction")?,
-            )
+            handler(&thread, name, args)
         })();
         let (text, is_error) = match result {
             Ok(text) => (text, false),
