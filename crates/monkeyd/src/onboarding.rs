@@ -243,8 +243,8 @@ pub fn config(api: &Api) -> Response {
     );
     let image_key = path_for(
         root,
-        str_at(&config, "image", "key_file").or(legacy_key),
-        "model.key",
+        str_at(&config, "image", "key_file").filter(|value| !value.trim().is_empty()),
+        "image.key",
     );
     let projects = match api.store.projects() {
         Ok(projects) => projects,
@@ -520,7 +520,9 @@ pub fn skip_image(api: &Api) -> Response {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let legacy_image_key = str_at(&config, "model", "key_file").map(str::to_owned);
+    let image_key_file = str_at(&config, "image", "key_file")
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
     let Some(table) = config.as_table_mut() else {
         return Response::error(500, "invalid config.toml");
     };
@@ -537,15 +539,7 @@ pub fn skip_image(api: &Api) -> Response {
             .get("base_url")
             .and_then(toml::Value::as_str)
             .is_some_and(|v| !v.is_empty())
-        && key(&path_for(
-            root,
-            image
-                .get("key_file")
-                .and_then(toml::Value::as_str)
-                .or(legacy_image_key.as_deref()),
-            "model.key",
-        ))
-        .is_ok()
+        && key(&path_for(root, image_key_file.as_deref(), "image.key")).is_ok()
     {
         return config_response(api);
     }

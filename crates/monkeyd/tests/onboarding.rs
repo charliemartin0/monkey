@@ -14,6 +14,16 @@ fn fake_omp(tmp: &TempDir) -> std::path::PathBuf {
     path
 }
 
+fn write_key(path: &std::path::Path, value: &str) -> std::path::PathBuf {
+    fs::write(path, format!("{value}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    path.to_path_buf()
+}
+
+fn shown(path: &std::path::Path) -> String {
+    path.to_str().unwrap().to_string()
+}
+
 #[test]
 fn first_run_and_rerun_preserve_existing_state() {
     let tmp = TempDir::new().unwrap();
@@ -65,6 +75,78 @@ fn first_run_and_rerun_preserve_existing_state() {
         "configured"
     );
     assert_eq!(restarted.client().get("/bots").unwrap(), bots);
+}
+
+#[test]
+fn the_image_key_is_its_own_file_and_never_the_engine_key() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let omp = fake_omp(&tmp);
+    let daemon = Daemon::start_with_omp(&state, Some(&omp));
+    let client = daemon.client();
+    let image_key = state.join("image.key");
+
+    // The engine key saved at the state default: the image key is a file of its
+    // own and stays unset.
+    let default_key = write_key(&state.join("model.key"), "local-test-credential");
+    let body = json!({"base_url":"http://127.0.0.1:1/v1","model":"test-model","key_file":default_key,
+        "context_window":32768,"max_output_tokens":4096});
+    let saved = client.post("/bootstrap/engine", &body).unwrap();
+    assert_eq!(saved["engine"]["key"]["path"], shown(&default_key));
+    assert_eq!(saved["engine"]["key"]["usable"], true);
+    assert_eq!(
+        saved["image"]["key"]["path"],
+        shown(&image_key),
+        "the image key has its own default, not the engine's"
+    );
+    assert_eq!(
+        saved["image"]["key"]["set"], false,
+        "an engine key is not an image key"
+    );
+    assert_eq!(saved["image"]["key"]["usable"], false);
+    assert_eq!(saved["image"]["key"]["reason"], "missing");
+    assert_eq!(
+        saved["image"]["set"], false,
+        "no image endpoint is saved yet"
+    );
+    let reported = client.get("/config").unwrap();
+    assert_eq!(reported["image"]["key"]["path"], shown(&image_key));
+    assert_eq!(reported["image"]["key"]["set"], false);
+    assert_eq!(reported["image"]["set"], false);
+
+    // The engine key saved to a file of its own: that path never becomes the
+    // image key path either.
+    let custom_key = write_key(
+        &tmp.path().join("custom-engine.key"),
+        "local-test-credential",
+    );
+    let body = json!({"base_url":"http://127.0.0.1:1/v1","model":"test-model","key_file":custom_key,
+        "context_window":32768,"max_output_tokens":4096});
+    let saved = client.post("/bootstrap/engine", &body).unwrap();
+    assert_eq!(saved["engine"]["key"]["path"], shown(&custom_key));
+    assert_eq!(
+        saved["image"]["key"]["path"],
+        shown(&image_key),
+        "a custom engine key path stays out of the image section"
+    );
+    assert_eq!(saved["image"]["key"]["set"], false);
+    assert_eq!(saved["image"]["set"], false);
+
+    // Only an explicitly saved image key is the image key.
+    assert!(!image_key.exists(), "nothing wrote the image key");
+    let own_key = write_key(
+        &tmp.path().join("pictures.key"),
+        "local-test-image-credential",
+    );
+    let body =
+        json!({"base_url":"http://127.0.0.1:2/v1","model":"an-image-model","key_file":own_key});
+    let saved = client.post("/bootstrap/image", &body).unwrap();
+    assert_eq!(saved["image"]["key"]["path"], shown(&own_key));
+    assert_eq!(saved["image"]["key"]["set"], true);
+    assert_eq!(saved["image"]["key"]["usable"], true);
+    assert_eq!(saved["image"]["set"], true);
+    daemon.stop();
 }
 
 #[test]
