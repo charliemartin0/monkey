@@ -352,7 +352,8 @@ impl Flow {
         self.focus.take()
     }
 
-    /// The Cancel control: a request to leave without writing. Busy setup ignores it, as the button does.
+    /// The Cancel control: a request to leave without writing. A busy setup ignores it, the
+    /// same way the button does.
     pub fn request_cancel(&mut self) {
         self.emit(Action::Cancel);
     }

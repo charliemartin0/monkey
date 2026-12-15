@@ -108,6 +108,56 @@ fn an_attached_dispatch_keeps_its_turn_and_is_not_repeated() {
         "the attached dispatch stays inside its turn");
 }
 
+/// "Nothing said yet." is a claim about the whole conversation. A group drawn under it makes
+/// the sentence a lie, and an empty one that still has no groups must keep it.
+#[test]
+fn the_empty_line_is_never_said_over_a_group() {
+    let mut runtime = scene(demo::groups_scene);
+    let text = shown(&runtime);
+    assert!(!text.contains("Nothing said yet."), "{text}");
+    assert!(text.contains("working"), "the dispatch group is drawn: {text}");
+    assert!(text.contains("release notes"), "and the proposal ask: {text}");
+
+    runtime.update(|state, _| {
+        for captain in &mut state.snapshot.captains {
+            for thread in &mut captain.threads {
+                thread.live.dispatches.clear();
+            }
+        }
+        state.snapshot.asks.retain(|ask| ask.proposal.is_none());
+    });
+    runtime.frame(0.0);
+    let bare = shown(&runtime);
+    assert!(bare.contains("Nothing said yet."), "with nothing in the column it is true: {bare}");
+}
+
+/// A bot and the project it works in are often the same word — the default case, since a
+/// project's name is its folder's. The eyebrow says it once and keeps the state word.
+#[test]
+fn a_dispatch_whose_bot_and_project_are_one_word_says_it_once() {
+    let runtime = scene(demo::groups_scene);
+    let key = "dispatch-dispatch-groups";
+    let bot = runtime.elements().into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(&format!("{key}-bot")))
+        .and_then(|element| element.text);
+    assert_eq!(bot.as_deref(), Some("queue"));
+    assert!(
+        runtime.elements().into_iter()
+            .all(|element| element.key.as_deref() != Some(&format!("{key}-project"))),
+        "the same word is not said twice"
+    );
+    let line = shown(&runtime);
+    assert_eq!(line.matches("queue").count(), 1, "one queue, then its state: {line}");
+
+    // Two different words still both show: the project is where the work happens.
+    let apart = scene(demo::dispatch_cli_running_scene);
+    assert!(
+        apart.elements().into_iter().any(|element| !element.exiting
+            && element.key.as_deref() == Some("dispatch-01m9wd0000-project")),
+        "a project with its own name keeps its place in the eyebrow"
+    );
+}
+
 #[test]
 fn turn_rhythm_separates_by_air_and_identity_not_a_container() {
     let runtime = scene(demo::turns_scene);
