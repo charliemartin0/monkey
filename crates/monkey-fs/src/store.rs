@@ -1029,6 +1029,15 @@ impl ProjectStore for FsStore {
         out.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(out)
     }
+
+    fn save_proposal(&self, bot: &Id, proposal: &Proposal) -> Result<(), StoreError> {
+        let dir = self.bot_dir(bot).join("proposals");
+        fs::create_dir_all(&dir).map_err(|error| failed(&dir, error))?;
+        write_toml(
+            &dir.join(format!("{}.toml", proposal.id())),
+            &ProposalDto::from_domain(proposal),
+        )
+    }
 }
 
 fn bot_from_dto(dto: BotDto) -> Result<Bot, StoreError> {

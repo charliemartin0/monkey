@@ -3,14 +3,14 @@
 //! No filesystem, no HTTP, no clock of its own: everything outside this crate is
 //! a port.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
-    DomainError, Entry, Gate, Id, Issue, IssueStatus, Part, Plan, Project, Proposal, Role, Routine,
-    SessionId, Thread, Timestamp,
+    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueStatus, Part, Plan,
+    Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::live::{self, Activity, Live, LiveView};
@@ -161,9 +161,186 @@ pub fn create_bot(
         }
         .into());
     }
-    let bot = Bot::start(new_id(clock)?, name, kind, charter)?;
+    create_bot_with_id(store, new_id(clock)?, name, kind, charter)
+}
+
+fn create_bot_with_id(
+    store: &dyn ProjectStore,
+    id: Id,
+    name: &str,
+    kind: BotKind,
+    charter: &str,
+) -> Result<Bot, UseCaseError> {
+    if kind == BotKind::Root {
+        return Err(StoreError::Invalid {
+            what: "bot",
+            why: "there is exactly one root bot, and the store creates it".to_string(),
+        }
+        .into());
+    }
+    let bot = Bot::start(id, name, kind, charter)?;
     store.save_bot(&bot)?;
     Ok(bot)
+}
+
+/// Files a proposal from a root thread, citing distinct entries in that thread.
+pub fn file_bot_proposal(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    thread: &str,
+    pattern: &str,
+    name: &str,
+    charter: &str,
+    entries: &[String],
+) -> Result<Proposal, UseCaseError> {
+    let root = store
+        .bots()?
+        .into_iter()
+        .find(Bot::is_root)
+        .ok_or_else(|| StoreError::Failed("root bot missing".into()))?;
+    let thread_id = Id::parse(thread)?;
+    let transcript = store.thread(root.id(), &thread_id)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut evidence = Vec::new();
+    for entry in entries {
+        let citation = entry.trim();
+        if citation.is_empty() {
+            return Err(StoreError::Invalid {
+                what: "proposal",
+                why: "evidence cannot be empty".into(),
+            }
+            .into());
+        }
+        let found = transcript
+            .entries()
+            .iter()
+            .find(|known| {
+                !seen.contains(known.id())
+                    && (known.id().as_str() == citation || known.text().contains(citation))
+            })
+            .ok_or_else(|| StoreError::Invalid {
+                what: "proposal",
+                why: "evidence must cite distinct text entries in the root thread".into(),
+            })?;
+        let entry_id = found.id().clone();
+        seen.insert(entry_id.clone());
+        evidence.push(Evidence::new(
+            EvidenceSource::Thread {
+                thread: thread_id.clone(),
+                entry: entry_id,
+            },
+            found.at(),
+            found.text(),
+        )?);
+    }
+    let ask_id = new_id(clock)?;
+    let proposal = Proposal::start(new_id(clock)?, pattern, evidence, charter, ask_id.clone())?
+        .with_name(name)?;
+    let detail = format!(
+        "{}\n\nEvidence:\n{}",
+        proposal.charter(),
+        proposal
+            .evidence()
+            .iter()
+            .map(|row| {
+                let EvidenceSource::Thread { thread, entry } = &row.source else {
+                    unreachable!("a filed proposal cites thread entries")
+                };
+                format!("{thread}/{entry}: {}", row.line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let ask = Ask::new(
+        ask_id,
+        clock.now(),
+        format!("Create a bot: {}", proposal.name()),
+        Some(detail),
+        vec!["Accept".into()],
+        false,
+    )?;
+    store.save_proposal(root.id(), &proposal)?;
+    store.save_ask(root.id(), &thread_id, &ask)?;
+    Ok(proposal)
+}
+
+static PROPOSAL_DECISION: Mutex<()> = Mutex::new(());
+
+fn decide_proposal(
+    store: &dyn ProjectStore,
+    bot: &Id,
+    thread: &Id,
+    ask: &Id,
+    accept: bool,
+) -> Result<Option<Ask>, UseCaseError> {
+    let _guard = PROPOSAL_DECISION.lock().expect("proposal lock poisoned");
+    let Some(mut proposal) = store.proposals(bot)?.into_iter().find(|item| item.ask() == ask) else {
+        return Ok(None);
+    };
+    let mut stored = store.ask(bot, thread, ask)?;
+    let desired = if accept {
+        ProposalState::Accepted
+    } else {
+        ProposalState::Dismissed
+    };
+    if proposal.state() != ProposalState::Open && proposal.state() != desired {
+        return Err(StoreError::Invalid {
+            what: "proposal",
+            why: "proposal already resolved differently".into(),
+        }
+        .into());
+    }
+    if !accept && proposal.state() == ProposalState::Open {
+        match store.bot(proposal.id()) {
+            Ok(_) => {
+                return Err(StoreError::Invalid {
+                    what: "proposal",
+                    why: "acceptance is already in progress; retry accept".into(),
+                }
+                .into());
+            }
+            Err(StoreError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if accept {
+        match store.bot(proposal.id()) {
+            Ok(existing)
+                if existing.name() == proposal.name()
+                    && existing.charter() == proposal.charter()
+                    && existing.kind() == BotKind::Specialist => {}
+            Ok(_) => {
+                return Err(StoreError::Invalid {
+                    what: "proposal",
+                    why: "bot identity already in use".into(),
+                }
+                .into());
+            }
+            Err(StoreError::NotFound { .. }) => {
+                create_bot_with_id(
+                    store,
+                    proposal.id().clone(),
+                    proposal.name(),
+                    BotKind::Specialist,
+                    proposal.charter(),
+                )?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if proposal.state() == ProposalState::Open {
+        proposal.resolve(desired)?;
+        store.save_proposal(bot, &proposal)?;
+    }
+    if stored.resolution().is_open() {
+        if accept {
+            stored.answer("Accept")?;
+        } else {
+            stored.decline()?;
+        }
+        store.save_ask(bot, thread, &stored)?;
+    }
+    Ok(Some(stored))
 }
 
 pub fn threads(store: &dyn ProjectStore) -> Result<Vec<Thread>, UseCaseError> {
@@ -556,7 +733,24 @@ pub fn answer_ask(
 ) -> Result<Ask, UseCaseError> {
     let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
+    let ask_id = Id::parse(ask)?;
+    if value == "Accept"
+        && let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, true)?
+    {
+        return Ok(decided);
+    }
+    if store
+        .proposals(&bot_id)?
+        .iter()
+        .any(|proposal| proposal.ask() == &ask_id)
+    {
+        return Err(StoreError::Invalid {
+            what: "proposal",
+            why: "answer must be Accept or decline".into(),
+        }
+        .into());
+    }
+    let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
     stored.answer(value)?;
     let value = stored
         .resolution()
@@ -579,7 +773,11 @@ pub fn decline_ask(
 ) -> Result<Ask, UseCaseError> {
     let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
-    let mut stored = store.ask(&bot_id, &thread_id, &Id::parse(ask)?)?;
+    let ask_id = Id::parse(ask)?;
+    if let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, false)? {
+        return Ok(decided);
+    }
+    let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
     stored.decline()?;
     let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
     session.decline(stored.id())?;

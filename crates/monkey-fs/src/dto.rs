@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use monkey_app::{Cost, StoreError};
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, AskResolution, Entry, Gate, Id, Issue, IssueStatus, Part,
-    Avatar, AvatarSource, Point, Project, Role, Series, SessionId, Timestamp,
+    Annotation, AnnotationKind, Ask, AskResolution, Avatar, AvatarSource, Entry, Gate, Id, Issue,
+    IssueStatus, Part, Point, Project, Role, Series, SessionId, Timestamp,
 };
 
 /// A project on disk, version 2: the bots that may act in it, default first.
@@ -241,6 +241,8 @@ impl DispatchResultDto {
 pub struct ProposalDto {
     pub id: String,
     pub pattern: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub charter: String,
     pub ask: String,
     pub state: String,
@@ -295,14 +297,20 @@ impl EvidenceDto {
             what: "proposal",
             why: error.to_string(),
         };
-        let source = match (&self.thread, &self.entry, &self.dispatch, &self.project, &self.routine) {
+        let source = match (
+            &self.thread,
+            &self.entry,
+            &self.dispatch,
+            &self.project,
+            &self.routine,
+        ) {
             (Some(thread), Some(entry), _, _, _) => monkey_domain::EvidenceSource::Thread {
                 thread: Id::parse(thread.clone()).map_err(invalid)?,
                 entry: Id::parse(entry.clone()).map_err(invalid)?,
             },
-            (_, _, Some(dispatch), _, _) => {
-                monkey_domain::EvidenceSource::Dispatch(Id::parse(dispatch.clone()).map_err(invalid)?)
-            }
+            (_, _, Some(dispatch), _, _) => monkey_domain::EvidenceSource::Dispatch(
+                Id::parse(dispatch.clone()).map_err(invalid)?,
+            ),
             (_, _, _, Some(project), Some(routine)) => monkey_domain::EvidenceSource::Routine {
                 project: Id::parse(project.clone()).map_err(invalid)?,
                 name: routine.clone(),
@@ -323,6 +331,22 @@ impl EvidenceDto {
 }
 
 impl ProposalDto {
+    pub fn from_domain(proposal: &monkey_domain::Proposal) -> Self {
+        Self {
+            id: proposal.id().to_string(),
+            pattern: proposal.pattern().to_string(),
+            name: Some(proposal.name().to_string()),
+            charter: proposal.charter().to_string(),
+            ask: proposal.ask().to_string(),
+            state: proposal.state().as_str().to_string(),
+            evidence: proposal
+                .evidence()
+                .iter()
+                .map(EvidenceDto::from_domain)
+                .collect(),
+        }
+    }
+
     pub fn to_domain(&self) -> Result<monkey_domain::Proposal, StoreError> {
         let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
             what: "proposal",
@@ -339,7 +363,7 @@ impl ProposalDto {
             .iter()
             .map(EvidenceDto::to_domain)
             .collect::<Result<Vec<_>, _>>()?;
-        monkey_domain::Proposal::restore(
+        let proposal = monkey_domain::Proposal::restore(
             Id::parse(self.id.clone()).map_err(invalid)?,
             self.pattern.clone(),
             evidence,
@@ -347,7 +371,11 @@ impl ProposalDto {
             Id::parse(self.ask.clone()).map_err(invalid)?,
             state,
         )
-        .map_err(invalid)
+        .map_err(invalid)?;
+        match &self.name {
+            Some(name) => proposal.with_name(name).map_err(invalid),
+            None => Ok(proposal),
+        }
     }
 }
 
@@ -718,8 +746,16 @@ pub fn annotation_to_domain(dto: AnnotationDto) -> Result<Annotation, StoreError
         what: "annotation",
         why: format!("unknown kind {:?}", dto.kind),
     })?;
-    Annotation::restore(id, dto.version, dto.anchor, kind, dto.body, dto.replacement, dto.addressed)
-        .map_err(invalid_annotation)
+    Annotation::restore(
+        id,
+        dto.version,
+        dto.anchor,
+        kind,
+        dto.body,
+        dto.replacement,
+        dto.addressed,
+    )
+    .map_err(invalid_annotation)
 }
 
 pub fn annotation_from_domain(annotation: &Annotation) -> AnnotationDto {

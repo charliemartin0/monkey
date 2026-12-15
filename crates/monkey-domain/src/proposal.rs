@@ -60,7 +60,11 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub fn new(source: EvidenceSource, at: Timestamp, line: impl Into<String>) -> Result<Evidence, DomainError> {
+    pub fn new(
+        source: EvidenceSource,
+        at: Timestamp,
+        line: impl Into<String>,
+    ) -> Result<Evidence, DomainError> {
         let line = line.into().trim().to_string();
         if line.is_empty() {
             return Err(DomainError::invalid("evidence needs a line"));
@@ -76,6 +80,7 @@ pub struct Proposal {
     pattern: String,
     evidence: Vec<Evidence>,
     charter: String,
+    name: String,
     ask: Id,
     state: ProposalState,
 }
@@ -105,6 +110,7 @@ impl Proposal {
         }
         Ok(Proposal {
             id,
+            name: pattern.clone(),
             pattern,
             evidence,
             charter,
@@ -143,6 +149,22 @@ impl Proposal {
 
     pub fn charter(&self) -> &str {
         &self.charter
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Result<Self, DomainError> {
+        let name = name.into().trim().to_string();
+        crate::Bot::start(
+            self.id.clone(),
+            &name,
+            crate::BotKind::Specialist,
+            &self.charter,
+        )?;
+        self.name = name;
+        Ok(self)
     }
 
     /// The ask that carries the decision.

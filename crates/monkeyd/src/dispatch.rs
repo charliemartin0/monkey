@@ -23,6 +23,25 @@ pub struct Dispatches {
 }
 
 impl Dispatches {
+    pub fn propose_bot(
+        &self,
+        thread: &str,
+        pattern: &str,
+        name: &str,
+        charter: &str,
+        evidence: &[String],
+    ) -> Result<monkey_domain::Proposal, UseCaseError> {
+        use_cases::file_bot_proposal(
+            &*self.store,
+            &*self.clock,
+            thread,
+            pattern,
+            name,
+            charter,
+            evidence,
+        )
+    }
+
     pub fn running(&self) -> usize {
         self.starting.load(Ordering::SeqCst) + self.runs.lock().expect("dispatch lock poisoned").len()
     }

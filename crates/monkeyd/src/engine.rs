@@ -175,10 +175,23 @@ impl Engine for Binding {
                 .read()
                 .expect("dispatch binding lock poisoned")
                 .clone();
-            omp.set_host_dispatch(Arc::new(move |thread, bot, project, instruction| {
+            omp.set_host_dispatch(Arc::new(move |thread, tool, args| {
                 let dispatches = dispatches.upgrade().ok_or_else(|| "dispatch service unavailable".to_string())?;
-                let dispatch = dispatches.start_promptly(bot, project, instruction, thread).map_err(|e| e.to_string())?;
-                Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str()}).to_string())
+                let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string"));
+                match tool {
+                    "monkey.dispatch" if args.as_object().is_some_and(|o| o.len() == 3) => {
+                        let dispatch = dispatches.start_promptly(field("bot")?, field("project")?, field("instruction")?, thread).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str()}).to_string())
+                    }
+                    "monkey.propose_bot" if args.as_object().is_some_and(|o| o.len() == 4) => {
+                        let evidence = args.get("evidence").and_then(serde_json::Value::as_array).ok_or_else(|| "evidence must be an array".to_string())?
+                            .iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| "evidence must contain citations".to_string())).collect::<Result<Vec<_>, _>>()?;
+                        let proposal = dispatches.propose_bot(thread, field("pattern")?, field("name")?, field("charter")?, &evidence).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"id": proposal.id().as_str(), "ask": proposal.ask().as_str(), "state": proposal.state().as_str()}).to_string())
+                    }
+                    _ => Err("unknown host tool or invalid arguments".into()),
+                }
             }));
         }
         let engine = current.engine.clone();

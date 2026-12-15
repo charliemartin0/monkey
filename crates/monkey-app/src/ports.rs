@@ -419,6 +419,7 @@ pub trait ProjectStore: Send + Sync {
     fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError>;
     /// The bot's proposals, oldest first.
     fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError>;
+    fn save_proposal(&self, bot: &Id, proposal: &Proposal) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
