@@ -88,6 +88,19 @@ kill mid-turn, a resumed session) and prints what it proved. It is not part of
 - `monkey` is the Rune window. It is a view of one project on a local `monkeyd`;
   it stores nothing that would be a second source of truth.
 
+## Releases
+
+A tag `vMAJOR.MINOR.PATCH` — the same number as `workspace.package.version`
+in `Cargo.toml`, for example `v0.1.0` — builds the Linux binaries and attaches
+`monkey`, `monkeyd` and `SHA256SUMS` to a GitHub release. The workflow also
+runs on `workflow_dispatch` when that tag is given. Nothing is published to a
+package registry, and there is no Otter package.
+
+The window reads the latest public release once. A newer tag becomes an ask.
+Accepting downloads the assets to a temp directory, checks the checksum, and
+stops with that path. It does not replace a running binary. Declining installs
+nothing. If the network is down, the window says so once and keeps working.
+
 ## Run it
 
 ```sh

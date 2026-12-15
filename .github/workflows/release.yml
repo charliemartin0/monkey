@@ -1,0 +1,92 @@
+name: release
+
+# Cuts a GitHub release of the Linux binaries, and tests pull requests.
+#
+# Monkey has no rust-toolchain.toml. Cargo.toml's rust-version is 1.85, which
+# does not build the pinned Rune revision: that tree's rust-toolchain.toml is
+# 1.99.1, and its check workflow compiles on ubuntu-latest with no extra
+# packages (Rune links without libxkbcommon headers). Both jobs pin that.
+#
+# The release job does not need the test job. A pull-request failure cannot
+# fail a tag's release. Nothing here publishes to a package registry.
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, vMAJOR.MINOR.PATCH, matching the workspace version"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust 1.99.1
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - name: Test the workspace
+        run: cargo test --workspace
+
+  release:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust 1.99.1
+        uses: dtolnay/rust-toolchain@1.99.1
+      - name: Resolve the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag must look like v0.2.0, got $tag" >&2; exit 1 ;;
+          esac
+          crate=$(awk '/^\[workspace.package\]/{f=1} f && /^version =/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+          if [ "$tag" != "v$crate" ]; then
+            echo "tag $tag does not match workspace version $crate" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Build the Linux release binaries
+        run: cargo build --release -p monkey -p monkeyd
+      - name: Checksums
+        working-directory: target/release
+        run: sha256sum monkey monkeyd > SHA256SUMS
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.tag.outputs.tag }}" \
+            --title "${{ steps.tag.outputs.tag }}" \
+            --notes "Linux binaries for monkey and monkeyd. The window asks before it downloads anything, and it does not replace a running binary." \
+            target/release/monkey \
+            target/release/monkeyd \
+            target/release/SHA256SUMS

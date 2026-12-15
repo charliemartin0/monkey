@@ -192,6 +192,7 @@ fn setup(state: &mut State, waker: Waker) {
     state.link.set_waker(waker);
     if !state.fixture {
         state.start_bootstrap();
+        state.start_update_check();
     }
     state.link.refresh();
     state.apply();

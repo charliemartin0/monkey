@@ -15,6 +15,7 @@ mod issue;
 mod plan;
 mod project;
 mod proposal;
+mod release;
 mod routine;
 mod session;
 mod thread;
@@ -30,6 +31,7 @@ pub use issue::{Issue, IssueComment, IssueStatus, PollNotice, PullUrl, pull_url}
 pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
 pub use project::Project;
 pub use proposal::{EVIDENCE_FLOOR, Evidence, EvidenceSource, Proposal, ProposalState};
+pub use release::ReleaseVersion;
 pub use routine::Routine;
 pub use session::SessionId;
 pub use thread::{Entry, Part, Point, Role, Series, Thread};
