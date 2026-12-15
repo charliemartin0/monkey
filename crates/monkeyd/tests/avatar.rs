@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -227,9 +228,17 @@ fn answer(
     let _ = stream.flush();
 }
 
+/// Writes a key where an endpoint reads it, mode 0600.
+fn write_key(path: &Path, value: &str) {
+    fs::write(path, format!("{value}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 fn state_root(tmp: &TempDir) -> PathBuf {
     let state = tmp.path().join("state");
     config::save_key(&state, KEY).unwrap();
+    // The image endpoint's key is its own file: the model's key is not it.
+    write_key(&state.join("image.key"), KEY);
     state
 }
 
@@ -550,8 +559,33 @@ fn the_cli_writes_and_removes_the_image_section_without_ever_printing_the_key() 
         .unwrap();
     let shown = String::from_utf8_lossy(&show.stdout);
     assert!(shown.contains("image_model stub-image"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "image_key_file {}",
+            state.join("image.key").display()
+        )),
+        "the image key is its own file, not the model's: {shown}"
+    );
+    assert!(
+        shown.contains("image key unusable"),
+        "a model key alone is not an image key: {shown}"
+    );
+    assert!(
+        !shown.contains(KEY),
+        "config show never prints a key: {shown}"
+    );
+
+    write_key(&state.join("image.key"), KEY);
+    let show = std::process::Command::new(common::BIN)
+        .args(["--state", state.to_str().unwrap(), "config", "show"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&show.stdout);
     assert!(shown.contains("image key present"), "{shown}");
-    assert!(!shown.contains(KEY), "config show never prints a key: {shown}");
+    assert!(
+        !shown.contains(KEY),
+        "config show never prints a key: {shown}"
+    );
 
     let off = std::process::Command::new(common::BIN)
         .args(["--state", state.to_str().unwrap(), "config", "image", "off"])
