@@ -735,9 +735,39 @@ impl OmpSession {
                     "properties": {
                         "bot": { "type": "string", "description": "Target bot ID" },
                         "project": { "type": "string", "description": "Target project ID" },
-                        "instruction": { "type": "string", "description": "Work to perform" }
+                        "instruction": { "type": "string", "description": "Work to perform" },
+                        "issue": { "type": "string", "description": "Issue id to assign to the executing bot and move to in progress" }
                     },
                     "required": ["bot", "project", "instruction"],
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.file_issue",
+                "description": "File an issue for work the person asked for. Root turn only. Title, description, and state (todo, in_progress, in_review, done, canceled).",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string", "description": "Project id" },
+                        "title": { "type": "string" },
+                        "description": { "type": "string" },
+                        "state": { "type": "string", "description": "todo, in_progress, in_review, done, or canceled" }
+                    },
+                    "required": ["project", "title", "description", "state"],
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.comment_issue",
+                "description": "Append what this bot did on an issue. There is no person comment.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "project": { "type": "string" },
+                        "issue": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["project", "issue", "body"],
                     "additionalProperties": false
                 }
             }, {

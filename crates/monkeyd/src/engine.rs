@@ -180,9 +180,18 @@ impl Engine for Binding {
                 let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str)
                     .filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string"));
                 match tool {
-                    "monkey.dispatch" if args.as_object().is_some_and(|o| o.len() == 3) => {
-                        let dispatch = dispatches.start_promptly(field("bot")?, field("project")?, field("instruction")?, thread).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str()}).to_string())
+                    "monkey.dispatch" if host_args(args, &["bot", "project", "instruction"], &["issue"]) => {
+                        let issue = args.get("issue").and_then(serde_json::Value::as_str).filter(|value| !value.trim().is_empty());
+                        let dispatch = dispatches.start_promptly(field("bot")?, field("project")?, field("instruction")?, thread, issue).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str(), "issue": dispatch.issue().map(|id| id.as_str())}).to_string())
+                    }
+                    "monkey.file_issue" if host_args(args, &["project", "title", "description", "state"], &[]) => {
+                        let issue = dispatches.file_issue(thread, field("project")?, field("title")?, field("description")?, field("state")?).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"id": issue.id().as_str(), "status": issue.status().as_str()}).to_string())
+                    }
+                    "monkey.comment_issue" if host_args(args, &["project", "issue", "body"], &[]) => {
+                        let issue = dispatches.comment_issue(thread, field("project")?, field("issue")?, field("body")?).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"id": issue.id().as_str(), "comments": issue.comments().len()}).to_string())
                     }
                     "monkey.propose_bot" if args.as_object().is_some_and(|o| o.len() == 4) => {
                         let evidence = args.get("evidence").and_then(serde_json::Value::as_array).ok_or_else(|| "evidence must be an array".to_string())?
@@ -198,6 +207,24 @@ impl Engine for Binding {
         drop(current);
         engine.open(request)
     }
+}
+
+/// Required keys are nonempty strings, and no key sits outside the allowed set.
+fn host_args(args: &serde_json::Value, required: &[&str], optional: &[&str]) -> bool {
+    let Some(object) = args.as_object() else {
+        return false;
+    };
+    let nonempty = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    required.iter().copied().all(nonempty)
+        && object.iter().all(|(key, value)| {
+            (required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+                && value.as_str().is_some_and(|text| !text.trim().is_empty())
+        })
 }
 
 impl Dispatcher for Binding {

@@ -26,7 +26,7 @@ pub use bot::{Bot, BotKind, CHARTER_LIMIT};
 pub use dispatch::{Dispatch, DispatchEngine, DispatchPull, DispatchResult, DispatchState};
 pub use error::DomainError;
 pub use id::Id;
-pub use issue::{Issue, IssueStatus};
+pub use issue::{Issue, IssueComment, IssueStatus, PollNotice, PullUrl, pull_url};
 pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
 pub use project::Project;
 pub use proposal::{EVIDENCE_FLOOR, Evidence, EvidenceSource, Proposal, ProposalState};

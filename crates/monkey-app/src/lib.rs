@@ -5,6 +5,7 @@ pub mod avatar;
 pub mod live;
 pub mod ports;
 pub mod prompt;
+pub mod pulls;
 pub mod tail;
 pub mod use_cases;
 
@@ -13,7 +14,7 @@ pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
 pub use ports::{
     AskDraft, AskKind, BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
     Dispatcher, Engine, EngineError, EngineEvent, EngineState, GeneratedImage, Image, ImageError,
-    Landing, LandingError, Model, ModelError, OpenedPull, ProjectStore, Prompt, PromptLine, Root,
-    RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef, Tunables,
-    UseCaseError,
+    Landing, LandingError, Model, ModelError, OpenedPull, ProjectStore, Prompt, PromptLine,
+    PullCheck, PullComment, PullError, PullReader, PullSnapshot, PullView, Root, RosterThread,
+    Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef, Tunables, UseCaseError,
 };

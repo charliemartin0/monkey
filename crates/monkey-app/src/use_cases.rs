@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
-    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueStatus, Part, Plan,
-    Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
+    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssueStatus, Part,
+    Plan, Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::live::{self, Activity, Live, LiveView};
@@ -1232,6 +1232,20 @@ pub fn create_issue(
     title: &str,
     body: &str,
 ) -> Result<Issue, UseCaseError> {
+    file_issue(store, clock, project, bot, title, body, IssueStatus::Todo)
+}
+
+/// Files an issue with a title, a description, and a state. The bot that files
+/// it must be allowed in the project. The assignee starts empty.
+pub fn file_issue(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &str,
+    bot: &str,
+    title: &str,
+    description: &str,
+    status: IssueStatus,
+) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
     let bot_id = Id::parse(bot)?;
     let stored = store.project(&project_id)?;
@@ -1243,7 +1257,121 @@ pub fn create_issue(
         }
         .into());
     }
-    let issue = Issue::new(new_id(clock)?, bot_id, title, body)?;
+    let mut issue = Issue::new(new_id(clock)?, bot_id, title, description)?;
+    issue.set_status(status);
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
+}
+
+/// Files an issue from the root bot's own thread. A project bot's turn cannot
+/// file through this path; it uses [`file_issue`] with its own id.
+pub fn file_issue_from_root(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    thread: &str,
+    project: &str,
+    title: &str,
+    description: &str,
+    status: &str,
+) -> Result<Issue, UseCaseError> {
+    let root = store
+        .bots()?
+        .into_iter()
+        .find(Bot::is_root)
+        .ok_or_else(|| StoreError::Failed("root bot missing".into()))?;
+    let thread_id = Id::parse(thread)?;
+    store.thread(root.id(), &thread_id)?;
+    file_issue(
+        store,
+        clock,
+        project,
+        root.id().as_str(),
+        title,
+        description,
+        IssueStatus::parse(status)?,
+    )
+}
+
+/// Appends what a bot did. The author is a bot id; a person cannot comment.
+pub fn comment_on_issue(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &str,
+    issue: &str,
+    bot: &str,
+    body: &str,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let bot_id = Id::parse(bot)?;
+    let stored = store.project(&project_id)?;
+    let record = store.bot(&bot_id)?;
+    if !record.may_act_in(&stored) {
+        return Err(StoreError::NotFound {
+            kind: "bot",
+            id: bot_id.to_string(),
+        }
+        .into());
+    }
+    let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
+    let comment = IssueComment::new(new_id(clock)?, bot_id, clock.now(), body)?;
+    issue.comment(comment)?;
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
+}
+
+/// Appends a comment as the bot that owns the thread. There is no person field.
+pub fn comment_from_thread(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    thread: &str,
+    project: &str,
+    issue: &str,
+    body: &str,
+) -> Result<Issue, UseCaseError> {
+    let thread_id = Id::parse(thread)?;
+    let owner = store
+        .threads()?
+        .into_iter()
+        .find(|named| named.thread == thread_id)
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "thread",
+            id: thread_id.to_string(),
+        })?;
+    comment_on_issue(
+        store,
+        clock,
+        project,
+        issue,
+        owner.bot.as_str(),
+        body,
+    )
+}
+
+/// Stores a ticket key on the issue. Nothing is called.
+pub fn set_external_ticket(
+    store: &dyn ProjectStore,
+    project: &str,
+    issue: &str,
+    ticket: Option<&str>,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
+    issue.set_external_ticket(ticket.map(str::to_string));
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
+}
+
+/// Stores the pull request URL on the issue. The dispatch keeps the issue id;
+/// this is the other side of that link, for a later slice to fill.
+pub fn link_issue_pull_request(
+    store: &dyn ProjectStore,
+    project: &str,
+    issue: &str,
+    url: &str,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
+    issue.link_pull_request(url)?;
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }
@@ -1307,6 +1435,22 @@ pub fn file_dispatch(
     instruction: &str,
     thread: Option<&str>,
 ) -> Result<Dispatch, UseCaseError> {
+    file_dispatch_linked(store, clock, bot, project, instruction, thread, None)
+}
+
+/// Files a dispatch and, when it names an issue, assigns that issue to the
+/// executing bot and moves it to In progress. The dispatch stores the issue
+/// id; the pull request URL stays on the issue for a later slice to fill.
+#[allow(clippy::too_many_arguments)]
+pub fn file_dispatch_linked(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+    issue: Option<&str>,
+) -> Result<Dispatch, UseCaseError> {
     let bot = store.bot(&Id::parse(bot)?)?;
     let project = store.project(&Id::parse(project)?)?;
     if !bot.may_act_in(&project) {
@@ -1339,7 +1483,7 @@ pub fn file_dispatch(
         None => None,
     };
 
-    let dispatch = Dispatch::start(
+    let mut dispatch = Dispatch::start(
         new_id(clock)?,
         bot.id().clone(),
         handing,
@@ -1347,8 +1491,32 @@ pub fn file_dispatch(
         instruction,
         clock.now(),
     )?;
+    if let Some(issue) = issue.map(str::trim).filter(|issue| !issue.is_empty()) {
+        let issue_id = Id::parse(issue)?;
+        let mut record = store.issue(project.id(), &issue_id)?;
+        record.assign(bot.id().clone());
+        record.set_status(IssueStatus::InProgress);
+        store.save_issue(project.id(), &record)?;
+        dispatch.tie(issue_id)?;
+    }
     store.save_dispatch(&dispatch)?;
     Ok(dispatch)
+}
+
+/// Files a dispatch that works an issue, and hands it to the engine.
+#[allow(clippy::too_many_arguments)]
+pub fn create_linked_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatcher: &dyn Dispatcher,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+    issue: &str,
+) -> Result<Created, UseCaseError> {
+    let dispatch = file_dispatch_linked(store, clock, bot, project, instruction, thread, Some(issue))?;
+    launch_dispatch(store, dispatcher, dispatch)
 }
 
 pub fn launch_dispatch(
@@ -1484,7 +1652,49 @@ pub fn drive_dispatch(
     if live.state() == DispatchState::Settled {
         questions_become_asks(store, clock, &live)?;
     }
+    record_what_it_did(store, clock, &live)?;
     Ok(live)
+}
+
+/// Appends what a linked dispatch did onto its issue. A second call for the
+/// same dispatch does not append a second comment.
+fn record_what_it_did(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<(), UseCaseError> {
+    let (Some(issue_id), Some(project)) = (dispatch.issue(), dispatch.project()) else {
+        return Ok(());
+    };
+    if !dispatch.state().is_terminal() {
+        return Ok(());
+    }
+    let mut issue = store.issue(project, issue_id)?;
+    if issue
+        .comments()
+        .iter()
+        .any(|comment| comment.dispatch() == Some(dispatch.id()))
+    {
+        return Ok(());
+    }
+    let body = match dispatch.state() {
+        DispatchState::Settled => dispatch
+            .result()
+            .map(|result| result.summary().to_string())
+            .unwrap_or_else(|| "settled".to_string()),
+        DispatchState::Failed | DispatchState::Cancelled => {
+            format!(
+                "stopped: {}",
+                dispatch.reason().unwrap_or("no reason given")
+            )
+        }
+        _ => return Ok(()),
+    };
+    let comment = IssueComment::new(new_id(clock)?, dispatch.bot().clone(), clock.now(), body)?
+        .for_dispatch(dispatch.id().clone());
+    issue.comment(comment)?;
+    store.save_issue(project, &issue)?;
+    Ok(())
 }
 
 /// Fails every dispatch a stopped daemon left live. Work does not survive a
@@ -1838,7 +2048,7 @@ pub fn catch_up(
         open_issues += store
             .issues(project.id())?
             .iter()
-            .filter(|issue| issue.status() != IssueStatus::Done)
+            .filter(|issue| issue.status().is_open())
             .count();
         for plan in store.plans(project.id())? {
             if plan.gate() == Gate::Open {

@@ -506,7 +506,11 @@ impl Dispatch {
 
     /// Records the subagent the engine spawned for it. Only meaningful while
     /// running; a finished dispatch keeps what it ended with.
-    pub fn bind(&mut self, agent: impl Into<String>, session_file: Option<String>) -> Result<(), DomainError> {
+    pub fn bind(
+        &mut self,
+        agent: impl Into<String>,
+        session_file: Option<String>,
+    ) -> Result<(), DomainError> {
         let agent = agent.into().trim().to_string();
         if agent.is_empty() {
             return Err(DomainError::invalid("a dispatch's agent cannot be empty"));
@@ -554,7 +558,11 @@ impl Dispatch {
     }
 
     /// Ends a dispatch that never settled, with the reason it did not.
-    pub fn fail(&mut self, reason: impl Into<String>, cost: Option<f64>) -> Result<(), DomainError> {
+    pub fn fail(
+        &mut self,
+        reason: impl Into<String>,
+        cost: Option<f64>,
+    ) -> Result<(), DomainError> {
         self.move_to(
             DispatchState::Failed,
             &[DispatchState::Queued, DispatchState::Running],
