@@ -172,6 +172,8 @@ pub fn snapshot() -> Snapshot {
                     last_text: "Parked at 04:12 — 12,401 lines grounded.".to_string(),
                 },
             ],
+            projects: Vec::new(),
+            suggestions: Vec::new(),
         },
         project_names: vec![(
             "brk1".to_string(),
@@ -799,7 +801,7 @@ pub fn settled_scene(state: &mut State) {
 /// on the streaming captain, the disc on the one that waits, nothing on the one at rest.
 pub fn ask_scene(state: &mut State) {
     arm_live(state);
-    state.page = Page::Home;
+    state.page = Page::Thread;
 }
 
 /// The record: the ask answered three ways — "Approved · bash", "Denied", and the person's
@@ -883,11 +885,48 @@ pub fn home_scene(state: &mut State) {
     state.page = Page::Home;
 }
 
+pub fn home_add_project_scene(state: &mut State) {
+    home_scene(state);
+    state.rail_open = true;
+    state.add_project_open = true;
+    state.project_repo = rune::TextEdit::new("charliemartin0/monkey");
+}
+
+/// Fixture for the published /home shape; these rows are not daemon data.
+pub fn home_work_fixture_scene(state: &mut State) {
+    use crate::state::{AskResolution, AskView, HomeIssue, HomeProject, HomeSuggestion};
+    state.page = Page::Work;
+    state.snapshot.home.projects = vec![HomeProject {
+        id: "fixture-project".into(), name: "monkey".into(),
+        issues: vec![HomeIssue { id: "fixture-issue".into(), title: "Fix the build".into(), status: "in_review".into(),
+            assignee: None, dispatch_running: false, pull_request: Some("https://github.com/example/monkey/pull/42".into()) }],
+    }];
+    state.snapshot.home.suggestions = vec![
+        HomeSuggestion { kind: "unworked_issue".into(), project: "fixture-project".into(), issue: "fixture-issue".into(), ask: "fixture-idle".into() },
+        HomeSuggestion { kind: "failing_check".into(), project: "fixture-project".into(), issue: "fixture-issue".into(), ask: "fixture-check".into() },
+    ];
+    state.snapshot.asks = [
+        ("fixture-idle", "Who should work on this issue?", vec!["Assign a bot", "Leave it"]),
+        ("fixture-check", "The linked check failed.", vec!["Investigate", "Leave it"]),
+    ].into_iter().map(|(id, question, options)| AskView {
+        id: id.into(), captain: "monkey".into(), thread: "monkey-thread".into(),
+        question: question.into(), detail: None, options: options.into_iter().map(str::to_string).collect(),
+        approval: false, opened_at: String::new(), resolution: AskResolution::Open, proposal: None,
+    }).collect();
+}
+
+pub fn home_dashboard_fixture_scene(state: &mut State) {
+    home_work_fixture_scene(state);
+    state.page = Page::Home;
+    state.rail_open = true;
+}
+
 /// A dispatch filed by `monkeyd dispatch new`: the daemon holds it, and no turn of the
 /// conversation carries its id. It reads at the end of the thread, in the same language.
 fn cli_dispatch_scene(state: &mut State, status: &str) {
     use crate::state::ConversationDispatch;
-    state.page = Page::Home;
+    state.page = Page::Thread;
+    state.thread = "monkey-thread".into();
     state.rail_open = false;
     let dispatch = ConversationDispatch {
         id: "01m9wd0000".into(), bot: "quality-lead".into(), project: "brk1".into(),
@@ -917,7 +956,8 @@ pub fn dispatch_cli_failed_scene(s: &mut State) { cli_dispatch_scene(s, "failed"
 
 fn dispatch_scene(state: &mut State, status: &str, long: bool) {
     use crate::state::{ConversationDispatch, ConversationResult};
-    state.page = Page::Home;
+    state.page = Page::Thread;
+    state.thread = "monkey-thread".into();
     state.rail_open = false;
     let result = (status == "settled").then(|| ConversationResult {
         summary: "Reviewed the queue worker and updated the retry policy.".into(),
@@ -1294,7 +1334,7 @@ person would actually read, and never invents a fix.";
 /// name every citation row carries as its source, because a thread is known by what was said
 /// on it, never by its id.
 fn root_conversation(state: &mut State) {
-    state.page = Page::Home;
+    state.page = Page::Thread;
     state.thread = "monkey-thread".to_string();
     if state.snapshot.captains.iter().any(|owner| owner.id == "monkey") {
         return;

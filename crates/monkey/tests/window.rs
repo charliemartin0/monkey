@@ -235,6 +235,8 @@ impl Fake {
                         last_text: "reading the log".to_string(),
                     },
                 ],
+                projects: Vec::new(),
+                suggestions: Vec::new(),
             };
             // A proposal is an ask carrying it, in the root conversation it was filed from.
             snapshot.asks = vec![AskView {
@@ -551,8 +553,10 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     assert_eq!(runtime.state.page, Page::Home);
     assert_eq!(runtime.state.shown_thread_id(), "t1");
     assert!(!runtime.state.rail_open && !runtime.state.plan_open);
-    assert!(shown(&runtime).contains("monkey"));
-    assert!(shown(&runtime).contains("hello captain"));
+    assert!(!runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("Triage a new issue"));
+    assert!(!shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
     // The sidebars toggle from the palette, and independently: opening one never opens the other.
     run_command(&mut runtime, "Open bots sidebar");
@@ -564,6 +568,9 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     runtime.state.open_captain("c2");
     runtime.state.go_home();
     assert_eq!(runtime.state.shown_thread_id(), "t1");
+    runtime.update(|state, _| state.open_bot("c1"));
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("hello captain"));
 }
 
 #[test]
@@ -586,6 +593,8 @@ fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
         });
     }
     let mut runtime = runtime_collapsed(Arc::clone(&fake));
+    runtime.update(|state, _| state.open_bot("c1"));
+    runtime.frame(0.0);
     assert!(shown(&runtime).contains("working"));
     {
         let mut guard = fake.snapshot.lock().unwrap();
@@ -615,7 +624,8 @@ fn empty_root_does_not_fall_back_to_another_conversation() {
     let mut runtime = runtime_collapsed(fake);
     runtime.state.thread = "t2".into();
     assert!(runtime.state.shown_thread().is_none());
-    assert!(shown(&runtime).contains("Nothing said yet."));
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("a second thread"));
 }
 
 /// Runs the palette command whose label is exactly `label`, the way Enter does.
@@ -2115,6 +2125,8 @@ fn a_bot_with_no_thread_opens_its_charter_not_an_apology() {
 fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
     let fake = Arc::new(Fake::railed());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.update(|state, _| state.open_bot("c1"));
+    runtime.frame(0.0);
 
     let name = element(&runtime, "proposal-prop-1-name");
     assert_eq!(
@@ -2207,6 +2219,8 @@ fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
 fn a_declined_proposal_is_muted_and_never_danger() {
     let fake = Arc::new(Fake::railed());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.update(|state, _| state.open_bot("c1"));
+    runtime.frame(0.0);
     click(&mut runtime, "proposal-prop-1-decline");
     let record = element(&runtime, "proposal-prop-1-record");
     assert_eq!(record.text.as_deref(), Some("Declined · 10:14"));
@@ -2229,6 +2243,8 @@ fn a_refused_answer_is_the_only_error() {
     let fake = Arc::new(Fake::railed());
     *fake.answer_failure.lock().unwrap() = Some("POST /asks/ask-prop-1/answer: connection reset".into());
     let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.update(|state, _| state.open_bot("c1"));
+    runtime.frame(0.0);
     click(&mut runtime, "proposal-prop-1-accept");
     pump(&mut runtime, |state| {
         state.error.is_some()
@@ -2447,6 +2463,11 @@ fn an_empty_window_says_who_it_is() {
     });
     runtime.frame(0.05);
 
+    assert!(!shown(&runtime).contains("See existing work and sessions"));
+    assert!(!shown(&runtime).contains("Triage a new issue"));
+    assert!(!shown(&runtime).contains("hello captain"));
+    runtime.update(|state, _| state.goto(Page::Activity));
+    runtime.frame(0.0);
     let mark = boxed(&runtime, "empty-mark");
     assert!(mark[2] >= 96.0, "the mark is the subject at {}pt", mark[2]);
     assert!(boxed(&runtime, "empty-wordmark")[3] > 0.0);

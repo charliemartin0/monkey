@@ -543,6 +543,27 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
+    fn create_project(&self, repo: Option<&str>, folder: Option<&str>) -> Result<String, String> {
+        let body = match (repo, folder) {
+            (Some(repo), None) => json!({"repo": repo}),
+            (None, Some(folder)) => json!({"folder": folder}),
+            _ => return Err("Enter either a GitHub repository or a folder.".into()),
+        };
+        let response = self.post("/projects", &body).map_err(|error| {
+            if error.contains("overlap") {
+                "This folder overlaps an existing project."
+            } else if error.contains("destination already exists") {
+                "The project destination already exists."
+            } else if error.contains("repo must") {
+                "Enter a repository as owner/name."
+            } else {
+                "The project could not be added."
+            }.to_string()
+        })?;
+        response["folder"].as_str().map(str::to_string)
+            .ok_or_else(|| "The daemon did not return the project folder.".to_string())
+    }
+
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
         let (project, _) = self.target()?;
         self.post(
@@ -764,10 +785,18 @@ fn conversation_pull(value: &Value) -> Option<crate::state::ConversationPull> {
 /// bot's name on each. A proposal is one of those asks: it carries `proposal`, and the
 /// window draws it from the ask.
 fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView>) {
-    let asks: Vec<crate::state::AskView> = home["needs"]["asks"]
+    let mut asks: Vec<crate::state::AskView> = home["needs"]["asks"]
         .as_array()
         .map(|asks| asks.iter().map(ask_view).collect())
         .unwrap_or_default();
+    for suggestion in home["suggestions"].as_array().into_iter().flatten() {
+        if matches!(suggestion["kind"].as_str(), Some("unworked_issue" | "failing_check")) {
+            let ask = ask_view(&suggestion["ask"]);
+            if !ask.id.is_empty() && !asks.iter().any(|known| known.id == ask.id) {
+                asks.push(ask);
+            }
+        }
+    }
     let bands = crate::state::HomeView {
         root_bot: home["root"]["bot"].as_str().unwrap_or_default().to_string(),
         root_catch_up: home["root"]["catch_up"]
@@ -795,6 +824,30 @@ fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView
             .as_array()
             .map(|threads| threads.iter().map(thread_brief).collect())
             .unwrap_or_default(),
+        projects: home["projects"].as_array().into_iter().flatten().filter_map(|project| {
+            Some(crate::state::HomeProject {
+                id: project["id"].as_str()?.to_string(),
+                name: project["name"].as_str()?.to_string(),
+                issues: project["issues"].as_array()?.iter().filter_map(|issue| Some(crate::state::HomeIssue {
+                    id: issue["id"].as_str()?.to_string(),
+                    title: issue["title"].as_str()?.to_string(),
+                    status: issue["status"].as_str()?.to_string(),
+                    assignee: issue["assignee"].as_str().map(str::to_string),
+                    dispatch_running: issue["dispatch_running"].as_bool().unwrap_or(false),
+                    pull_request: issue["pull_request"].as_str().map(str::to_string),
+                })).collect(),
+            })
+        }).collect(),
+        suggestions: home["suggestions"].as_array().into_iter().flatten().filter_map(|suggestion| {
+            let kind = suggestion["kind"].as_str()?;
+            if !matches!(kind, "unworked_issue" | "failing_check") { return None; }
+            Some(crate::state::HomeSuggestion {
+                kind: kind.to_string(),
+                project: suggestion["project"].as_str()?.to_string(),
+                issue: suggestion["issue"].as_str()?.to_string(),
+                ask: suggestion["ask"]["id"].as_str()?.to_string(),
+            })
+        }).collect(),
     };
     (bands, asks)
 }
@@ -1074,6 +1127,47 @@ mod avatar_tests {
     use crate::state::Backend;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn home_reads_projects_and_only_published_suggestions() {
+        let (home, asks) = home_view(&json!({
+            "projects":[{"id":"p","name":"Project","issues":[{"id":"i","title":"Build","status":"in_review"}]}],
+            "suggestions":[
+                {"kind":"unworked_issue","project":"p","issue":"i","ask":{"id":"a","title":"Who?","options":["Leave it"]}},
+                {"kind":"failing_check","project":"p","issue":"i","ask":{"id":"b","title":"Check","options":["Investigate"]}},
+                {"kind":"other","project":"p","issue":"i","ask":{"id":"c"}}
+            ]
+        }));
+        assert_eq!(home.projects[0].issues[0].status, "in_review");
+        assert_eq!(home.suggestions.len(), 2);
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[0].options, ["Leave it"]);
+    }
+
+    #[test]
+    fn create_project_posts_exactly_one_source() {
+        let path = std::env::temp_dir().join(format!("monkey-project-create-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for expected in [json!({"repo":"charliemartin0/monkey"}), json!({"folder":"/tmp/project"})] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with("POST /projects "), "{request}");
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+                let body = r#"{"folder":"/returned/path"}"#;
+                write!(socket, "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        assert_eq!(backend.create_project(Some("charliemartin0/monkey"), None).unwrap(), "/returned/path");
+        assert_eq!(backend.create_project(None, Some("/tmp/project")).unwrap(), "/returned/path");
+        assert!(backend.create_project(None, None).is_err());
+        assert!(backend.create_project(Some("owner/repo"), Some("/tmp/project")).is_err());
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn apply_and_draft_post_with_no_body_and_do_not_poll() {

@@ -74,6 +74,9 @@ type Scene = (&'static str, fn(&mut State));
 const SCENES: &[Scene] = &[
     ("thread", monkey::demo::thread_scene),
     ("home", monkey::demo::home_scene),
+    ("home-add-project", monkey::demo::home_add_project_scene),
+    ("home-work-fixture", monkey::demo::home_work_fixture_scene),
+    ("home-dashboard-fixture", monkey::demo::home_dashboard_fixture_scene),
     ("issue", monkey::demo::issue_scene),
     ("captains", monkey::demo::captains_closed_scene),
     ("captains-open", monkey::demo::captains_open_scene),
