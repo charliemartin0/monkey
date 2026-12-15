@@ -137,7 +137,14 @@ fn home(client: &Client) -> Result<(), String> {
             proposal["charter_draft"].as_str().unwrap_or("")
         );
     }
-    let bots = home["changed"]["bots"].as_array().cloned().unwrap_or_default();
+    // A bot with no news is not a row: the band lists what changed, not who exists.
+    let bots: Vec<Value> = home["changed"]["bots"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|bot| !bot["catch_up"].as_str().unwrap_or("").trim().is_empty())
+        .collect();
     println!("\nchanged ({} bot(s))", bots.len());
     for bot in bots {
         println!(

@@ -404,3 +404,43 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
     assert_eq!(live["threads"][0]["captain"], fixture.bot.as_str());
     assert_eq!(live["threads"][0]["bot"], fixture.bot.as_str());
 }
+
+#[test]
+fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp);
+
+    // A fresh home has nothing to report: the line may say so, and no row under
+    // it may repeat the claim — a band that lists stillness is the same
+    // disagreement from the other side.
+    let home = get(&fixture.api, "/home");
+    assert_eq!(
+        home["root"]["catch_up"].as_str().unwrap_or_default().trim(),
+        use_cases::NOTHING_CHANGED
+    );
+    for bot in home["changed"]["bots"].as_array().unwrap() {
+        assert_eq!(
+            bot["catch_up"], "",
+            "a bot with no news is not a row: {bot}"
+        );
+    }
+
+    // A plan at its gate is a row under the summary, so the summary has to name
+    // it: the root's line is its own catch-up, rewritten only when one of its
+    // own turns settles, and this read composes the band afresh.
+    let (status, plan) = call(
+        &fixture.api,
+        "POST",
+        &format!("/projects/{}/plans", fixture.project),
+        &json!({ "title": "Ship the bots", "markdown": "# Plan\n\nOne step.\n" }).to_string(),
+    );
+    assert_eq!(status, 201, "{plan}");
+    let home = get(&fixture.api, "/home");
+    assert_eq!(home["changed"]["plans"].as_array().unwrap().len(), 1);
+    let line = home["root"]["catch_up"].as_str().unwrap_or_default();
+    assert!(
+        !line.contains("Nothing has changed"),
+        "the summary disagrees with its own list: {line}"
+    );
+    assert!(line.contains("1 plan at a gate"), "{line}");
+}
