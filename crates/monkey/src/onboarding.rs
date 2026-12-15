@@ -310,6 +310,11 @@ impl Flow {
         })
     }
 
+    /// The Cancel control: a request to leave without writing. Busy setup ignores it, as the button does.
+    pub fn request_cancel(&mut self) {
+        self.emit(Action::Cancel);
+    }
+
     fn emit(&mut self, action: Action) {
         if !self.busy {
             self.error = None;

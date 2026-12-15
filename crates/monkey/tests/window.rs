@@ -1337,6 +1337,64 @@ fn pump(runtime: &mut Runtime<State>, ready: impl Fn(&State) -> bool) {
 }
 
 #[test]
+fn a_sent_message_stays_while_the_reply_streams() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    runtime.click("draft");
+    type_text(&mut runtime, "Say hello");
+    runtime.key(key(Key::Enter));
+    pump(&mut runtime, |state| {
+        state.shown_thread().is_some_and(|thread| {
+            thread.entries.iter().any(|entry| {
+                entry.role == "person"
+                    && entry.parts.iter().any(|part| matches!(part, PartView::Text(text) if text == "Say hello"))
+            })
+        })
+    });
+    let before = runtime
+        .state
+        .shown_thread()
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|entry| entry.role == "person")
+        .count();
+
+    {
+        let mut held = fake.snapshot.lock().unwrap();
+        let snapshot = held.as_mut().expect("the fixture reads");
+        let thread = snapshot.captains[0].threads.first_mut().expect("the open thread");
+        thread.entries.retain(|entry| {
+            !entry.parts.iter().any(|part| matches!(part, PartView::Text(text) if text == "Say hello"))
+        });
+        thread.live.state = TurnState::Working;
+        thread.live.streaming = true;
+        thread.live.text = "Hello from".into();
+        thread.live.entry = "e77".into();
+        snapshot.captains[0].turn = TurnState::Working;
+    }
+    runtime.state.link.refresh();
+    pump(&mut runtime, |state| {
+        state.live_row().is_some_and(|row| row.text == "Hello from")
+    });
+
+    let shown = shown(&runtime);
+    assert!(shown.contains("Say hello"), "the person's row vanished:\n{shown}");
+    assert!(shown.contains("Hello from"), "the streaming reply is still drawn:\n{shown}");
+    let after = runtime
+        .state
+        .shown_thread()
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|entry| entry.role == "person")
+        .count();
+    assert!(after >= before, "the transcript shrank from {before} person rows to {after}");
+    assert!(runtime.state.live_row().is_some(), "the streaming row must stay");
+}
+
+#[test]
 fn a_streaming_turn_is_one_block_that_grows_at_a_fixed_top() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));

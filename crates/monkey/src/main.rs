@@ -90,6 +90,8 @@ const SCENES: &[Scene] = &[
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
+    ("streaming-keeps-message", monkey::demo::streaming_keeps_message_scene),
+    ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
