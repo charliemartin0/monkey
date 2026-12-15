@@ -971,9 +971,6 @@ fn transcript(s: &State) -> El {
                 dispatch,
             ));
         }
-        for proposal in proposals_here(s, &thread.id) {
-            entries = entries.child(proposal_row(s, proposal));
-        }
     }
     // A proposal is an ask, so it reads where it was put: in the conversation it was filed
     // from, after what has been said there — and last, nearest the composer that answers it.
@@ -1070,21 +1067,6 @@ fn entry_block(
         block = block.child(if upper > 0.0 { drawn.mt(upper) } else { drawn });
     }
     block
-}
-
-/// Proposals whose ask belongs to this conversation. They keep the ask's language and
-/// sit in the column, so the gap above them is the gap above a turn.
-fn proposals_here<'a>(s: &'a State, thread_id: &str) -> Vec<&'a crate::state::ProposalView> {
-    s.snapshot
-        .proposals
-        .iter()
-        .filter(|proposal| {
-            s.snapshot
-                .asks
-                .iter()
-                .any(|ask| ask.id == proposal.ask && ask.thread == thread_id)
-        })
-        .collect()
 }
 
 /// The dispatch a tool part filed: `monkey.dispatch` answers with `{"id":"…","state":"…"}`,

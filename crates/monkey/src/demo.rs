@@ -1099,15 +1099,18 @@ pub fn turns_scene(state: &mut State) {
         approval: false,
         opened_at: "14:08".into(),
         resolution: AskResolution::Open,
-    });
-    state.snapshot.proposals.push(ProposalView {
-        id: "prop-turns".into(),
-        pattern: "release-notes".into(),
-        charter: "Writes the release note from what landed, not from what was planned.".into(),
-        name: "release notes".into(),
-        ask: "ask-turns".into(),
-        evidence: vec!["14:02 · wrote the note by hand in this thread".into()],
-        state: ProposalState::Open,
+        proposal: Some(ProposalView {
+            id: "prop-turns".into(),
+            name: "release notes".into(),
+            charter: "Writes the release note from what landed, not from what was planned.".into(),
+            evidence: vec![CitationView {
+                line: "wrote the note by hand in this thread".into(),
+                thread: "turns-thread".into(),
+                at: "14:02".into(),
+            }],
+            state: ProposalState::Open,
+            pattern: "release-notes".into(),
+        }),
     });
 }
 
