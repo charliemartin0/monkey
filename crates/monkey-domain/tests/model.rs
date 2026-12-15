@@ -174,6 +174,63 @@ fn an_entry_cannot_be_empty_and_a_person_can_talk_to_their_bot() {
 }
 
 #[test]
+fn an_entry_can_name_the_work_it_belongs_to_and_the_state_it_reached() {
+    let at = Timestamp::from_millis(3);
+    let plain = Entry::new(id("e1"), at, Role::Captain, "hello").unwrap();
+    assert_eq!(plain.work(), None, "an entry is outside any work by default");
+    assert_eq!(plain.work_state(), None, "and has no state to journal");
+
+    let worked = plain.clone().with_work(Some(id("w1")));
+    assert_eq!(worked.work(), Some(&id("w1")));
+    assert_eq!(worked.work_state(), None, "a work has no state until one is written");
+    assert_eq!(worked.id(), plain.id());
+    assert_eq!(worked.at(), plain.at());
+    assert_eq!(worked.role(), plain.role());
+    assert_eq!(worked.parts(), plain.parts());
+
+    let journaled = worked
+        .clone()
+        .with_work_state(Some(" running ".to_string()));
+    assert_eq!(journaled.work_state(), Some("running"), "the state is trimmed");
+    let blank = worked.clone().with_work_state(Some("   ".to_string()));
+    assert_eq!(blank.work_state(), None, "an empty state is the same as none");
+
+    let cleared = journaled.with_work(None).with_work_state(None);
+    assert_eq!(cleared, plain, "clearing the work leaves the entry as it was");
+}
+
+#[test]
+fn an_entry_can_carry_the_typed_result_the_work_yielded() {
+    let result = DispatchResult::new(
+        "Applied the change",
+        vec!["src/lib.rs".to_string()],
+        vec!["the tests were already green".to_string()],
+        vec!["Which branch should land?".to_string()],
+        Some("reports/MONK-44.md".to_string()),
+    )
+    .unwrap();
+    let plain = Entry::new(id("e1"), Timestamp::from_millis(3), Role::Captain, "done").unwrap();
+    assert_eq!(
+        plain.dispatch_result(),
+        None,
+        "an entry carries no result by default"
+    );
+
+    let terminal = plain
+        .clone()
+        .with_work(Some(id("w1")))
+        .with_dispatch_result(Some(result.clone()));
+    assert_eq!(terminal.dispatch_result(), Some(&result));
+    assert_eq!(terminal.work(), Some(&id("w1")));
+    assert_eq!(terminal.text(), "done");
+
+    let cleared = terminal.with_dispatch_result(None);
+    assert_eq!(cleared.dispatch_result(), None);
+    assert_eq!(cleared.work(), Some(&id("w1")), "clearing the result keeps the work");
+    assert_eq!(cleared.text(), "done");
+}
+
+#[test]
 fn a_dispatch_runs_to_one_terminal_state_and_never_comes_back() {
     let mut dispatch = Dispatch::start(
         id("d1"),

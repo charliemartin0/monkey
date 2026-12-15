@@ -92,9 +92,10 @@ pub fn create_project(
 ) -> Result<Project, UseCaseError> {
     let root = store.resolve_root(folder)?;
     let existing = store.projects()?;
-    if let Some(project) = existing.iter().find(|project| {
-        project.roots().iter().any(|known| known == &root.path)
-    }) {
+    if let Some(project) = existing
+        .iter()
+        .find(|project| project.roots().iter().any(|known| known == &root.path))
+    {
         return Err(StoreError::AlreadyExists {
             id: project.id().to_string(),
             root: root.path,
@@ -549,6 +550,7 @@ fn drive_turn(
         match event {
             EngineEvent::Started
             | EngineEvent::TextDelta { .. }
+            | EngineEvent::ThinkingDelta { .. }
             | EngineEvent::ToolStarted { .. }
             | EngineEvent::ToolUpdate { .. } => {}
             EngineEvent::Subagents(_) => {}
@@ -807,7 +809,9 @@ pub fn decline_ask(
 
 fn is_status_ask(ask: &Ask) -> bool {
     ask.id().as_str().starts_with("home-issue-")
-        || ask.detail().is_some_and(|detail| detail.lines().any(|line| line.starts_with("watch:")))
+        || ask
+            .detail()
+            .is_some_and(|detail| detail.lines().any(|line| line.starts_with("watch:")))
 }
 
 /// The session a thread already speaks through, without prompting it.
@@ -966,6 +970,7 @@ pub struct LiveThread {
     /// Asks this thread is blocked on.
     pub open_asks: usize,
     pub view: LiveView,
+    pub works: Vec<LiveView>,
 }
 
 /// One bot's status, rolled up from its threads.
@@ -1016,6 +1021,7 @@ pub fn live_project(
             }),
         }
         threads.push(LiveThread {
+            works: live.views(&entry.bot, &entry.thread),
             bot: entry.bot,
             thread: entry.thread,
             status,
@@ -1045,6 +1051,7 @@ pub fn live_thread(
         .count();
     let view = live.view(found.bot(), found.id());
     Ok(LiveThread {
+        works: live.views(found.bot(), found.id()),
         bot: found.bot().clone(),
         thread: found.id().clone(),
         status: crate::live::activity(&view, open_asks),
@@ -1651,6 +1658,7 @@ pub fn drive_dispatch(
             }
         };
         match event {
+            DispatchEvent::Progress(_) => {}
             DispatchEvent::Spawned {
                 agent,
                 session_file,
@@ -1802,6 +1810,56 @@ fn asking_thread(
         .map(|project| project.as_str().to_string());
     let thread = start_thread(store, clock, bot.id().as_str(), project.as_deref())?;
     Ok(thread.id().clone())
+}
+
+pub fn dispatch_execution_start(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<Id, UseCaseError> {
+    let thread = asking_thread(store, clock, dispatch)?;
+    let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, dispatch.assignment())?
+        .with_work(Some(dispatch.id().clone()));
+    store.append_entry(dispatch.bot(), &thread, &message)?;
+    let queued = Entry::new(new_id(clock)?, clock.now(), Role::System, "Dispatch queued")?
+        .with_work(Some(dispatch.id().clone()))
+        .with_work_state(Some("queued".to_string()));
+    store.append_entry(dispatch.bot(), &thread, &queued)?;
+    if dispatch.state().as_str() != "queued" {
+        dispatch_execution_status(store, clock, dispatch, &thread)?;
+    }
+    Ok(thread)
+}
+
+pub fn dispatch_execution_status(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+    thread: &Id,
+) -> Result<(), UseCaseError> {
+    let state = dispatch.state().as_str();
+    let text = dispatch.result().map(|result| result.summary().to_string())
+        .unwrap_or_else(|| format!("Dispatch {state}"));
+    let role = if dispatch.result().is_some() { Role::Captain } else { Role::System };
+    let entry = Entry::new(new_id(clock)?, clock.now(), role, text)?
+        .with_work(Some(dispatch.id().clone()))
+        .with_work_state(Some(state.to_string()))
+        .with_dispatch_result(dispatch.result().cloned());
+    store.append_entry(dispatch.bot(), thread, &entry)?;
+    Ok(())
+}
+
+pub fn reconcile_dispatch_journals(store: &dyn ProjectStore, clock: &dyn Clock) -> Result<(), UseCaseError> {
+    for dispatch in store.dispatches()?.into_iter().filter(|dispatch| dispatch.state().is_terminal()) {
+        for named in store.threads()?.into_iter().filter(|thread| thread.bot == *dispatch.bot()) {
+            let thread = store.thread(&named.bot, &named.thread)?;
+            let last = thread.entries().iter().rev().find(|entry| entry.work() == Some(dispatch.id()) && entry.work_state().is_some());
+            if let Some(last) = last && last.work_state() != Some(dispatch.state().as_str()) {
+                dispatch_execution_status(store, clock, &dispatch, &named.thread)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every dispatch, newest first.
@@ -2300,7 +2358,8 @@ pub fn mission_home(
     };
     let root_id = root.bot.clone();
     let threads = store.threads()?;
-    let Some(thread) = threads.iter()
+    let Some(thread) = threads
+        .iter()
         .find(|thread| thread.bot == root_id && thread.project.is_none())
         .or_else(|| threads.iter().find(|thread| thread.bot == root_id))
     else {
@@ -2321,7 +2380,14 @@ pub fn mission_home(
             });
             if issue.assignee().is_none() && !busy {
                 let mut hash = 0x6c62272e07bb014262b821756295c58du128;
-                for byte in project.project.id().as_str().bytes().chain([0]).chain(issue.id().as_str().bytes()) {
+                for byte in project
+                    .project
+                    .id()
+                    .as_str()
+                    .bytes()
+                    .chain([0])
+                    .chain(issue.id().as_str().bytes())
+                {
                     hash ^= u128::from(byte);
                     hash = hash.wrapping_mul(0x0000000001000000000000000000013bu128);
                 }
@@ -2386,8 +2452,16 @@ pub fn mission_home(
             }
         }
     }
-    if let Some(row) = home.threads.iter_mut().find(|row| row.bot == root_id && row.thread == thread.thread) {
-        row.open_asks = store.asks(&root_id, &thread.thread)?.iter().filter(|ask| ask.resolution().is_open()).count();
+    if let Some(row) = home
+        .threads
+        .iter_mut()
+        .find(|row| row.bot == root_id && row.thread == thread.thread)
+    {
+        row.open_asks = store
+            .asks(&root_id, &thread.thread)?
+            .iter()
+            .filter(|ask| ask.resolution().is_open())
+            .count();
         row.status = live::activity(&live.view(&root_id, &thread.thread), row.open_asks);
     }
     Ok(home)

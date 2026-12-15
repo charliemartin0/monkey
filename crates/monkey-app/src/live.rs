@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use monkey_domain::{Id, Timestamp};
 
@@ -86,9 +87,17 @@ pub struct LiveTool {
 pub struct LiveTurn {
     bot: Id,
     thread: Id,
+    work: Option<Id>,
+    sequence: u64,
     started_at: Timestamp,
     message_id: Option<Id>,
     text: String,
+    thinking: String,
+    steps: usize,
+    last_tool: Option<String>,
+    last_activity: Option<Timestamp>,
+    reported_steps: usize,
+    reported_tool: Option<String>,
     tools: Vec<LiveTool>,
     /// Every call's output in full, for the one route that asks for it. A poll
     /// never reads this: it carries the tail.
@@ -100,13 +109,21 @@ pub struct LiveTurn {
 }
 
 impl LiveTurn {
-    fn new(bot: Id, thread: Id, at: Timestamp) -> LiveTurn {
+    fn new(bot: Id, thread: Id, work: Option<Id>, at: Timestamp) -> LiveTurn {
         LiveTurn {
             bot,
             thread,
+            work,
+            sequence: 0,
             started_at: at,
             message_id: None,
             text: String::new(),
+            thinking: String::new(),
+            steps: 0,
+            last_tool: None,
+            last_activity: None,
+            reported_steps: 0,
+            reported_tool: None,
             tools: Vec::new(),
             outputs: BTreeMap::new(),
             streaming: false,
@@ -139,6 +156,10 @@ impl LiveTurn {
         &self.text
     }
 
+    pub fn thinking(&self) -> &str {
+        &self.thinking
+    }
+
     pub fn tools(&self) -> &[LiveTool] {
         &self.tools
     }
@@ -168,24 +189,35 @@ impl LiveTurn {
                 self.name_message(id);
                 self.text.push_str(text);
             }
+            EngineEvent::ThinkingDelta { id, text } => {
+                self.streaming = true;
+                self.name_message(id);
+                self.thinking.push_str(text);
+                crate::tail::bound_stream(&mut self.thinking);
+            }
             EngineEvent::Text { id, .. } => {
                 // The message is finished and stored; the next delta starts a new one.
                 self.name_message(id);
                 self.text.clear();
+                self.thinking.clear();
                 self.streaming = false;
             }
             EngineEvent::ToolStarted {
                 call,
                 name,
                 summary,
-            } => self.tools.push(LiveTool {
+            } => {
+                self.steps += 1;
+                self.last_tool = Some(name.clone());
+                self.tools.push(LiveTool {
                 call: call.clone(),
                 name: name.clone(),
                 summary: summary.clone(),
                 started_at: at,
                 tail: Tail::default(),
                 done: false,
-            }),
+                });
+            }
             EngineEvent::ToolUpdate { call, output } => {
                 if let Some(tool) = self.tools.iter_mut().find(|tool| tool.call == *call) {
                     tool.tail = Tail::of(output);
@@ -207,6 +239,8 @@ impl LiveTurn {
             }
             EngineEvent::Settled | EngineEvent::Failed { .. } | EngineEvent::Interrupted { .. } => {
                 self.streaming = false;
+                self.text.clear();
+                self.thinking.clear();
             }
             EngineEvent::Subagents(_) => {}
         }
@@ -234,6 +268,7 @@ impl LiveTurn {
 /// reads as settled and empty, so a poller always binds the same fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveView {
+    pub work: Option<Id>,
     /// The entry the streaming message will be stored as, so the window keys one
     /// row across the settle.
     pub message_id: Option<Id>,
@@ -243,6 +278,10 @@ pub struct LiveView {
     pub context_percent: Option<f64>,
     pub queued: usize,
     pub text: String,
+    pub thinking: String,
+    pub steps: usize,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<Timestamp>,
     pub tools: Vec<LiveTool>,
     pub started_at: Option<Timestamp>,
 }
@@ -251,6 +290,7 @@ impl LiveView {
     /// Nothing in flight: the store is the only truth.
     pub fn empty() -> LiveView {
         LiveView {
+            work: None,
             message_id: None,
             streaming: false,
             settled: true,
@@ -258,6 +298,10 @@ impl LiveView {
             context_percent: None,
             queued: 0,
             text: String::new(),
+            thinking: String::new(),
+            steps: 0,
+            last_tool: None,
+            last_activity: None,
             tools: Vec::new(),
             started_at: None,
         }
@@ -265,6 +309,7 @@ impl LiveView {
 
     pub fn of(turn: &LiveTurn) -> LiveView {
         LiveView {
+            work: turn.work.clone(),
             message_id: turn.message_id.clone(),
             streaming: turn.streaming,
             settled: false,
@@ -272,6 +317,10 @@ impl LiveView {
             context_percent: turn.context_percent,
             queued: turn.queued,
             text: turn.text.clone(),
+            thinking: turn.thinking.clone(),
+            steps: if turn.work.is_some() { turn.reported_steps } else { turn.steps },
+            last_tool: if turn.work.is_some() { turn.reported_tool.clone() } else { turn.last_tool.clone() },
+            last_activity: turn.last_activity,
             tools: turn.tools.clone(),
             started_at: Some(turn.started_at),
         }
@@ -313,7 +362,11 @@ impl Activity {
                 Activity::Idle => 0,
             }
         }
-        if rank(other) > rank(self) { other } else { self }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
     }
 }
 
@@ -332,9 +385,12 @@ pub fn activity(view: &LiveView, open_asks: usize) -> Activity {
 ///
 /// Cloning is cheap and shares the same map: the daemon holds one, every turn
 /// writes its own thread's entry, and every poll reads them.
+type TurnMap = BTreeMap<(Id, Id, Option<Id>), LiveTurn>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Live {
-    turns: Arc<Mutex<BTreeMap<(Id, Id), LiveTurn>>>,
+    turns: Arc<Mutex<TurnMap>>,
+    sequence: Arc<AtomicU64>,
 }
 
 impl Live {
@@ -346,25 +402,58 @@ impl Live {
     /// same thread is replaced: one turn per thread is what the session allows.
     pub fn begin(&self, bot: &Id, thread: &Id, at: Timestamp) -> Timestamp {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        turns.insert(
-            (bot.clone(), thread.clone()),
-            LiveTurn::new(bot.clone(), thread.clone(), at),
-        );
+        let mut turn = LiveTurn::new(bot.clone(), thread.clone(), None, at);
+        turn.sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        turns.insert((bot.clone(), thread.clone(), None), turn);
         at
+    }
+
+    pub fn begin_work(&self, bot: &Id, thread: &Id, work: &Id, at: Timestamp) {
+        let mut turn = LiveTurn::new(bot.clone(), thread.clone(), Some(work.clone()), at);
+        turn.sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        self.turns.lock().expect("live lock poisoned").insert((bot.clone(), thread.clone(), Some(work.clone())), turn);
+    }
+
+    pub fn observe_work(&self, bot: &Id, thread: &Id, work: &Id, event: &EngineEvent, at: Timestamp) {
+        if let Some(turn) = self.turns.lock().expect("live lock poisoned").get_mut(&(bot.clone(), thread.clone(), Some(work.clone()))) {
+            turn.observe(event, at);
+            if turn.last_activity.is_none_or(|last| at.millis().saturating_sub(last.millis()) >= 1000)
+                || (turn.reported_tool.is_none() && turn.last_tool.is_some())
+            {
+                turn.last_activity = Some(at);
+                turn.reported_steps = turn.steps;
+                turn.reported_tool = turn.last_tool.clone();
+            }
+            crate::tail::bound_stream(&mut turn.text);
+            if turn.tools.len() > 32 {
+                turn.tools.drain(..turn.tools.len() - 32);
+            }
+        }
+    }
+
+    pub fn end_work(&self, bot: &Id, thread: &Id, work: &Id) {
+        self.turns.lock().expect("live lock poisoned").remove(&(bot.clone(), thread.clone(), Some(work.clone())));
+    }
+
+    pub fn views(&self, bot: &Id, thread: &Id) -> Vec<LiveView> {
+        let turns = self.turns.lock().expect("live lock poisoned");
+        let mut turns: Vec<_> = turns.values().filter(|turn| &turn.bot == bot && &turn.thread == thread).collect();
+        turns.sort_by_key(|turn| turn.sequence);
+        turns.into_iter().map(LiveView::of).collect()
     }
 
     /// Folds one event of the turn in flight. An event for a thread with no turn
     /// in flight (a turn that settled between the read and the fold) is dropped.
     pub fn observe(&self, bot: &Id, thread: &Id, event: &EngineEvent, at: Timestamp) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone())) {
+        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone(), None)) {
             turn.observe(event, at);
         }
     }
 
     pub fn refresh(&self, bot: &Id, thread: &Id, state: EngineState) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone())) {
+        if let Some(turn) = turns.get_mut(&(bot.clone(), thread.clone(), None)) {
             turn.refresh(state);
         }
     }
@@ -374,7 +463,7 @@ impl Live {
     /// the same thread leaves the newer entry alone.
     pub fn end(&self, bot: &Id, thread: &Id, started: Timestamp) {
         let mut turns = self.turns.lock().expect("live lock poisoned");
-        let key = (bot.clone(), thread.clone());
+        let key = (bot.clone(), thread.clone(), None);
         if turns.get(&key).map(LiveTurn::started_at) == Some(started) {
             turns.remove(&key);
         }
@@ -385,7 +474,7 @@ impl Live {
     pub fn tool_output(&self, bot: &Id, thread: &Id, call: &str) -> Option<String> {
         let turns = self.turns.lock().expect("live lock poisoned");
         turns
-            .get(&(bot.clone(), thread.clone()))
+            .get(&(bot.clone(), thread.clone(), None))
             .and_then(|turn| turn.outputs.get(call).cloned())
     }
 
@@ -393,7 +482,9 @@ impl Live {
         self.turns
             .lock()
             .expect("live lock poisoned")
-            .get(&(bot.clone(), thread.clone()))
+            .values()
+            .filter(|turn| &turn.bot == bot && &turn.thread == thread)
+            .max_by_key(|turn| turn.sequence)
             .cloned()
     }
 
@@ -431,8 +522,51 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_separate_bounded_and_cleared_on_settle() {
+        let (bot, thread) = ids();
+        let live = Live::new();
+        live.begin(&bot, &thread, at(1));
+        live.observe(
+            &bot,
+            &thread,
+            &EngineEvent::ThinkingDelta {
+                id: "msg-2".into(),
+                text: "é".repeat(3000),
+            },
+            at(2),
+        );
+        let view = live.view(&bot, &thread);
+        assert!(view.thinking.len() <= crate::tail::BYTES);
+        assert!(view.text.is_empty());
+        live.observe(&bot, &thread, &EngineEvent::Settled, at(3));
+        assert!(live.view(&bot, &thread).thinking.is_empty());
+        live.end(&bot, &thread, at(1));
+        assert!(live.view(&bot, &thread).thinking.is_empty());
+    }
+
+    #[test]
+    fn dispatch_work_and_conversation_never_replace_each_other() {
+        let (bot, thread) = ids();
+        let a = Id::parse("dispatch-a").unwrap();
+        let b = Id::parse("dispatch-b").unwrap();
+        let live = Live::new();
+        live.begin(&bot, &thread, at(1));
+        live.begin_work(&bot, &thread, &a, at(2));
+        live.begin_work(&bot, &thread, &b, at(3));
+        live.observe(&bot, &thread, &delta("conversation"), at(4));
+        live.observe_work(&bot, &thread, &a, &delta("first"), at(4));
+        live.observe_work(&bot, &thread, &b, &delta("second"), at(4));
+        assert_eq!(live.views(&bot, &thread).len(), 3);
+        assert_eq!(live.view(&bot, &thread).work, Some(b.clone()));
+        live.end_work(&bot, &thread, &a);
+        live.end(&bot, &thread, at(1));
+        assert_eq!(live.views(&bot, &thread).len(), 1);
+        assert_eq!(live.view(&bot, &thread).text, "second");
+    }
+
+    #[test]
     fn the_answer_arrives_in_pieces_and_a_finished_message_clears_it() {
-        let mut turn = LiveTurn::new(ids().0, ids().1, at(1));
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
         turn.observe(&EngineEvent::Started, at(2));
         turn.observe(&delta("The cap"), at(3));
         turn.observe(&delta("tain is"), at(4));
@@ -452,7 +586,7 @@ mod tests {
 
     #[test]
     fn the_block_and_the_stored_entry_are_named_by_one_id() {
-        let mut turn = LiveTurn::new(ids().0, ids().1, at(1_000));
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1_000));
         turn.observe(&delta("half"), at(2));
         let id = turn.message_id().cloned().expect("a named message");
         assert_eq!(
@@ -497,7 +631,7 @@ mod tests {
 
     #[test]
     fn a_tool_is_in_flight_from_its_start_to_its_own_end() {
-        let mut turn = LiveTurn::new(ids().0, ids().1, at(1));
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
         let start = |call: &str, name: &str| EngineEvent::ToolStarted {
             call: call.to_string(),
             name: name.to_string(),
@@ -532,7 +666,10 @@ mod tests {
         assert_eq!(turn.tools().len(), 2);
         assert!(turn.tools()[0].done);
         assert_eq!(turn.tools()[0].tail.lines(), 40);
-        assert_eq!(turn.tools()[0].tail.text().lines().count(), crate::tail::LINES);
+        assert_eq!(
+            turn.tools()[0].tail.text().lines().count(),
+            crate::tail::LINES
+        );
         assert_eq!(turn.text(), "", "a tool prints nothing into the answer");
     }
 
@@ -585,7 +722,7 @@ mod tests {
 
     #[test]
     fn an_ask_stops_the_stream_but_not_the_turn() {
-        let mut turn = LiveTurn::new(ids().0, ids().1, at(1));
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
         turn.observe(&EngineEvent::Started, at(2));
         turn.observe(&delta("let me look"), at(3));
         turn.observe(
@@ -600,12 +737,16 @@ mod tests {
             at(4),
         );
         assert!(!turn.streaming());
-        assert_eq!(turn.text(), "let me look", "what streamed is still readable");
+        assert_eq!(
+            turn.text(),
+            "let me look",
+            "what streamed is still readable"
+        );
     }
 
     #[test]
     fn the_engine_state_is_taken_but_the_mode_may_not_claim_text_is_arriving() {
-        let mut turn = LiveTurn::new(ids().0, ids().1, at(1));
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
         turn.refresh(EngineState {
             streaming: false,
             settled: true,
@@ -616,7 +757,10 @@ mod tests {
         assert!(turn.pending_async());
         assert_eq!(turn.context_percent(), Some(8.5));
         assert_eq!(turn.queued(), 2);
-        assert!(!turn.streaming(), "only the turn's own events say what is streaming");
+        assert!(
+            !turn.streaming(),
+            "only the turn's own events say what is streaming"
+        );
     }
 
     #[test]
@@ -673,7 +817,10 @@ mod tests {
     #[test]
     fn waiting_outranks_working_which_outranks_idle() {
         assert_eq!(Activity::Idle.worst(Activity::Working), Activity::Working);
-        assert_eq!(Activity::Working.worst(Activity::Waiting), Activity::Waiting);
+        assert_eq!(
+            Activity::Working.worst(Activity::Waiting),
+            Activity::Waiting
+        );
         assert_eq!(Activity::Waiting.worst(Activity::Idle), Activity::Waiting);
         assert_eq!(Activity::Idle.worst(Activity::Idle), Activity::Idle);
     }

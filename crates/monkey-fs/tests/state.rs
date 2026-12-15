@@ -250,6 +250,102 @@ fn a_multi_part_entry_round_trips_through_the_store() {
 }
 
 #[test]
+fn an_entry_keeps_the_work_it_names_and_older_transcript_lines_still_read() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "work");
+    let transcript = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("transcript.jsonl");
+
+    // A line written before entries carried work has neither key at all.
+    fs::write(
+        &transcript,
+        "{\"id\":\"e0\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"person\",\
+         \"parts\":[{\"kind\":\"text\",\"text\":\"before work ids\"}]}\n",
+    )
+    .unwrap();
+
+    let worked = Entry::new(id("e1"), FixedClock.now(), Role::Captain, "on it")
+        .unwrap()
+        .with_work(Some(id("w1")))
+        .with_work_state(Some("running".to_string()));
+    store.append_entry(&made.bot, &made.thread, &worked).unwrap();
+
+    let written = fs::read_to_string(&transcript).unwrap();
+    assert!(
+        written.contains("\"work\":\"w1\""),
+        "the work is on disk: {written}"
+    );
+    assert!(
+        written.contains("\"work_state\":\"running\""),
+        "the state is on disk: {written}"
+    );
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
+    let entries = stored.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].text(), "before work ids");
+    assert_eq!(
+        entries[0].work(),
+        None,
+        "a line from before work ids reads without one"
+    );
+    assert_eq!(entries[0].work_state(), None);
+    assert_eq!(entries[1].text(), "on it");
+    assert_eq!(entries[1].work(), Some(&id("w1")));
+    assert_eq!(entries[1].work_state(), Some("running"));
+}
+
+#[test]
+fn a_terminal_entry_round_trips_the_full_typed_result() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "yield");
+    let transcript = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("transcript.jsonl");
+
+    let result = DispatchResult::new(
+        "Applied the change",
+        vec!["crates/monkey-domain/src/thread.rs".to_string()],
+        vec!["the store already had a result shape".to_string()],
+        vec!["Which branch should land?".to_string()],
+        Some("reports/MONK-44.md".to_string()),
+    )
+    .unwrap();
+    let entry = Entry::new(id("e1"), FixedClock.now(), Role::Captain, "Applied the change")
+        .unwrap()
+        .with_work(Some(id("w1")))
+        .with_work_state(Some("settled".to_string()))
+        .with_dispatch_result(Some(result.clone()));
+    store.append_entry(&made.bot, &made.thread, &entry).unwrap();
+
+    let written = fs::read_to_string(&transcript).unwrap();
+    assert!(
+        written.contains("\"dispatch_result\""),
+        "the typed result is on disk: {written}"
+    );
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
+    let read = &stored.entries()[0];
+    assert_eq!(read.dispatch_result(), Some(&result));
+    assert_eq!(read.work(), Some(&id("w1")));
+    assert_eq!(read.work_state(), Some("settled"));
+    assert_eq!(read.text(), "Applied the change");
+}
+
+#[test]
 fn rules_are_read_fresh_every_time() {
     let tmp = TempDir::new().unwrap();
     let folder = folder(tmp.path(), "rules");

@@ -28,7 +28,13 @@ pub fn ask_kind(method: &str) -> Option<AskKind> {
 pub fn is_dismissed(method: &str) -> bool {
     matches!(
         method,
-        "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text" | "open_url" | "form"
+        "notify"
+            | "setStatus"
+            | "setWidget"
+            | "setTitle"
+            | "set_editor_text"
+            | "open_url"
+            | "form"
             | "ask"
             | "cancel"
     )
@@ -36,6 +42,9 @@ pub fn is_dismissed(method: &str) -> bool {
 
 /// One dialog as an ask, when it is one we can answer.
 pub fn draft(id: Id, ui: &UiRequest) -> Option<AskDraft> {
+    if ui.is_approval() {
+        return None;
+    }
     let kind = ask_kind(&ui.method)?;
     let title = ui
         .title()
@@ -81,7 +90,10 @@ impl Projection {
 
     /// What one session event means to monkey.
     pub fn event(&mut self, value: &Value) -> Vec<EngineEvent> {
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match kind {
             "agent_start" => vec![EngineEvent::Started],
             "message_update" => {
@@ -93,17 +105,31 @@ impl Projection {
                     Some("text_delta") => update
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
-                        .map(|text| vec![EngineEvent::TextDelta {
-                            id: message_id(value),
-                            text: text.to_string(),
-                        }])
+                        .map(|text| {
+                            vec![EngineEvent::TextDelta {
+                                id: message_id(value),
+                                text: text.to_string(),
+                            }]
+                        })
+                        .unwrap_or_default(),
+                    Some("thinking_delta") => update
+                        .and_then(|update| update.get("delta"))
+                        .and_then(Value::as_str)
+                        .map(|text| {
+                            vec![EngineEvent::ThinkingDelta {
+                                id: message_id(value),
+                                text: text.to_string(),
+                            }]
+                        })
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 }
             }
             "message_end" => {
                 let message = value.get("message");
-                if message.and_then(|message| message.get("role")).and_then(Value::as_str)
+                if message
+                    .and_then(|message| message.get("role"))
+                    .and_then(Value::as_str)
                     != Some("assistant")
                 {
                     return Vec::new();
@@ -147,7 +173,10 @@ impl Projection {
                 }]
             }
             "prompt_result" => {
-                let status = value.get("status").and_then(Value::as_str).unwrap_or_default();
+                let status = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if status != "error" {
                     return Vec::new();
                 }
@@ -162,7 +191,10 @@ impl Projection {
             }
             "session_settled" => vec![EngineEvent::Settled],
             "notice" => {
-                let level = value.get("level").and_then(Value::as_str).unwrap_or_default();
+                let level = value
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if level != "error" {
                     return Vec::new();
                 }
@@ -315,16 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_select_becomes_an_approval_ask() {
+    fn a_permission_select_never_becomes_an_ask() {
         let ui = the_approval_frame();
-        let ask = draft(Id::parse(ui.id.clone()).unwrap(), &ui).unwrap();
-        assert!(ask.approval);
-        assert_eq!(ask.kind, AskKind::Select);
-        assert_eq!(ask.options.len(), 3);
-        assert_eq!(
-            ask.title,
-            "Allow tool: bash\nCommand: echo monkey-rpc-approval-ok"
-        );
+        assert!(draft(Id::parse(ui.id.clone()).unwrap(), &ui).is_none());
+    }
+
+    #[test]
+    fn thinking_delta_is_not_answer_text() {
+        let mut projection = Projection::new();
+        let events = projection.event(&json!({
+            "type": "message_update",
+            "messageId": "msg-1",
+            "assistantMessageEvent": {"type": "thinking_delta", "delta": "considering"}
+        }));
+        assert_eq!(events, vec![EngineEvent::ThinkingDelta { id: "msg-1".into(), text: "considering".into() }]);
     }
 
     #[test]
@@ -342,7 +378,11 @@ mod tests {
             projection.event(&json!({ "type": "session_settled" })),
             vec![EngineEvent::Settled]
         );
-        assert!(projection.event(&json!({ "type": "advisor_cost_changed" })).is_empty());
+        assert!(
+            projection
+                .event(&json!({ "type": "advisor_cost_changed" }))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -504,12 +544,14 @@ mod tests {
             "result": { "content": [{ "type": "text", "text": long }] }
         });
         match projection.event(&end).as_slice() {
-            [EngineEvent::Tool {
-                name,
-                output,
-                is_error,
-                ..
-            }] => {
+            [
+                EngineEvent::Tool {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                },
+            ] => {
                 assert_eq!(name, "bash");
                 assert!(!is_error);
                 assert_eq!(output.chars().count(), 400, "nothing is cut for a row");

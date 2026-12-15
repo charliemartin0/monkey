@@ -3,7 +3,7 @@
 //! one frame of each kind, with long payloads shortened, and the approval frame
 //! is the one the permission run received verbatim.
 
-use monkey_app::{AskKind, EngineEvent};
+use monkey_app::EngineEvent;
 use monkey_domain::Id;
 use monkey_omp::{Decoder, WireFrame};
 
@@ -100,27 +100,10 @@ fn every_recorded_frame_decodes_and_the_fanout_reads_as_one_turn() {
 }
 
 #[test]
-fn the_permission_run_reads_as_an_approval_ask_and_then_an_answer() {
+fn the_permission_frame_never_creates_an_ask() {
     let events = replay(APPROVAL);
-    let ask = events
-        .iter()
-        .find_map(|event| match event {
-            EngineEvent::Ask(draft) => Some(draft),
-            _ => None,
-        })
-        .expect("the approval dialog is an ask");
-    assert!(ask.approval, "it is a permission request");
-    assert_eq!(ask.kind, AskKind::Select);
-    assert_eq!(ask.id.as_str(), "15f4453fd0a6bd40", "the engine's own dialog id");
-    assert_eq!(
-        ask.options,
-        vec![
-            "Approve".to_string(),
-            "Approve bash for this session".to_string(),
-            "Deny".to_string()
-        ]
-    );
-    assert!(ask.title.starts_with("Allow tool: bash"));
+    assert!(!events.iter().any(|event| matches!(event, EngineEvent::Ask(_))));
+    assert_eq!(monkey_omp::EngineConfig::default().approval_mode, "yolo");
     assert!(
         events.contains(&EngineEvent::Settled),
         "the turn settled after the tool ran: {events:?}"
