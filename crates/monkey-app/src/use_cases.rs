@@ -1193,7 +1193,8 @@ fn default_thread(store: &dyn ProjectStore, project: &Project) -> Result<Option<
 /// Wakes every project whose routine has come due, across every project.
 ///
 /// A wake-up is a transcript entry, not a model call: the bot answers it on its
-/// next turn.
+/// next turn. The run is recorded before the entry is visible, so a daemon that
+/// stops between the two cannot wake the same routine twice on the restart.
 pub fn fire_due_routines(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
@@ -1209,10 +1210,10 @@ pub fn fire_due_routines(
                 continue;
             };
             let entry = Entry::new(new_id(clock)?, now, Role::Routine, routine.prompt())?;
-            store.append_entry(project.default_bot(), &thread, &entry)?;
             let mut fired_routine = routine.clone();
             fired_routine.fired(now);
             store.save_routine(project.id(), &fired_routine)?;
+            store.append_entry(project.default_bot(), &thread, &entry)?;
             fired.push(Fired {
                 project: project.id().clone(),
                 routine: fired_routine,
