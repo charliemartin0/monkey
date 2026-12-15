@@ -46,6 +46,9 @@ impl IssueStatus {
 }
 
 /// One issue: its identity, its title, where it stands, and its body.
+///
+/// `external` is reserved for a future ticket in some other tracker. Nothing
+/// in this crate writes it, and it is not a Jira integration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
     id: Id,
@@ -53,6 +56,7 @@ pub struct Issue {
     title: String,
     status: IssueStatus,
     body: String,
+    external: Option<String>,
 }
 
 impl Issue {
@@ -70,6 +74,7 @@ impl Issue {
             title,
             status: IssueStatus::Todo,
             body: body.into(),
+            external: None,
         })
     }
 
@@ -88,6 +93,7 @@ impl Issue {
             title,
             status,
             body: body.into(),
+            external: None,
         })
     }
 
@@ -110,6 +116,20 @@ impl Issue {
 
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    /// A future external ticket id. Always absent until a later slice fills it.
+    pub fn external(&self) -> Option<&str> {
+        self.external.as_deref()
+    }
+
+    /// Rebuilds the reserved external id a file stored. Empty is the same as
+    /// absent. This slice never calls it with a value.
+    pub fn with_external(mut self, external: Option<String>) -> Issue {
+        self.external = external
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
     }
 
     /// Moving an issue between the three states is always allowed; there is no gate on it.
@@ -138,6 +158,7 @@ mod tests {
         assert_eq!(issue.captain(), &Id::parse("c1").unwrap(), "the captain that filed it");
         assert_eq!(issue.title(), "Draw the parts");
         assert_eq!(issue.status(), IssueStatus::Todo);
+        assert_eq!(issue.external(), None, "an external ticket is not this slice");
         issue.set_status(IssueStatus::InProgress);
         assert_eq!(issue.status(), IssueStatus::InProgress);
         assert_eq!(issue.status().label(), "In progress");

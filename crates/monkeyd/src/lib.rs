@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod engine;
 pub mod http;
 pub mod image;
+pub mod landing;
 pub mod model;
 pub mod onboarding;
 pub mod scheduler;
