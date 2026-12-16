@@ -195,7 +195,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
             .color(if active { theme::text() } else { theme::muted() })
             .grow(1.0)
             .min_w(0.0)
-            .wrap(),
+            .truncate(),
     );
     if active {
         item = item.child(
@@ -261,7 +261,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
             .color(if active { theme::text() } else { theme::muted() })
             .grow(1.0)
             .min_w(0.0)
-            .wrap(),
+            .truncate(),
     );
     if active {
         item = item.child(
@@ -282,7 +282,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
 /// nothing: a resting row was a quiet row before the engine ever ran, and stays one.
 fn turn_glyph(key: &str, state: TurnState) -> El {
     if state == TurnState::Idle {
-        return el_w(10.0);
+        return el().w(12.0).h(12.0).shrink();
     }
     canvas_with(move |size, _scale| {
         let [width, height] = size;
@@ -297,14 +297,14 @@ fn turn_glyph(key: &str, state: TurnState) -> El {
                         -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
                     half.push([x + radius * angle.cos(), y + radius * angle.sin()]);
                 }
-                Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
+                Shape::new().fill(ring(x, y, radius, 1.4), ink).fill(half, ink)
             }
             _ => Shape::new().fill(disc(x, y, radius), ink),
         }
     })
     .key(key.to_string())
-    .w(10.0)
-    .h(10.0)
+    .w(12.0)
+    .h(12.0)
     .shrink()
 }
 
@@ -342,7 +342,7 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
                 .font(theme::SMALL)
                 .color(if active { theme::text() } else { theme::muted() })
                 .grow(1.0)
-                .truncate_middle(),
+                .truncate(),
         );
     if active {
         item = item.child(
@@ -388,7 +388,7 @@ fn status_glyph(issue: &IssueView, key: String) -> El {
         let radius = width.min(height) * 0.5 - 0.6;
         let ink = theme::muted();
         match status {
-            Status::Todo => Shape::new().fill(ring(x, y, radius, 1.2), ink),
+            Status::Todo => Shape::new().fill(ring(x, y, radius, 1.4), ink),
             Status::InProgress => {
                 let mut half = vec![[x, y]];
                 for step in 0..=12 {
@@ -396,18 +396,18 @@ fn status_glyph(issue: &IssueView, key: String) -> El {
                         -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
                     half.push([x + radius * angle.cos(), y + radius * angle.sin()]);
                 }
-                Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
+                Shape::new().fill(ring(x, y, radius, 1.4), ink).fill(half, ink)
             }
-            Status::InReview => Shape::new().fill(ring(x, y, radius, 1.8), ink),
+            Status::InReview => Shape::new().fill(ring(x, y, radius, 2.0), ink),
             Status::Done => Shape::new().fill(disc(x, y, radius), ink),
             Status::Canceled => Shape::new()
-                .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.0, ink)
-                .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.0, ink),
+                .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.2, ink)
+                .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.2, ink),
         }
     })
     .key(key)
-    .w(10.0)
-    .h(10.0)
+    .w(12.0)
+    .h(12.0)
     .shrink()
 }
 
@@ -795,19 +795,36 @@ fn page_with_sidebar(s: &State) -> El {
 fn issues_pane(s: &State) -> El {
     let selected = s.selected_issue.as_deref()
         .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
+    let open = s.last_issue.as_deref()
+        .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
     let mut tabs = row().key("issues-tabs").w_full().h(44.0).shrink()
-        .px(12.0).gap(12.0).center_y()
+        .px(12.0).gap(6.0).center_y()
+        .role("tablist").label("Issues")
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
-        .child(pane_button("issues-list-tab", "Issues", |s| {
-            s.selected_issue = None;
-            s.status_menu = false;
-        }));
-    if let Some(issue) = selected {
-        tabs = tabs.child(text(issue.short_id()).key("issues-detail-tab")
-            .font(theme::LABEL).color(theme::text()).shrink());
+        .child(issue_tab(
+            "issues-list-tab",
+            "Issues",
+            "Issues".to_string(),
+            selected.is_none(),
+            |s: &mut State| {
+                s.selected_issue = None;
+                s.status_menu = false;
+            },
+        ));
+    if let Some(issue) = open {
+        let id = issue.id.clone();
+        tabs = tabs.child(issue_tab(
+            "issues-detail-tab",
+            &issue.short_id(),
+            format!("{} · {}", issue.short_id(), issue.title),
+            selected.is_some_and(|shown| shown.id == issue.id),
+            move |s: &mut State| {
+                s.selected_issue = Some(id.clone());
+                s.status_menu = false;
+            },
+        ));
     }
-    tabs = tabs.child(el().grow(1.0).min_w(0.0))
-        .child(pane_button("issues-close", "Close issues sidebar", |s| s.issues_open = false));
+    tabs = tabs.child(el().grow(1.0).min_w(0.0));
     col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
         .h_full().shrink().min_h(0.0).fill(theme::ground())
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
@@ -818,20 +835,33 @@ fn issues_pane(s: &State) -> El {
         })
 }
 
-fn pane_button(key: &str, label: &str, action: fn(&mut State)) -> El {
-    row().key(key.to_string()).shrink().px(8.0).py(6.0).radius(theme::RADIUS_CONTROL)
-        .role("button").label(label.to_string()).focusable(true).tab_always(true)
+/// One tab in the pane's strip: the list, or the issue that was opened from it. The selected
+/// tab sits on the raised step; the issue's tab stays after a return to the list, so a second
+/// look at it is one press away.
+fn issue_tab<A>(key: &str, shown: &str, name: String, selected: bool, action: A) -> El
+where
+    A: Fn(&mut State) + Clone + 'static,
+{
+    let press = action.clone();
+    let keys = action;
+    row().key(key.to_string()).shrink().max_w(180.0)
+        .px(10.0).py(6.0).radius(theme::RADIUS_CONTROL)
+        .role("tab").label(name).checked(selected)
+        .fill(if selected { theme::raised() } else { theme::clear() })
+        .focusable(true).tab_always(true)
         .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
-        .on_press(move |s: &mut State| action(s))
+        .on_press(move |s: &mut State| press(s))
         .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Enter)
                 || matches!(&event.key, rune::Key::Text(value) if value == " ")
             {
-                action(s);
+                keys(s);
                 true
             } else { false }
         })
-        .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
+        .child(text(shown.to_string()).font(theme::LABEL)
+            .color(if selected { theme::text() } else { theme::muted() })
+            .shrink().min_w(0.0).truncate())
 }
 
 fn issue_list(s: &State) -> El {
@@ -874,12 +904,24 @@ fn issue_list(s: &State) -> El {
                     })
                     .child(status_glyph(issue, format!("issues-row-{}-status", issue.id)))
                     .child(text(issue.short_id()).font(theme::SMALL).color(theme::muted()).shrink())
-                    .child(text(issue.title.clone()).font(theme::BODY).color(theme::text())
-                        .grow(1.0).min_w(0.0).truncate_middle()));
+                    .child(text(issue.title.clone())
+                        .key(format!("issues-row-{}-title", issue.id))
+                        .font(theme::BODY).color(theme::text())
+                        .grow(1.0).min_w(0.0).truncate()));
             }
         }
     }
-    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+    let at = s.issue_list_scroll.clone();
+    col().w_full().grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: rune::ScrollPos| { at.set(pos.offset[1]); })
+        .on_mount(|s: &mut State, tx: &mut rune::Tx| {
+            let at = s.issue_list_scroll.get();
+            if at > 0.0 {
+                tx.scroll_to_y("issues-list", at);
+            }
+        })
+        .child(list)
 }
 
 fn toggle_issue_group(s: &mut State, status: Status) {
@@ -900,7 +942,7 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
             .font(theme::SMALL).color(theme::muted()).pt(4.0))
         .child(text(format!("Filed by {}", filed_by(s, issue))).key("issues-detail-filed-by")
             .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap())
-        .child(row().key("issues-detail-status").w_fit().mt(18.0).px(8.0).py(6.0)
+        .child(row().key("issues-detail-status").w_fit().mt(18.0).px(8.0).py(6.0).gap(6.0)
             .radius(theme::RADIUS_CONTROL).fill(theme::raised())
             .role("button").label(format!("Change status, {}", issue.status.label()))
             .expanded(s.status_menu).focusable(true).tab_always(true)
@@ -914,7 +956,8 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
                     true
                 } else { false }
             })
-            .child(text(issue.status.label()).font(theme::LABEL).color(theme::text())));
+            .child(text(issue.status.label()).font(theme::LABEL).color(theme::text()))
+            .child(caret(s.status_menu).key("issues-detail-status-caret").w(12.0).h(12.0)));
     if s.status_menu {
         let mut menu = col().key("issues-status-menu").w_full().pt(8.0).gap(4.0)
             .modal(true, |s: &mut State| s.status_menu = false);
@@ -1432,6 +1475,9 @@ fn transcript(s: &State) -> El {
     for ask in asks.iter().filter(|ask| ask.proposal.is_none()) {
         entries = entries.child(ask_row(s, ask));
     }
+    let open_ask = asks
+        .iter()
+        .any(|ask| ask.resolution == crate::state::AskResolution::Open);
     col()
         .key("transcript")
         .grow(1.0)
@@ -1446,10 +1492,12 @@ fn transcript(s: &State) -> El {
                 .shrink()
                 .min_h(0.0)
                 .pt(36.0)
-                .pb(16.0)
                 .scroll(ScrollSpec::stick_bottom())
                 .scroll_edge_fade(20.0)
-                .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center().child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink().child(entries))),
+                .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
+                    .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
+                        .pb(if open_ask { 28.0 } else { 16.0 })
+                        .child(entries))),
         )
 }
 
@@ -1554,7 +1602,7 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
     let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
     let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0)
         .child(dispatch_eyebrow(s, key, &dispatch.bot, &dispatch.project,
-            dispatch_state(&dispatch.state), danger));
+            dispatch_state(&dispatch.state), danger, false));
     if let Some(meta) = dispatch_meta(s, &dispatch.id, key) {
         lead = lead.child(meta);
     }
@@ -1780,8 +1828,8 @@ fn activity_line(key: &str, author: Option<&str>, bot_id: Option<&str>, live: bo
             Shape::new().fill(disc(width * 0.5, height * 0.5, radius), theme::muted())
         })
         .key(format!("{key}-mark"))
-        .w(5.0)
-        .h(5.0)
+        .w(6.0)
+        .h(6.0)
         .shrink();
         if running {
             // A breath, not a blink: the loop eases the mark's opacity between nearly-there
@@ -1796,7 +1844,15 @@ fn activity_line(key: &str, author: Option<&str>, bot_id: Option<&str>, live: bo
 /// The eyebrow over a dispatch: who runs it, the project it runs in when that is a different
 /// word, and the state the record names. It reads the same whether the dispatch is live or
 /// settled, so a running row and its record are recognisably the same work.
-fn dispatch_eyebrow(s: &State, key: &str, bot: &str, project: &str, state: &str, danger: bool) -> El {
+fn dispatch_eyebrow(
+    s: &State,
+    key: &str,
+    bot: &str,
+    project: &str,
+    state: &str,
+    danger: bool,
+    live: bool,
+) -> El {
     let bot = s.snapshot.bots.iter().find(|known| known.id == bot)
         .map(|known| known.name.as_str())
         .or_else(|| s.snapshot.captains.iter().find(|known| known.id == bot).map(|known| known.name.as_str()))
@@ -1805,20 +1861,26 @@ fn dispatch_eyebrow(s: &State, key: &str, bot: &str, project: &str, state: &str,
         .map(|(_, name)| name.as_str()).unwrap_or(project);
     let mut line = row().key(format!("{key}-dispatch-line")).w_full().min_w(0.0).center_y()
         .child(text(bot.to_string()).key(format!("{key}-bot")).font(theme::SMALL)
-            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle());
+            .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate());
     // A bot and the project it works in are often the same word. Said twice it reads as a
     // stutter, so the eyebrow says it once.
     if bot != project && !project.is_empty() {
         line = line
             .child(text(" · ").font(theme::SMALL).color(theme::muted()))
             .child(text(project.to_string()).key(format!("{key}-project")).font(theme::SMALL)
-                .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate_middle());
+                .color(theme::muted()).shrink().min_w(0.0).max_w(235.0).truncate());
     }
     if !state.is_empty() && (!bot.is_empty() || !project.is_empty()) {
         line = line.child(text(" · ").font(theme::SMALL).color(theme::muted()));
     }
     line.child(text(state.to_string()).key(format!("{key}-state")).font(theme::SMALL)
-            .color(if danger { theme::danger() } else { theme::muted() }))
+            .color(if danger {
+                theme::danger()
+            } else if live {
+                theme::text()
+            } else {
+                theme::muted()
+            }))
 }
 
 /// What the daemon calls a dispatch, in the window's one word for it.
@@ -1942,7 +2004,7 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
     let mut block = col()
         .key(base.to_string())
         .w_full()
-        .child(dispatch_eyebrow(s, base, bot, project, dispatch_state(state), danger));
+        .child(dispatch_eyebrow(s, base, bot, project, dispatch_state(state), danger, true));
     if let Some(meta) = dispatch_meta(s, id, base) {
         block = block.child(meta.mt(theme::ATTR_GAP));
     }
@@ -1959,7 +2021,7 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
             text(streamed_text.to_string())
                 .key(format!("{base}-text"))
                 .font(theme::BODY)
-                .color(theme::muted())
+                .color(theme::text())
                 .w_full()
                 .wrap()
                 .mt(gap),
@@ -1995,6 +2057,7 @@ fn live_tool_row(
     } else {
         format!("{} · {}", tool.name, tool.summary)
     };
+    let head = tool.name.len();
     let prefix = if row.work.is_some() { "live-dispatch-tool" } else { "live-tool" };
     let key = if tool.call.is_empty() {
         format!("{prefix}-{index}")
@@ -2007,25 +2070,26 @@ fn live_tool_row(
     let opened = interactive && s.live_expanded(&tool.call);
     let gap = if *followed { theme::PART_GAP } else { theme::ATTR_GAP };
     *followed = true;
+    let press = interactive.then_some(tool.call.as_str());
     match (opened, interactive.then(|| s.live_output(&tool.call)).flatten()) {
         // Opened and answered: the whole output, grown in place beside the tail's top.
         (true, Some(output)) => crate::parts::live_tool(
             &key,
-            &tool.call,
+            press,
             &line,
+            head,
             output,
             tool.lines.max(output.len()),
-            true,
             true,
         ),
         _ => crate::parts::live_tool(
             &key,
-            &tool.call,
+            press,
             &line,
+            head,
             &tool.tail,
             tool.lines,
             opened,
-            interactive,
         ),
     }
     .mt(gap)
@@ -2106,7 +2170,7 @@ fn plan_panel(plan: &PlanView) -> El {
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(crate::markdown::document_view(&document, "plan-lines")),
+                .child(crate::markdown::document_view(&document, "plan-lines").pb(24.0)),
         )
 }
 
@@ -2152,9 +2216,16 @@ fn live_meta(s: &State) -> Option<El> {
 /// it, with the send control inside its right edge. No border, no box — it belongs to the
 /// column, and under it runs the one meta line the engine's own state earns.
 fn composer(s: &State) -> El {
+    let addressed = s.shown_bot()
+        .map(|bot| bot.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| s.conversation_title())
+        .unwrap_or_else(|| "monkey".to_string());
     let field = text_input(&s.draft, theme::BODY)
         .key("draft")
         .label_static("Message the captain")
+        .placeholder(format!("Message {addressed}"), theme::muted())
+        .color(theme::text())
         .single_line()
         .grow(1.0)
         .min_w(0.0)
@@ -2416,7 +2487,7 @@ fn work_contents(s: &State) -> El {
                 }.to_string()).font(theme::SMALL).color(theme::muted()).w(100.0))
                 .child(text(issue.assignee.as_deref().map(|id| {
                     s.bot(id).map(|bot| bot.name.as_str()).unwrap_or(id)
-                }).unwrap_or("Unassigned").to_string()).font(theme::SMALL).color(theme::muted()).w(140.0).truncate_middle())
+                }).unwrap_or("Unassigned").to_string()).font(theme::SMALL).color(theme::muted()).w(140.0).truncate())
                 .child(text(if issue.dispatch_running { "Working" } else { "Not running" })
                     .font(theme::SMALL).color(theme::muted()).w(85.0)));
             if let Some(pull) = &issue.pull_request {
@@ -2615,7 +2686,7 @@ fn citation_row(
                 .shrink()
                 .min_w(0.0)
                 .max_w(180.0)
-                .truncate_middle(),
+                .truncate(),
         );
     }
     line
@@ -2730,27 +2801,23 @@ fn ask_row(s: &State, ask: &AskView) -> El {
                 .wrap(),
         );
     } else {
-        let mut options = row()
+        let mut options = col()
             .key(format!("ask-{}-options", ask.id))
             .w_full()
-            .pt(2.0)
-            .gap(14.0)
-            .center_y();
+            .pt(4.0);
         for (index, option) in ask.options.iter().enumerate() {
             let id = ask.id.clone();
             let answer = option.clone();
             let key_id = id.clone();
             let key_answer = answer.clone();
             options = options.child(
-                text(option.clone())
+                row()
                     .key(format!("ask-{}-opt-{index}", ask.id))
+                    .w_full()
+                    .min_h(26.0)
+                    .py(2.0)
                     .role("button").label(option.clone()).focusable(true).tab_always(true)
                     .focus_ring(1.0, 2.0, theme::accent())
-                    .font(theme::LABEL)
-                    .color(theme::muted())
-                    .py(3.0)
-                    .pr(6.0)
-                    .wrap()
                     .on_press(move |s: &mut State| s.answer_ask(&id, &answer))
                     .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
                         if matches!(event.key, rune::Key::Enter)
@@ -2759,7 +2826,11 @@ fn ask_row(s: &State, ask: &AskView) -> El {
                             s.answer_ask(&key_id, &key_answer);
                             true
                         } else { false }
-                    }),
+                    })
+                    .child(text(option.clone())
+                        .key(format!("ask-{}-opt-{index}-label", ask.id))
+                        .font(theme::LABEL).color(theme::text())
+                        .grow(1.0).min_w(0.0).wrap()),
             );
         }
         if ask.options.is_empty() {
@@ -2796,19 +2867,20 @@ fn palette(s: &State) -> El {
         .padding(6.0)
         .gap(2.0)
         .radius(theme::RADIUS_CONTROL)
-        .fill(theme::panel())
+        .fill(theme::raised())
         .border(0.5, theme::line())
         .child(
             text_input(&palette.query, theme::BODY)
                 .key("palette-query")
                 .label_static("Command palette")
+                .placeholder("Search commands", theme::muted())
+                .color(theme::text())
                 .single_line()
                 .autofocus()
                 .w_full()
                 .px(10.0)
                 .py(8.0)
-                .fill(theme::raised())
-                .radius(theme::RADIUS_CONTROL)
+                .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
                 .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|palette| &mut palette.query)),
         );
 
@@ -2832,7 +2904,7 @@ fn palette(s: &State) -> El {
             .gap(8.0)
             .center_y()
             .radius(theme::RADIUS_CONTROL)
-            .fill(if selected { theme::raised() } else { theme::clear() })
+            .fill(if selected { theme::selected() } else { theme::clear() })
             .hover_fill(theme::raised())
             .on_press(move |s: &mut State| {
                 if let Some(palette) = &mut s.palette {

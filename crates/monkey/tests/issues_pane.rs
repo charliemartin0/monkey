@@ -74,8 +74,12 @@ fn pane_keeps_conversation_visible_while_list_detail_and_back_work() {
     click(&mut runtime, "issues-list-tab");
     assert!(runtime.state.selected_issue.is_none());
     assert_eq!(runtime.state.thread, thread);
-    click(&mut runtime, "issues-close");
+    assert!(!runtime.elements().iter().any(|element| !element.exiting && element.key.as_deref() == Some("issues-close")),
+        "the title bar is the one closer; the pane draws no second");
+    assert_eq!(element(&runtime, "titlebar-issues").label.as_deref(), Some("Close issues sidebar"));
+    click(&mut runtime, "titlebar-issues");
     assert!(!runtime.state.issues_open);
+    assert_eq!(element(&runtime, "titlebar-issues").label.as_deref(), Some("Open issues sidebar"));
     assert_eq!(runtime.state.page, Page::Thread);
     assert!(runtime.elements().iter().all(|element| element.exiting || element.key.as_deref() != Some("issues-pane")));
 }
@@ -201,4 +205,107 @@ fn a_small_window_shares_itself_between_the_conversation_and_the_pane() {
     assert!(composer[0] >= monkey::theme::MARGIN - 0.5,
         "and so does the composer: {composer:?}");
     assert!(reading[2] <= monkey::theme::MEASURE + 0.5 && composer[2] <= monkey::theme::MEASURE + 0.5);
+}
+
+#[test]
+fn the_open_issues_tab_stays_beside_the_list_and_reopens_it() {
+    let mut runtime = scene((1440.0, 900.0));
+    click(&mut runtime, "titlebar-issues");
+    assert!(
+        runtime.elements().iter().all(|element| element.exiting
+            || element.key.as_deref() != Some("issues-detail-tab")),
+        "no issue has been opened, so the strip draws no issue tab"
+    );
+    click(&mut runtime, "issues-row-01m9brk0001");
+    let opened = element(&runtime, "issues-detail-tab");
+    assert_eq!(opened.role, "tab");
+    let named = opened.label.clone().expect("the issue tab names its issue");
+    assert!(named.contains("0001") && named.contains("Incorrect"), "{named}");
+    assert_eq!(opened.fill, monkey::theme::raised(), "the open issue's tab is the raised step");
+    assert_eq!(element(&runtime, "issues-list-tab").fill, monkey::theme::clear());
+
+    click(&mut runtime, "issues-list-tab");
+    assert!(runtime.state.selected_issue.is_none());
+    let kept = element(&runtime, "issues-detail-tab");
+    assert_eq!(kept.label, Some(named), "the issue's tab stays beside the list");
+    assert_eq!(kept.fill, monkey::theme::clear(), "and reads unselected while the list shows");
+
+    let mut reached = false;
+    for _ in 0..40 {
+        key(&mut runtime, Key::Tab);
+        if runtime.elements().into_iter().any(|element| !element.exiting && element.focused
+            && element.key.as_deref() == Some("issues-detail-tab"))
+        {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the issue's tab");
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.selected_issue.as_deref(), Some("01m9brk0001"),
+        "Enter on the issue tab re-opens its detail");
+    assert_eq!(element(&runtime, "issues-detail-tab").fill, monkey::theme::raised());
+    assert!(element(&runtime, "issues-detail-title").text.is_some());
+}
+
+#[test]
+fn a_folded_section_stays_folded_through_detail_and_a_closed_pane() {
+    let mut runtime = scene((1440.0, 900.0));
+    let todo: Vec<String> = runtime.state.snapshot.issues.iter()
+        .filter(|issue| issue.status == Status::Todo)
+        .map(|issue| format!("issues-row-{}", issue.id))
+        .collect();
+    assert!(!todo.is_empty(), "the fixture carries todos to fold");
+    click(&mut runtime, "titlebar-issues");
+    assert_eq!(element(&runtime, "issues-section-todo").expanded, Some(true));
+    assert!(todo.iter().all(|key| runtime.elements().iter()
+        .any(|element| !element.exiting && element.key.as_deref() == Some(key.as_str()))));
+    click(&mut runtime, "issues-section-todo");
+    assert_eq!(element(&runtime, "issues-section-todo").expanded, Some(false));
+    assert!(todo.iter().all(|key| runtime.elements().iter()
+        .all(|element| element.exiting || element.key.as_deref() != Some(key.as_str()))),
+        "the folded section hides its rows");
+
+    click(&mut runtime, "issues-section-done");
+    assert_eq!(element(&runtime, "issues-section-done").expanded, Some(true));
+    click(&mut runtime, "issues-row-01m9brk0001");
+    click(&mut runtime, "issues-list-tab");
+    assert_eq!(element(&runtime, "issues-section-todo").expanded, Some(false),
+        "a trip to the detail and back keeps the fold");
+    assert_eq!(element(&runtime, "issues-section-done").expanded, Some(true));
+
+    click(&mut runtime, "titlebar-issues");
+    assert!(!runtime.state.issues_open);
+    click(&mut runtime, "titlebar-issues");
+    click(&mut runtime, "issues-list-tab");
+    assert_eq!(element(&runtime, "issues-section-todo").expanded, Some(false),
+        "closing and reopening the pane keeps it too");
+    assert_eq!(element(&runtime, "issues-section-done").expanded, Some(true));
+}
+
+#[test]
+fn the_list_comes_back_to_where_it_was_scrolled() {
+    let mut runtime = scene((1440.0, 900.0));
+    click(&mut runtime, "titlebar-issues");
+    let list = element(&runtime, "issues-list").rect;
+    let (x, y) = (list[0] + list[2] * 0.5, list[1] + list[3] * 0.5);
+    for _ in 0..3 {
+        runtime.wheel(x, y, -300.0);
+        settle(&mut runtime);
+    }
+    let scrolled = element(&runtime, "issues-list").scrolled[1];
+    assert!(scrolled > 0.0, "the wheel moves the list: {scrolled}");
+
+    click(&mut runtime, "issues-row-01m9brk0001");
+    click(&mut runtime, "issues-list-tab");
+    let after_detail = element(&runtime, "issues-list").scrolled[1];
+    assert!((after_detail - scrolled).abs() < 1.0,
+        "the list returns where it was: {after_detail} against {scrolled}");
+
+    click(&mut runtime, "titlebar-issues");
+    click(&mut runtime, "titlebar-issues");
+    click(&mut runtime, "issues-list-tab");
+    let after_reopen = element(&runtime, "issues-list").scrolled[1];
+    assert!((after_reopen - scrolled).abs() < 1.0,
+        "and comes back there after the pane closes: {after_reopen} against {scrolled}");
 }

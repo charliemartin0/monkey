@@ -61,6 +61,7 @@ pub fn tool(
     tool_block(
         key,
         command,
+        0,
         output,
         output.len(),
         expanded,
@@ -73,20 +74,21 @@ pub fn tool(
 /// what it is not showing; opening it asks the daemon for the rest.
 pub fn live_tool(
     key: &str,
-    call: &str,
+    call: Option<&str>,
     command: &str,
+    head: usize,
     output: &[String],
     total: usize,
     expanded: bool,
-    interactive: bool,
 ) -> El {
     tool_block(
         key,
         command,
+        head,
         output,
         total.max(output.len()),
         expanded,
-        interactive.then(|| Press::Live(call.to_string())),
+        call.map(|call| Press::Live(call.to_string())),
     )
 }
 
@@ -101,24 +103,29 @@ enum Press {
 fn tool_block(
     key: &str,
     command: &str,
+    head: usize,
     output: &[String],
     total: usize,
     expanded: bool,
     press: Option<Press>,
 ) -> El {
     let (hidden, shown) = tail_of(output, total, expanded);
+    let spans = if head > 0 && head < command.len() {
+        vec![rune::Span::new(0, head).color(theme::text())]
+    } else {
+        Vec::new()
+    };
+    let command_line = rune::rich(command.to_string(), spans)
+        .key(format!("{key}-command"))
+        .font(theme::CODE)
+        .color(theme::muted())
+        .w_full()
+        .wrap();
     let block = col()
         .key(key)
         .w_full()
         .gap(2.0)
-        .child(
-            text(command.to_string())
-                .key(format!("{key}-command"))
-                .font(theme::CODE)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
+        .child(command_line);
     if output.is_empty() {
         return block;
     }
