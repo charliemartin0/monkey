@@ -2140,15 +2140,6 @@ pub fn catch_up(
             .iter()
             .filter(|issue| issue.status().is_open())
             .count();
-        for plan in store.plans(project.id())? {
-            if plan.gate() == Gate::Open {
-                lines.push(format!(
-                    "plan {} waits for approval in {}",
-                    first_line(plan.title()),
-                    project.name()
-                ));
-            }
-        }
     }
     if open_issues > 0 {
         lines.push(format!(
@@ -2184,7 +2175,7 @@ fn is_news(catch_up: &str) -> bool {
 /// The line home opens with, made to agree with the band beneath it.
 ///
 /// A bot's catch-up is rewritten when one of its own turns settles, so a project
-/// bot's turn or a plan at its gate leaves the root's file behind, still saying
+/// bot's turn leaves the root's file behind, still saying
 /// nothing has changed while the band under it holds rows. The band is composed
 /// on this read and is the newer truth: a still line takes the band's count.
 fn change_line(stored: String, changed: &HomeChanged) -> String {
@@ -2197,8 +2188,7 @@ fn change_line(stored: String, changed: &HomeChanged) -> String {
         .filter(|bot| is_news(&bot.catch_up))
         .count();
     let dispatches = changed.dispatches.len();
-    let plans = changed.plans.len();
-    if bots + dispatches + plans == 0 {
+    if bots + dispatches == 0 {
         return stored;
     }
     let mut parts: Vec<String> = Vec::new();
@@ -2209,12 +2199,6 @@ fn change_line(stored: String, changed: &HomeChanged) -> String {
         parts.push(format!(
             "{dispatches} {}",
             counted(dispatches, "dispatch", "dispatches")
-        ));
-    }
-    if plans > 0 {
-        parts.push(format!(
-            "{plans} {} at a gate",
-            counted(plans, "plan", "plans")
         ));
     }
     format!("{} since you were last here.", joined(&parts))
