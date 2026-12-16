@@ -119,6 +119,11 @@ pub enum PartView {
     },
     /// One crew member on the roster, one line: its name and where its life stands.
     Crew { name: String, line: String },
+    WorkJournal {
+        work: String,
+        state: Option<String>,
+        result: Option<ConversationResult>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,12 +193,39 @@ pub struct LiveView {
     /// What the engine is writing right now, as `/live` carries it. Empty when the
     /// daemon has nothing in flight or nothing yet said.
     pub text: String,
+    pub thinking: String,
     /// The tool calls in flight, in the order they opened.
     pub tools: Vec<LiveToolView>,
     /// The daemon's own words for the turn: it is writing, and it has come to rest.
     pub streaming: bool,
     pub settled: bool,
+    /// Every work item in flight, in start order. A conversation turn and a dispatch are
+    /// separate rows; the top-level fields above are the most recently begun work, kept so
+    /// a daemon that predates `works` still draws its turn.
+    pub works: Vec<WorkLive>,
     pub dispatches: std::collections::BTreeMap<String, ConversationDispatch>,
+}
+
+/// One work item in flight, as `works[]` names it: the ordinary conversation turn (`work`
+/// is `None`) or one dispatch (`work` is its id). Thinking is separate from the answer and
+/// empty once the turn settles. `progress` is the daemon's small live snapshot, never a
+/// count the window derives.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkLive {
+    /// `None` for the conversation turn, the dispatch id for a dispatch.
+    pub work: Option<String>,
+    /// The entry this work writes into, when the daemon names one.
+    pub entry: String,
+    pub text: String,
+    /// What the model is thinking, bounded by the daemon and cleared when it settles.
+    pub thinking: String,
+    pub tools: Vec<LiveToolView>,
+    pub streaming: bool,
+    pub settled: bool,
+    /// `progress.steps` and `progress.last_tool`, as the daemon snapshots them.
+    pub steps: Option<u64>,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -212,6 +244,17 @@ pub struct ConversationDispatch {
     /// The draft, once one is open. The url is kept and never drawn: the column
     /// shows the number.
     pub pull: Option<ConversationPull>,
+    /// A running dispatch's streamed text and the tools it is running, from the record
+    /// itself. `None` once the run is no longer held; it never becomes the typed result.
+    pub progress: Option<DispatchProgress>,
+}
+
+/// A running dispatch's progress, as a dispatch record carries it: the child's text and
+/// the tool identities it is running, never arguments or output.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DispatchProgress {
+    pub text: String,
+    pub tools: Vec<String>,
 }
 
 /// A draft the daemon opened. The number is the forge's. The url is not drawn.
@@ -339,9 +382,11 @@ pub struct ThreadLive {
     pub streaming: bool,
     pub settled: bool,
     pub text: String,
+    pub thinking: String,
     pub tools: Vec<LiveToolView>,
     pub context_percent: Option<u8>,
     pub queued: usize,
+    pub works: Vec<WorkLive>,
     pub dispatches: Option<Vec<ConversationDispatch>>,
 }
 
@@ -627,6 +672,8 @@ pub struct PlanGateView {
     pub plan: String,
     pub title: String,
     pub gate: String,
+    pub bot: Option<String>,
+    pub thread: Option<String>,
 }
 
 /// One conversation as home's threads band lists it.
@@ -751,7 +798,6 @@ pub enum Page {
     Home,
     Work,
     Triage,
-    Activity,
     Settings,
     Thread,
     Issue(String),
@@ -767,7 +813,6 @@ pub enum Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     Settings,
-    Activity,
     ToggleRail,
     TogglePlan,
     Talk(String),
@@ -794,6 +839,27 @@ pub struct Places {
     pub plan_open: bool,
 }
 
+impl Places {
+    /// The bots toggle's words. The palette and the title bar read this one label, so the
+    /// bar never says a different thing than the command it stands beside.
+    pub fn rail_label(&self) -> String {
+        if self.rail_open {
+            "Close bots sidebar".to_string()
+        } else {
+            "Open bots sidebar".to_string()
+        }
+    }
+
+    /// The plan toggle's words, from the same source as the bots toggle.
+    pub fn plan_label(&self) -> String {
+        if self.plan_open {
+            "Close plan sidebar".to_string()
+        } else {
+            "Open plan sidebar".to_string()
+        }
+    }
+}
+
 /// The palette's commands: the window's places, then a captain each, in arrival order.
 pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
     let mut commands = vec![
@@ -802,24 +868,12 @@ pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand>
             label: "Settings".to_string(),
         },
         PaletteCommand {
-            action: PaletteAction::Activity,
-            label: "Activity".to_string(),
-        },
-        PaletteCommand {
             action: PaletteAction::ToggleRail,
-            label: if places.rail_open {
-                "Close bots sidebar".to_string()
-            } else {
-                "Open bots sidebar".to_string()
-            },
+            label: places.rail_label(),
         },
         PaletteCommand {
             action: PaletteAction::TogglePlan,
-            label: if places.plan_open {
-                "Close plan sidebar".to_string()
-            } else {
-                "Open plan sidebar".to_string()
-            },
+            label: places.plan_label(),
         },
     ];
     commands.extend(captains.iter().map(|captain| PaletteCommand {
@@ -947,9 +1001,11 @@ impl Snapshot {
                 thread.live.streaming = reading.streaming;
                 thread.live.settled = reading.settled;
                 thread.live.text = reading.text.clone();
+                thread.live.thinking = reading.thinking.clone();
                 thread.live.tools = reading.tools.clone();
                 thread.live.context_percent = reading.context_percent;
                 thread.live.queued = reading.queued;
+                thread.live.works = reading.works.clone();
                 if let Some(dispatches) = &reading.dispatches {
                     thread.live.dispatches = dispatches.iter()
                         .map(|dispatch| (dispatch.id.clone(), dispatch.clone())).collect();
@@ -1700,6 +1756,23 @@ pub struct LiveRow {
     pub text: String,
     pub tools: Vec<LiveToolView>,
     pub running: bool,
+}
+
+/// One live row as the column draws it: the conversation turn, or one dispatch. A dispatch
+/// carries its record so the row can name the bot and project it belongs to and say what
+/// state it is in; the window derives none of that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveWorkRow {
+    pub entry: String,
+    pub work: Option<String>,
+    pub thinking: String,
+    pub text: String,
+    pub tools: Vec<LiveToolView>,
+    pub running: bool,
+    pub dispatch: Option<ConversationDispatch>,
+    pub steps: Option<u64>,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<String>,
 }
 
 /// What the window has to say about a published release. It is not a daemon ask:
@@ -2799,10 +2872,7 @@ impl State {
             Page::Bot(id) => self.bot(id),
             _ => {
                 let thread = self.shown_thread_id();
-                self.snapshot
-                    .bots
-                    .iter()
-                    .find(|bot| bot.thread.as_deref() == Some(thread.as_str()))
+                self.captain_of(&thread).and_then(|owner| self.bot(&owner.id))
             }
         }
     }
@@ -2813,7 +2883,7 @@ impl State {
     pub fn conversation_title(&self) -> Option<String> {
         match &self.page {
             Page::Home | Page::Work | Page::Triage | Page::Issue(_) | Page::Mark | Page::Settings => None,
-            Page::Bot(_) | Page::Thread | Page::Activity => self
+            Page::Bot(_) | Page::Thread => self
                 .shown_bot()
                 .map(|bot| bot.name.clone())
                 .or_else(|| self.shown_captain().map(|captain| captain.name.clone()))
@@ -2835,15 +2905,15 @@ impl State {
         }
     }
 
-    /// The proposals the conversation on screen carries. A proposal is an ask, so it is drawn
-    /// where the ask was put — in the root conversation it was filed from — and not in a rail
-    /// or a band of its own. The route's own order, never a sort.
-    pub fn proposal_asks(&self) -> Vec<&AskView> {
+    /// The asks the conversation on screen carries, open and answered: an ask is drawn where
+    /// it was put — in the bot's own conversation — and nowhere else. The route's own order,
+    /// never a sort.
+    pub fn asks_here(&self) -> Vec<&AskView> {
         let thread = self.shown_thread_id();
         self.snapshot
             .asks
             .iter()
-            .filter(|ask| ask.proposal.is_some() && ask.thread == thread)
+            .filter(|ask| ask.thread == thread)
             .collect()
     }
 
@@ -2983,7 +3053,8 @@ impl State {
         {
             return None;
         }
-        if thread.live.streaming && !thread.live.text.trim().is_empty() {
+        if thread.live.streaming && (!thread.live.text.trim().is_empty()
+            || !thread.live.thinking.trim().is_empty() || !thread.live.tools.is_empty()) {
             return Some(LiveRow {
                 entry: thread.live.entry.clone(),
                 text: thread.live.text.clone(),
@@ -2998,6 +3069,80 @@ impl State {
             tools: held.tools.clone(),
             running: false,
         })
+    }
+
+    /// Every work item in flight on the conversation on screen, in start order. When the
+    /// daemon publishes `works`, each item is its own row: the conversation turn, then a
+    /// dispatch, so two things running never collapse into one block. A daemon that predates
+    /// `works` draws the one legacy live row the window has always drawn.
+    pub fn live_works(&self) -> Vec<LiveWorkRow> {
+        let Some(thread) = self.shown_thread() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<LiveWorkRow> = Vec::new();
+        for work in &thread.live.works {
+            if work.settled {
+                continue;
+            }
+            if let Some(id) = &work.work
+                && thread.entries.iter().any(|entry| entry.parts.iter().any(|part| {
+                    matches!(part, PartView::WorkJournal { work, state: Some(state), .. }
+                        if work == id && matches!(state.as_str(), "settled" | "failed" | "cancelled"))
+                }))
+            {
+                continue;
+            }
+            // A store read and a live read are separate requests, so the store can carry the
+            // entry the wire is still naming: its row is the truth, and the streamed copy
+            // would be the same block drawn twice under one key.
+            if work.work.is_none()
+                && !work.entry.is_empty()
+                && thread.entries.iter().any(|entry| entry.id == work.entry)
+            {
+                continue;
+            }
+            let dispatch = work
+                .work
+                .as_ref()
+                .and_then(|id| thread.live.dispatches.get(id))
+                .cloned();
+            rows.push(LiveWorkRow {
+                entry: work.entry.clone(),
+                work: work.work.clone(),
+                thinking: work.thinking.clone(),
+                text: work.text.clone(),
+                tools: work.tools.clone(),
+                running: work.streaming && !work.settled,
+                dispatch,
+                steps: work.steps,
+                last_tool: work.last_tool.clone(),
+                last_activity: work.last_activity.clone(),
+            });
+        }
+        if !thread.live.works.is_empty() {
+            return rows;
+        }
+        if let Some(row) = self.live_row() {
+            rows.push(LiveWorkRow {
+                entry: row.entry,
+                work: None,
+                thinking: if row.running { thread.live.thinking.clone() } else { String::new() },
+                text: row.text,
+                tools: row.tools,
+                running: row.running,
+                dispatch: None,
+                steps: None,
+                last_tool: None,
+                last_activity: None,
+            });
+        }
+        rows
+    }
+
+    /// Whether a dispatch is already drawn as its own live row. Its record is then said once,
+    /// in the live row, and the settled group returns when the work does.
+    pub fn dispatch_work_live(&self, id: &str) -> bool {
+        self.live_works().iter().any(|work| work.work.as_deref() == Some(id))
     }
 
     /// Applies whatever the daemon last said. True when anything changed. In a scene run the
@@ -3383,7 +3528,6 @@ impl State {
         self.palette = None;
         match command.action {
             PaletteAction::Settings => self.open_settings(),
-            PaletteAction::Activity => self.goto(Page::Activity),
             PaletteAction::ToggleRail => self.rail_open = !self.rail_open,
             PaletteAction::TogglePlan => self.plan_open = !self.plan_open,
             PaletteAction::Talk(id) => self.open_captain(&id),
@@ -3420,7 +3564,6 @@ mod tests {
             labels,
             [
                 "Settings",
-                "Activity",
                 "Open bots sidebar",
                 "Open plan sidebar",
                 "Talk to monkey",

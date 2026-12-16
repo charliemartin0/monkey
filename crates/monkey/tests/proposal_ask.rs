@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use monkey::demo;
-use monkey::state::{AskResolution, Link, Page, ProposalState, State};
+use monkey::state::{AskResolution, Link, ProposalState, State};
 use monkey::theme;
 use rune::{Env, Runtime};
 
@@ -101,14 +101,9 @@ fn an_open_proposal_names_the_bot_and_shows_its_citations() {
 /// same rhythm rather than as a second list beside the questions — and draws it once.
 #[test]
 fn the_needs_band_draws_the_proposal_as_an_ask() {
-    let mut runtime = scene(demo::proposal_scene);
-    runtime.update(|state, tx| {
-        state.page = Page::Activity;
-        tx.instant();
-    });
-    runtime.frame(0.05);
+    let runtime = scene(demo::proposal_scene);
     let text = shown(&runtime);
-    assert!(text.contains("NEEDS YOU"), "{text}");
+    assert!(!text.contains("NEEDS YOU"), "{text}");
     assert!(text.contains("Release helper"), "{text}");
     assert!(text.contains("Wrote Friday's release note by hand from the merge log."));
     assert!(text.contains("Accept") && text.contains("Decline"));

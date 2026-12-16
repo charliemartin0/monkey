@@ -111,6 +111,9 @@ pub const LEAD: TextStyle = TextStyle::new(15.0, 400.0).family(SANS).lh(23.0);
 pub const RAIL_W: f32 = 208.0;
 /// A list row is this tall, every row.
 pub const ROW_H: f32 = 32.0;
+/// The slim bar above the page: tall enough for one line of a control, no taller. It is
+/// chrome, not a header — it carries the sidebar controls and nothing else.
+pub const BAR_H: f32 = 34.0;
 /// A side panel — a stored plan — is this wide: narrow enough that the reading column
 /// keeps real margins beside it.
 pub const SIDE_W: f32 = 216.0;

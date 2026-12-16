@@ -9,9 +9,9 @@ use std::sync::Mutex;
 
 use crate::state::{
     Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, Cue, Cues,
-    DispatchView, EntryView, HomeView, IssueView, LiveView, Page, PartView, PlanGateView, PlanView,
+    DispatchView, EntryView, HomeView, IssueView, LiveToolView, LiveView, Page, PartView, PlanGateView, PlanView,
     CitationView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status,
-    ThreadBrief, ThreadView, TurnState,
+    ThreadBrief, ThreadView, TurnState, WorkLive,
 };
 
 /// The id of the thread whose turn the fixture drives, and of the entry the stream writes
@@ -139,6 +139,8 @@ pub fn snapshot() -> Snapshot {
                 plan: "pl1".to_string(),
                 title: "Ship the throughput work".to_string(),
                 gate: "open".to_string(),
+                bot: None,
+                thread: None,
             }],
             threads: vec![
                 ThreadBrief {
@@ -802,6 +804,10 @@ pub fn settled_scene(state: &mut State) {
 pub fn ask_scene(state: &mut State) {
     arm_live(state);
     state.page = Page::Thread;
+    if let Some(ask) = state.snapshot.asks.iter_mut().find(|ask| ask.id == "15f4503e91d50e6e") {
+        ask.thread = LIVE_THREAD.to_string();
+        ask.captain = "quality-lead".to_string();
+    }
 }
 
 /// The record: the ask answered three ways — "Approved · bash", "Denied", and the person's
@@ -895,6 +901,7 @@ pub fn home_add_project_scene(state: &mut State) {
 /// Fixture for the published /home shape; these rows are not daemon data.
 pub fn home_work_fixture_scene(state: &mut State) {
     use crate::state::{AskResolution, AskView, HomeIssue, HomeProject, HomeSuggestion};
+    root_conversation(state);
     state.page = Page::Work;
     state.snapshot.home.projects = vec![HomeProject {
         id: "fixture-project".into(), name: "monkey".into(),
@@ -977,6 +984,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
         applied: false,
         issue: None,
         pull: None,
+        progress: None,
         reason: match status {
             "failed" => Some("The worker could not start in the project folder.".into()),
             "cancelled" => Some("The work was stopped before it finished.".into()),
@@ -1010,6 +1018,194 @@ pub fn dispatch_long_open_scene(s: &mut State) {
 }
 pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
 pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
+
+/// FIXTURE DATA, not the daemon: the shape `works[]` will have once Monkey publishes it.
+/// A conversation turn is thinking before it answers, and the thinking is a field of its
+/// own — bounded, muted, and gone when the turn settles. Nothing here is a value the window
+/// derives, and this scene is not evidence of the wire.
+pub fn thinking_fixture_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "thinking-thread".into();
+    state.rail_open = false;
+    let thread = ThreadView {
+        id: "thinking-thread".into(),
+        title: String::new(),
+        entries: vec![
+            EntryView {
+                id: "p1".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text(
+                    "Which limit gives way first, before Friday's release?".into(),
+                )],
+            },
+            EntryView {
+                id: "c1".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text("Taking the connection table first.".into())],
+            },
+        ],
+        live: LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            works: vec![WorkLive {
+                work: None,
+                entry: "live-answer".into(),
+                thinking: "The soak log says the eviction pool saturates before the retry path does. I should hold the count against the keepalive before naming it.".into(),
+                text: "The eviction pool gives way first: 12,000 descriptors against".into(),
+                tools: vec![LiveToolView {
+                    call: "call-soak".into(),
+                    name: "bash".into(),
+                    summary: "tail -n 200 /var/log/queue/soak.err".into(),
+                    tail: vec![
+                        "00:04:31.556 WARN eviction pool saturated: 12,000/12,000 idle=3,204".into(),
+                        "00:04:32.104 reconnect storm from 19 clients (window 300ms)".into(),
+                    ],
+                    lines: 40,
+                    done: false,
+                }],
+                streaming: true,
+                settled: false,
+                ..WorkLive::default()
+            }],
+            ..LiveView::default()
+        },
+    };
+    if let Some(captain) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .find(|captain| captain.id == "quality-lead")
+    {
+        captain.turn = TurnState::Working;
+        captain.threads.push(thread);
+    }
+}
+
+/// FIXTURE DATA, not the daemon: a conversation turn and a running dispatch as separate
+/// live rows, in start order, the dispatch streaming the child's own text and tools. The
+/// record's `progress` is the published shape; the work item carries the tools it is running.
+/// No polling, no route and no invented values: this is a still of the wire's example.
+pub fn dispatch_progress_fixture_scene(state: &mut State) {
+    use crate::state::{ConversationDispatch, DispatchProgress};
+    state.page = Page::Thread;
+    state.thread = "dispatch-progress-thread".into();
+    state.rail_open = false;
+    let dispatch = ConversationDispatch {
+        id: "dispatch-live".into(),
+        bot: "quality-lead".into(),
+        project: "brk1".into(),
+        state: "running".into(),
+        progress: Some(DispatchProgress {
+            text: "Reading crates/queue/src/retry.rs and the worker.".into(),
+            tools: vec!["read".into(), "grep".into()],
+        }),
+        ..ConversationDispatch::default()
+    };
+    let thread = ThreadView {
+        id: "dispatch-progress-thread".into(),
+        title: String::new(),
+        entries: vec![EntryView {
+            id: "p1".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text(
+                "Have the quality bot read the retry path before we ship.".into(),
+            )],
+        }],
+        live: LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(),
+            works: vec![
+                WorkLive {
+                    work: None,
+                    entry: "live-turn".into(),
+                    thinking: String::new(),
+                    text: "Asking the quality bot to read the retry path.".into(),
+                    tools: Vec::new(),
+                    streaming: true,
+                    settled: false,
+                    ..WorkLive::default()
+                },
+                WorkLive {
+                    work: Some("dispatch-live".into()),
+                    entry: "dispatch-live-entry".into(),
+                    thinking: "I should start with the retry policy and the worker.".into(),
+                    text: "Reading crates/queue/src/retry.rs and the worker.".into(),
+                    tools: vec![LiveToolView {
+                        call: "call-read".into(),
+                        name: "read".into(),
+                        summary: "crates/queue/src/retry.rs".into(),
+                        tail: Vec::new(),
+                        lines: 0,
+                        done: false,
+                    }],
+                    streaming: true,
+                    settled: false,
+                    steps: Some(3),
+                    last_tool: Some("read".into()),
+                    last_activity: None,
+                },
+            ],
+            ..LiveView::default()
+        },
+    };
+    if let Some(captain) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .find(|captain| captain.id == "quality-lead")
+    {
+        captain.turn = TurnState::Working;
+        captain.threads.push(thread);
+    }
+}
+
+/// The status sequence read from the existing local daemon's dispatch journal. The assignment
+/// has been redacted; these are fixture data, not a live dispatch.
+pub fn dispatch_journal_fixture_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "journal-fixture-thread".into();
+    state.rail_open = false;
+    let mut entries = vec![EntryView {
+        id: "assignment".into(),
+        role: "person".into(),
+        parts: vec![PartView::Text("[Assignment redacted]".into()), PartView::WorkJournal {
+            work: "journal-work".into(), state: None, result: None,
+        }],
+    }];
+    for (id, status, text) in [
+        ("queued", "queued", "Dispatch queued"),
+        ("running", "running", "Dispatch running"),
+        ("failed", "failed", "Dispatch failed"),
+    ] {
+        entries.push(EntryView {
+            id: id.into(),
+            role: "system".into(),
+            parts: vec![PartView::Text(text.into()), PartView::WorkJournal {
+                work: "journal-work".into(), state: Some(status.into()), result: None,
+            }],
+        });
+    }
+    let thread = ThreadView {
+        id: "journal-fixture-thread".into(),
+        title: String::new(),
+        entries,
+        live: LiveView {
+            works: vec![WorkLive {
+                work: Some("journal-work".into()),
+                thinking: "Stale live thinking".into(),
+                streaming: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    };
+    if let Some(captain) = state.snapshot.captains.iter_mut()
+        .find(|captain| captain.id == "quality-lead")
+    {
+        captain.threads.push(thread);
+    }
+}
 
 fn settled_dispatch(state: &mut State) -> &mut crate::state::ConversationDispatch {
     dispatch_scene(state, "settled", false);
@@ -1198,6 +1394,7 @@ pub fn turns_scene(state: &mut State) {
         applied: false,
         issue: None,
         pull: None,
+        progress: None,
         result: Some(ConversationResult {
             summary: "Reviewed the queue worker and left the retry limit where the soak put it.".into(),
             ..ConversationResult::default()
@@ -1573,27 +1770,6 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
     }
 }
 
-/// Activity where the daemon says nothing changed above rows that did: the sentence is not
-/// drawn beside the evidence that contradicts it.
-pub fn activity_changed_conflict_scene(state: &mut State) {
-    state.page = Page::Activity;
-    quiet_catch_ups(state);
-}
-
-/// The same band with nothing under it: the daemon's sentence is the whole truth and stays.
-pub fn activity_changed_quiet_scene(state: &mut State) {
-    state.page = Page::Activity;
-    state.snapshot.home.changed_dispatches.clear();
-    state.snapshot.home.changed_plans.clear();
-    quiet_catch_ups(state);
-}
-
-fn quiet_catch_ups(state: &mut State) {
-    for catch in &mut state.snapshot.home.changed_bots {
-        catch.catch_up = "Nothing has changed since you were last here.".to_string();
-    }
-}
-
 /// The command palette, open over the conversation.
 pub fn palette_scene(state: &mut State) {
     state.open_palette();
@@ -1667,7 +1843,9 @@ impl Backend for DemoBackend {
                     streaming: thread.live.streaming,
                     settled: thread.live.settled,
                     text: thread.live.text.clone(),
+                    thinking: thread.live.thinking.clone(),
                     tools: thread.live.tools.clone(),
+                    works: thread.live.works.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
