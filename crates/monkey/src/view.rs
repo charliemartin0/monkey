@@ -172,15 +172,19 @@ fn home_control(s: &State) -> El {
                 true
             } else { false }
         })
-        .child(canvas_with(move |size, _| {
-            let scale = size[0] / 20.0;
-            let points = |p: &[[f32; 2]]| p.iter().map(|[x, y]| [x * scale, y * scale]).collect::<Vec<_>>();
-            let color = if active { theme::text() } else { theme::muted() };
-            Shape::new()
-                .stroke(points(&[[2.0, 9.0], [10.0, 3.0], [18.0, 9.0]]), 1.5, color)
-                .stroke(points(&[[4.5, 8.0], [4.5, 17.0], [15.5, 17.0], [15.5, 8.0]]), 1.5, color)
-                .stroke(points(&[[8.0, 17.0], [8.0, 12.0], [12.0, 12.0], [12.0, 17.0]]), 1.5, color)
-        }).key("home-icon").size(20.0, 20.0).shrink())
+        .child(house_icon(active).key("home-icon"))
+}
+
+fn house_icon(active: bool) -> El {
+    canvas_with(move |size, _| {
+        let scale = size[0] / 20.0;
+        let points = |p: &[[f32; 2]]| p.iter().map(|[x, y]| [x * scale, y * scale]).collect::<Vec<_>>();
+        let color = if active { theme::text() } else { theme::muted() };
+        Shape::new()
+            .stroke(points(&[[2.0, 9.0], [10.0, 3.0], [18.0, 9.0]]), 1.5, color)
+            .stroke(points(&[[4.5, 8.0], [4.5, 17.0], [15.5, 17.0], [15.5, 8.0]]), 1.5, color)
+            .stroke(points(&[[8.0, 17.0], [8.0, 12.0], [12.0, 12.0], [12.0, 17.0]]), 1.5, color)
+    }).size(20.0, 20.0).shrink()
 }
 
 /// A captain: its caret on one line with its name, and the turn's state at the name's left,
@@ -293,6 +297,9 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
 }
 
 fn bot_avatar(s: &State, id: &str, size: f32) -> El {
+    if s.bot(id).is_some_and(|bot| bot.kind == crate::state::BotKind::Root) {
+        return house_icon(false).size(size, size);
+    }
     let image = s.avatar_image(id);
     el().size(size, size).radius(size * 0.18)
         .pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink()
@@ -2494,11 +2501,38 @@ fn work_contents(s: &State) -> El {
 
         }
     }
+    if let Some(root) = s.snapshot.bots.iter().find(|bot| bot.kind == crate::state::BotKind::Root)
+        && let Some(thread) = root.thread.as_deref()
+        && s.captain_of(thread).is_some()
+    {
+        let id = thread.to_string();
+        let keyboard_id = id.clone();
+        body = body.child(row().key("home-root-conversation").w_fit().mt(32.0)
+            .px(12.0).py(8.0).gap(10.0).center_y()
+            .role("button").label("Open root conversation").help("Open root conversation")
+            .focusable(true).tab_always(true).radius(theme::RADIUS_CONTROL)
+            .hover_fill(theme::raised()).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| s.open_thread(&id))
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.open_thread(&keyboard_id);
+                    true
+                } else { false }
+            })
+            .child(house_icon(false))
+            .child(text("Open root conversation").font(theme::BODY).color(theme::text())));
+    }
     body = body.child(text("Sessions").font(theme::HEADING).color(theme::text()).pt(32.0));
-    if s.snapshot.home.threads.is_empty() {
+    let sessions: Vec<_> = s.snapshot.home.threads.iter().filter(|brief|
+        brief.bot_kind != crate::state::BotKind::Root
+            && !s.bot(&brief.bot).is_some_and(|bot| bot.kind == crate::state::BotKind::Root)
+    ).collect();
+    if sessions.is_empty() {
         body = body.child(text("No sessions yet.").font(theme::SMALL).color(theme::muted()).pt(16.0));
     } else {
-        for brief in &s.snapshot.home.threads {
+        for brief in sessions {
             let id = brief.id.clone();
             let keyboard_id = id.clone();
             let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());

@@ -2318,6 +2318,27 @@ fn home_control_and_palette_keep_the_root_conversation_reachable() {
     assert_eq!(runtime.state.thread, "t2");
     click(&mut runtime, "home-link");
     assert_eq!(runtime.state.page, Page::Home);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")));
+    let root = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-root-conversation")).unwrap();
+    assert_eq!(root.label.as_deref(), Some("Open root conversation"));
+    assert!(root.focusable);
+    click(&mut runtime, "home-root-conversation");
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
+    for _ in 0..80 {
+        if runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused) {
+            break;
+        }
+        runtime.key(key(Key::Tab));
+        runtime.frame(0.0);
+    }
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused));
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
     run_command(&mut runtime, "Talk to monkey");
     assert_eq!(runtime.state.page, Page::Thread);
     assert_eq!(runtime.state.thread, "t1");
