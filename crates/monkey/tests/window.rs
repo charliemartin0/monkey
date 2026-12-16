@@ -773,12 +773,13 @@ fn a_tap_outside_the_status_menu_closes_it() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
-    click(&mut runtime, "issue-status");
+    click(&mut runtime, "issues-detail-status");
     assert!(runtime.state.status_menu, "the menu is open");
+    assert_eq!(runtime.state.page, Page::Home, "the filing opens beside the page, not instead of it");
 
-    click(&mut runtime, "issue-title");
+    click(&mut runtime, "issues-detail-title");
     assert!(!runtime.state.status_menu, "a tap anywhere outside closes it");
-    assert_eq!(runtime.state.page, Page::Issue("01m9scn0001".into()), "and leaves the page");
+    assert_eq!(runtime.state.selected_issue.as_deref(), Some("01m9scn0001"), "and leaves the pane");
 }
 
 fn unique_keys(runtime: &Runtime<State>, where_: &str) {
@@ -853,9 +854,9 @@ fn every_element_key_in_the_tree_is_unique() {
     click(&mut runtime, "captain-c1-caret");
     unique(&runtime, "the rail with filings");
     click(&mut runtime, "issue-01m9scn0001");
-    unique(&runtime, "the issue page");
-    click(&mut runtime, "issue-status");
-    unique(&runtime, "the status menu");
+    unique(&runtime, "the rail and the pane listing the same filings");
+    click(&mut runtime, "issues-detail-status");
+    unique(&runtime, "the pane's status menu");
     runtime.key(chord("k"));
     runtime.frame(0.0);
     unique(&runtime, "the palette");
@@ -1181,17 +1182,23 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
 
-    assert!(
-        matches!(&runtime.state.page, Page::Issue(id) if id == "01m9scn0001"),
-        "{:?}",
-        runtime.state.page
-    );
+    assert_eq!(runtime.state.page, Page::Home, "the pane sits beside the page: {:?}", runtime.state.page);
+    assert!(runtime.state.issues_open, "the filing opened the pane");
+    assert_eq!(runtime.state.selected_issue.as_deref(), Some("01m9scn0001"));
     let shown = shown(&runtime);
     assert!(shown.contains("Draw the parts"), "{shown}");
     assert!(shown.contains("A table, a graph and a report."), "{shown}");
-    assert!(shown.contains("Status"), "the property: {shown}");
-    assert!(shown.contains("In progress"), "its value: {shown}");
+    assert_eq!(
+        element(&runtime, "issues-detail-status").label.as_deref(),
+        Some("Change status, In progress"),
+        "the property: its value"
+    );
     assert!(!shown.contains("01m9scn0001"), "an id is not a property: {shown}");
+    assert_eq!(
+        element(&runtime, "issues-detail-filed-by").text.as_deref(),
+        Some("Filed by monkey"),
+        "the pane names the bot that filed it, from the captain alias when no bot row exists"
+    );
     let keys: Vec<String> = runtime
         .elements()
         .into_iter()
@@ -1199,20 +1206,20 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
         .filter_map(|element| element.key)
         .collect();
     assert!(
-        !keys.iter().any(|key| key == "status-menu"),
+        !keys.iter().any(|key| key == "issues-status-menu"),
         "the other statuses are a menu, and it is shut: {keys:?}"
     );
 }
 
 #[test]
-fn a_status_changes_from_the_issue_page() {
+fn a_status_changes_from_the_issue_pane() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
-    click(&mut runtime, "issue-status");
+    click(&mut runtime, "issues-detail-status");
     assert!(shown(&runtime).contains("Done"), "the menu offers the other statuses");
-    click(&mut runtime, "status-done");
+    click(&mut runtime, "issues-status-done");
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && fake.statuses.lock().unwrap().is_empty() {
@@ -1225,13 +1232,15 @@ fn a_status_changes_from_the_issue_page() {
 }
 
 #[test]
-fn the_issue_page_returns_to_its_captain() {
+fn the_issue_pane_returns_to_its_captain() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
+    assert_eq!(runtime.state.page, Page::Home, "the pane opens over the page it was opened from");
     click(&mut runtime, "captain-c1");
     assert_eq!(runtime.state.page, Page::Thread);
     assert!(shown(&runtime).contains("hello captain"));
+    assert!(runtime.state.issues_open, "and the pane stays open beside the conversation");
 }
 
 /// Opens the palette with the chord, from the thread, where a field holds the focus.
