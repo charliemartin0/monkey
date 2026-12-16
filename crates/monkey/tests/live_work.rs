@@ -199,8 +199,13 @@ fn a_running_dispatch_is_its_own_live_row_with_the_childs_words_and_tools() {
     );
     assert_eq!(
         element(&runtime, "live-dispatch-dispatch-live-text").text_color,
+        Some(theme::text()),
+        "words being said read at the answer's weight, and the eyebrow's identity stays muted"
+    );
+    assert_eq!(
+        element(&runtime, "live-dispatch-dispatch-live-bot").text_color,
         Some(theme::muted()),
-        "subordinate to the bot's own answer"
+        "the dispatch's own identity is the quiet part of its eyebrow"
     );
     assert_eq!(
         element(&runtime, "live-dispatch-dispatch-live-progress-tool-0").text.as_deref(),

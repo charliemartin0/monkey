@@ -2154,9 +2154,9 @@ fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
     let after = boxed(&runtime, "proposal-prop-1");
     assert_eq!(after[0], before[0], "the ask keeps its left edge");
     assert!(
-        (after[1] - before[1]).abs() <= 16.0,
-        "it keeps its place in the conversation: {} → {}, no more than the verb row it \
-         traded for one line",
+        (after[1] - before[1]).abs() <= 28.0,
+        "it keeps its place in the conversation: {} → {}, no more than the verb row and the \
+         decision's own air it traded for one line",
         before[1],
         after[1]
     );

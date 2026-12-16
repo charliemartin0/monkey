@@ -74,8 +74,12 @@ fn pane_keeps_conversation_visible_while_list_detail_and_back_work() {
     click(&mut runtime, "issues-list-tab");
     assert!(runtime.state.selected_issue.is_none());
     assert_eq!(runtime.state.thread, thread);
-    click(&mut runtime, "issues-close");
+    assert!(!runtime.elements().iter().any(|element| !element.exiting && element.key.as_deref() == Some("issues-close")),
+        "the title bar is the one closer; the pane draws no second");
+    assert_eq!(element(&runtime, "titlebar-issues").label.as_deref(), Some("Close issues sidebar"));
+    click(&mut runtime, "titlebar-issues");
     assert!(!runtime.state.issues_open);
+    assert_eq!(element(&runtime, "titlebar-issues").label.as_deref(), Some("Open issues sidebar"));
     assert_eq!(runtime.state.page, Page::Thread);
     assert!(runtime.elements().iter().all(|element| element.exiting || element.key.as_deref() != Some("issues-pane")));
 }
