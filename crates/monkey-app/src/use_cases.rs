@@ -71,8 +71,8 @@ pub(crate) fn new_session() -> Result<SessionId, DomainError> {
 pub fn project_charter(name: &str, root: &str) -> String {
     format!(
         "You are {name}, the bot for the {name} project at {root}. You keep this folder's \
-         notes, issues and plans, answer the person on your threads, and write a plan before \
-         any work is implemented. You do not act outside this project's folders unless the \
+         notes and issues, and answer the person on your threads. You do not act outside \
+         this project's folders unless the \
          person hands you something there."
     )
 }
@@ -1568,12 +1568,19 @@ pub fn launch_dispatch(
     })?;
     let project = store.project(project_id)?;
     let rules = store.rules(&bot, Some(&project))?;
-    let run = match dispatcher.start(&DispatchRequest {
-        dispatch: &dispatch,
-        bot: &bot,
-        project: &project,
-        rules: &rules,
-    }) {
+    let issue = dispatch
+        .issue()
+        .map(|id| store.issue(project.id(), id))
+        .transpose()?;
+    let run = match dispatcher.start_with_issue(
+        &DispatchRequest {
+            dispatch: &dispatch,
+            bot: &bot,
+            project: &project,
+            rules: &rules,
+        },
+        issue.as_ref(),
+    ) {
         Ok(run) => run,
         Err(error) => {
             // The record is the answer: a dispatch the engine would not start is

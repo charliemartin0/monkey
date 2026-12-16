@@ -149,7 +149,7 @@ mod tests {
 
         assert!(root.contains("You triage what the person brings"), "{root}");
         assert!(
-            project.contains("You work the issue you were assigned"),
+            project.contains("Work the specific brief"),
             "{project}"
         );
         assert!(
@@ -157,7 +157,7 @@ mod tests {
             "{specialist}"
         );
         assert!(
-            !root.contains("You work the issue you were assigned"),
+            !root.contains("Work the specific brief"),
             "{root}"
         );
         assert!(
@@ -169,7 +169,7 @@ mod tests {
             "{specialist}"
         );
         assert!(
-            !specialist.contains("You work the issue you were assigned"),
+            !specialist.contains("Work the specific brief"),
             "{specialist}"
         );
 
@@ -198,7 +198,7 @@ mod tests {
     fn agents_md_is_included_after_the_kind_scene() {
         let prompt = system_prompt(&rules("project", "Prefer small diffs.\n"));
         let scene_at = prompt
-            .find("You work the issue you were assigned")
+            .find("Work the specific brief")
             .expect("scene");
         let agents_at = prompt.find("Prefer small diffs.").expect("agents");
         assert!(scene_at < agents_at, "{prompt}");
@@ -246,7 +246,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            !prompt.contains("You work the issue you were assigned"),
+                !prompt.contains("Work the specific brief"),
             "{prompt}"
         );
         assert!(prompt.contains("You are scout"), "{prompt}");
