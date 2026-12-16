@@ -31,6 +31,7 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
             command, output, ..
         } => tool(key, command, output, false, false),
         PartView::Crew { name, line } => crew_line(key, name, line),
+        PartView::WorkJournal { .. } => col().key(key).w_full(),
     }
 }
 

@@ -58,12 +58,16 @@ fn fixture_suggestions_remain_under_the_issue_and_answer_in_place() {
     runtime.frame(0.0);
     assert!(shown(&runtime).contains("Canceled"));
     assert_eq!(runtime.state.snapshot.home.projects[0].issues[0].status, "canceled");
-    assert!(text.contains("From the last recorded poll."));
-    runtime.click("work-answer-fixture-idle-1");
+    assert!(!text.contains("Who should work on this issue?"), "asks are not duplicated on the dashboard");
+    runtime.update(|state, tx| { state.open_bot("monkey"); tx.instant(); });
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("From the last recorded poll."));
+    assert!(shown(&runtime).contains("Who should work on this issue?"));
+    runtime.click("ask-fixture-idle-opt-1");
     runtime.frame(0.0);
     assert!(matches!(&runtime.state.snapshot.asks[0].resolution,
         AskResolution::Answered { answer, .. } if answer == "Leave it"));
-    assert_eq!(runtime.state.page, Page::Work);
+    assert_eq!(runtime.state.page, Page::Thread);
 }
 
 #[test]

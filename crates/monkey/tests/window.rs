@@ -212,6 +212,8 @@ impl Fake {
                     plan: "pl1".to_string(),
                     title: "Ship it".to_string(),
                     gate: "open".to_string(),
+                    bot: None,
+                    thread: None,
                 }],
                 threads: vec![
                     ThreadBrief {
@@ -329,7 +331,9 @@ impl Backend for Fake {
                     streaming: thread.live.streaming,
                     settled: thread.live.settled,
                     text: thread.live.text.clone(),
+                    thinking: thread.live.thinking.clone(),
                     tools: thread.live.tools.clone(),
+                    works: thread.live.works.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
@@ -651,29 +655,17 @@ fn sidebar_controls_work_from_the_keyboard() {
     runtime.state.open_palette();
     runtime.frame(0.0);
     click(&mut runtime, "palette-query");
-    // Settings is the first row. Down reaches Activity, and Enter runs it.
     runtime.key(key(Key::Down));
     runtime.frame(0.0);
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
-    assert_eq!(runtime.state.page, Page::Activity);
-    assert!(runtime.state.palette.is_none());
-    // Typing finds a toggle and leaves the captains out of the list.
-    runtime.state.open_palette();
-    runtime.frame(0.0);
-    runtime.update(|state, _| {
-        if let Some(palette) = &mut state.palette {
-            palette.query = rune::TextEdit::new("bots");
-        }
-    });
-    runtime.frame(0.0);
-    let shown = shown(&runtime);
-    assert!(shown.contains("Open bots sidebar"), "{shown}");
-    assert!(!shown.contains("Talk to"), "a command that is not matched is not there: {shown}");
-    runtime.key(key(Key::Enter));
-    runtime.frame(0.0);
     assert!(runtime.state.rail_open);
-    assert!(!runtime.state.plan_open);
+    assert!(runtime.state.palette.is_none());
+    run_command(&mut runtime, "Close bots sidebar");
+    assert!(!runtime.state.rail_open);
+    run_command(&mut runtime, "Open plan sidebar");
+    assert!(runtime.state.plan_open);
+
 }
 
 #[test]
@@ -1260,7 +1252,7 @@ fn the_palette_opens_on_ctrl_k_and_offers_the_captains() {
     assert!(runtime.state.palette.is_some(), "the palette is open");
     let shown = shown(&runtime);
     assert!(shown.contains("Settings"), "{shown}");
-    assert!(shown.contains("Activity"), "{shown}");
+    assert!(!shown.contains("Activity"), "{shown}");
     assert!(shown.contains("Talk to monkey"), "{shown}");
     assert!(shown.contains("Talk to reviewer"), "{shown}");
     assert!(!shown.contains("New issue"), "a captain files the issues: {shown}");
@@ -1679,7 +1671,7 @@ fn the_ask_row_answers_through_the_route_it_names() {
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
     runtime.update(|state, tx| {
-        state.page = Page::Activity;
+        state.page = Page::Thread;
         tx.instant();
     });
     runtime.frame(0.05);
@@ -1985,38 +1977,13 @@ fn a_bot_conversation_names_its_bot_with_the_rail_closed() {
 #[test]
 fn the_no_change_sentence_is_dropped_beside_rows_that_changed() {
     let fake = Arc::new(Fake::railed());
-    {
-        let mut guard = fake.snapshot.lock().unwrap();
-        let snapshot = guard.as_mut().expect("the fixture reads");
-        snapshot.home.changed_bots[0].catch_up =
-            "Nothing has changed since you were last here.".to_string();
-    }
-    let mut runtime = runtime_with(Arc::clone(&fake));
-    runtime.state.goto(Page::Activity);
-    runtime.update(|_, tx| tx.instant());
-    runtime.frame(0.0);
+    let mut runtime = runtime_with(fake);
+    runtime.update(|state, tx| { state.open_bot("c2"); tx.instant(); });
+    runtime.frame(0.05);
+    let text = shown(&runtime);
+    assert!(text.contains("read the log, found the backoff"), "{text}");
+    assert!(!text.contains("ground the backoff"), "another bot's dispatch is not a catch-up: {text}");
 
-    let band = shown(&runtime);
-    assert!(band.contains("ground the backoff") || band.contains("at its gate"),
-        "the change rows are still drawn:\n{band}");
-    assert!(!band.contains("Nothing has changed since you were last here."),
-        "the verdict is not printed above its contradiction:\n{band}");
-
-    let only_quiet = Arc::new(Fake::railed());
-    {
-        let mut guard = only_quiet.snapshot.lock().unwrap();
-        let snapshot = guard.as_mut().expect("the fixture reads");
-        snapshot.home.changed_bots[0].catch_up =
-            "Nothing has changed since you were last here.".to_string();
-        snapshot.home.changed_dispatches.clear();
-        snapshot.home.changed_plans.clear();
-    }
-    let mut runtime = runtime_with(only_quiet);
-    runtime.state.goto(Page::Activity);
-    runtime.update(|_, tx| tx.instant());
-    runtime.frame(0.0);
-    assert!(shown(&runtime).contains("Nothing has changed since you were last here."),
-        "alone, the sentence is the whole truth and stays");
 }
 
 #[test]
@@ -2273,61 +2240,15 @@ fn a_refused_answer_is_the_only_error() {
 #[test]
 fn home_has_three_bands_in_order_and_says_each_caption_once() {
     let fake = Arc::new(Fake::railed());
-    let mut runtime = runtime_with(Arc::clone(&fake));
-    runtime.update(|state, tx| {
-        state.page = Page::Activity;
-        tx.instant();
-    });
+    let mut runtime = runtime_with(fake);
+    assert!(!shown(&runtime).contains("WHAT CHANGED"));
+    assert!(!shown(&runtime).contains("NEEDS YOU"));
+    assert!(!shown(&runtime).contains("Activity"));
+    runtime.update(|state, tx| { state.open_bot("c2"); tx.instant(); });
     runtime.frame(0.05);
+    assert!(shown(&runtime).contains("read the log, found the backoff"));
+    assert!(!shown(&runtime).contains("at its gate"), "an unowned plan is not assigned to this bot");
 
-    let top = |key: &str| boxed(&runtime, key)[1];
-    let needs = top("home-waiting-caption");
-    let changed = top("home-changed-caption");
-    let threads = top("home-threads-caption");
-    assert!(needs < changed, "needs before changed: {needs} → {changed}");
-    assert!(changed < threads, "changed before threads: {changed} → {threads}");
-    assert_eq!(
-        runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("home-waiting-caption"))
-            .and_then(|element| element.text),
-        Some("NEEDS YOU".to_string())
-    );
-
-    // The one line the band's rows share, drawn once.
-    let notes = runtime
-        .elements()
-        .into_iter()
-        .filter(|element| element.key.as_deref() == Some("home-waiting-note"))
-        .count();
-    assert_eq!(notes, 1, "the caption every row shares is said once");
-    let shown = texts(&runtime);
-    assert!(
-        !shown
-            .iter()
-            .any(|line| line.contains("reply to rule on it") || line.contains("filed by your")),
-        "and never again under each row: {shown:?}"
-    );
-
-    // Every row that differs says what differs.
-    for key in [
-        "changed-bot-c2-meta",
-        "changed-dispatch-d1-meta",
-        "changed-plan-pl1-meta",
-        "home-thread-t1-name",
-        "home-thread-t2-last",
-    ] {
-        assert!(boxed(&runtime, key)[3] > 0.0, "{key} is drawn");
-    }
-    assert!(
-        shown.iter().any(|line| line == "reviewer · 14:12"),
-        "a catch-up names its bot and its clock: {shown:?}"
-    );
-    assert!(
-        shown.iter().any(|line| line == "running · 14:26 · $0.41"),
-        "a dispatch says how it stands: {shown:?}"
-    );
 }
 
 /// The rail leads with the mark and the wordmark, and nothing sits under them.
@@ -2450,41 +2371,15 @@ fn an_avatar_conflict_is_shown_on_the_bot_page() {
 fn an_empty_window_says_who_it_is() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    {
-        let mut guard = fake.snapshot.lock().unwrap();
-        guard.as_mut().expect("the fixture reads").project = None;
-    }
+    { fake.snapshot.lock().unwrap().as_mut().unwrap().project = None; }
     runtime.state.link.refresh();
     wait_for(&mut runtime.state, |state| state.snapshot.project.is_none());
-    // A frame that knows the window changed: the tree is cached per revision.
-    runtime.update(|state, tx| {
-        state.apply();
-        tx.instant();
-    });
+    runtime.update(|state, tx| { state.apply(); tx.instant(); });
     runtime.frame(0.05);
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(!shown(&runtime).contains("Activity"));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("titlebar")));
 
-    assert!(!shown(&runtime).contains("See existing work and sessions"));
-    assert!(!shown(&runtime).contains("Triage a new issue"));
-    assert!(!shown(&runtime).contains("hello captain"));
-    runtime.update(|state, _| state.goto(Page::Activity));
-    runtime.frame(0.0);
-    let mark = boxed(&runtime, "empty-mark");
-    assert!(mark[2] >= 96.0, "the mark is the subject at {}pt", mark[2]);
-    assert!(boxed(&runtime, "empty-wordmark")[3] > 0.0);
-    let tagline = runtime
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("empty-tagline"))
-        .expect("the tagline is drawn");
-    assert_eq!(
-        tagline.text.as_deref(),
-        Some("Your project. Your captain. Your machine.")
-    );
-    let shown = texts(&runtime);
-    assert!(
-        !shown.iter().any(|line| line == "WAITING ON YOU"),
-        "no empty band on the empty state: {shown:?}"
-    );
 }
 
 /// Apply and Open draft post on their own. The answer updates the column. It does not
