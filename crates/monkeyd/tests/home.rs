@@ -360,6 +360,10 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
         "a plan with an open gate is on home"
     );
     assert_eq!(home["changed"]["plans"][0]["gate"], "open");
+    // The row names its owner, so the window attributes the gate to a
+    // conversation instead of inferring one.
+    assert_eq!(home["changed"]["plans"][0]["bot"], fixture.bot.as_str());
+    assert_eq!(home["changed"]["plans"][0]["thread"], fixture.thread.as_str());
 
     // A turn on the root bot's own thread: it asks mid-turn, home carries the ask
     // with where it lives, and the answer goes back through the global route.
@@ -525,4 +529,55 @@ fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
         "the summary disagrees with its own list: {line}"
     );
     assert!(line.contains("1 plan at a gate"), "{line}");
+}
+
+#[test]
+fn a_plan_row_with_no_owner_to_name_comes_back_null() {
+    use monkey_app::Clock;
+    use monkey_domain::{Bot, BotKind, Project};
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp);
+    let store = &*fixture.api.store;
+
+    // A project whose bot has never spoken: the bot exists, and no thread is
+    // filed under the project. A gate there has no conversation to belong to, so
+    // the row names nobody rather than the nearest thread it can find.
+    let bot = Bot::start(
+        Id::parse("01m9silentbot").unwrap(),
+        "silent",
+        BotKind::Project,
+        "Keeps a folder that has no conversation yet.",
+    )
+    .unwrap();
+    store.save_bot(&bot).unwrap();
+    let project = Project::start(
+        Id::parse("01m9silentprj").unwrap(),
+        "silent",
+        vec!["/home/otter/silent".to_string()],
+        SystemClock.now(),
+        vec![bot.id().clone()],
+    )
+    .unwrap();
+    store.save_project(&project).unwrap();
+    let (status, plan) = call(
+        &fixture.api,
+        "POST",
+        "/projects/01m9silentprj/plans",
+        &json!({ "title": "A gate nothing speaks for", "markdown": "# Plan\n" }).to_string(),
+    );
+    assert_eq!(status, 201, "{plan}");
+
+    let home = get(&fixture.api, "/home");
+    let row = home["changed"]["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["project"] == "01m9silentprj")
+        .expect("the plan at its gate is a row")
+        .clone();
+    assert_eq!(row["title"], "A gate nothing speaks for");
+    assert_eq!(row["gate"], "open");
+    assert_eq!(row["bot"], Value::Null, "no owner is named, and none is guessed");
+    assert_eq!(row["thread"], Value::Null);
 }

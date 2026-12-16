@@ -2287,6 +2287,12 @@ pub struct HomePlan {
     pub plan: Id,
     pub title: String,
     pub gate: Gate,
+    /// The bot that owns the plan's project, and the thread it speaks through
+    /// there. Both or neither: a plan is filed under its project, so the
+    /// project's own bot owns it, and a row the window cannot attribute to a
+    /// conversation is better empty than attributed to the wrong one.
+    pub bot: Option<Id>,
+    pub thread: Option<Id>,
 }
 
 /// What changed: per-bot catch-ups, dispatches and plan gates.
@@ -2510,8 +2516,18 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
     changed
         .dispatches
         .sort_by_key(|dispatch| std::cmp::Reverse(dispatch.at()));
+    // Every thread named cheaply, read once: the plan rows and the conversation
+    // rows both need it, and a plan's owner is the project's own thread.
+    let threads = store.threads()?;
     let mut projects = Vec::new();
     for project in store.projects()? {
+        let owner = threads
+            .iter()
+            .find(|thread| {
+                thread.project.as_ref() == Some(project.id())
+                    && &thread.bot == project.default_bot()
+            })
+            .map(|thread| (thread.bot.clone(), thread.thread.clone()));
         for plan in store.plans(project.id())? {
             if plan.gate() == Gate::Open {
                 changed.plans.push(HomePlan {
@@ -2519,6 +2535,8 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
                     plan: plan.id().clone(),
                     title: plan.title().to_string(),
                     gate: plan.gate(),
+                    bot: owner.as_ref().map(|(bot, _)| bot.clone()),
+                    thread: owner.as_ref().map(|(_, thread)| thread.clone()),
                 });
             }
         }
@@ -2542,7 +2560,7 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
     }
 
     let mut rows: Vec<HomeThread> = Vec::new();
-    for named in store.threads()? {
+    for named in threads {
         let bot = bots.iter().find(|bot| bot.id() == &named.bot);
         let open_asks = store
             .asks(&named.bot, &named.thread)?

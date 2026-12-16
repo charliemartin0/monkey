@@ -776,6 +776,73 @@ fn a_plan_is_stored_and_markup_blocks_approval_until_revised() {
 }
 
 #[test]
+fn a_plan_row_names_the_bot_and_thread_that_own_it() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    use_cases::save_plan(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        "Ship the loop",
+        "# Plan\n",
+    )
+    .unwrap();
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    assert_eq!(home.changed.plans.len(), 1);
+    let row = &home.changed.plans[0];
+    // A plan is filed under its project, so the project's own bot owns it and
+    // the window can attribute the gate to that bot's conversation.
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    assert_eq!(row.project, *project.id());
+    assert_eq!(row.bot.as_ref(), Some(&bot));
+    assert_eq!(row.thread.as_ref(), Some(&thread));
+}
+
+#[test]
+fn a_plan_under_a_project_with_no_bot_of_its_own_names_nobody() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    // The project's own bot is gone: a bot id with no record, listed first as the
+    // project's default. A bot that does act here keeps its thread under the
+    // project, and it is not the plan's owner.
+    let known = bot_of(&project);
+    let orphaned = Project::start(
+        project.id().clone(),
+        project.name(),
+        project.roots().to_vec(),
+        project.created(),
+        vec![Id::parse("01m9orphanbot").unwrap(), known.clone()],
+    )
+    .unwrap();
+    store.save_project(&orphaned).unwrap();
+    use_cases::save_plan(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        "Ship the loop",
+        "# Plan\n",
+    )
+    .unwrap();
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    assert_eq!(home.changed.plans.len(), 1);
+    let row = &home.changed.plans[0];
+    assert_eq!(row.bot, None, "no owner is named, and none is guessed");
+    assert_eq!(
+        row.thread, None,
+        "the bot beside it acts here, and it is not the plan's owner"
+    );
+    assert!(
+        home.threads
+            .iter()
+            .any(|thread| thread.bot == known && row.thread.as_ref() != Some(&thread.thread)),
+        "the other bot's thread is still there to be mistaken for the owner's"
+    );
+}
+
+#[test]
 fn ids_are_unique_and_sortable_across_one_millisecond() {
     let store = MemoryStore::default();
     let first = use_cases::create_project(&store, &FixedClock, "/a").unwrap();

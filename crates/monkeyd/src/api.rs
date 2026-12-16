@@ -1250,6 +1250,11 @@ fn home_json(home: &use_cases::Home) -> Value {
                         monkey_domain::Gate::Open => "open",
                         monkey_domain::Gate::Approved => "approved",
                     },
+                    // The project's bot and the thread it speaks through there:
+                    // added, so a gate is attributable without inference. Null
+                    // when the project has no bot or no thread to name.
+                    "bot": plan.bot.as_ref().map(|bot| bot.as_str()),
+                    "thread": plan.thread.as_ref().map(|thread| thread.as_str()),
                 }))
                 .collect::<Vec<_>>(),
         },
