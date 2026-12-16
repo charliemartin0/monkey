@@ -1850,7 +1850,12 @@ pub struct State {
     pub plan_open: bool,
     pub issues_open: bool,
     pub selected_issue: Option<String>,
+    /// The issue the pane last opened, whose tab stays in the strip while the list shows.
+    pub last_issue: Option<String>,
     pub closed_issue_groups: Vec<Status>,
+    /// Where the pane's list was scrolled to, so a trip through the detail or a closed pane
+    /// comes back to the same rows.
+    pub issue_list_scroll: rune::Live<f32>,
     /// The fixture we are driving: in a scene run this is the engine's script (its cues
     /// advance on the frame clock); against a real daemon it is `None` and the link drives
     /// everything. The window does not know which — it only sees arrivals arrive.
@@ -1933,7 +1938,9 @@ impl State {
             plan_open: false,
             issues_open: false,
             selected_issue: None,
+            last_issue: None,
             closed_issue_groups: vec![Status::Done, Status::Canceled],
+            issue_list_scroll: rune::Live::new(0.0),
             cues: None,
             expanded_tools: Vec::new(),
             expanded_live: Vec::new(),
@@ -2842,6 +2849,7 @@ impl State {
     /// Opens one issue.
     pub fn open_issue(&mut self, id: &str) {
         self.selected_issue = Some(id.to_string());
+        self.last_issue = Some(id.to_string());
         self.issues_open = true;
         self.status_menu = false;
     }

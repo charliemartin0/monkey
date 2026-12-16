@@ -795,17 +795,36 @@ fn page_with_sidebar(s: &State) -> El {
 fn issues_pane(s: &State) -> El {
     let selected = s.selected_issue.as_deref()
         .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
+    let open = s.last_issue.as_deref()
+        .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
     let mut tabs = row().key("issues-tabs").w_full().h(44.0).shrink()
-        .px(12.0).gap(12.0).center_y()
+        .px(12.0).gap(6.0).center_y()
+        .role("tablist").label("Issues")
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
-        .child(pane_button("issues-list-tab", "Issues", |s| {
-            s.selected_issue = None;
-            s.status_menu = false;
-        }));
-    if let Some(issue) = selected {
-        tabs = tabs.child(text(issue.short_id()).key("issues-detail-tab")
-            .font(theme::LABEL).color(theme::text()).shrink());
+        .child(issue_tab(
+            "issues-list-tab",
+            "Issues",
+            "Issues".to_string(),
+            selected.is_none(),
+            |s: &mut State| {
+                s.selected_issue = None;
+                s.status_menu = false;
+            },
+        ));
+    if let Some(issue) = open {
+        let id = issue.id.clone();
+        tabs = tabs.child(issue_tab(
+            "issues-detail-tab",
+            &issue.short_id(),
+            format!("{} · {}", issue.short_id(), issue.title),
+            selected.is_some_and(|shown| shown.id == issue.id),
+            move |s: &mut State| {
+                s.selected_issue = Some(id.clone());
+                s.status_menu = false;
+            },
+        ));
     }
+    tabs = tabs.child(el().grow(1.0).min_w(0.0));
     col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
         .h_full().shrink().min_h(0.0).fill(theme::ground())
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
@@ -816,20 +835,33 @@ fn issues_pane(s: &State) -> El {
         })
 }
 
-fn pane_button(key: &str, label: &str, action: fn(&mut State)) -> El {
-    row().key(key.to_string()).shrink().px(8.0).py(6.0).radius(theme::RADIUS_CONTROL)
-        .role("button").label(label.to_string()).focusable(true).tab_always(true)
+/// One tab in the pane's strip: the list, or the issue that was opened from it. The selected
+/// tab sits on the raised step; the issue's tab stays after a return to the list, so a second
+/// look at it is one press away.
+fn issue_tab<A>(key: &str, shown: &str, name: String, selected: bool, action: A) -> El
+where
+    A: Fn(&mut State) + Clone + 'static,
+{
+    let press = action.clone();
+    let keys = action;
+    row().key(key.to_string()).shrink().max_w(180.0)
+        .px(10.0).py(6.0).radius(theme::RADIUS_CONTROL)
+        .role("tab").label(name).checked(selected)
+        .fill(if selected { theme::raised() } else { theme::clear() })
+        .focusable(true).tab_always(true)
         .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
-        .on_press(move |s: &mut State| action(s))
+        .on_press(move |s: &mut State| press(s))
         .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Enter)
                 || matches!(&event.key, rune::Key::Text(value) if value == " ")
             {
-                action(s);
+                keys(s);
                 true
             } else { false }
         })
-        .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
+        .child(text(shown.to_string()).font(theme::LABEL)
+            .color(if selected { theme::text() } else { theme::muted() })
+            .shrink().min_w(0.0).truncate())
 }
 
 fn issue_list(s: &State) -> El {
@@ -879,7 +911,17 @@ fn issue_list(s: &State) -> El {
             }
         }
     }
-    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+    let at = s.issue_list_scroll.clone();
+    col().w_full().grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: rune::ScrollPos| { at.set(pos.offset[1]); })
+        .on_mount(|s: &mut State, tx: &mut rune::Tx| {
+            let at = s.issue_list_scroll.get();
+            if at > 0.0 {
+                tx.scroll_to_y("issues-list", at);
+            }
+        })
+        .child(list)
 }
 
 fn toggle_issue_group(s: &mut State, status: Status) {
