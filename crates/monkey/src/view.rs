@@ -308,9 +308,22 @@ fn turn_glyph(key: &str, state: TurnState) -> El {
     .shrink()
 }
 
+/// The name of the bot that filed an issue: the rail's own reading first, then a captain alias
+/// for a daemon that still names one. Neither surface invents a name or shows an id.
+fn filed_by(s: &State, issue: &IssueView) -> String {
+    s.bot(&issue.captain)
+        .map(|bot| bot.name.clone())
+        .or_else(|| {
+            s.snapshot.captains.iter()
+                .find(|captain| captain.id == issue.captain)
+                .map(|captain| captain.name.clone())
+        })
+        .unwrap_or_else(|| "its captain".to_string())
+}
+
 /// One issue a captain filed: its state's glyph, then its title, one line.
 fn issue_row(s: &State, issue: &IssueView) -> El {
-    let active = s.page == Page::Issue(issue.id.clone());
+    let active = s.issues_open && s.selected_issue.as_deref() == Some(issue.id.as_str());
     let id = issue.id.clone();
     let mut item = row()
         .key(format!("issue-{}", issue.id))
@@ -322,7 +335,7 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
         .gap(6.0)
         .center_y()
         .on_press(move |s: &mut State| s.open_issue(&id))
-        .child(status_glyph(issue))
+        .child(status_glyph(issue, format!("issue-{}-status", issue.id)))
         .child(
             text(issue.title.clone())
                 .key(format!("issue-{}-title", issue.id))
@@ -367,7 +380,7 @@ fn caret(open: bool) -> El {
 
 /// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while
 /// it is in progress, a solid disc when it is done. Muted ink, nothing else.
-fn status_glyph(issue: &IssueView) -> El {
+fn status_glyph(issue: &IssueView, key: String) -> El {
     let status = issue.status;
     canvas_with(move |size, _scale| {
         let [width, height] = size;
@@ -385,10 +398,14 @@ fn status_glyph(issue: &IssueView) -> El {
                 }
                 Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
             }
+            Status::InReview => Shape::new().fill(ring(x, y, radius, 1.8), ink),
             Status::Done => Shape::new().fill(disc(x, y, radius), ink),
+            Status::Canceled => Shape::new()
+                .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.0, ink)
+                .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.0, ink),
         }
     })
-    .key(format!("issue-{}-status", issue.id))
+    .key(key)
     .w(10.0)
     .h(10.0)
     .shrink()
@@ -750,17 +767,182 @@ fn title_bar(s: &State) -> El {
             |s: &mut State| s.plan_open = !s.plan_open,
         ));
     }
+    if matches!(s.page, Page::Home | Page::Thread) && s.snapshot.project.is_some() {
+        bar = bar.child(el().grow(1.0).min_w(0.0));
+        bar = bar.child(sidebar_control(
+            "titlebar-issues",
+            if s.issues_open { "Close issues sidebar" } else { "Open issues sidebar" },
+            s.issues_open,
+            "issues-pane",
+            |s: &mut State| s.issues_open = !s.issues_open,
+        ));
+    }
     bar
 }
 
 fn page_with_sidebar(s: &State) -> El {
+    let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
+        .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
     if s.page == Page::Home && s.plan_open && let Some(plan) = &s.snapshot.plan {
-        row().w_full().grow(1.0).min_h(0.0)
-            .child(page(s))
-            .child(plan_panel(plan))
-    } else {
-        page(s)
+        main = main.child(plan_panel(plan));
     }
+    if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.snapshot.project.is_some() {
+        main = main.child(issues_pane(s));
+    }
+    main
+}
+
+fn issues_pane(s: &State) -> El {
+    let selected = s.selected_issue.as_deref()
+        .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
+    let mut tabs = row().key("issues-tabs").w_full().h(44.0).shrink()
+        .px(12.0).gap(12.0).center_y()
+        .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
+        .child(pane_button("issues-list-tab", "Issues", |s| {
+            s.selected_issue = None;
+            s.status_menu = false;
+        }));
+    if let Some(issue) = selected {
+        tabs = tabs.child(text(issue.short_id()).key("issues-detail-tab")
+            .font(theme::LABEL).color(theme::text()).shrink());
+    }
+    tabs = tabs.child(el().grow(1.0).min_w(0.0))
+        .child(pane_button("issues-close", "Close issues sidebar", |s| s.issues_open = false));
+    col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
+        .h_full().shrink().min_h(0.0).fill(theme::ground())
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+        .child(tabs)
+        .child(match selected {
+            Some(issue) => issue_detail(s, issue),
+            None => issue_list(s),
+        })
+}
+
+fn pane_button(key: &str, label: &str, action: fn(&mut State)) -> El {
+    row().key(key.to_string()).shrink().px(8.0).py(6.0).radius(theme::RADIUS_CONTROL)
+        .role("button").label(label.to_string()).focusable(true).tab_always(true)
+        .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| action(s))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                action(s);
+                true
+            } else { false }
+        })
+        .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
+}
+
+fn issue_list(s: &State) -> El {
+    let mut list = col().key("issues-list").w_full().px(6.0).pb(12.0);
+    for status in [Status::InReview, Status::InProgress, Status::Todo, Status::Done, Status::Canceled] {
+        let count = s.snapshot.issues.iter().filter(|issue| issue.status == status).count();
+        let open = !s.closed_issue_groups.contains(&status);
+        let label = format!("{} · {count}", status.label());
+        let section_key = format!("issues-section-{}", status.as_str());
+        list = list.child(row().key(section_key).w_full().h(28.0).px(8.0).gap(6.0).center_y()
+            .fill(theme::panel()).radius(4.0).role("button").label(label.clone())
+            .expanded(open).focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| toggle_issue_group(s, status))
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    toggle_issue_group(s, status);
+                    true
+                } else { false }
+            })
+            .child(caret(open)).child(text(label).font(theme::SMALL).color(theme::text())));
+        if open {
+            for issue in s.snapshot.issues.iter().filter(|issue| issue.status == status) {
+                let id = issue.id.clone();
+                let key_id = id.clone();
+                let label = format!("{} · {}", issue.short_id(), issue.title);
+                list = list.child(row().key(format!("issues-row-{}", issue.id)).w_full().h(36.0)
+                    .px(8.0).gap(8.0).center_y().role("button").label(label)
+                    .focusable(true).tab_always(true).hover_fill(theme::hover())
+                    .focus_ring(1.0, 2.0, theme::accent())
+                    .on_press(move |s: &mut State| s.open_issue(&id))
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.open_issue(&key_id);
+                            true
+                        } else { false }
+                    })
+                    .child(status_glyph(issue, format!("issues-row-{}-status", issue.id)))
+                    .child(text(issue.short_id()).font(theme::SMALL).color(theme::muted()).shrink())
+                    .child(text(issue.title.clone()).font(theme::BODY).color(theme::text())
+                        .grow(1.0).min_w(0.0).truncate_middle()));
+            }
+        }
+    }
+    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list)
+}
+
+fn toggle_issue_group(s: &mut State, status: Status) {
+    if s.closed_issue_groups.contains(&status) {
+        s.closed_issue_groups.retain(|known| *known != status);
+    } else {
+        s.closed_issue_groups.push(status);
+    }
+}
+
+fn issue_detail(s: &State, issue: &IssueView) -> El {
+    let id = issue.id.clone();
+    let keyboard_id = id.clone();
+    let mut body = col().key("issues-detail").w_full().px(14.0).pt(24.0).pb(24.0)
+        .child(text(issue.title.clone()).key("issues-detail-title")
+            .font(theme::TITLE).color(theme::text()).w_full().wrap())
+        .child(text(issue.short_id()).key("issues-detail-id")
+            .font(theme::SMALL).color(theme::muted()).pt(4.0))
+        .child(text(format!("Filed by {}", filed_by(s, issue))).key("issues-detail-filed-by")
+            .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap())
+        .child(row().key("issues-detail-status").w_fit().mt(18.0).px(8.0).py(6.0)
+            .radius(theme::RADIUS_CONTROL).fill(theme::raised())
+            .role("button").label(format!("Change status, {}", issue.status.label()))
+            .expanded(s.status_menu).focusable(true).tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.toggle_status_menu())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.toggle_status_menu();
+                    true
+                } else { false }
+            })
+            .child(text(issue.status.label()).font(theme::LABEL).color(theme::text())));
+    if s.status_menu {
+        let mut menu = col().key("issues-status-menu").w_full().pt(8.0).gap(4.0)
+            .modal(true, |s: &mut State| s.status_menu = false);
+        for status in Status::ALL {
+            let press = id.clone();
+            let keyboard = keyboard_id.clone();
+            menu = menu.child(row().key(format!("issues-status-{}", status.as_str()))
+                .w_full().py(6.0).px(8.0).role("button").label(status.label())
+                .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| s.set_status(&press, status))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.set_status(&keyboard, status);
+                        true
+                    } else { false }
+                })
+                .child(text(status.label()).font(theme::SMALL).color(theme::text())));
+        }
+        body = body.child(menu);
+    }
+    body = body.child(match issue.body() {
+        Some(body) => crate::parts::prose("issues-detail-body", body).mt(24.0),
+        None => text("No description yet.").key("issues-detail-body-empty")
+            .font(theme::BODY).color(theme::muted()).mt(24.0),
+    });
+    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body)
 }
 
 /// One sidebar toggle: a small panel glyph, open or closed, and the words that name the
@@ -886,12 +1068,7 @@ fn issue_page(s: &State, id: &str) -> El {
     };
     let caption = "PROPERTIES".to_string();
     let activity = "ACTIVITY".to_string();
-    let filed_by = s
-        .snapshot
-        .captains
-        .iter()
-        .find(|captain| captain.id == issue.captain)
-        .map(|captain| captain.name.clone());
+    let filed_by = filed_by(s, issue);
 
     let reading = col()
         .key("issue-body")
@@ -914,10 +1091,7 @@ fn issue_page(s: &State, id: &str) -> El {
                 .pt(8.0)
                 .gap(8.0)
                 .child(
-                    text(format!(
-                        "Filed by {}",
-                        filed_by.as_deref().unwrap_or("its captain")
-                    ))
+                    text(format!("Filed by {filed_by}"))
                     .key("issue-byline-filed")
                     .font(theme::SMALL)
                     .color(theme::muted())
@@ -993,7 +1167,7 @@ fn issue_page(s: &State, id: &str) -> El {
                         .w(90.0),
                 )
                 .child(
-                    text(filed_by.clone().unwrap_or_else(|| "its captain".to_string()))
+                    text(filed_by.clone())
                         .key("property-filed-value")
                         .font(theme::BODY)
                         .color(theme::text()),
@@ -1040,7 +1214,7 @@ fn issue_page(s: &State, id: &str) -> El {
             .color(theme::muted()),
     );
     let facts = [
-        format!("Filed by {}", filed_by.as_deref().unwrap_or("its captain")),
+        format!("Filed by {filed_by}"),
         format!("{} — where it stands now", issue.status.label()),
     ];
     for (index, fact) in facts.iter().enumerate() {
@@ -1275,7 +1449,7 @@ fn transcript(s: &State) -> El {
                 .pb(16.0)
                 .scroll(ScrollSpec::stick_bottom())
                 .scroll_edge_fade(20.0)
-                .child(row().key("transcript-center").w_full().justify_center().child(col().key("transcript-column").w(theme::MEASURE).shrink().child(entries))),
+                .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center().child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink().child(entries))),
         )
 }
 
@@ -2017,7 +2191,7 @@ fn composer(s: &State) -> El {
         .fill(theme::raised())
         .child(field)
         .child(send);
-    let field_row = if wide { field_row.w_full() } else { field_row.w(theme::MEASURE) };
+    let field_row = if wide { field_row.w_full() } else { field_row.w_full().max_w(theme::MEASURE) };
     let content = col()
         .key("composer-column")
         .shrink()
@@ -2025,14 +2199,15 @@ fn composer(s: &State) -> El {
         .children(error_strip(s))
         .child(field_row)
         .children(live_meta(s));
-    let content = if wide { content.w_full() } else { content.w(theme::MEASURE) };
+    let content = if wide { content.w_full() } else { content.w_full().max_w(theme::MEASURE) };
     let outer = row()
         .key("composer")
         .w_full()
         .shrink()
         .pb(24.0)
+        .px(theme::MARGIN)
         .child(content);
-    if wide { outer.px(theme::MARGIN) } else { outer.justify_center() }
+    if wide { outer } else { outer.justify_center() }
 }
 
 /// A bot's own page: its name, the kind it is, and its charter — the one paragraph that says

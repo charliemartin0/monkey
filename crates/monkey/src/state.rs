@@ -34,18 +34,21 @@ pub struct ProjectView {
 pub enum Status {
     Todo,
     InProgress,
+    InReview,
     Done,
+    Canceled,
 }
 
 impl Status {
-    /// The three states, in the order a person moves through them.
-    pub const ALL: [Status; 3] = [Status::Todo, Status::InProgress, Status::Done];
+    pub const ALL: [Status; 5] = [Status::Todo, Status::InProgress, Status::InReview, Status::Done, Status::Canceled];
 
     pub fn label(self) -> &'static str {
         match self {
             Status::Todo => "Todo",
             Status::InProgress => "In progress",
+            Status::InReview => "In review",
             Status::Done => "Done",
+            Status::Canceled => "Canceled",
         }
     }
 
@@ -54,14 +57,18 @@ impl Status {
         match self {
             Status::Todo => "todo",
             Status::InProgress => "in_progress",
+            Status::InReview => "in_review",
             Status::Done => "done",
+            Status::Canceled => "canceled",
         }
     }
 
     pub fn parse(value: &str) -> Status {
         match value {
             "in_progress" => Status::InProgress,
+            "in_review" => Status::InReview,
             "done" => Status::Done,
+            "canceled" => Status::Canceled,
             _ => Status::Todo,
         }
     }
@@ -1841,6 +1848,9 @@ pub struct State {
     pub expanded: Vec<String>,
     pub rail_open: bool,
     pub plan_open: bool,
+    pub issues_open: bool,
+    pub selected_issue: Option<String>,
+    pub closed_issue_groups: Vec<Status>,
     /// The fixture we are driving: in a scene run this is the engine's script (its cues
     /// advance on the frame clock); against a real daemon it is `None` and the link drives
     /// everything. The window does not know which — it only sees arrivals arrive.
@@ -1921,6 +1931,9 @@ impl State {
             expanded: Vec::new(),
             rail_open: false,
             plan_open: false,
+            issues_open: false,
+            selected_issue: None,
+            closed_issue_groups: vec![Status::Done, Status::Canceled],
             cues: None,
             expanded_tools: Vec::new(),
             expanded_live: Vec::new(),
@@ -2828,7 +2841,9 @@ impl State {
 
     /// Opens one issue.
     pub fn open_issue(&mut self, id: &str) {
-        self.goto(Page::Issue(id.to_string()));
+        self.selected_issue = Some(id.to_string());
+        self.issues_open = true;
+        self.status_menu = false;
     }
 
     /// Opens a bot: its conversation when it has one, its charter when it does not.
@@ -3478,10 +3493,17 @@ impl State {
         self.status_menu = !self.status_menu;
     }
 
-    /// Moves an issue between Todo, In progress and Done, and closes the menu it came from.
+    /// Moves an issue between Todo, In progress, In review, Done and Canceled, and closes the
+    /// menu it came from. The daemon's own issues and Home's dashboard rows are two readings of
+    /// the same issue, so the new state is written to both and the next poll confirms it.
     pub fn set_status(&mut self, id: &str, status: Status) {
         if let Some(issue) = self.snapshot.issues.iter_mut().find(|issue| issue.id == id) {
             issue.status = status;
+        }
+        for project in &mut self.snapshot.home.projects {
+            for issue in project.issues.iter_mut().filter(|issue| issue.id == id) {
+                issue.status = status.as_str().to_string();
+            }
         }
         self.status_menu = false;
         self.link.set_status(id.to_string(), status.as_str().to_string());
