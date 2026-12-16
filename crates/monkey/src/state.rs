@@ -1877,6 +1877,8 @@ pub struct State {
     pub held_live: Option<HeldLive>,
     avatar_cache: rune::ImageCache,
     pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
+    pub default_avatars: Vec<rune::Image>,
+    default_avatars_ready: usize,
     avatar_ready: std::collections::BTreeSet<String>,
     pub avatar_errors: std::collections::BTreeMap<String, String>,
     /// Ids for a person's message shown before the store has written it.
@@ -1912,6 +1914,9 @@ impl State {
                 waker();
             }
         }));
+        let default_avatars = crate::avatars::PORTRAITS.iter()
+            .map(|bytes| avatar_cache.load(Arc::<[u8]>::from(*bytes)))
+            .collect();
         State {
             link,
             snapshot: Snapshot::default(),
@@ -1953,6 +1958,8 @@ impl State {
             held_live: None,
             avatar_cache,
             avatars: std::collections::BTreeMap::new(),
+            default_avatars,
+            default_avatars_ready: 0,
             avatar_ready: std::collections::BTreeSet::new(),
             avatar_errors: std::collections::BTreeMap::new(),
             pending_n: 0,
@@ -2347,6 +2354,11 @@ impl State {
                 );
             }
         }
+    }
+
+    pub fn avatar_image(&self, id: &str) -> &rune::Image {
+        self.avatars.get(id).map(|(_, image)| image)
+            .unwrap_or(&self.default_avatars[crate::avatars::portrait_index(id)])
     }
 
     pub fn generate_avatar(&mut self, bot: &str) {
@@ -3221,6 +3233,11 @@ impl State {
             if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
                 decoded = true;
             }
+        }
+        let ready = self.default_avatars.iter().filter(|image| image.size().is_some()).count();
+        if ready != self.default_avatars_ready {
+            self.default_avatars_ready = ready;
+            decoded = true;
         }
         let failures = std::mem::take(&mut *self.link.avatar_failures.lock().expect("avatar failures lock"));
         let avatar_changed = decoded || !failures.is_empty();

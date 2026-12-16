@@ -95,6 +95,9 @@ fn rail(s: &State) -> El {
         .gap(2.0);
     if s.snapshot.bots.is_empty() {
         for captain in &s.snapshot.captains {
+            if !s.snapshot.home.root_bot.is_empty() && captain.id == s.snapshot.home.root_bot {
+                continue;
+            }
             rows = rows.child(captain_row(s, captain));
             if s.expanded.iter().any(|known| known == &captain.id) {
                 for issue in s.issues_of(&captain.id) {
@@ -104,6 +107,9 @@ fn rail(s: &State) -> El {
         }
     } else {
         for (bot, turn) in s.rail() {
+            if bot.kind == crate::state::BotKind::Root {
+                continue;
+            }
             rows = rows.child(bot_row(s, bot, turn));
             if s.expanded.iter().any(|known| known == &bot.id) {
                 for issue in s.issues_of(&bot.id) {
@@ -135,17 +141,7 @@ fn rail(s: &State) -> El {
                     crate::mark::wordmark(13.0, theme::text()).key("rail-wordmark"),
                 ),
         )
-        .child(row().key("home-link").px(16.0).py(10.0)
-            .role("button").label_static("Home").focusable(true).tab_always(true)
-            .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.go_home())
-            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
-                    s.go_home();
-                    true
-                } else { false }
-            })
-            .child(text("Home").font(theme::SMALL).color(theme::muted())))
+        .child(row().w_full().py(8.0).justify_center().child(home_control(s)))
         .child(
             col()
                 .key("rail-scroll")
@@ -157,6 +153,34 @@ fn rail(s: &State) -> El {
                 .child(rows),
         )
         .child(project_control(s))
+}
+
+fn home_control(s: &State) -> El {
+    let active = s.page == Page::Home;
+    row().key("home-link").size(36.0, 36.0).center_y().justify_center()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if active { theme::raised() } else { theme::clear() })
+        .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
+        .role("button").label_static("Home").help("Home")
+        .focusable(true).tab_always(true)
+        .on_press(|s: &mut State| s.go_home())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.go_home();
+                true
+            } else { false }
+        })
+        .child(canvas_with(move |size, _| {
+            let scale = size[0] / 20.0;
+            let points = |p: &[[f32; 2]]| p.iter().map(|[x, y]| [x * scale, y * scale]).collect::<Vec<_>>();
+            let color = if active { theme::text() } else { theme::muted() };
+            Shape::new()
+                .stroke(points(&[[2.0, 9.0], [10.0, 3.0], [18.0, 9.0]]), 1.5, color)
+                .stroke(points(&[[4.5, 8.0], [4.5, 17.0], [15.5, 17.0], [15.5, 8.0]]), 1.5, color)
+                .stroke(points(&[[8.0, 17.0], [8.0, 12.0], [12.0, 12.0], [12.0, 17.0]]), 1.5, color)
+        }).key("home-icon").size(20.0, 20.0).shrink())
 }
 
 /// A captain: its caret on one line with its name, and the turn's state at the name's left,
@@ -237,14 +261,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         .fill(if active { theme::panel() } else { theme::clear() })
         .hover_fill(theme::panel())
         .on_press(move |s: &mut State| s.open_bot(&id));
-    let avatar = match s.avatars.get(&bot.id) {
-        Some((_, image)) if image.size().is_some() => el()
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-            .shrink(),
-        _ => crate::sigil::sigil(&bot.id),
-    };
+    let avatar = bot_avatar(s, &bot.id, 28.0);
     item = item.child(avatar.key(format!("bot-{}-avatar", bot.id)));
     item = item.child(turn_glyph(&format!("bot-{}-turn", bot.id), turn));
     if has_work {
@@ -273,6 +290,12 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         );
     }
     item
+}
+
+fn bot_avatar(s: &State, id: &str, size: f32) -> El {
+    let image = s.avatar_image(id);
+    el().size(size, size).radius(size * 0.18)
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink()
 }
 
 /// The state of a captain's turn, in the filing glyph's ink and at its size: a half-filled
@@ -1551,7 +1574,7 @@ fn entry_block(
     let signed = person || captain;
     let mut block = col().key(format!("entry-{}", entry.id)).w_full();
     if captain {
-        block = block.child(attribution(entry, author, bot_id, live, running));
+        block = block.child(attribution(s, entry, author, bot_id, live, running));
     } else if person {
         block = block.child(you_line(&format!("entry-{}", entry.id)));
     }
@@ -1817,13 +1840,14 @@ fn you_line(key: &str) -> El {
 /// The dot rides inside the line's own height, so mounting it moves nothing above or below
 /// it, holding it still moves nothing either, and the line's left edge never travels.
 fn attribution(
+    s: &State,
     entry: &EntryView,
     author: Option<&str>,
     bot_id: Option<&str>,
     live: bool,
     running: bool,
 ) -> El {
-    activity_line(&format!("entry-{}", entry.id), author, bot_id, live, running)
+    activity_line(s, &format!("entry-{}", entry.id), author, bot_id, live, running)
 }
 
 /// An attribution line under a stable key: the bot's sigil, who is speaking, and — when
@@ -1831,14 +1855,14 @@ fn attribution(
 /// scene path (a hand-built entry with an id) and the wired path (the daemon's stream,
 /// which has no entry id yet). The body under this line starts at the same left edge as
 /// the sigil, not under the name.
-fn activity_line(key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
+fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
     let mut line = row()
         .key(format!("{key}-attribution"))
         .w_full()
         .gap(7.0)
         .center_y();
     if let Some(id) = bot_id {
-        line = line.child(crate::sigil::sigil(id).key(format!("{key}-sigil")));
+        line = line.child(bot_avatar(s, id, 20.0).key(format!("{key}-sigil")));
     }
     line = line.child(
         text(author.unwrap_or("the captain"))
@@ -1979,7 +2003,7 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
     let mut block = col()
         .key(base.to_string())
         .w_full()
-        .child(activity_line(base, author.as_deref(), bot_id.as_deref(), true, row.running));
+        .child(activity_line(s, base, author.as_deref(), bot_id.as_deref(), true, row.running));
     let mut followed = false;
     if !row.thinking.trim().is_empty() {
         block = block.child(thinking_block(&format!("{base}-thinking"), &row.thinking, theme::ATTR_GAP));
@@ -2478,11 +2502,7 @@ fn work_contents(s: &State) -> El {
             let id = brief.id.clone();
             let keyboard_id = id.clone();
             let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());
-            let avatar = match s.avatars.get(&brief.bot) {
-                Some((_, image)) if image.size().is_some() => el().size(20.0, 20.0)
-                    .radius(10.0).pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink(),
-                _ => crate::sigil::sigil(&brief.bot),
-            };
+            let avatar = bot_avatar(s, &brief.bot, 20.0);
             body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
                 .role("button").label(name.clone()).focusable(true).tab_always(true)
                 .hover_fill(theme::raised()).focus_fill(theme::raised())
