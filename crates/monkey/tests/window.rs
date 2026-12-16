@@ -556,19 +556,18 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     let mut runtime = runtime_collapsed(fake);
     assert_eq!(runtime.state.page, Page::Home);
     assert_eq!(runtime.state.shown_thread_id(), "t1");
-    assert!(!runtime.state.rail_open && !runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && !runtime.state.issues_open);
     assert!(!runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
     assert!(!shown(&runtime).contains("See existing work and sessions"));
     assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
-    // The sidebars toggle from the palette, and independently: opening one never opens the other.
     run_command(&mut runtime, "Open bots sidebar");
-    assert!(runtime.state.rail_open && !runtime.state.plan_open);
-    run_command(&mut runtime, "Open plan sidebar");
-    assert!(runtime.state.rail_open && runtime.state.plan_open);
+    assert!(runtime.state.rail_open && !runtime.state.issues_open);
+    click(&mut runtime, "titlebar-issues");
+    assert!(runtime.state.rail_open && runtime.state.issues_open);
     run_command(&mut runtime, "Close bots sidebar");
-    assert!(!runtime.state.rail_open && runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && runtime.state.issues_open);
     runtime.state.open_captain("c2");
     runtime.state.go_home();
     assert_eq!(runtime.state.shown_thread_id(), "t1");
@@ -663,8 +662,7 @@ fn sidebar_controls_work_from_the_keyboard() {
     assert!(runtime.state.palette.is_none());
     run_command(&mut runtime, "Close bots sidebar");
     assert!(!runtime.state.rail_open);
-    run_command(&mut runtime, "Open plan sidebar");
-    assert!(runtime.state.plan_open);
+    assert!(runtime.state.palette.is_none());
 
 }
 
@@ -725,7 +723,11 @@ fn selecting_a_captain_opens_its_conversation() {
     assert_eq!(runtime.state.thread, "t2", "the second captain's conversation");
     let shown = shown(&runtime);
     assert!(shown.contains("reviewer"), "the header names the captain: {shown}");
-    assert!(!shown.contains("hello captain"), "and the other conversation is off screen");
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("conversation-tab-t1")),
+        "the previous conversation remains available as a tab");
+    assert!(!runtime.state.shown_thread().unwrap().entries.iter()
+        .any(|entry| entry.parts.iter().any(|part| matches!(part, PartView::Text(text) if text == "hello captain"))),
+        "the other conversation is not the displayed transcript");
 }
 
 #[test]
@@ -837,12 +839,9 @@ fn a_plan_reads_as_a_document_in_its_pane() {
 
     assert!(!shown.contains("**"), "no literal bold markers: {shown}");
     assert!(!shown.contains('|'), "no table pipes: {shown}");
-    assert!(shown.contains("The catch-up."), "{shown}");
-    assert!(shown.contains("1."), "the ordered list keeps its numbers: {shown}");
-    assert!(shown.contains("3."), "{shown}");
-    assert!(shown.contains("Surface"), "the table's header: {shown}");
-    assert!(shown.contains("Jo"), "the table's rows: {shown}");
-    unique_keys(&runtime, "the plan pane");
+    assert!(!shown.contains("The catch-up."), "stored plan is not surfaced: {shown}");
+    assert!(runtime.state.snapshot.plan.is_some(), "the underlying plan remains in the snapshot");
+    unique_keys(&runtime, "the conversation without a plan pane");
 }
 
 #[test]
@@ -1319,7 +1318,7 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     assert!(shown.contains("Summary"), "a report's heading: {shown}");
     assert!(shown.contains("three deploys"), "a report's list: {shown}");
     assert!(shown.contains("Ask") && shown.contains("Plan"), "a mermaid fence drawn: {shown}");
-    assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
+    assert!(!shown.contains("Ship it"), "the stored plan stays hidden: {shown}");
     assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
 
     for label in ["[table:", "[graph:", "[report:"] {

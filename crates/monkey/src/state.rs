@@ -878,10 +878,6 @@ pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand>
             action: PaletteAction::ToggleRail,
             label: places.rail_label(),
         },
-        PaletteCommand {
-            action: PaletteAction::TogglePlan,
-            label: places.plan_label(),
-        },
     ];
     commands.extend(captains.iter().map(|captain| PaletteCommand {
         action: PaletteAction::Talk(captain.id.clone()),
@@ -1846,6 +1842,9 @@ pub struct State {
     /// The thread on screen, and the captains whose threads are showing in the rail.
     pub thread: String,
     pub expanded: Vec<String>,
+    pub conversation_tabs: Vec<String>,
+    pub conversation_drafts: std::collections::BTreeMap<String, TextEdit>,
+    pub conversation_scrolls: std::collections::BTreeMap<String, rune::Live<f32>>,
     pub rail_open: bool,
     pub plan_open: bool,
     pub issues_open: bool,
@@ -1934,6 +1933,9 @@ impl State {
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
+            conversation_tabs: Vec::new(),
+            conversation_drafts: std::collections::BTreeMap::new(),
+            conversation_scrolls: std::collections::BTreeMap::new(),
             rail_open: false,
             plan_open: false,
             issues_open: false,
@@ -2313,8 +2315,12 @@ impl State {
                 // starts.
                 match (rerun, self.setup_from.take()) {
                     (true, Some((page, thread))) => {
-                        self.thread = thread;
-                        self.goto(page);
+                        if page == Page::Thread {
+                            self.open_thread(&thread);
+                        } else {
+                            self.thread = thread;
+                            self.goto(page);
+                        }
                     }
                     _ => self.page = Page::Home,
                 }
@@ -2785,11 +2791,11 @@ impl State {
     /// captain's conversation, ready to send.
     pub fn answer(&mut self, what: &str) {
         let quote: String = what.chars().take(64).collect();
-        self.draft = TextEdit::new(format!("On “{quote}” — "));
         if let Some(captain) = self.shown_captain() {
             let id = captain.id.clone();
             self.open_captain(&id);
         }
+        self.draft = TextEdit::new(format!("On “{quote}” — "));
     }
 
     /// Answers an ask by typing: the ask's own words quoted into the composer on the
@@ -2797,23 +2803,24 @@ impl State {
     /// when that message arrives.
     pub fn answer_in_thread(&mut self, what: &str, thread: &str) {
         let quote: String = what.chars().take(64).collect();
+        self.open_thread(thread);
         self.draft = TextEdit::new(format!("On “{quote}” — "));
-        self.thread = thread.to_string();
-        self.goto(Page::Thread);
     }
 
     /// Opens the conversation with a captain: its oldest thread is the page.
     pub fn open_captain(&mut self, id: &str) {
-        if let Some(thread) = self
+        let thread = self
             .snapshot
             .captains
             .iter()
             .find(|captain| captain.id == id)
             .and_then(|captain| captain.threads.first())
-        {
-            self.thread = thread.id.clone();
+            .map(|thread| thread.id.clone());
+        if let Some(thread) = thread {
+            self.open_thread(&thread);
+        } else {
+            self.goto(Page::Thread);
         }
-        self.goto(Page::Thread);
     }
 
     /// The captain whose conversation is on screen.
@@ -2842,8 +2849,46 @@ impl State {
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
+        if self.page != page && matches!(self.page, Page::Home | Page::Thread) {
+            let key = self.conversation_key();
+            self.conversation_drafts.insert(key, self.draft.clone());
+            self.draft = self.conversation_drafts.get("__home").cloned().unwrap_or_default();
+        }
         self.page = page;
         self.status_menu = false;
+    }
+
+    pub fn conversation_key(&self) -> String {
+        if self.page == Page::Thread { self.thread.clone() } else { "__home".to_string() }
+    }
+
+    pub fn open_thread(&mut self, id: &str) {
+        if self.captain_of(id).is_none() {
+            return;
+        }
+        if matches!(self.page, Page::Home | Page::Thread) {
+            self.conversation_drafts.insert(self.conversation_key(), self.draft.clone());
+        }
+        if !self.conversation_tabs.iter().any(|known| known == id) {
+            self.conversation_tabs.push(id.to_string());
+        }
+        self.conversation_scrolls.entry(id.to_string()).or_insert_with(|| rune::Live::new(-1.0));
+        self.thread = id.to_string();
+        self.draft = self.conversation_drafts.get(id).cloned().unwrap_or_default();
+        self.page = Page::Thread;
+        self.status_menu = false;
+    }
+
+    pub fn close_thread_tab(&mut self, id: &str) {
+        let Some(index) = self.conversation_tabs.iter().position(|known| known == id) else { return };
+        self.conversation_tabs.remove(index);
+        if self.page == Page::Thread && self.thread == id {
+            if let Some(next) = self.conversation_tabs.get(index.min(self.conversation_tabs.len().saturating_sub(1))).cloned() {
+                self.open_thread(&next);
+            } else {
+                self.goto(Page::Home);
+            }
+        }
     }
 
     /// Opens one issue.
@@ -2857,8 +2902,7 @@ impl State {
     /// Opens a bot: its conversation when it has one, its charter when it does not.
     pub fn open_bot(&mut self, id: &str) {
         if let Some(thread) = self.bot(id).and_then(|bot| bot.thread.clone()) {
-            self.thread = thread;
-            self.goto(Page::Thread);
+            self.open_thread(&thread);
             return;
         }
         self.goto(Page::Bot(id.to_string()));
@@ -3224,12 +3268,9 @@ impl State {
                     .iter()
                     .flat_map(|captain| captain.threads.iter())
                     .any(|thread| thread.id == self.thread);
-                if self.awaiting_root_thread {
-                    if let Some(thread) = snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
-                        .and_then(|bot| bot.thread.as_ref()) {
-                        self.thread = thread.clone();
-                        self.awaiting_root_thread = false;
-                    }
+                let root_arrived = if self.awaiting_root_thread {
+                    snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
+                        .and_then(|bot| bot.thread.clone())
                 } else if !known {
                     self.thread = snapshot
                         .captains
@@ -3237,9 +3278,14 @@ impl State {
                         .and_then(|captain| captain.threads.first())
                         .map(|thread| thread.id.clone())
                         .unwrap_or_default();
-                }
+                    None
+                } else { None };
                 let previous = self.snapshot.clone();
                 self.snapshot = snapshot;
+                if let Some(thread) = root_arrived {
+                    self.awaiting_root_thread = false;
+                    self.open_thread(&thread);
+                }
                 // A live poll and a store read are different copies. The poll can already be
                 // writing the reply while the store copy still lacks the message just sent, and
                 // replacing the transcript wholesale would drop that row for a frame. Keep every
@@ -3355,12 +3401,12 @@ impl State {
         self.show_pending(&text);
         if let Some((bot, thread)) = target {
             if let Some(id) = &thread {
-                self.thread = id.clone();
+                self.open_thread(id);
             } else {
                 self.thread.clear();
                 self.awaiting_root_thread = true;
+                self.goto(Page::Thread);
             }
-            self.goto(Page::Thread);
             self.link.send_to_bot(bot, thread, text);
         } else {
             self.link.send(text);
@@ -3595,7 +3641,6 @@ mod tests {
             [
                 "Settings",
                 "Open bots sidebar",
-                "Open plan sidebar",
                 "Talk to monkey",
                 "Talk to reviewer",
             ]
