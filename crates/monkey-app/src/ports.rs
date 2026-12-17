@@ -158,6 +158,15 @@ pub trait Dispatcher: Send + Sync {
     /// Starts the work. The record is already filed; the run reports what the
     /// engine does through [`DispatchRun::next`].
     fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError>;
+
+    /// Starts with the explicitly linked issue, when the adapter supports it.
+    fn start_with_issue(
+        &self,
+        request: &DispatchRequest<'_>,
+        _issue: Option<&Issue>,
+    ) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        self.start(request)
+    }
 }
 
 /// One dispatch in flight, as the use case drives it.

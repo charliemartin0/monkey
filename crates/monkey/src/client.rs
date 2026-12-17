@@ -507,6 +507,7 @@ impl Backend for UnixBackend {
             }
             reply.asks = Some(rows);
         }
+        attach_work_dispatches(&mut reply.threads);
         Ok(reply)
     }
 
@@ -626,7 +627,7 @@ impl UnixBackend {
 /// the `live` object (context, queue, and the stream itself); per captain, the rollup the
 /// rail reads. The window copies it and decides nothing.
 fn live_reply(live: &Value) -> crate::state::LiveReply {
-    let threads = live["threads"]
+    let mut threads: Vec<crate::state::ThreadLive> = live["threads"]
         .as_array()
         .into_iter()
         .flatten()
@@ -646,33 +647,20 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                 streaming: view["streaming"].as_bool().unwrap_or(false),
                 settled: view["settled"].as_bool().unwrap_or(false),
                 text: view["text"].as_str().unwrap_or_default().to_string(),
-                tools: view["tools"]
-                    .as_array()
-                    .map(|tools| {
-                        tools
-                            .iter()
-                            .map(|tool| crate::state::LiveToolView {
-                                call: tool["call_id"]
-                                    .as_str()
-                                    .or_else(|| tool["call"].as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                name: tool["name"].as_str().unwrap_or_default().to_string(),
-                                summary: tool["summary"].as_str().unwrap_or_default().to_string(),
-                                tail: lines_of(tool["tail"].as_str().unwrap_or_default()),
-                                lines: tool["lines"].as_u64().unwrap_or(0) as usize,
-                                done: tool["done"].as_bool().unwrap_or(false),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                thinking: view["thinking"].as_str().unwrap_or_default().to_string(),
+                tools: tools_of(&view["tools"]),
                 context_percent: view["context_percent"].as_u64().map(|p| p as u8),
                 queued: view["queued"].as_u64().unwrap_or(0) as usize,
+                works: thread["works"]
+                    .as_array()
+                    .map(|works| works.iter().map(work_view).collect())
+                    .unwrap_or_default(),
                 dispatches: thread["dispatches"].as_array()
                     .map(|items| items.iter().map(conversation_dispatch).collect()),
             })
         })
         .collect();
+    attach_work_dispatches(&mut threads);
     let captains = live["captains"]
         .as_array()
         .into_iter()
@@ -695,6 +683,67 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
     }
 }
 
+fn attach_work_dispatches(threads: &mut [crate::state::ThreadLive]) {
+    let records: Vec<crate::state::ConversationDispatch> = threads.iter()
+        .flat_map(|thread| thread.dispatches.iter().flatten().cloned())
+        .collect();
+    for thread in threads {
+        for work in &thread.works {
+            if let Some(id) = &work.work
+                && let Some(record) = records.iter().find(|record| &record.id == id)
+            {
+                let dispatches = thread.dispatches.get_or_insert_with(Vec::new);
+                if !dispatches.iter().any(|known| known.id == *id) {
+                    dispatches.push(record.clone());
+                }
+            }
+        }
+    }
+}
+
+
+
+/// One work item of `works[]`: the live fields, plus the work's identity, thinking, and the
+/// daemon's progress snapshot. Absent fields read as nothing, never as a value the window
+/// makes up.
+fn work_view(value: &Value) -> crate::state::WorkLive {
+    crate::state::WorkLive {
+        work: value["work"].as_str().map(str::to_string),
+        entry: value["message_id"].as_str().unwrap_or_default().to_string(),
+        text: value["text"].as_str().unwrap_or_default().to_string(),
+        thinking: value["thinking"].as_str().unwrap_or_default().to_string(),
+        tools: tools_of(&value["tools"]),
+        streaming: value["streaming"].as_bool().unwrap_or(false),
+        settled: value["settled"].as_bool().unwrap_or(false),
+        steps: value["progress"]["steps"].as_u64(),
+        last_tool: value["progress"]["last_tool"].as_str().map(str::to_string),
+        last_activity: value["progress"]["last_activity"].as_str().map(str::to_string),
+    }
+}
+
+/// The live tool rows, from `/live`'s own shape.
+fn tools_of(value: &Value) -> Vec<crate::state::LiveToolView> {
+    value
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| crate::state::LiveToolView {
+                    call: tool["call_id"]
+                        .as_str()
+                        .or_else(|| tool["call"].as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: tool["name"].as_str().unwrap_or_default().to_string(),
+                    summary: tool["summary"].as_str().unwrap_or_default().to_string(),
+                    tail: lines_of(tool["tail"].as_str().unwrap_or_default()),
+                    lines: tool["lines"].as_u64().unwrap_or(0) as usize,
+                    done: tool["done"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn issue_view(issue: &Value) -> crate::state::IssueView {
     crate::state::IssueView {
@@ -726,13 +775,23 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
         .map(|entries| {
             entries
                 .iter()
-                .map(|entry| crate::state::EntryView {
-                    id: entry["id"].as_str().unwrap_or_default().to_string(),
-                    role: entry["role"].as_str().unwrap_or("system").to_string(),
-                    parts: entry["parts"]
+                .map(|entry| {
+                    let mut parts: Vec<_> = entry["parts"]
                         .as_array()
                         .map(|parts| parts.iter().map(part_view).collect())
-                        .unwrap_or_default(),
+                        .unwrap_or_default();
+                    if let Some(work) = entry["work"].as_str() {
+                        parts.push(crate::state::PartView::WorkJournal {
+                            work: work.to_string(),
+                            state: entry["work_state"].as_str().map(str::to_string),
+                            result: result_view(&entry["dispatch_result"]),
+                        });
+                    }
+                    crate::state::EntryView {
+                        id: entry["id"].as_str().unwrap_or_default().to_string(),
+                        role: entry["role"].as_str().unwrap_or("system").to_string(),
+                        parts,
+                    }
                 })
                 .collect()
         })
@@ -752,25 +811,41 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
 }
 
 fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
-    use crate::state::{ConversationDispatch, ConversationResult};
+    use crate::state::ConversationDispatch;
     ConversationDispatch {
         id: value["id"].as_str().unwrap_or_default().to_string(),
         bot: value["bot"].as_str().unwrap_or_default().to_string(),
         project: value["project"].as_str().unwrap_or_default().to_string(),
         state: value["state"].as_str().unwrap_or_default().to_string(),
         reason: value["reason"].as_str().map(str::to_string),
-        result: value["result"].as_object().map(|_| ConversationResult {
-            summary: value["result"]["summary"].as_str().unwrap_or_default().to_string(),
-            changed: strings(&value["result"]["changed"]),
-            findings: strings(&value["result"]["findings"]),
-            questions: strings(&value["result"]["questions"]),
-            report: value["result"]["report"].as_str().map(str::to_string),
-        }),
+        result: result_view(&value["result"]),
         // An old record without these reads as not applied, with no issue and no draft.
         applied: value["applied"].as_bool().unwrap_or(false),
         issue: value["issue"].as_str().filter(|issue| !issue.is_empty()).map(str::to_string),
         pull: conversation_pull(&value["pull"]),
+        progress: value["progress"].as_object().map(|_| crate::state::DispatchProgress {
+            text: value["progress"]["text"].as_str().unwrap_or_default().to_string(),
+            tools: value["progress"]["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
     }
+}
+
+fn result_view(value: &Value) -> Option<crate::state::ConversationResult> {
+    value.as_object().map(|_| crate::state::ConversationResult {
+        summary: value["summary"].as_str().unwrap_or_default().to_string(),
+        changed: strings(&value["changed"]),
+        findings: strings(&value["findings"]),
+        questions: strings(&value["questions"]),
+        report: value["report"].as_str().map(str::to_string),
+    })
 }
 
 fn conversation_pull(value: &Value) -> Option<crate::state::ConversationPull> {
@@ -779,11 +854,10 @@ fn conversation_pull(value: &Value) -> Option<crate::state::ConversationPull> {
     Some(crate::state::ConversationPull { url: url.to_string(), number })
 }
 
-/// `GET /home` as the window's bands: needs (the route's asks, in its order), changed
-/// (catch-ups, dispatches, plans), threads (the root bot's first). The ask list, when the
-/// route carries one, is the same rows the project route answers with — this one has the
-/// bot's name on each. A proposal is one of those asks: it carries `proposal`, and the
-/// window draws it from the ask.
+/// `GET /home` as the window's dashboard: projects with their open issues, the suggestions
+/// that point at one, and the conversations the route names. Its asks are the same rows the
+/// project route answers with — this route has the bot's name on each — and an ask is drawn
+/// in its own bot's conversation, never in a band of its own.
 fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView>) {
     let mut asks: Vec<crate::state::AskView> = home["needs"]["asks"]
         .as_array()
@@ -869,8 +943,16 @@ fn dispatch_view(value: &Value) -> crate::state::DispatchView {
         assignment: value["assignment"].as_str().unwrap_or_default().to_string(),
         state: value["state"].as_str().unwrap_or_default().to_string(),
         at: value["at"].as_str().map(clock_of).unwrap_or_default(),
-        cost: value["cost"].as_str().unwrap_or_default().to_string(),
+        cost: dispatch_cost(&value["cost"]),
     }
+}
+
+/// A dispatch's spend as the person reads it: a fixed two-decimal dollar string for the
+/// daemon's numeric cost, and the daemon's own words when it sends one.
+fn dispatch_cost(value: &Value) -> String {
+    value.as_str().map(str::to_string)
+        .or_else(|| value.as_f64().map(|cost| format!("${cost:.2}")))
+        .unwrap_or_default()
 }
 
 fn plan_gate_view(value: &Value) -> crate::state::PlanGateView {
@@ -879,6 +961,8 @@ fn plan_gate_view(value: &Value) -> crate::state::PlanGateView {
         plan: value["plan"].as_str().unwrap_or_default().to_string(),
         title: value["title"].as_str().unwrap_or("Plan").to_string(),
         gate: value["gate"].as_str().unwrap_or("open").to_string(),
+        bot: value["bot"].as_str().filter(|id| !id.is_empty()).map(str::to_string),
+        thread: value["thread"].as_str().filter(|id| !id.is_empty()).map(str::to_string),
     }
 }
 
@@ -1225,6 +1309,109 @@ mod avatar_tests {
         assert_eq!(landed.draft_line().as_deref(), Some("01m9issue · #7"));
         let live = live_reply(&json!({"threads":[{"id":"t1","live":{},"dispatches":[record]}]}));
         assert_eq!(live.threads[0].dispatches.as_ref().unwrap()[0].result.as_ref().unwrap().report.as_deref(), Some("Long report"));
+    }
+
+    /// The published `works[]` shape, read field for field: the work identity, thinking,
+    /// tools and the small progress snapshot, and the dispatch record's own `progress`.
+    /// Absent fields read as nothing, never as a value the window makes up.
+    #[test]
+    fn the_works_wire_is_read_with_its_own_fields() {
+        let live = live_reply(&json!({"threads":[{
+            "id":"t1",
+            "live":{"message_id":"m2","text":"Checking","streaming":true,"settled":false},
+            "works":[
+                {"work":null,"message_id":"m1","text":"The answer","thinking":"Weighing it",
+                 "streaming":true,"settled":false,
+                 "progress":{"steps":2,"last_tool":"read"},
+                 "tools":[{"call_id":"c1","name":"read","summary":"retry.rs","tail":"one","lines":1,"done":false}]},
+                {"work":"d1","message_id":"m2","text":"Checking the files","thinking":"",
+                 "streaming":true,"settled":false}
+            ]
+        }]}));
+        let works = &live.threads[0].works;
+        assert_eq!(works.len(), 2, "start order, both items");
+        assert!(works[0].work.is_none(), "the conversation turn has no work id");
+        assert_eq!(works[0].entry, "m1");
+        assert_eq!(works[0].text, "The answer");
+        assert_eq!(works[0].thinking, "Weighing it");
+        assert_eq!(works[0].steps, Some(2));
+        assert_eq!(works[0].last_tool.as_deref(), Some("read"));
+        assert_eq!(works[0].tools[0].call, "c1");
+        assert_eq!(works[0].tools[0].tail, ["one"]);
+        assert_eq!(works[1].work.as_deref(), Some("d1"), "a dispatch names its id");
+        assert!(works[1].thinking.is_empty());
+
+        let with_progress = conversation_dispatch(&json!({"id":"d1","bot":"b1","state":"running",
+            "progress":{"text":"Checking the files","tools":[{"call":"c1","name":"read"},{"call":"c2","name":"grep"}]}}));
+        let progress = with_progress.progress.expect("the record's progress");
+        assert_eq!(progress.text, "Checking the files");
+        assert_eq!(progress.tools, ["read", "grep"], "identity, never arguments");
+
+        let settled = conversation_dispatch(&json!({"id":"d2","state":"settled","progress":null}));
+        assert!(settled.progress.is_none(), "a settled record holds no progress");
+        let absent = live_reply(&json!({"threads":[{"id":"t1","live":{}}]}));
+        assert!(absent.threads[0].works.is_empty(), "a daemon without works reads as none");
+    }
+
+    #[test]
+    fn work_receives_dispatch_progress_from_its_handing_thread() {
+        let mut project = live_reply(&json!({"threads":[{"id":"child","live":{},
+            "works":[{"work":"d1","streaming":true,"settled":false}],"dispatches":[]}]}));
+        let root = live_reply(&json!({"threads":[{"id":"root","live":{},
+            "dispatches":[{"id":"d1","state":"running","progress":{
+                "text":"Checking","tools":[{"call":"c1","name":"read"}]}}]}]}));
+        project.threads.extend(root.threads);
+        attach_work_dispatches(&mut project.threads);
+        let record = project.threads[0].dispatches.as_ref().unwrap().first().unwrap();
+        assert_eq!(record.progress.as_ref().unwrap().text, "Checking");
+        assert_eq!(record.progress.as_ref().unwrap().tools, ["read"]);
+    }
+
+    #[test]
+    fn dispatch_journal_preserves_work_state_and_result() {
+        let journal = json!({"id":"thread", "entries":[
+            {"id":"assignment","role":"person","work":"dispatch","work_state":null,
+                "dispatch_result":null,"parts":[{"kind":"text","text":"[assignment redacted]"}]},
+            {"id":"queued","role":"system","work":"dispatch","work_state":"queued",
+                "dispatch_result":null,"parts":[{"kind":"text","text":"Dispatch queued"}]},
+            {"id":"running","role":"system","work":"dispatch","work_state":"running",
+                "dispatch_result":null,"parts":[{"kind":"text","text":"Dispatch running"}]},
+            {"id":"failed","role":"system","work":"dispatch","work_state":"failed",
+                "dispatch_result":null,"parts":[{"kind":"text","text":"Dispatch failed"}]}
+        ]});
+        let parsed = thread_view(&journal);
+        let states: Vec<_> = parsed.entries.iter().filter_map(|entry| entry.parts.iter()
+            .find_map(|part| match part {
+                crate::state::PartView::WorkJournal { work, state, .. } =>
+                    Some((work.as_str(), state.as_deref())),
+                _ => None,
+            })).collect();
+        assert_eq!(states, [("dispatch", None), ("dispatch", Some("queued")),
+            ("dispatch", Some("running")), ("dispatch", Some("failed"))]);
+        let settled = thread_view(&json!({"id":"thread","entries":[{
+            "id":"done","role":"captain","work":"dispatch","work_state":"settled",
+            "dispatch_result":{"summary":"Done","changed":["a.rs"],"findings":["Finding"],
+                "questions":["Question"],"report":"Report"}, "parts":[]
+        }]}));
+        assert!(matches!(&settled.entries[0].parts[0],
+            crate::state::PartView::WorkJournal { result: Some(result), .. }
+                if result.summary == "Done" && result.changed == ["a.rs"]
+                    && result.findings == ["Finding"] && result.questions == ["Question"]
+                    && result.report.as_deref() == Some("Report")));
+    }
+
+    #[test]
+    fn changed_dispatch_preserves_numeric_cost() {
+        let dispatch = dispatch_view(&json!({"id":"d1","cost":0.41}));
+        assert_eq!(dispatch.cost, "$0.41");
+        let absent = dispatch_view(&json!({"id":"d2","cost":null}));
+        assert!(absent.cost.is_empty());
+        let written = dispatch_view(&json!({"id":"d3","cost":"$1.25"}));
+        assert_eq!(written.cost, "$1.25", "a string cost is drawn as the daemon sent it");
+        let sub_cent = dispatch_view(&json!({"id":"d4","cost":0.004}));
+        assert_eq!(sub_cent.cost, "$0.00", "a numeric cost keeps two decimals");
+        let large = dispatch_view(&json!({"id":"d5","cost":2.5}));
+        assert_eq!(large.cost, "$2.50");
     }
 
     #[test]

@@ -34,18 +34,21 @@ pub struct ProjectView {
 pub enum Status {
     Todo,
     InProgress,
+    InReview,
     Done,
+    Canceled,
 }
 
 impl Status {
-    /// The three states, in the order a person moves through them.
-    pub const ALL: [Status; 3] = [Status::Todo, Status::InProgress, Status::Done];
+    pub const ALL: [Status; 5] = [Status::Todo, Status::InProgress, Status::InReview, Status::Done, Status::Canceled];
 
     pub fn label(self) -> &'static str {
         match self {
             Status::Todo => "Todo",
             Status::InProgress => "In progress",
+            Status::InReview => "In review",
             Status::Done => "Done",
+            Status::Canceled => "Canceled",
         }
     }
 
@@ -54,14 +57,18 @@ impl Status {
         match self {
             Status::Todo => "todo",
             Status::InProgress => "in_progress",
+            Status::InReview => "in_review",
             Status::Done => "done",
+            Status::Canceled => "canceled",
         }
     }
 
     pub fn parse(value: &str) -> Status {
         match value {
             "in_progress" => Status::InProgress,
+            "in_review" => Status::InReview,
             "done" => Status::Done,
+            "canceled" => Status::Canceled,
             _ => Status::Todo,
         }
     }
@@ -119,6 +126,11 @@ pub enum PartView {
     },
     /// One crew member on the roster, one line: its name and where its life stands.
     Crew { name: String, line: String },
+    WorkJournal {
+        work: String,
+        state: Option<String>,
+        result: Option<ConversationResult>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,12 +200,39 @@ pub struct LiveView {
     /// What the engine is writing right now, as `/live` carries it. Empty when the
     /// daemon has nothing in flight or nothing yet said.
     pub text: String,
+    pub thinking: String,
     /// The tool calls in flight, in the order they opened.
     pub tools: Vec<LiveToolView>,
     /// The daemon's own words for the turn: it is writing, and it has come to rest.
     pub streaming: bool,
     pub settled: bool,
+    /// Every work item in flight, in start order. A conversation turn and a dispatch are
+    /// separate rows; the top-level fields above are the most recently begun work, kept so
+    /// a daemon that predates `works` still draws its turn.
+    pub works: Vec<WorkLive>,
     pub dispatches: std::collections::BTreeMap<String, ConversationDispatch>,
+}
+
+/// One work item in flight, as `works[]` names it: the ordinary conversation turn (`work`
+/// is `None`) or one dispatch (`work` is its id). Thinking is separate from the answer and
+/// empty once the turn settles. `progress` is the daemon's small live snapshot, never a
+/// count the window derives.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkLive {
+    /// `None` for the conversation turn, the dispatch id for a dispatch.
+    pub work: Option<String>,
+    /// The entry this work writes into, when the daemon names one.
+    pub entry: String,
+    pub text: String,
+    /// What the model is thinking, bounded by the daemon and cleared when it settles.
+    pub thinking: String,
+    pub tools: Vec<LiveToolView>,
+    pub streaming: bool,
+    pub settled: bool,
+    /// `progress.steps` and `progress.last_tool`, as the daemon snapshots them.
+    pub steps: Option<u64>,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -212,6 +251,17 @@ pub struct ConversationDispatch {
     /// The draft, once one is open. The url is kept and never drawn: the column
     /// shows the number.
     pub pull: Option<ConversationPull>,
+    /// A running dispatch's streamed text and the tools it is running, from the record
+    /// itself. `None` once the run is no longer held; it never becomes the typed result.
+    pub progress: Option<DispatchProgress>,
+}
+
+/// A running dispatch's progress, as a dispatch record carries it: the child's text and
+/// the tool identities it is running, never arguments or output.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DispatchProgress {
+    pub text: String,
+    pub tools: Vec<String>,
 }
 
 /// A draft the daemon opened. The number is the forge's. The url is not drawn.
@@ -339,9 +389,11 @@ pub struct ThreadLive {
     pub streaming: bool,
     pub settled: bool,
     pub text: String,
+    pub thinking: String,
     pub tools: Vec<LiveToolView>,
     pub context_percent: Option<u8>,
     pub queued: usize,
+    pub works: Vec<WorkLive>,
     pub dispatches: Option<Vec<ConversationDispatch>>,
 }
 
@@ -627,6 +679,8 @@ pub struct PlanGateView {
     pub plan: String,
     pub title: String,
     pub gate: String,
+    pub bot: Option<String>,
+    pub thread: Option<String>,
 }
 
 /// One conversation as home's threads band lists it.
@@ -751,7 +805,6 @@ pub enum Page {
     Home,
     Work,
     Triage,
-    Activity,
     Settings,
     Thread,
     Issue(String),
@@ -767,7 +820,6 @@ pub enum Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     Settings,
-    Activity,
     ToggleRail,
     TogglePlan,
     Talk(String),
@@ -794,6 +846,27 @@ pub struct Places {
     pub plan_open: bool,
 }
 
+impl Places {
+    /// The bots toggle's words. The palette and the title bar read this one label, so the
+    /// bar never says a different thing than the command it stands beside.
+    pub fn rail_label(&self) -> String {
+        if self.rail_open {
+            "Close bots sidebar".to_string()
+        } else {
+            "Open bots sidebar".to_string()
+        }
+    }
+
+    /// The plan toggle's words, from the same source as the bots toggle.
+    pub fn plan_label(&self) -> String {
+        if self.plan_open {
+            "Close plan sidebar".to_string()
+        } else {
+            "Open plan sidebar".to_string()
+        }
+    }
+}
+
 /// The palette's commands: the window's places, then a captain each, in arrival order.
 pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
     let mut commands = vec![
@@ -802,24 +875,8 @@ pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand>
             label: "Settings".to_string(),
         },
         PaletteCommand {
-            action: PaletteAction::Activity,
-            label: "Activity".to_string(),
-        },
-        PaletteCommand {
             action: PaletteAction::ToggleRail,
-            label: if places.rail_open {
-                "Close bots sidebar".to_string()
-            } else {
-                "Open bots sidebar".to_string()
-            },
-        },
-        PaletteCommand {
-            action: PaletteAction::TogglePlan,
-            label: if places.plan_open {
-                "Close plan sidebar".to_string()
-            } else {
-                "Open plan sidebar".to_string()
-            },
+            label: places.rail_label(),
         },
     ];
     commands.extend(captains.iter().map(|captain| PaletteCommand {
@@ -947,9 +1004,11 @@ impl Snapshot {
                 thread.live.streaming = reading.streaming;
                 thread.live.settled = reading.settled;
                 thread.live.text = reading.text.clone();
+                thread.live.thinking = reading.thinking.clone();
                 thread.live.tools = reading.tools.clone();
                 thread.live.context_percent = reading.context_percent;
                 thread.live.queued = reading.queued;
+                thread.live.works = reading.works.clone();
                 if let Some(dispatches) = &reading.dispatches {
                     thread.live.dispatches = dispatches.iter()
                         .map(|dispatch| (dispatch.id.clone(), dispatch.clone())).collect();
@@ -1702,6 +1761,23 @@ pub struct LiveRow {
     pub running: bool,
 }
 
+/// One live row as the column draws it: the conversation turn, or one dispatch. A dispatch
+/// carries its record so the row can name the bot and project it belongs to and say what
+/// state it is in; the window derives none of that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveWorkRow {
+    pub entry: String,
+    pub work: Option<String>,
+    pub thinking: String,
+    pub text: String,
+    pub tools: Vec<LiveToolView>,
+    pub running: bool,
+    pub dispatch: Option<ConversationDispatch>,
+    pub steps: Option<u64>,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<String>,
+}
+
 /// What the window has to say about a published release. It is not a daemon ask:
 /// answering it does not touch the socket, and a decline downloads nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1766,8 +1842,19 @@ pub struct State {
     /// The thread on screen, and the captains whose threads are showing in the rail.
     pub thread: String,
     pub expanded: Vec<String>,
+    pub conversation_tabs: Vec<String>,
+    pub conversation_drafts: std::collections::BTreeMap<String, TextEdit>,
+    pub conversation_scrolls: std::collections::BTreeMap<String, rune::Live<f32>>,
     pub rail_open: bool,
     pub plan_open: bool,
+    pub issues_open: bool,
+    pub selected_issue: Option<String>,
+    /// The issue the pane last opened, whose tab stays in the strip while the list shows.
+    pub last_issue: Option<String>,
+    pub closed_issue_groups: Vec<Status>,
+    /// Where the pane's list was scrolled to, so a trip through the detail or a closed pane
+    /// comes back to the same rows.
+    pub issue_list_scroll: rune::Live<f32>,
     /// The fixture we are driving: in a scene run this is the engine's script (its cues
     /// advance on the frame clock); against a real daemon it is `None` and the link drives
     /// everything. The window does not know which — it only sees arrivals arrive.
@@ -1790,6 +1877,8 @@ pub struct State {
     pub held_live: Option<HeldLive>,
     avatar_cache: rune::ImageCache,
     pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
+    pub default_avatars: Vec<rune::Image>,
+    default_avatars_ready: usize,
     avatar_ready: std::collections::BTreeSet<String>,
     pub avatar_errors: std::collections::BTreeMap<String, String>,
     /// Ids for a person's message shown before the store has written it.
@@ -1825,6 +1914,9 @@ impl State {
                 waker();
             }
         }));
+        let default_avatars = crate::avatars::PORTRAITS.iter()
+            .map(|bytes| avatar_cache.load(Arc::<[u8]>::from(*bytes)))
+            .collect();
         State {
             link,
             snapshot: Snapshot::default(),
@@ -1846,8 +1938,16 @@ impl State {
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
+            conversation_tabs: Vec::new(),
+            conversation_drafts: std::collections::BTreeMap::new(),
+            conversation_scrolls: std::collections::BTreeMap::new(),
             rail_open: false,
             plan_open: false,
+            issues_open: false,
+            selected_issue: None,
+            last_issue: None,
+            closed_issue_groups: vec![Status::Done, Status::Canceled],
+            issue_list_scroll: rune::Live::new(0.0),
             cues: None,
             expanded_tools: Vec::new(),
             expanded_live: Vec::new(),
@@ -1858,6 +1958,8 @@ impl State {
             held_live: None,
             avatar_cache,
             avatars: std::collections::BTreeMap::new(),
+            default_avatars,
+            default_avatars_ready: 0,
             avatar_ready: std::collections::BTreeSet::new(),
             avatar_errors: std::collections::BTreeMap::new(),
             pending_n: 0,
@@ -2220,8 +2322,12 @@ impl State {
                 // starts.
                 match (rerun, self.setup_from.take()) {
                     (true, Some((page, thread))) => {
-                        self.thread = thread;
-                        self.goto(page);
+                        if page == Page::Thread {
+                            self.open_thread(&thread);
+                        } else {
+                            self.thread = thread;
+                            self.goto(page);
+                        }
                     }
                     _ => self.page = Page::Home,
                 }
@@ -2248,6 +2354,11 @@ impl State {
                 );
             }
         }
+    }
+
+    pub fn avatar_image(&self, id: &str) -> &rune::Image {
+        self.avatars.get(id).map(|(_, image)| image)
+            .unwrap_or(&self.default_avatars[crate::avatars::portrait_index(id)])
     }
 
     pub fn generate_avatar(&mut self, bot: &str) {
@@ -2692,11 +2803,11 @@ impl State {
     /// captain's conversation, ready to send.
     pub fn answer(&mut self, what: &str) {
         let quote: String = what.chars().take(64).collect();
-        self.draft = TextEdit::new(format!("On “{quote}” — "));
         if let Some(captain) = self.shown_captain() {
             let id = captain.id.clone();
             self.open_captain(&id);
         }
+        self.draft = TextEdit::new(format!("On “{quote}” — "));
     }
 
     /// Answers an ask by typing: the ask's own words quoted into the composer on the
@@ -2704,23 +2815,24 @@ impl State {
     /// when that message arrives.
     pub fn answer_in_thread(&mut self, what: &str, thread: &str) {
         let quote: String = what.chars().take(64).collect();
+        self.open_thread(thread);
         self.draft = TextEdit::new(format!("On “{quote}” — "));
-        self.thread = thread.to_string();
-        self.goto(Page::Thread);
     }
 
     /// Opens the conversation with a captain: its oldest thread is the page.
     pub fn open_captain(&mut self, id: &str) {
-        if let Some(thread) = self
+        let thread = self
             .snapshot
             .captains
             .iter()
             .find(|captain| captain.id == id)
             .and_then(|captain| captain.threads.first())
-        {
-            self.thread = thread.id.clone();
+            .map(|thread| thread.id.clone());
+        if let Some(thread) = thread {
+            self.open_thread(&thread);
+        } else {
+            self.goto(Page::Thread);
         }
-        self.goto(Page::Thread);
     }
 
     /// The captain whose conversation is on screen.
@@ -2749,20 +2861,60 @@ impl State {
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
+        if self.page != page && matches!(self.page, Page::Home | Page::Thread) {
+            let key = self.conversation_key();
+            self.conversation_drafts.insert(key, self.draft.clone());
+            self.draft = self.conversation_drafts.get("__home").cloned().unwrap_or_default();
+        }
         self.page = page;
         self.status_menu = false;
     }
 
+    pub fn conversation_key(&self) -> String {
+        if self.page == Page::Thread { self.thread.clone() } else { "__home".to_string() }
+    }
+
+    pub fn open_thread(&mut self, id: &str) {
+        if self.captain_of(id).is_none() {
+            return;
+        }
+        if matches!(self.page, Page::Home | Page::Thread) {
+            self.conversation_drafts.insert(self.conversation_key(), self.draft.clone());
+        }
+        if !self.conversation_tabs.iter().any(|known| known == id) {
+            self.conversation_tabs.push(id.to_string());
+        }
+        self.conversation_scrolls.entry(id.to_string()).or_insert_with(|| rune::Live::new(-1.0));
+        self.thread = id.to_string();
+        self.draft = self.conversation_drafts.get(id).cloned().unwrap_or_default();
+        self.page = Page::Thread;
+        self.status_menu = false;
+    }
+
+    pub fn close_thread_tab(&mut self, id: &str) {
+        let Some(index) = self.conversation_tabs.iter().position(|known| known == id) else { return };
+        self.conversation_tabs.remove(index);
+        if self.page == Page::Thread && self.thread == id {
+            if let Some(next) = self.conversation_tabs.get(index.min(self.conversation_tabs.len().saturating_sub(1))).cloned() {
+                self.open_thread(&next);
+            } else {
+                self.goto(Page::Home);
+            }
+        }
+    }
+
     /// Opens one issue.
     pub fn open_issue(&mut self, id: &str) {
-        self.goto(Page::Issue(id.to_string()));
+        self.selected_issue = Some(id.to_string());
+        self.last_issue = Some(id.to_string());
+        self.issues_open = true;
+        self.status_menu = false;
     }
 
     /// Opens a bot: its conversation when it has one, its charter when it does not.
     pub fn open_bot(&mut self, id: &str) {
         if let Some(thread) = self.bot(id).and_then(|bot| bot.thread.clone()) {
-            self.thread = thread;
-            self.goto(Page::Thread);
+            self.open_thread(&thread);
             return;
         }
         self.goto(Page::Bot(id.to_string()));
@@ -2799,10 +2951,7 @@ impl State {
             Page::Bot(id) => self.bot(id),
             _ => {
                 let thread = self.shown_thread_id();
-                self.snapshot
-                    .bots
-                    .iter()
-                    .find(|bot| bot.thread.as_deref() == Some(thread.as_str()))
+                self.captain_of(&thread).and_then(|owner| self.bot(&owner.id))
             }
         }
     }
@@ -2813,7 +2962,7 @@ impl State {
     pub fn conversation_title(&self) -> Option<String> {
         match &self.page {
             Page::Home | Page::Work | Page::Triage | Page::Issue(_) | Page::Mark | Page::Settings => None,
-            Page::Bot(_) | Page::Thread | Page::Activity => self
+            Page::Bot(_) | Page::Thread => self
                 .shown_bot()
                 .map(|bot| bot.name.clone())
                 .or_else(|| self.shown_captain().map(|captain| captain.name.clone()))
@@ -2835,15 +2984,15 @@ impl State {
         }
     }
 
-    /// The proposals the conversation on screen carries. A proposal is an ask, so it is drawn
-    /// where the ask was put — in the root conversation it was filed from — and not in a rail
-    /// or a band of its own. The route's own order, never a sort.
-    pub fn proposal_asks(&self) -> Vec<&AskView> {
+    /// The asks the conversation on screen carries, open and answered: an ask is drawn where
+    /// it was put — in the bot's own conversation — and nowhere else. The route's own order,
+    /// never a sort.
+    pub fn asks_here(&self) -> Vec<&AskView> {
         let thread = self.shown_thread_id();
         self.snapshot
             .asks
             .iter()
-            .filter(|ask| ask.proposal.is_some() && ask.thread == thread)
+            .filter(|ask| ask.thread == thread)
             .collect()
     }
 
@@ -2983,7 +3132,8 @@ impl State {
         {
             return None;
         }
-        if thread.live.streaming && !thread.live.text.trim().is_empty() {
+        if thread.live.streaming && (!thread.live.text.trim().is_empty()
+            || !thread.live.thinking.trim().is_empty() || !thread.live.tools.is_empty()) {
             return Some(LiveRow {
                 entry: thread.live.entry.clone(),
                 text: thread.live.text.clone(),
@@ -3000,6 +3150,80 @@ impl State {
         })
     }
 
+    /// Every work item in flight on the conversation on screen, in start order. When the
+    /// daemon publishes `works`, each item is its own row: the conversation turn, then a
+    /// dispatch, so two things running never collapse into one block. A daemon that predates
+    /// `works` draws the one legacy live row the window has always drawn.
+    pub fn live_works(&self) -> Vec<LiveWorkRow> {
+        let Some(thread) = self.shown_thread() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<LiveWorkRow> = Vec::new();
+        for work in &thread.live.works {
+            if work.settled {
+                continue;
+            }
+            if let Some(id) = &work.work
+                && thread.entries.iter().any(|entry| entry.parts.iter().any(|part| {
+                    matches!(part, PartView::WorkJournal { work, state: Some(state), .. }
+                        if work == id && matches!(state.as_str(), "settled" | "failed" | "cancelled"))
+                }))
+            {
+                continue;
+            }
+            // A store read and a live read are separate requests, so the store can carry the
+            // entry the wire is still naming: its row is the truth, and the streamed copy
+            // would be the same block drawn twice under one key.
+            if work.work.is_none()
+                && !work.entry.is_empty()
+                && thread.entries.iter().any(|entry| entry.id == work.entry)
+            {
+                continue;
+            }
+            let dispatch = work
+                .work
+                .as_ref()
+                .and_then(|id| thread.live.dispatches.get(id))
+                .cloned();
+            rows.push(LiveWorkRow {
+                entry: work.entry.clone(),
+                work: work.work.clone(),
+                thinking: work.thinking.clone(),
+                text: work.text.clone(),
+                tools: work.tools.clone(),
+                running: work.streaming && !work.settled,
+                dispatch,
+                steps: work.steps,
+                last_tool: work.last_tool.clone(),
+                last_activity: work.last_activity.clone(),
+            });
+        }
+        if !thread.live.works.is_empty() {
+            return rows;
+        }
+        if let Some(row) = self.live_row() {
+            rows.push(LiveWorkRow {
+                entry: row.entry,
+                work: None,
+                thinking: if row.running { thread.live.thinking.clone() } else { String::new() },
+                text: row.text,
+                tools: row.tools,
+                running: row.running,
+                dispatch: None,
+                steps: None,
+                last_tool: None,
+                last_activity: None,
+            });
+        }
+        rows
+    }
+
+    /// Whether a dispatch is already drawn as its own live row. Its record is then said once,
+    /// in the live row, and the settled group returns when the work does.
+    pub fn dispatch_work_live(&self, id: &str) -> bool {
+        self.live_works().iter().any(|work| work.work.as_deref() == Some(id))
+    }
+
     /// Applies whatever the daemon last said. True when anything changed. In a scene run the
     /// fixture owns the state and the link is quiescent, so there is nothing to apply.
     pub fn apply(&mut self) -> bool {
@@ -3009,6 +3233,11 @@ impl State {
             if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
                 decoded = true;
             }
+        }
+        let ready = self.default_avatars.iter().filter(|image| image.size().is_some()).count();
+        if ready != self.default_avatars_ready {
+            self.default_avatars_ready = ready;
+            decoded = true;
         }
         let failures = std::mem::take(&mut *self.link.avatar_failures.lock().expect("avatar failures lock"));
         let avatar_changed = decoded || !failures.is_empty();
@@ -3056,12 +3285,9 @@ impl State {
                     .iter()
                     .flat_map(|captain| captain.threads.iter())
                     .any(|thread| thread.id == self.thread);
-                if self.awaiting_root_thread {
-                    if let Some(thread) = snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
-                        .and_then(|bot| bot.thread.as_ref()) {
-                        self.thread = thread.clone();
-                        self.awaiting_root_thread = false;
-                    }
+                let root_arrived = if self.awaiting_root_thread {
+                    snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
+                        .and_then(|bot| bot.thread.clone())
                 } else if !known {
                     self.thread = snapshot
                         .captains
@@ -3069,9 +3295,14 @@ impl State {
                         .and_then(|captain| captain.threads.first())
                         .map(|thread| thread.id.clone())
                         .unwrap_or_default();
-                }
+                    None
+                } else { None };
                 let previous = self.snapshot.clone();
                 self.snapshot = snapshot;
+                if let Some(thread) = root_arrived {
+                    self.awaiting_root_thread = false;
+                    self.open_thread(&thread);
+                }
                 // A live poll and a store read are different copies. The poll can already be
                 // writing the reply while the store copy still lacks the message just sent, and
                 // replacing the transcript wholesale would drop that row for a frame. Keep every
@@ -3187,12 +3418,12 @@ impl State {
         self.show_pending(&text);
         if let Some((bot, thread)) = target {
             if let Some(id) = &thread {
-                self.thread = id.clone();
+                self.open_thread(id);
             } else {
                 self.thread.clear();
                 self.awaiting_root_thread = true;
+                self.goto(Page::Thread);
             }
-            self.goto(Page::Thread);
             self.link.send_to_bot(bot, thread, text);
         } else {
             self.link.send(text);
@@ -3333,10 +3564,17 @@ impl State {
         self.status_menu = !self.status_menu;
     }
 
-    /// Moves an issue between Todo, In progress and Done, and closes the menu it came from.
+    /// Moves an issue between Todo, In progress, In review, Done and Canceled, and closes the
+    /// menu it came from. The daemon's own issues and Home's dashboard rows are two readings of
+    /// the same issue, so the new state is written to both and the next poll confirms it.
     pub fn set_status(&mut self, id: &str, status: Status) {
         if let Some(issue) = self.snapshot.issues.iter_mut().find(|issue| issue.id == id) {
             issue.status = status;
+        }
+        for project in &mut self.snapshot.home.projects {
+            for issue in project.issues.iter_mut().filter(|issue| issue.id == id) {
+                issue.status = status.as_str().to_string();
+            }
         }
         self.status_menu = false;
         self.link.set_status(id.to_string(), status.as_str().to_string());
@@ -3383,7 +3621,6 @@ impl State {
         self.palette = None;
         match command.action {
             PaletteAction::Settings => self.open_settings(),
-            PaletteAction::Activity => self.goto(Page::Activity),
             PaletteAction::ToggleRail => self.rail_open = !self.rail_open,
             PaletteAction::TogglePlan => self.plan_open = !self.plan_open,
             PaletteAction::Talk(id) => self.open_captain(&id),
@@ -3420,9 +3657,7 @@ mod tests {
             labels,
             [
                 "Settings",
-                "Activity",
                 "Open bots sidebar",
-                "Open plan sidebar",
                 "Talk to monkey",
                 "Talk to reviewer",
             ]

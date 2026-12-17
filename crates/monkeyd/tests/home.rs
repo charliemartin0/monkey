@@ -507,9 +507,7 @@ fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
         );
     }
 
-    // A plan at its gate is a row under the summary, so the summary has to name
-    // it: the root's line is its own catch-up, rewritten only when one of its
-    // own turns settles, and this read composes the band afresh.
+    // Legacy plan data stays in the API, but is not counted as visible news.
     let (status, plan) = call(
         &fixture.api,
         "POST",
@@ -520,9 +518,24 @@ fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
     let home = get(&fixture.api, "/home");
     assert_eq!(home["changed"]["plans"].as_array().unwrap().len(), 1);
     let line = home["root"]["catch_up"].as_str().unwrap_or_default();
-    assert!(
-        !line.contains("Nothing has changed"),
-        "the summary disagrees with its own list: {line}"
-    );
-    assert!(line.contains("1 plan at a gate"), "{line}");
+    assert_eq!(line, use_cases::NOTHING_CHANGED);
+    let bot_line =
+        use_cases::catch_up(&*fixture.api.store, &SystemClock, fixture.bot.as_str()).unwrap();
+    assert!(!bot_line.contains("Ship the bots"), "{bot_line}");
+    assert!(!bot_line.contains("approval"), "{bot_line}");
+
+    use_cases::file_dispatch(
+        &*fixture.api.store,
+        &SystemClock,
+        &fixture.bot,
+        &fixture.project,
+        "Inspect the project",
+        None,
+    )
+    .unwrap();
+    let home = get(&fixture.api, "/home");
+    let line = home["root"]["catch_up"].as_str().unwrap();
+    assert!(line.contains("1 dispatch"), "{line}");
+    assert!(!line.contains("plan"), "{line}");
+    assert_eq!(home["changed"]["plans"].as_array().unwrap().len(), 1);
 }

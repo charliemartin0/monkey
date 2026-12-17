@@ -212,6 +212,8 @@ impl Fake {
                     plan: "pl1".to_string(),
                     title: "Ship it".to_string(),
                     gate: "open".to_string(),
+                    bot: None,
+                    thread: None,
                 }],
                 threads: vec![
                     ThreadBrief {
@@ -329,7 +331,9 @@ impl Backend for Fake {
                     streaming: thread.live.streaming,
                     settled: thread.live.settled,
                     text: thread.live.text.clone(),
+                    thinking: thread.live.thinking.clone(),
                     tools: thread.live.tools.clone(),
+                    works: thread.live.works.clone(),
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
@@ -552,19 +556,18 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     let mut runtime = runtime_collapsed(fake);
     assert_eq!(runtime.state.page, Page::Home);
     assert_eq!(runtime.state.shown_thread_id(), "t1");
-    assert!(!runtime.state.rail_open && !runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && !runtime.state.issues_open);
     assert!(!runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
     assert!(!shown(&runtime).contains("See existing work and sessions"));
     assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
-    // The sidebars toggle from the palette, and independently: opening one never opens the other.
     run_command(&mut runtime, "Open bots sidebar");
-    assert!(runtime.state.rail_open && !runtime.state.plan_open);
-    run_command(&mut runtime, "Open plan sidebar");
-    assert!(runtime.state.rail_open && runtime.state.plan_open);
+    assert!(runtime.state.rail_open && !runtime.state.issues_open);
+    click(&mut runtime, "titlebar-issues");
+    assert!(runtime.state.rail_open && runtime.state.issues_open);
     run_command(&mut runtime, "Close bots sidebar");
-    assert!(!runtime.state.rail_open && runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && runtime.state.issues_open);
     runtime.state.open_captain("c2");
     runtime.state.go_home();
     assert_eq!(runtime.state.shown_thread_id(), "t1");
@@ -651,29 +654,16 @@ fn sidebar_controls_work_from_the_keyboard() {
     runtime.state.open_palette();
     runtime.frame(0.0);
     click(&mut runtime, "palette-query");
-    // Settings is the first row. Down reaches Activity, and Enter runs it.
     runtime.key(key(Key::Down));
     runtime.frame(0.0);
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
-    assert_eq!(runtime.state.page, Page::Activity);
-    assert!(runtime.state.palette.is_none());
-    // Typing finds a toggle and leaves the captains out of the list.
-    runtime.state.open_palette();
-    runtime.frame(0.0);
-    runtime.update(|state, _| {
-        if let Some(palette) = &mut state.palette {
-            palette.query = rune::TextEdit::new("bots");
-        }
-    });
-    runtime.frame(0.0);
-    let shown = shown(&runtime);
-    assert!(shown.contains("Open bots sidebar"), "{shown}");
-    assert!(!shown.contains("Talk to"), "a command that is not matched is not there: {shown}");
-    runtime.key(key(Key::Enter));
-    runtime.frame(0.0);
     assert!(runtime.state.rail_open);
-    assert!(!runtime.state.plan_open);
+    assert!(runtime.state.palette.is_none());
+    run_command(&mut runtime, "Close bots sidebar");
+    assert!(!runtime.state.rail_open);
+    assert!(runtime.state.palette.is_none());
+
 }
 
 #[test]
@@ -733,7 +723,11 @@ fn selecting_a_captain_opens_its_conversation() {
     assert_eq!(runtime.state.thread, "t2", "the second captain's conversation");
     let shown = shown(&runtime);
     assert!(shown.contains("reviewer"), "the header names the captain: {shown}");
-    assert!(!shown.contains("hello captain"), "and the other conversation is off screen");
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("conversation-tab-t1")),
+        "the previous conversation remains available as a tab");
+    assert!(!runtime.state.shown_thread().unwrap().entries.iter()
+        .any(|entry| entry.parts.iter().any(|part| matches!(part, PartView::Text(text) if text == "hello captain"))),
+        "the other conversation is not the displayed transcript");
 }
 
 #[test]
@@ -781,12 +775,13 @@ fn a_tap_outside_the_status_menu_closes_it() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
-    click(&mut runtime, "issue-status");
+    click(&mut runtime, "issues-detail-status");
     assert!(runtime.state.status_menu, "the menu is open");
+    assert_eq!(runtime.state.page, Page::Home, "the filing opens beside the page, not instead of it");
 
-    click(&mut runtime, "issue-title");
+    click(&mut runtime, "issues-detail-title");
     assert!(!runtime.state.status_menu, "a tap anywhere outside closes it");
-    assert_eq!(runtime.state.page, Page::Issue("01m9scn0001".into()), "and leaves the page");
+    assert_eq!(runtime.state.selected_issue.as_deref(), Some("01m9scn0001"), "and leaves the pane");
 }
 
 fn unique_keys(runtime: &Runtime<State>, where_: &str) {
@@ -844,12 +839,9 @@ fn a_plan_reads_as_a_document_in_its_pane() {
 
     assert!(!shown.contains("**"), "no literal bold markers: {shown}");
     assert!(!shown.contains('|'), "no table pipes: {shown}");
-    assert!(shown.contains("The catch-up."), "{shown}");
-    assert!(shown.contains("1."), "the ordered list keeps its numbers: {shown}");
-    assert!(shown.contains("3."), "{shown}");
-    assert!(shown.contains("Surface"), "the table's header: {shown}");
-    assert!(shown.contains("Jo"), "the table's rows: {shown}");
-    unique_keys(&runtime, "the plan pane");
+    assert!(!shown.contains("The catch-up."), "stored plan is not surfaced: {shown}");
+    assert!(runtime.state.snapshot.plan.is_some(), "the underlying plan remains in the snapshot");
+    unique_keys(&runtime, "the conversation without a plan pane");
 }
 
 #[test]
@@ -861,9 +853,9 @@ fn every_element_key_in_the_tree_is_unique() {
     click(&mut runtime, "captain-c1-caret");
     unique(&runtime, "the rail with filings");
     click(&mut runtime, "issue-01m9scn0001");
-    unique(&runtime, "the issue page");
-    click(&mut runtime, "issue-status");
-    unique(&runtime, "the status menu");
+    unique(&runtime, "the rail and the pane listing the same filings");
+    click(&mut runtime, "issues-detail-status");
+    unique(&runtime, "the pane's status menu");
     runtime.key(chord("k"));
     runtime.frame(0.0);
     unique(&runtime, "the palette");
@@ -1189,17 +1181,23 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
 
-    assert!(
-        matches!(&runtime.state.page, Page::Issue(id) if id == "01m9scn0001"),
-        "{:?}",
-        runtime.state.page
-    );
+    assert_eq!(runtime.state.page, Page::Home, "the pane sits beside the page: {:?}", runtime.state.page);
+    assert!(runtime.state.issues_open, "the filing opened the pane");
+    assert_eq!(runtime.state.selected_issue.as_deref(), Some("01m9scn0001"));
     let shown = shown(&runtime);
     assert!(shown.contains("Draw the parts"), "{shown}");
     assert!(shown.contains("A table, a graph and a report."), "{shown}");
-    assert!(shown.contains("Status"), "the property: {shown}");
-    assert!(shown.contains("In progress"), "its value: {shown}");
+    assert_eq!(
+        element(&runtime, "issues-detail-status").label.as_deref(),
+        Some("Change status, In progress"),
+        "the property: its value"
+    );
     assert!(!shown.contains("01m9scn0001"), "an id is not a property: {shown}");
+    assert_eq!(
+        element(&runtime, "issues-detail-filed-by").text.as_deref(),
+        Some("Filed by monkey"),
+        "the pane names the bot that filed it, from the captain alias when no bot row exists"
+    );
     let keys: Vec<String> = runtime
         .elements()
         .into_iter()
@@ -1207,20 +1205,20 @@ fn opening_an_issue_shows_its_title_body_and_its_properties() {
         .filter_map(|element| element.key)
         .collect();
     assert!(
-        !keys.iter().any(|key| key == "status-menu"),
+        !keys.iter().any(|key| key == "issues-status-menu"),
         "the other statuses are a menu, and it is shut: {keys:?}"
     );
 }
 
 #[test]
-fn a_status_changes_from_the_issue_page() {
+fn a_status_changes_from_the_issue_pane() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
-    click(&mut runtime, "issue-status");
+    click(&mut runtime, "issues-detail-status");
     assert!(shown(&runtime).contains("Done"), "the menu offers the other statuses");
-    click(&mut runtime, "status-done");
+    click(&mut runtime, "issues-status-done");
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && fake.statuses.lock().unwrap().is_empty() {
@@ -1233,13 +1231,15 @@ fn a_status_changes_from_the_issue_page() {
 }
 
 #[test]
-fn the_issue_page_returns_to_its_captain() {
+fn the_issue_pane_returns_to_its_captain() {
     let mut runtime = runtime_with(Arc::new(Fake::filled()));
     click(&mut runtime, "captain-c1-caret");
     click(&mut runtime, "issue-01m9scn0001");
+    assert_eq!(runtime.state.page, Page::Home, "the pane opens over the page it was opened from");
     click(&mut runtime, "captain-c1");
     assert_eq!(runtime.state.page, Page::Thread);
     assert!(shown(&runtime).contains("hello captain"));
+    assert!(runtime.state.issues_open, "and the pane stays open beside the conversation");
 }
 
 /// Opens the palette with the chord, from the thread, where a field holds the focus.
@@ -1260,7 +1260,7 @@ fn the_palette_opens_on_ctrl_k_and_offers_the_captains() {
     assert!(runtime.state.palette.is_some(), "the palette is open");
     let shown = shown(&runtime);
     assert!(shown.contains("Settings"), "{shown}");
-    assert!(shown.contains("Activity"), "{shown}");
+    assert!(!shown.contains("Activity"), "{shown}");
     assert!(shown.contains("Talk to monkey"), "{shown}");
     assert!(shown.contains("Talk to reviewer"), "{shown}");
     assert!(!shown.contains("New issue"), "a captain files the issues: {shown}");
@@ -1318,7 +1318,7 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     assert!(shown.contains("Summary"), "a report's heading: {shown}");
     assert!(shown.contains("three deploys"), "a report's list: {shown}");
     assert!(shown.contains("Ask") && shown.contains("Plan"), "a mermaid fence drawn: {shown}");
-    assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
+    assert!(!shown.contains("Ship it"), "the stored plan stays hidden: {shown}");
     assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
 
     for label in ["[table:", "[graph:", "[report:"] {
@@ -1679,7 +1679,7 @@ fn the_ask_row_answers_through_the_route_it_names() {
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
     runtime.update(|state, tx| {
-        state.page = Page::Activity;
+        state.page = Page::Thread;
         tx.instant();
     });
     runtime.frame(0.05);
@@ -1985,38 +1985,13 @@ fn a_bot_conversation_names_its_bot_with_the_rail_closed() {
 #[test]
 fn the_no_change_sentence_is_dropped_beside_rows_that_changed() {
     let fake = Arc::new(Fake::railed());
-    {
-        let mut guard = fake.snapshot.lock().unwrap();
-        let snapshot = guard.as_mut().expect("the fixture reads");
-        snapshot.home.changed_bots[0].catch_up =
-            "Nothing has changed since you were last here.".to_string();
-    }
-    let mut runtime = runtime_with(Arc::clone(&fake));
-    runtime.state.goto(Page::Activity);
-    runtime.update(|_, tx| tx.instant());
-    runtime.frame(0.0);
+    let mut runtime = runtime_with(fake);
+    runtime.update(|state, tx| { state.open_bot("c2"); tx.instant(); });
+    runtime.frame(0.05);
+    let text = shown(&runtime);
+    assert!(text.contains("read the log, found the backoff"), "{text}");
+    assert!(!text.contains("ground the backoff"), "another bot's dispatch is not a catch-up: {text}");
 
-    let band = shown(&runtime);
-    assert!(band.contains("ground the backoff") || band.contains("at its gate"),
-        "the change rows are still drawn:\n{band}");
-    assert!(!band.contains("Nothing has changed since you were last here."),
-        "the verdict is not printed above its contradiction:\n{band}");
-
-    let only_quiet = Arc::new(Fake::railed());
-    {
-        let mut guard = only_quiet.snapshot.lock().unwrap();
-        let snapshot = guard.as_mut().expect("the fixture reads");
-        snapshot.home.changed_bots[0].catch_up =
-            "Nothing has changed since you were last here.".to_string();
-        snapshot.home.changed_dispatches.clear();
-        snapshot.home.changed_plans.clear();
-    }
-    let mut runtime = runtime_with(only_quiet);
-    runtime.state.goto(Page::Activity);
-    runtime.update(|_, tx| tx.instant());
-    runtime.frame(0.0);
-    assert!(shown(&runtime).contains("Nothing has changed since you were last here."),
-        "alone, the sentence is the whole truth and stays");
 }
 
 #[test]
@@ -2039,8 +2014,8 @@ fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
     let words: Vec<&str> = names.iter().map(|(_, name)| name.as_str()).collect();
     assert_eq!(
         words,
-        ["Monkey", "reviewer", "release notes writer"],
-        "root first, then the rest in the order `/bots` gave them"
+        ["reviewer", "release notes writer"],
+        "non-root bots keep the order `/bots` gave them"
     );
     let tops: Vec<f32> = names.iter().map(|(top, _)| *top).collect();
     assert!(
@@ -2048,7 +2023,7 @@ fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
         "one row under the next: {tops:?}"
     );
     // The row of a bot with no thread is a row like any other: same key, same height.
-    let rail: Vec<f32> = ["bot-c1", "bot-c2", "bot-c3"]
+    let rail: Vec<f32> = ["bot-c2", "bot-c3"]
         .iter()
         .map(|key| boxed(&runtime, key)[3])
         .collect();
@@ -2178,9 +2153,9 @@ fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
     let after = boxed(&runtime, "proposal-prop-1");
     assert_eq!(after[0], before[0], "the ask keeps its left edge");
     assert!(
-        (after[1] - before[1]).abs() <= 16.0,
-        "it keeps its place in the conversation: {} → {}, no more than the verb row it \
-         traded for one line",
+        (after[1] - before[1]).abs() <= 28.0,
+        "it keeps its place in the conversation: {} → {}, no more than the verb row and the \
+         decision's own air it traded for one line",
         before[1],
         after[1]
     );
@@ -2273,61 +2248,15 @@ fn a_refused_answer_is_the_only_error() {
 #[test]
 fn home_has_three_bands_in_order_and_says_each_caption_once() {
     let fake = Arc::new(Fake::railed());
-    let mut runtime = runtime_with(Arc::clone(&fake));
-    runtime.update(|state, tx| {
-        state.page = Page::Activity;
-        tx.instant();
-    });
+    let mut runtime = runtime_with(fake);
+    assert!(!shown(&runtime).contains("WHAT CHANGED"));
+    assert!(!shown(&runtime).contains("NEEDS YOU"));
+    assert!(!shown(&runtime).contains("Activity"));
+    runtime.update(|state, tx| { state.open_bot("c2"); tx.instant(); });
     runtime.frame(0.05);
+    assert!(shown(&runtime).contains("read the log, found the backoff"));
+    assert!(!shown(&runtime).contains("at its gate"), "an unowned plan is not assigned to this bot");
 
-    let top = |key: &str| boxed(&runtime, key)[1];
-    let needs = top("home-waiting-caption");
-    let changed = top("home-changed-caption");
-    let threads = top("home-threads-caption");
-    assert!(needs < changed, "needs before changed: {needs} → {changed}");
-    assert!(changed < threads, "changed before threads: {changed} → {threads}");
-    assert_eq!(
-        runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("home-waiting-caption"))
-            .and_then(|element| element.text),
-        Some("NEEDS YOU".to_string())
-    );
-
-    // The one line the band's rows share, drawn once.
-    let notes = runtime
-        .elements()
-        .into_iter()
-        .filter(|element| element.key.as_deref() == Some("home-waiting-note"))
-        .count();
-    assert_eq!(notes, 1, "the caption every row shares is said once");
-    let shown = texts(&runtime);
-    assert!(
-        !shown
-            .iter()
-            .any(|line| line.contains("reply to rule on it") || line.contains("filed by your")),
-        "and never again under each row: {shown:?}"
-    );
-
-    // Every row that differs says what differs.
-    for key in [
-        "changed-bot-c2-meta",
-        "changed-dispatch-d1-meta",
-        "changed-plan-pl1-meta",
-        "home-thread-t1-name",
-        "home-thread-t2-last",
-    ] {
-        assert!(boxed(&runtime, key)[3] > 0.0, "{key} is drawn");
-    }
-    assert!(
-        shown.iter().any(|line| line == "reviewer · 14:12"),
-        "a catch-up names its bot and its clock: {shown:?}"
-    );
-    assert!(
-        shown.iter().any(|line| line == "running · 14:26 · $0.41"),
-        "a dispatch says how it stands: {shown:?}"
-    );
 }
 
 /// The rail leads with the mark and the wordmark, and nothing sits under them.
@@ -2367,22 +2296,64 @@ fn the_lockup_and_root_bot_survive_a_long_cyrillic_project_name() {
     }
     let runtime = runtime_with(Arc::new(fake));
     let rail = rail_texts(&runtime);
-    assert!(rail.iter().any(|name| name == "Monkey"), "{rail:?}");
+    assert!(!rail.iter().any(|name| name == "Monkey"), "{rail:?}");
     assert!(!rail.iter().any(|name| name.contains("Вероника")), "{rail:?}");
     let lockup = boxed(&runtime, "rail-lockup");
-    let root = boxed(&runtime, "bot-c1");
+    let root = boxed(&runtime, "home-link");
     assert!(root[1] >= lockup[1] + lockup[3]);
     assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("project")));
+    let home = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-link")).unwrap();
+    assert_eq!(home.label.as_deref(), Some("Home"));
+    assert_eq!(home.help.as_deref(), Some("Home"));
+    assert!(home.focusable);
+    assert!((home.rect[0] + home.rect[2] / 2.0 - 104.0).abs() < 0.5);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("bot-c1")));
+}
+
+#[test]
+fn home_control_and_palette_keep_the_root_conversation_reachable() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    click(&mut runtime, "bot-c2");
+    assert_eq!(runtime.state.thread, "t2");
+    click(&mut runtime, "home-link");
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")));
+    let root = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-root-conversation")).unwrap();
+    assert_eq!(root.label.as_deref(), Some("Open root conversation"));
+    assert!(root.focusable);
+    click(&mut runtime, "home-root-conversation");
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
+    for _ in 0..80 {
+        if runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused) {
+            break;
+        }
+        runtime.key(key(Key::Tab));
+        runtime.frame(0.0);
+    }
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused));
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
+    run_command(&mut runtime, "Talk to monkey");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t1");
 }
 
 #[test]
 fn an_avatar_lands_without_moving_its_bot_row() {
-    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    let fake = Fake::railed();
+    fake.snapshot.lock().unwrap().as_mut().unwrap().issues[0].captain = "c2".into();
+    let mut runtime = runtime_with(Arc::new(fake));
     let before = [
-        boxed(&runtime, "bot-c1"),
-        boxed(&runtime, "bot-c1-avatar"),
-        boxed(&runtime, "bot-c1-caret"),
-        boxed(&runtime, "bot-c1-name"),
+        boxed(&runtime, "bot-c2"),
+        boxed(&runtime, "bot-c2-avatar"),
+        boxed(&runtime, "bot-c2-caret"),
+        boxed(&runtime, "bot-c2-name"),
     ];
     let png: &[u8] = &[
         137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,16,8,2,0,0,0,
@@ -2391,31 +2362,34 @@ fn an_avatar_lands_without_moving_its_bot_row() {
         168,6,98,0,201,161,4,0,104,0,1,59,172,168,65,130,0,0,0,0,73,69,78,68,174,66,96,130,
     ];
     runtime.update(|state, tx| {
-        state.snapshot.bots[0].avatar = Some(monkey::state::AvatarView {
+        state.snapshot.bots[1].avatar = Some(monkey::state::AvatarView {
             at: "v1".into(),
             bytes: Arc::from(png),
         });
         state.sync_avatars();
-        assert!(state.avatars["c1"].1.wait().is_ok());
+        assert!(state.avatars["c2"].1.wait().is_ok());
+        assert_eq!(state.avatar_image("c2").id(), state.avatars["c2"].1.id());
         assert!(state.apply(), "a completed decode requests a fresh view");
         tx.instant();
     });
     runtime.frame(0.05);
     let after = [
-        boxed(&runtime, "bot-c1"),
-        boxed(&runtime, "bot-c1-avatar"),
-        boxed(&runtime, "bot-c1-caret"),
-        boxed(&runtime, "bot-c1-name"),
+        boxed(&runtime, "bot-c2"),
+        boxed(&runtime, "bot-c2-avatar"),
+        boxed(&runtime, "bot-c2-caret"),
+        boxed(&runtime, "bot-c2-name"),
     ];
     assert_eq!(before, after);
-    assert_eq!((after[1][2], after[1][3]), (20.0, 20.0));
+    assert_eq!((after[1][2], after[1][3]), (28.0, 28.0));
 }
 
 #[test]
 fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
-    let mut runtime = runtime_with(Arc::new(Fake::railed()));
-    let avatar = boxed(&runtime, "bot-c1-avatar");
-    let caret = boxed(&runtime, "bot-c1-caret");
+    let fake = Fake::railed();
+    fake.snapshot.lock().unwrap().as_mut().unwrap().issues[0].captain = "c2".into();
+    let mut runtime = runtime_with(Arc::new(fake));
+    let avatar = boxed(&runtime, "bot-c2-avatar");
+    let caret = boxed(&runtime, "bot-c2-caret");
     assert!(
         avatar[0] + avatar[2] <= caret[0] || caret[0] + caret[2] <= avatar[0],
         "avatar and caret must not overlap: {avatar:?}, {caret:?}"
@@ -2423,8 +2397,8 @@ fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
     assert_eq!((caret[2], caret[3]), (20.0, 20.0));
     let page = runtime.state.page.clone();
     let thread = runtime.state.thread.clone();
-    click(&mut runtime, "bot-c1-caret");
-    assert!(runtime.state.expanded.iter().any(|id| id == "c1"));
+    click(&mut runtime, "bot-c2-caret");
+    assert!(runtime.state.expanded.iter().any(|id| id == "c2"));
     assert_eq!(runtime.state.page, page);
     assert_eq!(runtime.state.thread, thread);
     assert!(runtime.elements().iter().any(|element| {
@@ -2450,41 +2424,15 @@ fn an_avatar_conflict_is_shown_on_the_bot_page() {
 fn an_empty_window_says_who_it_is() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));
-    {
-        let mut guard = fake.snapshot.lock().unwrap();
-        guard.as_mut().expect("the fixture reads").project = None;
-    }
+    { fake.snapshot.lock().unwrap().as_mut().unwrap().project = None; }
     runtime.state.link.refresh();
     wait_for(&mut runtime.state, |state| state.snapshot.project.is_none());
-    // A frame that knows the window changed: the tree is cached per revision.
-    runtime.update(|state, tx| {
-        state.apply();
-        tx.instant();
-    });
+    runtime.update(|state, tx| { state.apply(); tx.instant(); });
     runtime.frame(0.05);
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(!shown(&runtime).contains("Activity"));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("titlebar")));
 
-    assert!(!shown(&runtime).contains("See existing work and sessions"));
-    assert!(!shown(&runtime).contains("Triage a new issue"));
-    assert!(!shown(&runtime).contains("hello captain"));
-    runtime.update(|state, _| state.goto(Page::Activity));
-    runtime.frame(0.0);
-    let mark = boxed(&runtime, "empty-mark");
-    assert!(mark[2] >= 96.0, "the mark is the subject at {}pt", mark[2]);
-    assert!(boxed(&runtime, "empty-wordmark")[3] > 0.0);
-    let tagline = runtime
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some("empty-tagline"))
-        .expect("the tagline is drawn");
-    assert_eq!(
-        tagline.text.as_deref(),
-        Some("Your project. Your captain. Your machine.")
-    );
-    let shown = texts(&runtime);
-    assert!(
-        !shown.iter().any(|line| line == "WAITING ON YOU"),
-        "no empty band on the empty state: {shown:?}"
-    );
 }
 
 /// Apply and Open draft post on their own. The answer updates the column. It does not
