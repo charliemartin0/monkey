@@ -352,13 +352,7 @@ pub fn start_section(state: &Path, section: EngineConfig) -> Result<Started, Str
         EngineKind::Omp => start_omp(state, section),
         EngineKind::ClaudeCode => start_claude(state, section),
         EngineKind::Codex => start_codex(state, section),
-        kind => {
-            let probe = probe(kind);
-            let detail = probe
-                .detail
-                .unwrap_or_else(|| format!("{} is not available", kind.label()));
-            Ok(unavailable_for(kind, probe.status, detail))
-        }
+        EngineKind::GrokBuild => start_grok(state, section),
     }
 }
 
@@ -423,6 +417,40 @@ fn start_codex(state: &Path, section: EngineConfig) -> Result<Started, String> {
         }
     };
     let dispatcher = monkey_codex::CodexDispatcher::new(&engine);
+    Ok(Started {
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: None,
+        dispatcher: Some(Arc::new(dispatcher) as Arc<dyn Dispatcher>),
+    })
+}
+
+fn start_grok(state: &Path, section: EngineConfig) -> Result<Started, String> {
+    let bin = grok_bin();
+    let checked = monkey_grok::probe(&bin, Duration::from_secs(5));
+    if checked.status != EngineStatus::Ok {
+        let detail = checked
+            .detail
+            .unwrap_or_else(|| "Grok Build is not available".to_string());
+        return Ok(unavailable_for(EngineKind::GrokBuild, checked.status, detail));
+    }
+    let config = monkey_grok::GrokConfig {
+        bin,
+        model: section.model,
+        state_dir: section.agent_dir,
+        work_dir: state.to_path_buf(),
+        probe_timeout: Duration::from_secs(5),
+    };
+    let engine = match monkey_grok::GrokEngine::start(config) {
+        Ok(engine) => Arc::new(engine),
+        Err(error) => {
+            return Ok(unavailable_for(
+                EngineKind::GrokBuild,
+                EngineStatus::Error,
+                error.to_string(),
+            ));
+        }
+    };
+    let dispatcher = monkey_grok::GrokDispatcher::new(&engine);
     Ok(Started {
         engine: Arc::clone(&engine) as Arc<dyn Engine>,
         omp: None,
@@ -530,116 +558,8 @@ pub fn bin_for(kind: EngineKind) -> PathBuf {
     }
 }
 
-/// The environment every vendor CLI child gets: the person's own home and
-/// shell basics so the CLI finds the sign-in it already has. It deliberately
-/// does not copy `*_API_KEY` values from the daemon.
-pub(crate) fn curated_env(bin: &Path) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    for name in [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "TZ",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "LC_MESSAGES",
-        "TMPDIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-        "SSH_AUTH_SOCK",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            env.push((name.to_string(), value));
-        }
-    }
-    let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-    let path = match bin.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        Some(dir) => format!("{}:{base}", dir.display()),
-        None => base,
-    };
-    env.push(("PATH".to_string(), path));
-    env.push(("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()));
-    env
-}
-
-enum VersionFailure {
-    Missing,
-    Timeout,
-    Error(String),
-}
-
-fn version_output(bin: &Path, timeout: Duration) -> Result<String, VersionFailure> {
-    let mut output =
-        tempfile::tempfile().map_err(|_| VersionFailure::Error("no temp file".into()))?;
-    let copy = output
-        .try_clone()
-        .map_err(|_| VersionFailure::Error("no temp file".into()))?;
-    let mut command = Command::new(bin);
-    command
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(copy))
-        .stderr(Stdio::null());
-    for (name, value) in curated_env(bin) {
-        command.env(name, value);
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(VersionFailure::Missing);
-        }
-        Err(error) => return Err(VersionFailure::Error(error.to_string())),
-    };
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if !output
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() <= 2048)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(VersionFailure::Error("version output was too large".into()));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => {
-                return Err(VersionFailure::Error(
-                    "version check exited non-zero".into(),
-                ));
-            }
-            Err(error) => return Err(VersionFailure::Error(error.to_string())),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(VersionFailure::Timeout);
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    if output.seek(SeekFrom::Start(0)).is_err() {
-        return Err(VersionFailure::Error("cannot read version output".into()));
-    }
-    let mut version = String::new();
-    if output.take(2048).read_to_string(&mut version).is_err() {
-        return Err(VersionFailure::Error("version output was not UTF-8".into()));
-    }
-    Ok(version
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string())
-}
-
-/// Probes one engine kind: binary present, and for omp the pinned version.
-/// Claude Code's own `auth status` is layered on here when its adapter ships.
+/// Probes one engine kind: binary present, version compatible, and each CLI's
+/// own sign-in check where the vendor documents one.
 pub fn probe(kind: EngineKind) -> Probe {
     if kind == EngineKind::Omp {
         let status = check_version();
@@ -674,35 +594,12 @@ pub fn probe(kind: EngineKind) -> Probe {
             detail: checked.detail,
         };
     }
-    let bin = bin_for(kind);
-    match version_output(&bin, Duration::from_secs(5)) {
-        Ok(version) => Probe {
-            status: EngineStatus::NotSupported,
-            version: (!version.is_empty()).then_some(version),
-            detail: Some(format!(
-                "Monkey's {} adapter has not shipped yet",
-                kind.label()
-            )),
-        },
-        Err(VersionFailure::Missing) => Probe {
-            status: EngineStatus::MissingBinary,
-            version: None,
-            detail: Some(format!(
-                "{} was not found at {} or on PATH",
-                kind.binary(),
-                bin.display()
-            )),
-        },
-        Err(VersionFailure::Timeout) => Probe {
-            status: EngineStatus::Timeout,
-            version: None,
-            detail: Some(format!("{} --version timed out", kind.binary())),
-        },
-        Err(VersionFailure::Error(reason)) => Probe {
-            status: EngineStatus::Error,
-            version: None,
-            detail: Some(format!("{} --version failed: {reason}", kind.binary())),
-        },
+    let bin = grok_bin();
+    let checked = monkey_grok::probe(&bin, Duration::from_secs(5));
+    Probe {
+        status: checked.status,
+        version: checked.version,
+        detail: checked.detail,
     }
 }
 

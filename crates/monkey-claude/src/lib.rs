@@ -589,6 +589,7 @@ fn read(
             Err(_) => break,
         }
         if buffer.len() > MAX_LINE_BYTES {
+            state.lock().expect("session state lock poisoned").streaming = false;
             let _ = outbox.send(EngineEvent::Failed {
                 message: "Claude Code sent a line over the size cap".to_string(),
             });
@@ -601,6 +602,7 @@ fn read(
         let value: Value = match serde_json::from_slice(line) {
             Ok(value) => value,
             Err(error) => {
+                state.lock().expect("session state lock poisoned").streaming = false;
                 let _ = outbox.send(EngineEvent::Failed {
                     message: format!("Claude Code sent a line that is not JSON: {error}"),
                 });

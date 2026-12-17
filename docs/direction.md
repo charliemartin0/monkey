@@ -21,8 +21,8 @@ The window never talks to omp itself: the daemon owns every session.
   `Dispatcher`/`DispatchRun`), not a dependency spread through the app.
 - An engine adapter translates protocol frames and spawns processes; it holds no
   product rule. Product rules live in `monkey-domain` and `monkey-app`.
-- `monkey-omp` is the default engine adapter; `monkey-claude` and `monkey-codex` are
-  also built behind the same port.
+- `monkey-omp` is the default engine adapter; `monkey-claude`, `monkey-codex` and
+  `monkey-grok` are also built behind the same port.
 
 **Standing companion rules (2026-12-14 base).**
 
@@ -218,14 +218,12 @@ subprocesses in their own headless JSON modes, with their own sign-in, never
 reimplemented and never forked. **omp stays the default.** We still do not write a
 second agent runtime: we wrap the CLIs that exist.
 
-**Status.** Built for Claude Code and Codex CLI, with the design in
-`plans/engines.md`: `monkey-claude` and `monkey-codex` implement the `Engine` /
-`Dispatcher` ports behind `[engine] kind`, with typed probe/status, sessions with
-resume, event mapping, and dispatch worktrees honouring Monkey's terminal contract.
-Grok Build (`grok`) is planned and not yet built; it is accepted in config and
-reports `not_supported` when the binary is present. No vendor CLI is installed on
-otter-client, so both adapters are tested against fake CLI scripts over stdio, not
-against real vendor binaries yet.
+**Status.** Built for Claude Code, Codex CLI and Grok Build, with the design in
+`plans/engines.md`: `monkey-claude`, `monkey-codex` and `monkey-grok` implement the
+`Engine` / `Dispatcher` ports behind `[engine] kind`, with typed probe/status,
+sessions with resume, event mapping, and dispatch worktrees honouring Monkey's
+terminal contract. No vendor CLI is installed on otter-client, so all three adapters
+are tested against fake CLI scripts over stdio, not against real vendor binaries yet.
 
 **What this means for contributors.**
 
@@ -285,12 +283,12 @@ Built and verified against `main`:
   landing, issue tie-in, files/diff reads.
 - omp 19.6.1 adapter over RPC, process laws, idle parking and resume, host tools,
   recorded-frame tests; plain OpenAI-compatible model endpoint fallback.
-- Claude Code (`monkey-claude`) and Codex CLI (`monkey-codex`) engine adapters
-  behind the same ports: typed probe/status with install and sign-in hints,
-  sessions with resume by id, event mapping, dispatch worktrees on
-  `monkey/dispatch-<id>` with the terminal result contract and changed+report
-  fallback, git-derived `changed`, and report artifacts. Tested against fake CLI
-  scripts, not a live vendor binary; omp remains the default.
+- Claude Code (`monkey-claude`), Codex CLI (`monkey-codex`) and Grok Build
+  (`monkey-grok`) engine adapters behind the same ports: typed probe/status with
+  install and sign-in hints, sessions with resume by id, event mapping, dispatch
+  worktrees on `monkey/dispatch-<id>` with the terminal result contract and
+  changed+report fallback, git-derived `changed`, and report artifacts. Tested
+  against fake CLI scripts, not a live vendor binary; omp remains the default.
 - `monkeyd mcp`: stdio MCP server with 35 typed tools over the daemon socket
   (projects, issues, bots, dispatches, asks, routines, read-only plans, home), no
   state/port/token, typed errors including `daemon_not_running`, and honest
@@ -300,9 +298,6 @@ Built and verified against `main`:
 
 Planned or deferred, not built:
 
-- Grok Build (`grok`) engine adapter (direction set 2026-12-17; no crate exists
-  yet, and config accepts the kind and reports `not_supported` when `grok` is
-  present).
 - GitHub issue import / external work state on Home (GitHub pull requests are
   polled when linked; Jira and sprint boards are deferred).
 - Any Otter package or tailnet distribution (there is no `otter-monkey` package;
