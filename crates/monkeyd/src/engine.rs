@@ -350,6 +350,7 @@ pub fn start(state: &Path, model: Arc<dyn Model>) -> Result<Started, String> {
 pub fn start_section(state: &Path, section: EngineConfig) -> Result<Started, String> {
     match section.kind {
         EngineKind::Omp => start_omp(state, section),
+        EngineKind::ClaudeCode => start_claude(state, section),
         kind => {
             let probe = probe(kind);
             let detail = probe
@@ -358,6 +359,40 @@ pub fn start_section(state: &Path, section: EngineConfig) -> Result<Started, Str
             Ok(unavailable_for(kind, probe.status, detail))
         }
     }
+}
+
+fn start_claude(state: &Path, section: EngineConfig) -> Result<Started, String> {
+    let bin = claude_bin();
+    let checked = monkey_claude::probe(&bin, Duration::from_secs(5));
+    if checked.status != EngineStatus::Ok {
+        let detail = checked
+            .detail
+            .unwrap_or_else(|| "Claude Code is not available".to_string());
+        return Ok(unavailable_for(EngineKind::ClaudeCode, checked.status, detail));
+    }
+    let config = monkey_claude::ClaudeConfig {
+        bin,
+        model: section.model,
+        state_dir: section.agent_dir,
+        work_dir: state.to_path_buf(),
+        probe_timeout: Duration::from_secs(5),
+    };
+    let engine = match monkey_claude::ClaudeEngine::start(config) {
+        Ok(engine) => Arc::new(engine),
+        Err(error) => {
+            return Ok(unavailable_for(
+                EngineKind::ClaudeCode,
+                EngineStatus::Error,
+                error.to_string(),
+            ));
+        }
+    };
+    let dispatcher = monkey_claude::ClaudeDispatcher::new(&engine);
+    Ok(Started {
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: None,
+        dispatcher: Some(Arc::new(dispatcher) as Arc<dyn Dispatcher>),
+    })
 }
 
 fn start_omp(state: &Path, section: EngineConfig) -> Result<Started, String> {
@@ -586,6 +621,14 @@ pub fn probe(kind: EngineKind) -> Probe {
             version: (status == VersionStatus::Ok).then(|| "omp/19.6.1".to_string()),
             detail: (status == VersionStatus::Incompatible)
                 .then(|| format!("omp must be 19.6.1; found {}", omp_bin().display())),
+        };
+    }
+    if kind == EngineKind::ClaudeCode {
+        let checked = monkey_claude::probe(&claude_bin(), Duration::from_secs(5));
+        return Probe {
+            status: checked.status,
+            version: checked.version,
+            detail: checked.detail,
         };
     }
     let bin = bin_for(kind);
