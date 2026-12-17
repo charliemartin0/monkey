@@ -1019,6 +1019,147 @@ pub fn dispatch_long_open_scene(s: &mut State) {
 pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
 pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
 
+/// One stored tool entry as the engine writes it: its name, its one-line summary and the
+/// output lines it kept.
+fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView {
+    EntryView {
+        id: id.into(),
+        role: "captain".into(),
+        parts: vec![PartView::Tool {
+            call: format!("call-{id}"),
+            name: name.into(),
+            command: format!("{name} · {summary}"),
+            output: output.iter().map(|line| line.to_string()).collect(),
+            done: true,
+        }],
+    }
+}
+
+/// FIXTURE DATA, not the daemon: a settled busy turn with many bash and read calls. Before
+/// the activity summary each call was its own row; the fixture is the same on both sides.
+pub fn busy_tools_fixture_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "busy-tools-thread".into();
+    state.rail_open = false;
+    let mut entries = vec![EntryView {
+        id: "busy-p1".into(),
+        role: "person".into(),
+        parts: vec![PartView::Text(
+            "Why is the retry backoff still slipping before Friday's release?".into(),
+        )],
+    }];
+    for (id, name, summary, output) in [
+        ("tool-1", "bash", "cargo test --workspace", &["test result: ok. 377 passed", "test result: ok. 112 passed"][..]),
+        ("tool-2", "read", "crates/queue/src/retry.rs", &["fn retry_delay(attempt: u32)", "let jitter = rng.next_f64()"][..]),
+        ("tool-3", "bash", "rg -n 'backoff|jitter' crates/queue", &["crates/queue/src/retry.rs:42: jitter", "crates/queue/src/worker.rs:88: backoff"][..]),
+        ("tool-4", "bash", "cargo clippy --all-targets --workspace -- -D warnings", &["Finished dev profile in 1.82s"][..]),
+        ("tool-5", "read", "crates/queue/src/worker.rs", &["pub fn park(&mut self)", "if self.backoff.is_zero()"][..]),
+        ("tool-6", "bash", "git diff --stat", &["crates/queue/src/retry.rs | 14 ++++++----"][..]),
+        ("tool-7", "bash", "cargo test -p queue-processor -- retry", &["test result: ok. 19 passed"][..]),
+        ("tool-8", "read", "crates/queue/src/backoff.rs", &["pub const BASE_MS: u64 = 250;", "pub const MAX_MS: u64 = 30_000;"][..]),
+        ("tool-9", "bash", "git log --oneline -8", &["9f2c1ab Fix the retry jitter", "41b8e0d Cap the backoff window"][..]),
+        ("tool-10", "read", "crates/queue/tests/retry.rs", &["#[test] fn jitter_stays_below_ceiling()", "assert!(delay <= MAX_MS)"][..]),
+        ("tool-11", "bash", "cargo test --workspace -- --test-threads=1", &["test result: ok. 377 passed"][..]),
+        ("tool-12", "read", "crates/queue/src/lib.rs", &["pub mod backoff;", "pub mod retry;"][..]),
+    ] {
+        entries.push(tool_entry(id, name, summary, output));
+    }
+    entries.push(EntryView {
+        id: "busy-answer".into(),
+        role: "captain".into(),
+        parts: vec![PartView::Text(
+            "The jitter window is uncapped when the queue restarts, so the retry backoff converges late. The fix is a ceiling on the backoff and one test for the restart path.".into(),
+        )],
+    });
+    let thread = ThreadView {
+        id: "busy-tools-thread".into(),
+        title: String::new(),
+        entries,
+        live: LiveView::default(),
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(),
+        name: "monkey".into(),
+        turn: TurnState::Idle,
+        threads: vec![thread],
+    });
+}
+
+/// FIXTURE DATA: the same busy turn with its tool-call detail expanded.
+pub fn busy_tools_open_fixture_scene(state: &mut State) {
+    busy_tools_fixture_scene(state);
+    state.expanded_tools.push("tool-group-tool-1-tools".into());
+}
+
+/// FIXTURE DATA, not the daemon: a turn mid-stream whose tool counts are climbing — three
+/// bash calls and two reads have arrived while it is still working.
+pub fn tool_counting_fixture_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "counting-thread".into();
+    state.rail_open = false;
+    let tool = |call: &str, name: &str, summary: &str| LiveToolView {
+        call: call.into(),
+        name: name.into(),
+        summary: summary.into(),
+        tail: Vec::new(),
+        lines: 0,
+        done: true,
+    };
+    let tools = vec![
+        tool("count-1", "bash", "rg -n 'eviction|keepalive' /var/log/queue/soak.err"),
+        tool("count-2", "read", "crates/queue/src/retry.rs"),
+        tool("count-3", "bash", "tail -n 200 /var/log/queue/soak.err"),
+        tool("count-4", "read", "crates/queue/src/worker.rs"),
+        tool("count-5", "bash", "grep -c 'dropped=' /var/log/queue/soak.err"),
+        tool("count-6", "read", "crates/queue/src/keepalive.rs"),
+    ];
+    let thread = ThreadView {
+        id: "counting-thread".into(),
+        title: String::new(),
+        entries: vec![EntryView {
+            id: "count-p1".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Run the soak test against staging before Friday's release.".into())],
+        }],
+        live: LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            works: vec![WorkLive {
+                work: None,
+                entry: "live-count".into(),
+                thinking: "The soak log says the eviction pool saturates before the retry path does. I should hold the count against the keepalive before naming it.".into(),
+                text: "The eviction pool gives way first: 12,000 descriptors against".into(),
+                tools,
+                streaming: true,
+                settled: false,
+                ..WorkLive::default()
+            }],
+            ..LiveView::default()
+        },
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(),
+        name: "monkey".into(),
+        turn: TurnState::Working,
+        threads: vec![thread],
+    });
+}
+
+/// FIXTURE DATA, not the daemon: an expanded thinking block mid-stream, its thoughts still
+/// arriving above the answer.
+pub fn thinking_stream_fixture_scene(state: &mut State) {
+    tool_counting_fixture_scene(state);
+    state.thread = "counting-thread".into();
+    state.expanded_tools.push("entry-live-count-thinking".into());
+    let thread = state.snapshot.captains.last_mut()
+        .and_then(|captain| captain.threads.last_mut())
+        .expect("the counting fixture thread");
+    if let Some(work) = thread.live.works.first_mut() {
+        work.thinking = "The soak log says the eviction pool saturates before the retry path does. I should hold the count against the keepalive before naming it. The retry backoff is converging with jitter, but the connection table is where the eviction pool gives first, and the 65-second keepalive is what keeps 2,900 of those descriptors idle.".into();
+        work.text = String::new();
+    }
+}
+
 /// FIXTURE DATA, not the daemon: the shape `works[]` will have once Monkey publishes it.
 /// A conversation turn is thinking before it answers, and the thinking is a field of its
 /// own — bounded, muted, and gone when the turn settles. Nothing here is a value the window

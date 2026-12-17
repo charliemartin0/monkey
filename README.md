@@ -315,8 +315,13 @@ decides nothing about the product.
   a status glyph. The root conversation has a Home glyph at the top; other bots get
   stable monkey portraits (or a deliberate custom image).
 - **Conversation** is one centred reading column at the theme measure. Entries are
-  parts — text, table, graph, report, tool, crew roster, dispatch journal — drawn in
-  Rune. Several conversations can be open as tabs; each tab keeps its draft.
+  parts — text, table, graph, report, crew roster, dispatch journal — drawn in Rune.
+  Thinking starts collapsed to a muted hint with its word count and folds open
+  smoothly; streamed thought words fade in as they arrive. Tool calls do not take a
+  row each: one compact activity summary counts the real tool names that arrive
+  (`bash × 7 · read × 5`), freezing at settle, with every call's name, summary and
+  output one expansion away. Several conversations can be open as tabs; each tab
+  keeps its draft.
 - **Issues pane** is a right-hand sidebar (wider than the bot rail) with the issue
   list and an issue detail tab: title, status control, filing bot, description, and
   comments. It stays alongside the conversation.
