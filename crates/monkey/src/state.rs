@@ -376,6 +376,25 @@ pub struct LiveToolView {
     pub done: bool,
 }
 
+/// Counts of each real tool name in first-seen order. An unnamed call is skipped: the window
+/// never invents a kind for a tool the wire did not name, and it applies no cap on kinds or
+/// counts.
+pub fn tool_counts<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((_, count)) = counts.iter_mut().find(|(known, _)| known == name) {
+            *count += 1;
+        } else {
+            counts.push((name.to_string(), 1));
+        }
+    }
+    counts
+}
+
 /// One thread's half of a `/live` reading: the status the rail draws and whatever the
 /// engine is writing. The window holds no rule about it — it copies what the route says.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2763,6 +2782,19 @@ impl State {
             .flat_map(|captain| captain.threads.iter())
             .find(|thread| thread.id == self.thread)
             .or_else(|| self.snapshot.captains.first()?.threads.first())
+    }
+
+    /// Whether any thread the window holds is streaming or has a work item in flight. The
+    /// poll reads it to let streamed words and growing rows animate instead of landing whole.
+    pub fn streaming(&self) -> bool {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .any(|thread| {
+                thread.live.streaming
+                    || thread.live.works.iter().any(|work| work.streaming && !work.settled)
+            })
     }
 
     /// The captain a thread belongs to.

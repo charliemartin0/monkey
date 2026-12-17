@@ -158,8 +158,13 @@ fn a_live_dispatch_reads_at_the_answers_weight() {
         "the live state word is as loud as the mark beside the attribution");
     let streamed = element(&runtime, "live-dispatch-dispatch-live-text");
     assert_eq!(streamed.text_color, Some(theme::text()), "words being said are cream");
-    let thinking = element(&runtime, "live-dispatch-dispatch-live-thinking-text");
-    assert_eq!(thinking.text_color, Some(theme::muted()), "thinking stays a quiet pre-answer");
+    let thinking = element(&runtime, "live-dispatch-dispatch-live-thinking-caption");
+    assert_eq!(thinking.text_color, Some(theme::muted()), "collapsed thinking stays a quiet pre-answer hint");
+    assert!(
+        runtime.elements().iter().all(|element| element.exiting
+            || element.key.as_deref() != Some("live-dispatch-dispatch-live-thinking-text")),
+        "the thought text waits until the person expands it"
+    );
 }
 
 #[test]

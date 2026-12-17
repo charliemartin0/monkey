@@ -1573,8 +1573,10 @@ fn a_streaming_turn_is_one_block_that_grows_at_a_fixed_top() {
     let first = boxed(&runtime, "entry-e77");
     let first_top = top(&runtime);
     assert!(texts(&runtime).iter().any(|line| line.contains("Holding the soak")), "{:?}", texts(&runtime));
-    assert!(texts(&runtime).iter().any(|line| line == "bash · tail -n 200 /var/log/queue/soak.err"),
-        "the tool in flight is one line: {:?}", texts(&runtime));
+    assert!(texts(&runtime).iter().any(|line| line == "bash × 1"),
+        "the tool in flight is one compact count: {:?}", texts(&runtime));
+    assert!(texts(&runtime).iter().all(|line| !line.contains("tail -n 200")),
+        "per-call detail waits behind the summary: {:?}", texts(&runtime));
     assert!(boxed(&runtime, "composer-meta")[3] > 0.0, "context and queue ride the composer");
     assert!(texts(&runtime).iter().any(|line| line == "Context 94% · 3 queued"), "{:?}", texts(&runtime));
 
@@ -1873,6 +1875,17 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.live_row().is_some());
 
+    let shown = texts(&runtime);
+    assert!(
+        shown.iter().any(|line| line == "bash × 1"),
+        "the live call is summarised as one count: {shown:?}"
+    );
+    assert!(
+        shown.iter().all(|line| !line.contains("Show all 1000")),
+        "the per-call detail waits behind the summary: {shown:?}"
+    );
+    click(&mut runtime, "entry-e77-tools-header");
+    settle(&mut runtime);
     let shown = texts(&runtime);
     assert!(
         shown.iter().any(|line| line == "… 997 lines above · Show all 1000"),

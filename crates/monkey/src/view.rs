@@ -8,13 +8,19 @@
 //! with its own sigil and a muted name. The body stays cream on the one column edge.
 
 use rune::tok::motion;
-use rune::{Cx, El, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
+use rune::{Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{
     AskView, CaptainView, EntryView, IssueView, Page, PartView, State, Status, ThreadView,
     TurnState, UpdateNotice,
 };
 use crate::theme;
+
+/// A disclosure's fold: Rune's snap spring (0.25 s, no bounce) — ease-out and interruptible,
+/// with a soft feather while its edge moves.
+const FOLD_FEATHER: f32 = 12.0;
+/// The word fade Rune's streaming edge uses: new thought words ease in over a tenth of a second.
+const WORD_FADE: f32 = rune::edge::FEATHER.word_fade;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
@@ -1406,7 +1412,7 @@ fn thread(s: &State) -> El {
 }
 
 fn transcript(s: &State) -> El {
-    let mut entries = col().key("entries").w_full().gap(theme::TURN_GAP);
+    let mut entries = col().key("entries").w_full().gap(theme::TURN_GAP).growth(GrowthSpec::default());
     // The page title belongs to the content: the root's conversation is the wordmark, and any
     // other conversation is named by its bot, so a page with the rail closed still says where
     // the person is. The name is the daemon's; nothing is derived from an id.
@@ -1481,7 +1487,9 @@ fn transcript(s: &State) -> El {
     let captain = s.shown_captain();
     let author = captain.map(|captain| captain.name.clone());
     let bot_id = captain.map(|captain| captain.id.clone());
-    for (index, entry) in said.iter().enumerate() {
+    let mut index = 0;
+    while index < said.len() {
+        let entry = &said[index];
         let journal = entry.parts.iter().find_map(|part| match part {
             PartView::WorkJournal { work, state: Some(state), result } =>
                 Some((work, state, result)),
@@ -1491,6 +1499,7 @@ fn transcript(s: &State) -> El {
             let superseded = said[index + 1..].iter().any(|later| later.parts.iter().any(|part| {
                 matches!(part, PartView::WorkJournal { work: other, state: Some(_), .. } if other == work)
             }));
+            index += 1;
             if superseded || (s.dispatch_work_live(work)
                 && !matches!(state.as_str(), "settled" | "failed" | "cancelled")) {
                 continue;
@@ -1507,9 +1516,24 @@ fn transcript(s: &State) -> El {
                 ..Default::default()
             };
             entries = entries.child(dispatch_block(s, &format!("journal-work-{work}"), &dispatch));
-        } else {
-            entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
+            continue;
         }
+        if tool_run_entry(entry) {
+            let start = index;
+            while index < said.len() && tool_run_entry(&said[index]) {
+                index += 1;
+            }
+            entries = entries.child(tool_group_block(
+                s,
+                shown,
+                &said[start..index],
+                author.as_deref(),
+                bot_id.as_deref(),
+            ));
+            continue;
+        }
+        entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
+        index += 1;
     }
     // The reply in flight follows the transcript. It is never drawn in place of a person's row:
     // that row stays in `said` until the store's own copy replaces it.
@@ -1597,11 +1621,15 @@ fn entry_block(
     let running = live && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
     let signed = person || captain;
     let mut block = col().key(format!("entry-{}", entry.id)).w_full();
+    if entry.parts.iter().any(|part| matches!(part, PartView::Tool { .. })) {
+        block = block.fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
+    }
     if captain {
         block = block.child(attribution(s, entry, author, bot_id, live, running));
     } else if person {
         block = block.child(you_line(&format!("entry-{}", entry.id)));
     }
+    let mut tools_drawn = false;
     for (index, part) in entry.parts.iter().enumerate() {
         if matches!(part, PartView::WorkJournal { .. }) {
             continue;
@@ -1632,8 +1660,24 @@ fn entry_block(
             dispatch_block(s, &key, dispatch)
         } else {
             match part {
-                PartView::Tool { command, output, .. } => {
-                    crate::parts::tool(&key, command, output, s.tool_expanded(&key), true)
+                PartView::Tool { .. } => {
+                    if tools_drawn {
+                        continue;
+                    }
+                    let counts = crate::state::tool_counts(entry.parts.iter().filter_map(|part| match part {
+                        PartView::Tool { name, .. } if dispatch_id(part).is_none() => Some(name.as_str()),
+                        _ => None,
+                    }));
+                    if counts.is_empty() {
+                        continue;
+                    }
+                    tools_drawn = true;
+                    let tools_key = format!("entry-{}-tools", entry.id);
+                    let rows_key = format!("{tools_key}-rows");
+                    let refs = [entry];
+                    tool_activity_stack(s, &tools_key, &counts, || {
+                        stored_group_detail(s, &refs, &rows_key)
+                    })
                 }
                 other => crate::parts::draw(other, &key),
             }
@@ -1673,7 +1717,8 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         .map(|bot| bot.name.as_str()).unwrap_or(&dispatch.bot);
     // The status line and, once settled, the summary stay tight. Each later group — paths,
     // findings, the report, where the questions went — is separated by air, not a mark.
-    let mut block = col().key(key.to_string()).w_full().gap(16.0);
+    let mut block = col().key(key.to_string()).w_full().gap(16.0)
+        .fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
     let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
     let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0)
         .child(dispatch_eyebrow(s, key, &dispatch.bot, &dispatch.project,
@@ -1697,13 +1742,28 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
             lead = lead.child(text(progress.text.clone()).key(format!("{key}-progress"))
                 .font(theme::BODY).color(theme::muted()).w_full().wrap());
         }
-        let mut tools = col().key(format!("{key}-progress-tools")).w_full().gap(2.0);
-        for (index, tool) in progress.tools.iter().enumerate() {
-            tools = tools.child(text(tool.clone()).key(format!("{key}-progress-tool-{index}"))
-                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
-        }
-        if !progress.tools.is_empty() {
-            lead = lead.child(tools);
+        let counts = crate::state::tool_counts(progress.tools.iter().map(String::as_str));
+        if !counts.is_empty() {
+            let tools_key = format!("{key}-progress-tools");
+            let rows_key = format!("{tools_key}-rows");
+            let tools = progress.tools.clone();
+            let progress_key = key.to_string();
+            lead = lead.child(
+                growth_stack(&format!("{tools_key}-stack")).child(tool_activity_row(
+                    s,
+                    &tools_key,
+                    &counts,
+                    || {
+                        let mut detail = col().key(rows_key).w_full().gap(2.0);
+                        for (index, tool) in tools.iter().enumerate() {
+                            detail = detail.child(text(tool.clone())
+                                .key(format!("{progress_key}-progress-tool-{index}"))
+                                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+                        }
+                        detail
+                    },
+                )),
+            );
         }
     }
     let Some(result) = &dispatch.result else { return block.child(lead) };
@@ -1988,33 +2048,245 @@ fn work_block(s: &State, row: &crate::state::LiveWorkRow, index: usize) -> El {
     } else {
         format!("live-work-{index}")
     };
-    let mut block = match &row.work {
+    match &row.work {
         Some(id) => dispatch_work_block(s, row, &base, id),
         None => turn_work_block(s, row, &base),
+    }
+}
+
+/// A growth stack whose rows glide independently: every row below it can keep its own keyed
+/// height while its neighbours are positioned by the presented heights.
+fn growth_stack(key: &str) -> El {
+    col().key(key.to_string()).w_full().growth(GrowthSpec::default())
+}
+
+/// A disclosure row that folds open and shut on the snap spring (0.25 s, no bounce),
+/// keeping velocity when a toggle reverses it mid-flight. The caller places it in a growth
+/// stack.
+fn fold_row(key: &str) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+}
+
+/// The clickable header of a disclosure: a caret, a muted caption, and a focus ring. The
+/// header is held on screen across the fold so its top never moves.
+fn disclosure_header(
+    header_key: &str,
+    toggle_key: &str,
+    open: bool,
+    label: String,
+    caption_key: &str,
+    caption: String,
+) -> El {
+    let press_toggle = toggle_key.to_string();
+    let press_hold = header_key.to_string();
+    let key_toggle = toggle_key.to_string();
+    let key_hold = header_key.to_string();
+    row()
+        .key(header_key.to_string())
+        .w_full()
+        .min_h(20.0)
+        .gap(4.0)
+        .center_y()
+        .role("button")
+        .label(label)
+        .expanded(open)
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            s.toggle_tool(&press_toggle);
+            tx.keep_on_screen(press_hold.clone());
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_tool(&key_toggle);
+                tx.keep_on_screen(key_hold.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .child(caret(open).key(format!("{header_key}-caret")))
+        .child(
+            text(caption)
+                .key(caption_key.to_string())
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+/// The summary line for a tool run: one count per real tool name, in first-seen order.
+fn activity_counts_line(counts: &[(String, usize)]) -> String {
+    counts
+        .iter()
+        .map(|(name, count)| format!("{name} × {count}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// One compact tool-activity row: counts per real tool kind while collapsed, with the
+/// per-call detail behind the disclosure when expanded.
+fn tool_activity_row(
+    s: &State,
+    key: &str,
+    counts: &[(String, usize)],
+    detail: impl FnOnce() -> El,
+) -> El {
+    let open = s.tool_expanded(key);
+    let summary = activity_counts_line(counts);
+    let label = format!("Tool calls: {summary}");
+    let mut fold = fold_row(key).child(disclosure_header(
+        &format!("{key}-header"),
+        key,
+        open,
+        label,
+        &format!("{key}-counts"),
+        summary,
+    ));
+    if open {
+        fold = fold.child(
+            col()
+                .key(format!("{key}-detail"))
+                .w_full()
+                .pt(6.0)
+                .child(detail()),
+        );
+    }
+    fold
+}
+
+/// A standalone tool-activity summary: its own growth stack so the detail folds smoothly
+/// even when the summary sits inside a plain column.
+fn tool_activity_stack(
+    s: &State,
+    key: &str,
+    counts: &[(String, usize)],
+    detail: impl FnOnce() -> El,
+) -> El {
+    growth_stack(&format!("{key}-stack")).child(tool_activity_row(s, key, counts, detail))
+}
+
+/// What the model is thinking: collapsed by default to a quiet muted hint that carries only
+/// the word count. Expanding reveals muted lead prose whose new words fade in as they stream.
+fn thinking_row(s: &State, key: &str, thinking: &str) -> El {
+    let open = s.tool_expanded(key);
+    let words = thinking.split_whitespace().count();
+    let words_label = if words == 1 {
+        "1 word".to_string()
+    } else {
+        format!("{words} words")
     };
-    if row.text.trim().is_empty() && row.tools.is_empty()
-        && row.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref()).is_none()
-    {
-        let mut details = Vec::new();
-        if let Some(steps) = row.steps {
-            details.push(format!("{steps} steps"));
+    let caption = format!("Thinking · {words_label}");
+    let label = if open {
+        "Hide thinking".to_string()
+    } else {
+        format!("Show thinking, {words_label}")
+    };
+    let mut fold = fold_row(key).child(disclosure_header(
+        &format!("{key}-header"),
+        key,
+        open,
+        label,
+        &format!("{key}-caption"),
+        caption,
+    ));
+    if open {
+        fold = fold.child(
+            text(thinking.to_string())
+                .key(format!("{key}-text"))
+                .font(theme::LEAD)
+                .color(theme::muted())
+                .w_full()
+                .wrap()
+                .reveal(WORD_FADE)
+                .pt(2.0),
+        );
+    }
+    fold
+}
+
+/// One stored tool run's detail: each real call as it was stored, with its tail clamp still
+/// openable. The original part keys are kept.
+fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El {
+    let mut detail = col().key(rows_key.to_string()).w_full().gap(10.0);
+    for entry in entries {
+        for (index, part) in entry.parts.iter().enumerate() {
+            if let PartView::Tool { command, output, .. } = part {
+                if dispatch_id(part).is_some() {
+                    continue;
+                }
+                let key = format!("part-{}-{}", entry.id, index);
+                detail = detail.child(crate::parts::tool(
+                    &key,
+                    command,
+                    output,
+                    s.tool_expanded(&key),
+                    true,
+                ));
+            }
         }
-        if let Some(tool) = row.last_tool.as_deref().filter(|tool| !tool.is_empty()) {
-            details.push(tool.to_string());
-        }
-        if let Some(at) = row.last_activity.as_deref().filter(|at| !at.is_empty()) {
-            details.push(at.to_string());
-        }
-        if !details.is_empty() {
-            block = block.child(text(details.join(" · ")).key(format!("{base}-snapshot"))
-                .font(theme::SMALL).color(theme::muted()).w_full().wrap().mt(theme::ATTR_GAP));
-        }
+    }
+    detail
+}
+
+/// Whether an entry is one stored tool call that can join a run: a captain's tool-only entry
+/// that is not a dispatch attachment.
+fn tool_run_entry(entry: &EntryView) -> bool {
+    entry.role == "captain"
+        && !entry.parts.is_empty()
+        && entry.parts
+            .iter()
+            .all(|part| matches!(part, PartView::Tool { .. }) && dispatch_id(part).is_none())
+}
+
+/// A contiguous run of stored tool calls: one attribution line and one compact activity
+/// summary carrying frozen counts. The calls stay available behind the disclosure.
+fn tool_group_block(
+    s: &State,
+    shown: Option<&ThreadView>,
+    entries: &[EntryView],
+    author: Option<&str>,
+    bot_id: Option<&str>,
+) -> El {
+    let group_key = format!("tool-group-{}", entries[0].id);
+    let tools_key = format!("{group_key}-tools");
+    let rows_key = format!("{tools_key}-rows");
+    let live = shown.is_some_and(|thread| entries.iter().any(|entry| entry.id == thread.live.entry));
+    let running = live && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
+    let counts = crate::state::tool_counts(entries.iter().flat_map(|entry| entry.parts.iter()).filter_map(|part| match part {
+        PartView::Tool { name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    let refs: Vec<&EntryView> = entries.iter().collect();
+    let mut block = col()
+        .key(group_key.clone())
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+        .child(activity_line(s, &group_key, author, bot_id, live, running));
+    if !counts.is_empty() {
+        block = block.child(
+            growth_stack(&format!("{group_key}-stack"))
+                .pt(theme::ATTR_GAP)
+                .child(tool_activity_row(s, &tools_key, &counts, || {
+                    stored_group_detail(s, &refs, &rows_key)
+                })),
+        );
     }
     block
 }
 
 /// The conversation's own turn in flight: the bot's attribution with the breathing mark,
-/// what it is thinking, the words so far, and the tool calls in flight.
+/// what it is thinking, the words so far, and the one compact tool-activity summary.
 ///
 /// The wire names the entry this turn is writing into, and the store writes the same words
 /// under that id, so the block carries the entry's own keys: what streams and what settles
@@ -2024,14 +2296,9 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
     let captain = s.shown_captain();
     let author = captain.map(|captain| captain.name.clone());
     let bot_id = captain.map(|captain| captain.id.clone());
-    let mut block = col()
-        .key(base.to_string())
-        .w_full()
-        .child(activity_line(s, base, author.as_deref(), bot_id.as_deref(), true, row.running));
-    let mut followed = false;
+    let mut rows: Vec<El> = Vec::new();
     if !row.thinking.trim().is_empty() {
-        block = block.child(thinking_block(&format!("{base}-thinking"), &row.thinking, theme::ATTR_GAP));
-        followed = true;
+        rows.push(thinking_row(s, &format!("{base}-thinking"), &row.thinking));
     }
     if !row.text.trim().is_empty() {
         // The words sit where the stored entry's first part sits, under the same key.
@@ -2040,28 +2307,58 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
         } else {
             format!("part-{}-0", row.entry)
         };
-        let gap = if followed { theme::PART_GAP } else { theme::ATTR_GAP };
-        block = block.child(
-            text(row.text.clone())
-                .key(key)
-                .font(theme::BODY)
-                .color(theme::text())
-                .w_full()
-                .wrap()
-                .mt(gap),
+        rows.push(
+            fold_row(&format!("{base}-text-row")).child(
+                text(row.text.clone())
+                    .key(key)
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            ),
         );
-        followed = true;
     }
-    for (index, tool) in row.tools.iter().enumerate() {
-        block = block.child(live_tool_row(s, row, tool, index, &mut followed));
+    let counts = crate::state::tool_counts(row.tools.iter().map(|tool| tool.name.as_str()));
+    if !counts.is_empty() {
+        let tools_key = format!("{base}-tools");
+        let rows_key = format!("{tools_key}-rows");
+        rows.push(tool_activity_row(s, &tools_key, &counts, || {
+            live_tools_detail(s, row, &row.tools, &rows_key)
+        }));
+    }
+    if let Some(details) = row_snapshot(row) {
+        rows.push(
+            fold_row(&format!("{base}-snapshot-row")).child(
+                text(details)
+                    .key(format!("{base}-snapshot"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            ),
+        );
+    }
+    let mut block = col()
+        .key(base.to_string())
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+        .child(activity_line(s, base, author.as_deref(), bot_id.as_deref(), true, row.running));
+    if !rows.is_empty() {
+        block = block.child(
+            growth_stack(&format!("{base}-stack"))
+                .pt(theme::ATTR_GAP)
+                .gap(theme::PART_GAP)
+                .children(rows),
+        );
     }
     block
 }
 
 /// A dispatch in flight: the same eyebrow its settled record will carry, then the child's
-/// own thinking, the text it has streamed, and the tools it is running. This is the
-/// dispatch's progress, not transcript history; once the work settles the record's group
-/// takes its place with the typed result.
+/// own thinking, the text it has streamed, and the one compact tool-activity summary. This
+/// is the dispatch's progress, not transcript history; once the work settles the record's
+/// group takes its place with the typed result.
 fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, id: &str) -> El {
     let (bot, project, state, danger) = match &row.dispatch {
         Some(dispatch) => (
@@ -2077,56 +2374,120 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
             false,
         ),
     };
-    let mut block = col()
-        .key(base.to_string())
+    let mut head = col()
+        .key(format!("{base}-head"))
         .w_full()
+        .gap(theme::ATTR_GAP)
         .child(dispatch_eyebrow(s, base, bot, project, dispatch_state(state), danger, true));
     if let Some(meta) = dispatch_meta(s, id, base) {
-        block = block.child(meta.mt(theme::ATTR_GAP));
+        head = head.child(meta);
     }
-    let mut followed = false;
+    let mut rows: Vec<El> = Vec::new();
     if !row.thinking.trim().is_empty() {
-        block = block.child(thinking_block(&format!("{base}-thinking"), &row.thinking, theme::ATTR_GAP));
-        followed = true;
+        rows.push(thinking_row(s, &format!("{base}-thinking"), &row.thinking));
     }
     let progress = row.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref());
     let streamed_text = progress.map_or(row.text.as_str(), |progress| progress.text.as_str());
     if !streamed_text.trim().is_empty() {
-        let gap = if followed { theme::PART_GAP } else { theme::ATTR_GAP };
-        block = block.child(
-            text(streamed_text.to_string())
-                .key(format!("{base}-text"))
-                .font(theme::BODY)
-                .color(theme::text())
-                .w_full()
-                .wrap()
-                .mt(gap),
+        rows.push(
+            fold_row(&format!("{base}-text-row")).child(
+                text(streamed_text.to_string())
+                    .key(format!("{base}-text"))
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            ),
         );
-        followed = true;
     }
     if let Some(progress) = progress {
-        for (index, tool) in progress.tools.iter().enumerate() {
-            let gap = if followed { theme::PART_GAP } else { theme::ATTR_GAP };
-            followed = true;
-            block = block.child(text(tool.clone()).key(format!("{base}-progress-tool-{index}"))
-                .font(theme::SMALL).color(theme::muted()).w_full().wrap().mt(gap));
+        let counts = crate::state::tool_counts(progress.tools.iter().map(String::as_str));
+        if !counts.is_empty() {
+            let tools_key = format!("{base}-progress-tools");
+            let rows_key = format!("{tools_key}-rows");
+            let tools = progress.tools.clone();
+            let progress_base = base.to_string();
+            rows.push(tool_activity_row(s, &tools_key, &counts, || {
+                let mut detail = col().key(rows_key).w_full().gap(2.0);
+                for (index, tool) in tools.iter().enumerate() {
+                    detail = detail.child(
+                        text(tool.clone())
+                            .key(format!("{progress_base}-progress-tool-{index}"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .w_full()
+                            .wrap(),
+                    );
+                }
+                detail
+            }));
         }
     } else {
-        for (index, tool) in row.tools.iter().enumerate() {
-            block = block.child(live_tool_row(s, row, tool, index, &mut followed));
+        let counts = crate::state::tool_counts(row.tools.iter().map(|tool| tool.name.as_str()));
+        if !counts.is_empty() {
+            let tools_key = format!("{base}-tools");
+            let rows_key = format!("{tools_key}-rows");
+            rows.push(tool_activity_row(s, &tools_key, &counts, || {
+                live_tools_detail(s, row, &row.tools, &rows_key)
+            }));
         }
+    }
+    if let Some(details) = row_snapshot(row) {
+        rows.push(
+            fold_row(&format!("{base}-snapshot-row")).child(
+                text(details)
+                    .key(format!("{base}-snapshot"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            ),
+        );
+    }
+    let mut block = col()
+        .key(base.to_string())
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+        .child(head);
+    if !rows.is_empty() {
+        block = block.child(
+            growth_stack(&format!("{base}-stack"))
+                .pt(theme::ATTR_GAP)
+                .gap(theme::PART_GAP)
+                .children(rows),
+        );
     }
     block
 }
 
-/// One tool call in a live row: its identity and the tail it has printed. It is drawn under
-/// the row's own attribution, after whatever came before it.
-fn live_tool_row(
+/// The quiet snapshot line a live row shows before it has streamed any words or tools.
+fn row_snapshot(row: &crate::state::LiveWorkRow) -> Option<String> {
+    if !row.text.trim().is_empty()
+        || !row.tools.is_empty()
+        || row.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref()).is_some()
+    {
+        return None;
+    }
+    let mut details = Vec::new();
+    if let Some(steps) = row.steps {
+        details.push(format!("{steps} steps"));
+    }
+    if let Some(tool) = row.last_tool.as_deref().filter(|tool| !tool.is_empty()) {
+        details.push(tool.to_string());
+    }
+    if let Some(at) = row.last_activity.as_deref().filter(|at| !at.is_empty()) {
+        details.push(at.to_string());
+    }
+    (!details.is_empty()).then(|| details.join(" · "))
+}
+
+/// One tool call in a live row's expanded detail: its identity and the tail it has printed.
+fn live_tool_el(
     s: &State,
     row: &crate::state::LiveWorkRow,
     tool: &crate::state::LiveToolView,
     index: usize,
-    followed: &mut bool,
 ) -> El {
     let line = if tool.name.is_empty() {
         tool.summary.clone()
@@ -2144,8 +2505,6 @@ fn live_tool_row(
     // calls, so only the bot's own turn opens a call's full output.
     let interactive = row.work.is_none() && !tool.call.is_empty();
     let opened = interactive && s.live_expanded(&tool.call);
-    let gap = if *followed { theme::PART_GAP } else { theme::ATTR_GAP };
-    *followed = true;
     let press = interactive.then_some(tool.call.as_str());
     match (opened, interactive.then(|| s.live_output(&tool.call)).flatten()) {
         // Opened and answered: the whole output, grown in place beside the tail's top.
@@ -2168,32 +2527,20 @@ fn live_tool_row(
             opened,
         ),
     }
-    .mt(gap)
 }
 
-/// What the model is thinking, before it says anything: a quiet caption over muted prose, so
-/// it reads as thinking and never as the answer. It lives only inside the live row, so it is
-/// gone the moment the turn settles.
-fn thinking_block(key: &str, thinking: &str, gap: f32) -> El {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .gap(2.0)
-        .mt(gap)
-        .child(
-            text("THINKING")
-                .key(format!("{key}-caption"))
-                .font(theme::CAPTION)
-                .color(theme::muted()),
-        )
-        .child(
-            text(thinking.to_string())
-                .key(format!("{key}-text"))
-                .font(theme::LEAD)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        )
+/// The expanded detail of a live row's tools: each call's identity and tail, in order.
+fn live_tools_detail(
+    s: &State,
+    row: &crate::state::LiveWorkRow,
+    tools: &[crate::state::LiveToolView],
+    rows_key: &str,
+) -> El {
+    let mut detail = col().key(rows_key.to_string()).w_full().gap(10.0);
+    for (index, tool) in tools.iter().enumerate() {
+        detail = detail.child(live_tool_el(s, row, tool, index));
+    }
+    detail
 }
 
 /// A bullet that hangs: the mark muted, the words where they belong.

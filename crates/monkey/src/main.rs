@@ -105,6 +105,10 @@ const SCENES: &[Scene] = &[
     ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
     ("bot-conversation-closed", monkey::demo::bot_conversation_closed_scene),
     ("thinking-fixture", monkey::demo::thinking_fixture_scene),
+    ("busy-tools-fixture", monkey::demo::busy_tools_fixture_scene),
+    ("busy-tools-open-fixture", monkey::demo::busy_tools_open_fixture_scene),
+    ("tool-counting-fixture", monkey::demo::tool_counting_fixture_scene),
+    ("thinking-stream-fixture", monkey::demo::thinking_stream_fixture_scene),
     ("dispatch-progress-fixture", monkey::demo::dispatch_progress_fixture_scene),
     ("dispatch-journal-fixture", monkey::demo::dispatch_journal_fixture_scene),
     ("dispatch-running", monkey::demo::dispatch_running_scene),
@@ -221,7 +225,13 @@ fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if changed {
-        tx.instant();
+        // A streaming change keeps motion: appended thoughts and growing rows ease in
+        // instead of landing whole on every poll. Everything else stays immediate.
+        if state.streaming() {
+            tx.animated();
+        } else {
+            tx.instant();
+        }
     }
     changed
 }

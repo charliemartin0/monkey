@@ -45,16 +45,42 @@ fn shown(runtime: &Runtime<State>) -> String {
         .join("\n")
 }
 
-/// The model's thinking is its own block: a quiet caption over muted prose, above the answer,
-/// in the live row that streams. The answer stays cream and body-sized, so the two never read
-/// as one voice.
+fn click(runtime: &mut Runtime<State>, key: &str) {
+    runtime.click(key);
+    runtime.frame(0.0);
+}
+
+fn settle(runtime: &mut Runtime<State>) {
+    for _ in 0..30 {
+        runtime.frame(0.05);
+    }
+}
+
+/// The model's thinking starts collapsed to a quiet muted hint that there is thinking — its
+/// word count, never the thought text. Expanding shows muted lead prose above the answer; the
+/// answer stays cream and body-sized, so the two never read as one voice.
 #[test]
 fn thinking_reads_as_thinking_and_never_as_the_answer() {
-    let runtime = scene(demo::thinking_fixture_scene);
+    let mut runtime = scene(demo::thinking_fixture_scene);
     let caption = element(&runtime, "entry-live-answer-thinking-caption");
-    assert_eq!(caption.text.as_deref(), Some("THINKING"));
+    assert_eq!(caption.text.as_deref(), Some("Thinking · 24 words"));
     assert_eq!(caption.text_color, Some(theme::muted()));
+    let header = element(&runtime, "entry-live-answer-thinking-header");
+    assert_eq!(header.expanded, Some(false), "thinking starts collapsed");
+    assert_eq!(header.role, "button");
+    assert!(!drawn(&runtime, "entry-live-answer-thinking-text"), "the thought text waits behind the hint");
+    assert!(
+        !shown(&runtime).contains("eviction pool saturates"),
+        "collapsed thinking never draws the thought itself"
+    );
 
+    click(&mut runtime, "entry-live-answer-thinking-header");
+    settle(&mut runtime);
+    assert_eq!(
+        element(&runtime, "entry-live-answer-thinking-header").expanded,
+        Some(true),
+        "the header opens the thinking"
+    );
     let thinking = element(&runtime, "entry-live-answer-thinking-text");
     assert_eq!(thinking.text_color, Some(theme::muted()), "palette-muted, not answer ink");
     assert_eq!(
@@ -77,11 +103,14 @@ fn thinking_reads_as_thinking_and_never_as_the_answer() {
     assert!(drawn(&runtime, "entry-live-answer-mark"), "the live row keeps its breathing mark");
 }
 
-/// Thinking is a live field: once the turn settles the row is gone, and with it the caption
+/// Thinking is a live field: once the turn settles the row is gone, and with it the hint
 /// and the muted prose. Nothing of it is left in the transcript.
 #[test]
 fn thinking_is_gone_once_the_turn_settles() {
     let mut runtime = scene(demo::thinking_fixture_scene);
+    click(&mut runtime, "entry-live-answer-thinking-header");
+    settle(&mut runtime);
+    assert!(drawn(&runtime, "entry-live-answer-thinking-text"));
     runtime.update(|state, tx| {
         let thread = state
             .snapshot
@@ -100,9 +129,10 @@ fn thinking_is_gone_once_the_turn_settles() {
     });
     runtime.frame(0.05);
 
+    assert!(!drawn(&runtime, "entry-live-answer-thinking-header"));
     assert!(!drawn(&runtime, "entry-live-answer-thinking-caption"));
     assert!(!drawn(&runtime, "entry-live-answer-thinking-text"));
-    assert!(!shown(&runtime).contains("THINKING"), "no thinking is left behind");
+    assert!(!shown(&runtime).contains("Thinking ·"), "no thinking is left behind");
     assert!(shown(&runtime).contains("The answer, settled."), "the stored turn is the truth");
 }
 
@@ -117,6 +147,18 @@ fn thinking_and_tools_show_before_any_answer_text() {
         tx.instant();
     });
     runtime.frame(0.05);
+    assert_eq!(
+        element(&runtime, "entry-live-answer-tools-counts").text.as_deref(),
+        Some("bash × 1"),
+        "the call in flight is one compact count"
+    );
+    assert!(!drawn(&runtime, "entry-live-answer-thinking-text"), "collapsed by default");
+    assert!(!drawn(&runtime, "live-tool-call-soak-command"), "per-call detail waits behind the summary");
+    assert!(!drawn(&runtime, "part-live-answer-0"));
+
+    click(&mut runtime, "entry-live-answer-thinking-header");
+    click(&mut runtime, "entry-live-answer-tools-header");
+    settle(&mut runtime);
     assert!(drawn(&runtime, "entry-live-answer-thinking-text"));
     assert!(drawn(&runtime, "live-tool-call-soak-command"));
     assert!(!drawn(&runtime, "part-live-answer-0"));
@@ -177,7 +219,7 @@ fn settled_journal_result_is_one_unit_even_with_a_stale_live_snapshot() {
 /// record's group steps aside while the work is live, so one dispatch is never said twice.
 #[test]
 fn a_running_dispatch_is_its_own_live_row_with_the_childs_words_and_tools() {
-    let runtime = scene(demo::dispatch_progress_fixture_scene);
+    let mut runtime = scene(demo::dispatch_progress_fixture_scene);
     let turn = element(&runtime, "entry-live-turn");
     let dispatch = element(&runtime, "live-dispatch-dispatch-live");
     assert!(
@@ -207,10 +249,29 @@ fn a_running_dispatch_is_its_own_live_row_with_the_childs_words_and_tools() {
         Some(theme::muted()),
         "the dispatch's own identity is the quiet part of its eyebrow"
     );
+    let thinking = element(&runtime, "live-dispatch-dispatch-live-thinking-caption");
+    assert!(thinking.text.as_deref().is_some_and(|line| line.starts_with("Thinking · ")), "thinking starts as a quiet hint");
+    assert_eq!(thinking.text_color, Some(theme::muted()));
+    assert!(!drawn(&runtime, "live-dispatch-dispatch-live-thinking-text"), "the dispatch's thoughts start collapsed");
+    assert_eq!(
+        element(&runtime, "live-dispatch-dispatch-live-progress-tools-counts").text.as_deref(),
+        Some("read × 1 · grep × 1"),
+        "one count per tool name the record names"
+    );
+    assert!(
+        !drawn(&runtime, "live-dispatch-dispatch-live-progress-tool-0"),
+        "per-call detail waits collapsed"
+    );
+    click(&mut runtime, "live-dispatch-dispatch-live-progress-tools-header");
+    settle(&mut runtime);
     assert_eq!(
         element(&runtime, "live-dispatch-dispatch-live-progress-tool-0").text.as_deref(),
         Some("read"),
         "the running tool's identity, without arguments"
+    );
+    assert_eq!(
+        element(&runtime, "live-dispatch-dispatch-live-progress-tool-1").text.as_deref(),
+        Some("grep")
     );
     assert!(!drawn(&runtime, "dispatch-dispatch-live"), "the record is not drawn twice");
 }
@@ -277,7 +338,21 @@ fn a_record_only_progress_still_says_what_the_dispatch_is_doing() {
         Some("Reading crates/queue/src/retry.rs and the worker.")
     );
     assert_eq!(
+        element(&runtime, "dispatch-dispatch-live-progress-tools-counts").text.as_deref(),
+        Some("read × 1 · grep × 1")
+    );
+    assert!(
+        !drawn(&runtime, "dispatch-dispatch-live-progress-tool-0"),
+        "the progress detail waits behind the summary"
+    );
+    click(&mut runtime, "dispatch-dispatch-live-progress-tools-header");
+    settle(&mut runtime);
+    assert_eq!(
         element(&runtime, "dispatch-dispatch-live-progress-tool-0").text.as_deref(),
         Some("read")
+    );
+    assert_eq!(
+        element(&runtime, "dispatch-dispatch-live-progress-tool-1").text.as_deref(),
+        Some("grep")
     );
 }
