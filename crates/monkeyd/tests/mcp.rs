@@ -358,9 +358,23 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     );
 
     // --- the journal entry in the executing bot's thread ---------------------
-    let journal = mcp.call(
-        "bots_thread_get",
-        json!({ "bot": project_bot, "thread": bot_thread }),
+    // The daemon writes the settled journal entry just after the dispatch
+    // record settles, so the journal is read until the settlement lands.
+    let journal = until(
+        "the settled journal entry in the executing bot's thread",
+        || {
+            mcp.call(
+                "bots_thread_get",
+                json!({ "bot": project_bot, "thread": bot_thread }),
+            )
+        },
+        |journal| {
+            journal["entries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["work"] == dispatch_id && entry["work_state"] == "settled")
+            })
+        },
     );
     let entries = journal["entries"].as_array().unwrap();
     let states: Vec<&str> = entries
@@ -391,9 +405,15 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
             .any(|entry| entry["role"] == "person" && entry["work"] == dispatch_id),
         "the assignment itself heads the journal"
     );
-    let settled_live = mcp.call(
-        "bots_thread_live",
-        json!({ "bot": project_bot, "thread": bot_thread }),
+    let settled_live = until(
+        "the executing thread's works to empty",
+        || {
+            mcp.call(
+                "bots_thread_live",
+                json!({ "bot": project_bot, "thread": bot_thread }),
+            )
+        },
+        |live| live["works"].as_array().is_some_and(Vec::is_empty),
     );
     assert!(settled_live["works"].as_array().is_some_and(Vec::is_empty));
     let remaining = mcp.call(
