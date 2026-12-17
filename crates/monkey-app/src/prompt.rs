@@ -8,9 +8,10 @@
 //!
 //! 1. Who the bot is, one line.
 //! 2. The kind scene (`prompts/root.md`, `project.md`, or `specialist.md`).
-//! 3. The bot's own `AGENTS.md`. The person's rules for this bot. An empty
+//! 3. The bot's roster, read fresh for every turn when it has one.
+//! 4. The bot's own `AGENTS.md`. The person's rules for this bot. An empty
 //!    file adds no section, so it cannot erase the scene.
-//! 4. Charter, `rules.md`, `notes.md`, `crew.md`, then each project-root
+//! 5. Charter, `rules.md`, `notes.md`, `crew.md`, then each project-root
 //!    `AGENTS.md` named with the path it came from.
 //!
 //! The scene files are the text. `prompts/ORDER.md` is the same order for the
@@ -50,6 +51,7 @@ pub fn system_prompt(rules: &BotRules) -> String {
         "\n\nEvery thread you hold belongs to you. You answer the person on it and nothing you cannot see is yours to assume.",
     );
     append_scene(&mut out, &rules.kind);
+    append_roster(&mut out, rules);
     section(&mut out, "Your rules (AGENTS.md)", &rules.agents_md);
     section(&mut out, "Charter", &rules.charter);
     section(&mut out, "Your rules (rules.md)", &rules.rules);
@@ -63,6 +65,29 @@ pub fn system_prompt(rules: &BotRules) -> String {
         );
     }
     out
+}
+
+fn append_roster(out: &mut String, rules: &BotRules) {
+    if rules.roster.is_empty() {
+        return;
+    }
+    let mut body = String::new();
+    for (index, entry) in rules.roster.iter().enumerate() {
+        if index > 0 {
+            body.push('\n');
+        }
+        let scope = if entry.allowed_scope.is_empty() {
+            "none".to_string()
+        } else {
+            entry.allowed_scope.join("; ")
+        };
+        let charter = entry.charter.trim().replace('\n', "\n    ");
+        body.push_str(&format!(
+            "- id: {}\n  name: {}\n  kind: {}\n  allowed scope: {}\n  charter: {}\n",
+            entry.id, entry.name, entry.kind, scope, charter
+        ));
+    }
+    section(out, "Bots you can see", &body);
 }
 
 fn append_scene(out: &mut String, kind: &str) {
@@ -250,5 +275,51 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("You are scout"), "{prompt}");
+    }
+
+    #[test]
+    fn the_roster_names_each_bot_with_its_id_name_kind_charter_and_scope() {
+        let mut rules = rules("project", "Prefer small diffs.");
+        rules.roster = vec![crate::ports::RosterEntry {
+            id: "01mreviewer".into(),
+            name: "reviewer".into(),
+            kind: "specialist".into(),
+            charter: "Reviews diffs.".into(),
+            allowed_scope: vec!["demo [01mdemo] (/home/otter/demo)".into()],
+        }];
+        let prompt = system_prompt(&rules);
+        assert!(prompt.contains("# Bots you can see"), "{prompt}");
+        assert!(prompt.contains("- id: 01mreviewer"), "{prompt}");
+        assert!(prompt.contains("  name: reviewer"), "{prompt}");
+        assert!(prompt.contains("  kind: specialist"), "{prompt}");
+        assert!(prompt.contains("  allowed scope: demo [01mdemo] (/home/otter/demo)"), "{prompt}");
+        assert!(prompt.contains("  charter: Reviews diffs."), "{prompt}");
+        let scene = prompt.find("Work the specific brief").expect("scene");
+        let roster = prompt.find("# Bots you can see").expect("roster");
+        let agents = prompt.find("Prefer small diffs.").expect("agents");
+        assert!(scene < roster && roster < agents, "{prompt}");
+    }
+
+    #[test]
+    fn an_empty_roster_adds_no_section() {
+        let prompt = system_prompt(&rules("specialist", ""));
+        assert!(!prompt.contains("# Bots you can see"), "{prompt}");
+        assert!(prompt.contains("You have no roster and you do not see upward"), "{prompt}");
+        assert!(prompt.contains("report it to the bot that handed you the work"), "{prompt}");
+    }
+
+    #[test]
+    fn every_scene_states_its_visibility_and_reporting() {
+        let root = system_prompt(&rules("root", ""));
+        assert!(root.contains("You see project bots, not specialists"), "{root}");
+        assert!(root.contains("reports back to you"), "{root}");
+
+        let project = system_prompt(&rules("project", ""));
+        assert!(project.contains("You see specialists, not the root bot or other project bots"), "{project}");
+        assert!(project.contains("report it to the bot that handed you the work"), "{project}");
+
+        let specialist = system_prompt(&rules("specialist", ""));
+        assert!(specialist.contains("You have no roster and you do not see upward"), "{specialist}");
+        assert!(specialist.contains("report it to the bot that handed you the work"), "{specialist}");
     }
 }

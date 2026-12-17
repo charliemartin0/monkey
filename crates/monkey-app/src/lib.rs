@@ -18,6 +18,6 @@ pub use ports::{
     Engine, EngineCapabilities, EngineError, EngineEvent, EngineKind, EngineState, EngineStatus,
     GeneratedImage, Image, ImageError, Landing, LandingError, Model, ModelError, OpenedPull,
     ProjectStore, Prompt, PromptLine, PullCheck, PullComment, PullError, PullReader, PullSnapshot,
-    PullView, Root, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent,
-    ThreadRef, Tunables, UseCaseError,
+    PullView, Root, RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError,
+    Subagent, ThreadRef, Tunables, UseCaseError,
 };

@@ -827,6 +827,7 @@ impl ProjectStore for FsStore {
             agents,
             kind: bot.kind().as_str().to_string(),
             agents_md: read_text(&dir.join("AGENTS.md"))?.unwrap_or_default(),
+            roster: Vec::new(),
         })
     }
 

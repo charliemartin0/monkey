@@ -26,8 +26,23 @@ pub struct Root {
     pub name: String,
 }
 
+/// One bot this bot can see in its roster, with what it is and where it may act.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RosterEntry {
+    /// The bot's id, so a parent can name it when handing work over.
+    pub id: String,
+    pub name: String,
+    /// `root`, `project`, or `specialist`.
+    pub kind: String,
+    /// The bot's charter: what it does and what it does not.
+    pub charter: String,
+    /// Every project where the bot may act, as `name [id] (roots)`.
+    pub allowed_scope: Vec<String>,
+}
+
 /// The rules a turn is built from, read fresh for every turn: the bot's own
-/// record and prose, and the project's rules when the thread runs in one.
+/// record and prose, the bots it may see, and the project's rules when the
+/// thread runs in one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotRules {
     /// The bot's name, so the system message says who is answering.
@@ -48,6 +63,9 @@ pub struct BotRules {
     /// The bot's own `AGENTS.md`. Empty when the person has not written one.
     /// Injected after the kind scene, so it wins where the two disagree.
     pub agents_md: String,
+    /// The bots this bot may see, read fresh on every turn. Empty for a
+    /// specialist and when a bot has nothing below it.
+    pub roster: Vec<RosterEntry>,
 }
 
 /// A bot's engine tunables: what its generated agent definition grants a

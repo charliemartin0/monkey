@@ -111,6 +111,20 @@ impl Bot {
         self.kind == BotKind::Root
     }
 
+    /// Whether this bot sees `other` in its roster. Knowledge flows one level
+    /// down only: the root bot sees project bots, a project bot sees
+    /// specialists, and a specialist sees no other bot.
+    pub fn sees_in_roster(&self, other: &Bot) -> bool {
+        if self.id == other.id {
+            return false;
+        }
+        match self.kind {
+            BotKind::Root => other.kind == BotKind::Project,
+            BotKind::Project => other.kind == BotKind::Specialist,
+            BotKind::Specialist => false,
+        }
+    }
+
     /// Whether this bot may act in a project: the root bot everywhere, every
     /// other bot exactly where the project's own list names it.
     pub fn may_act_in(&self, project: &Project) -> bool {
