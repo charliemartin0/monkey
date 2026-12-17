@@ -107,7 +107,10 @@ The rule is layering, not preference:
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
   hold the snapshot, drafts and navigation; `view.rs` draws the window from that
-  state only; `theme.rs` holds the palette and type scale; `parts.rs`,
+  state only, flattening the transcript into keyed rows inside Rune's
+  `El::virtual_rows` window (visible range plus overscan, measured heights by key)
+  and pacing live reply text a character at a time from `state.rs`'s per-row reveal
+  clock; `theme.rs` holds the palette and type scale; `parts.rs`,
   `markdown.rs` and `mermaid.rs` draw transcript parts; `onboarding.rs` implements
   the setup flow; `demo.rs` provides named scenes rendered without a daemon;
   `avatars.rs`, `github.rs`, `release.rs` and `sigil.rs` cover portraits, the

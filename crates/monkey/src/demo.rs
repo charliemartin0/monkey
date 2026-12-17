@@ -1916,6 +1916,196 @@ pub fn palette_scene(state: &mut State) {
     state.open_palette();
 }
 
+
+/// FIXTURE DATA, not the daemon: a long conversation (320 entries) with person turns, varied
+/// prose replies, contiguous tool-call runs and routine lines — the shape a virtualized
+/// timeline must scroll smoothly.
+fn timeline_long_thread() -> ThreadView {
+    let mut entries = vec![EntryView {
+        id: "long-p0".into(),
+        role: "person".into(),
+        parts: vec![PartView::Text("Walk the soak log and tell me what breaks first at 12,000 connections.".into())],
+    }];
+    for round in 0..40usize {
+        entries.push(EntryView {
+            id: format!("long-q-{round}"),
+            role: "person".into(),
+            parts: vec![PartView::Text(format!(
+                "Round {round}: which limit gives way first, and what does the log say about it?"
+            ))],
+        });
+        let prose = match round % 4 {
+            0 => format!("Round {round}. The eviction pool saturates before the retry path does, and the keepalive reaper is two sweeps behind. That is one failing pool against 12,000 descriptors."),
+            1 => format!("Round {round}. Reading the redrive pages now; the drop count moved from 12 to 31 across seven pages, all of them older than the keepalive. No crash was recorded in the soak window."),
+            2 => format!("Round {round}. The enqueue path is where the latency lives: p99 climbed from 190 ms to 3.8 s while p50 stayed at 12 ms. The connection table is the first ceiling the soak names."),
+            _ => format!("Round {round}. Retry backoff converged with bounded jitter after three attempts, so the redrive is not the first failure; the connection table and its keepalive are."),
+        };
+        entries.push(EntryView {
+            id: format!("long-a-{round}"),
+            role: "captain".into(),
+            parts: vec![PartView::Text(prose)],
+        });
+        for (step, (name, summary)) in [
+            ("bash", format!("tail -n 200 /var/log/queue/soak-{round}.err")),
+            ("read", format!("crates/queue/src/retry-{round}.rs")),
+            ("bash", format!("grep -c 'dropped=' /var/log/queue/soak-{round}.err")),
+            ("read", format!("crates/queue/src/worker-{round}.rs")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            entries.push(EntryView {
+                id: format!("long-tool-{round}-{step}"),
+                role: "captain".into(),
+                parts: vec![PartView::Tool {
+                    call: format!("long-call-{round}-{step}"),
+                    name: name.into(),
+                    command: format!("{name} · {summary}"),
+                    output: vec![format!("output line for round {round} step {step}")],
+                    done: true,
+                }],
+            });
+        }
+        entries.push(EntryView {
+            id: format!("long-r-{round}"),
+            role: "routine".into(),
+            parts: vec![PartView::Text(format!("Routine · hourly soak sample {round} recorded"))],
+        });
+    }
+    ThreadView {
+        id: "timeline-long".into(),
+        title: String::new(),
+        entries,
+        live: LiveView::default(),
+    }
+}
+
+/// FIXTURE DATA: the long thread pinned at its top, the first fixture render of the
+/// virtualized timeline's reading position.
+fn attach_long_timeline(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "timeline-long".into();
+    state.rail_open = false;
+    let thread = timeline_long_thread();
+    if let Some(captain) = state.snapshot.captains.iter_mut().find(|captain| captain.id == "quality-lead") {
+        captain.threads.push(thread);
+    } else {
+        state.snapshot.captains.push(CaptainView {
+            id: "quality-lead".into(),
+            name: "Performance Reviews Quarterly Insights".into(),
+            turn: TurnState::Idle,
+            threads: vec![thread],
+        });
+    }
+}
+
+pub fn timeline_long_top_scene(state: &mut State) {
+    attach_long_timeline(state);
+    state.conversation_scrolls.insert("timeline-long".into(), rune::Live::new(0.0));
+}
+
+/// FIXTURE DATA: the same long thread at its bottom, pinned to the newest entry.
+pub fn timeline_long_bottom_scene(state: &mut State) {
+    attach_long_timeline(state);
+    state.conversation_scrolls.insert("timeline-long".into(), rune::Live::new(-1.0));
+}
+
+/// The reply text a streaming frame shows part-way through, and the settled entry keeps
+/// verbatim: one fixture, two states, so the streamed-then-settled pair is the same words.
+pub const REPLY_FIXTURE_TEXT: &str = "The eviction pool saturates first: 12,000 descriptors against a 65-second keepalive, 2,900 of them idle at the peak.\n\nThe retry path is not the ceiling — bounded jitter converges after three attempts — so the soak names the connection table and the keepalive reaper, not the backoff.\n\nNext I will hold the two counts against the staging window and write the limit down with its measured numbers.";
+
+fn reply_fixture_thread(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "reply-fixture".into();
+    state.rail_open = false;
+    let thread = ThreadView {
+        id: "reply-fixture".into(),
+        title: String::new(),
+        entries: vec![EntryView {
+            id: "reply-p".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Which limit gives way first before Friday's release?".into())],
+        }],
+        live: LiveView::default(),
+    };
+    if let Some(captain) = state.snapshot.captains.iter_mut().find(|captain| captain.id == "quality-lead") {
+        captain.turn = TurnState::Working;
+        captain.threads.push(thread);
+    }
+}
+
+/// FIXTURE DATA: the reply mid-stream, its paced prefix part-way through the first paragraph,
+/// with the live row's attribution mark still breathing. The pace clock is pinned so a still
+/// render holds this exact frame.
+pub fn reply_mid_stream_scene(state: &mut State) {
+    reply_fixture_thread(state);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "reply-fixture")
+    {
+        thread.live = LiveView {
+            entry: "reply-live".into(),
+            state: TurnState::Working,
+            streaming: true,
+            works: vec![WorkLive {
+                work: None,
+                entry: "reply-live".into(),
+                thinking: "Hold the eviction count against the keepalive before naming the limit.".into(),
+                text: REPLY_FIXTURE_TEXT.into(),
+                streaming: true,
+                settled: false,
+                ..WorkLive::default()
+            }],
+            ..LiveView::default()
+        };
+    }
+    let chars = REPLY_FIXTURE_TEXT.chars().count();
+    let shown = chars / 3;
+    state.stream_pace.insert(
+        ("reply-fixture".into(), "entry-reply-live".into()),
+        crate::state::StreamPace {
+            target: REPLY_FIXTURE_TEXT.into(),
+            chars,
+            shown,
+            at: 1.0e9,
+            acc: 0.0,
+            active: true,
+            last_seen: 1.0e9,
+        },
+    );
+    state.clock = 1.0e9;
+}
+
+/// FIXTURE DATA: the same reply after settlement — the stored entry under the same id and
+/// keys, with its text rendered identically to the settled transcript.
+pub fn reply_settled_scene(state: &mut State) {
+    reply_fixture_thread(state);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "reply-fixture")
+    {
+        thread.entries.push(EntryView {
+            id: "reply-live".into(),
+            role: "captain".into(),
+            parts: vec![PartView::Text(REPLY_FIXTURE_TEXT.into())],
+        });
+        thread.live = LiveView {
+            entry: "reply-live".into(),
+            state: TurnState::Idle,
+            ..LiveView::default()
+        };
+    }
+    if let Some(captain) = state.snapshot.captains.iter_mut().find(|captain| captain.id == "quality-lead") {
+        captain.turn = TurnState::Idle;
+    }
+}
+
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.
 #[derive(Default)]
 pub struct DemoBackend {
