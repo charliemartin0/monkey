@@ -746,6 +746,28 @@ impl ProjectStore for FsStore {
             .map_err(|error| failed(&path, error))
     }
 
+    fn append_entry_once(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<bool, StoreError> {
+        let path = self.thread_dir(bot, thread)?.join("transcript.jsonl");
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        if read_entries(&path)?.iter().any(|known| known.id() == entry.id()) {
+            return Ok(false);
+        }
+        let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
+            StoreError::Invalid {
+                what: "transcript",
+                why: error.to_string(),
+            }
+        })?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| failed(&path, error))?;
+        file.write_all(format!("{line}\n").as_bytes())
+            .map_err(|error| failed(&path, error))?;
+        Ok(true)
+    }
+
     fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
         let dir = self.ask_dir(&self.thread_dir(bot, thread)?)?;
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;

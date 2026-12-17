@@ -625,6 +625,14 @@ pub trait ProjectStore: Send + Sync {
     /// wake-up that lands while a turn is in flight is never overwritten by the
     /// turn's write.
     fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
+    /// Appends an entry only if its id is absent, atomically in persistent stores.
+    fn append_entry_once(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<bool, StoreError> {
+        if self.thread(bot, thread)?.entries().iter().any(|known| known.id() == entry.id()) {
+            return Ok(false);
+        }
+        self.append_entry(bot, thread, entry)?;
+        Ok(true)
+    }
     /// Stores an ask and its resolution: one file per ask, overwritten as it is answered.
     fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError>;
     fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError>;

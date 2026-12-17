@@ -17,7 +17,7 @@
 //! The scene files are the text. `prompts/ORDER.md` is the same order for the
 //! next reader, and it is not injected.
 
-use monkey_domain::{Entry, Role, Thread};
+use monkey_domain::{Entry, Id, Role, Thread};
 
 use crate::ports::{BotRules, Prompt, PromptLine, Speaker};
 
@@ -150,6 +150,50 @@ pub fn prompt(rules: &BotRules, thread: &Thread) -> Prompt {
         system: system_prompt(rules),
         history: conversation(thread),
     }
+}
+
+/// Parent reports appended since the previous person message, up to the
+/// current person message. Work-tagged routine entries are reports from a
+/// child or a dispatch; system entries and unrelated routine text stay out.
+pub fn new_parent_reports<'a>(thread: &'a Thread, current: &Id) -> Vec<&'a Entry> {
+    let Some(end) = thread
+        .entries()
+        .iter()
+        .position(|entry| entry.id() == current)
+    else {
+        return Vec::new();
+    };
+    let start = thread.entries()[..end]
+        .iter()
+        .rposition(|entry| entry.role() == Role::Person)
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    thread.entries()[start..end]
+        .iter()
+        .filter(|entry| {
+            entry.role() == Role::Routine
+                && (entry.work().is_some() || entry.work_state().is_some())
+        })
+        .collect()
+}
+
+/// What a cached engine has to read with this turn: the new parent reports it
+/// has not seen, followed by the person's message. With no new reports the
+/// person's text is passed through unchanged.
+pub fn session_prompt(reports: &[&Entry], text: &str) -> String {
+    if reports.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::from(
+        "# New parent reports since your last turn\n\nRead these before answering.",
+    );
+    for report in reports {
+        out.push_str("\n\n[routine] ");
+        out.push_str(&entry_text(report));
+    }
+    out.push_str("\n\n");
+    out.push_str(text);
+    out
 }
 
 #[cfg(test)]

@@ -297,6 +297,25 @@ the person, has no transcript the person writes into, and ends forever.
 `DispatchEvent` reports progress, the spawned agent, a `Settled` event carrying the
 typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
 
+At turn assembly the app builds a roster from current bot and project records:
+the root sees project bots, project bots see specialists, and specialists get no
+roster. Entries contain identity, kind, charter and allowed project scope. Every
+turn passes the rebuilt system prompt to `Engine::open`; adapters that keep a
+cached session refresh it, reopening/resuming the engine child when their
+process holds the prompt at spawn time.
+
+A dispatch's handing thread identifies its parent; no additional parent field is
+stored. A terminal dispatch is recorded in that conversation with its typed
+result or failure reason, and reconciliation retries terminal reporting on
+daemon restart. Settlement questions become asks in the root conversation with
+the question text and dispatch/bot provenance. The app derives child reports
+added since the previous person message and feeds them, once, as input ahead of
+the parent's next turn. Isolated dispatch children and vendor engines expose no
+host tools, so a dispatch reports stuck by finishing with its question in the
+typed result's `questions`; conversational omp sessions can additionally call
+`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
+`finished`, which records a report without pausing work.
+
 ### Adapters today
 
 - **`monkey-omp` (`OmpEngine`, `OmpDispatcher`)** is the default engine adapter. It
@@ -326,13 +345,15 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   name the bot as an omp agent.
 
   omp sessions are given host tools registered over the engine RPC:
-  `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue` and
-  `monkey.propose_bot`. The handler lives in `monkeyd::engine` and calls the same
+  `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`,
+  `monkey.propose_bot` and `monkey.report_parent`. The handler lives in `monkeyd::engine` and calls the same
   use cases and dispatch registry as the HTTP routes, binding the handing thread
   from the session rather than trusting a model-supplied id. The root-only tools
   check that the calling thread belongs to the root bot (issues are filed by the
   root from the person's ask; proposals cite the root thread); `comment_issue`
-  comments as the bot that owns the thread.
+  comments as the bot that owns the thread. `report_parent` identifies the work
+  by dispatch id and uses the handing thread as its destination; it does not
+  accept a model-selected parent.
 
   `OmpDispatcher` writes `engine/omp/monkey-dispatch.yml` with
   `task.isolation.merge: branch` and `task.isolation.apply: false`. A dispatch is
@@ -341,7 +362,11 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   whose child is the bot's projected agent definition. The reader watches the
   engine frames for the spawned agent, the yielded result, the worktree branch and
   the agent's artifact and cost, and fails the dispatch if the harness spawns the
-  wrong agent or yields no valid result.
+  wrong agent or yields no valid result. The RPC host tools are registered on
+  conversational sessions, not on the throwaway harness or its isolated task
+  child. In particular, `monkey.report_parent` is not available inside a running
+  omp dispatch; a live child-to-parent tool bridge is not yet built. Dispatches
+  must still yield their typed result rather than waiting on a hidden gate.
 - **`monkey-claude` (`ClaudeEngine`, `ClaudeDispatcher`)** drives Claude Code as a
   subprocess: one `claude -p --input-format stream-json --output-format stream-json
   --verbose --include-partial-messages` child per awake thread, with

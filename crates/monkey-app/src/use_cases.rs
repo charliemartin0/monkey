@@ -12,6 +12,7 @@ use monkey_domain::{
     DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssueStatus, Part,
     Plan, Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
 };
+use sha2::{Digest, Sha256};
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
@@ -59,6 +60,23 @@ pub(crate) fn new_id(clock: &dyn Clock) -> Result<Id, DomainError> {
     }
     bytes.extend_from_slice(&tail);
     Id::parse(String::from_utf8(bytes).expect("ids are ascii"))
+}
+
+/// A fixed-length id derived from stable facts, so a retry lands on the same
+/// record without assuming the caller's ids fit in a prefix plus suffix.
+fn derived_id(prefix: &str, parts: &[&str]) -> Result<Id, DomainError> {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Id::parse(format!("{prefix}-{hex}"))
 }
 
 /// The session a new thread speaks through. Minted here, once, and never from
@@ -553,7 +571,9 @@ fn drive_turn(
         thread: thread.id().clone(),
         started: live.begin(&id, thread.id(), started),
     });
-    session.prompt(text)?;
+    let reports = prompt::new_parent_reports(&thread, message.id());
+    let outgoing = prompt::session_prompt(&reports, text);
+    session.prompt(&outgoing)?;
 
     let deadline = Instant::now() + timeout;
     let mut last_refresh = None;
@@ -1625,8 +1645,10 @@ pub fn launch_dispatch(
     mut dispatch: Dispatch,
 ) -> Result<Created, UseCaseError> {
     if store.dispatch(dispatch.id())?.state().is_terminal() {
+        let terminal = store.dispatch(dispatch.id())?;
+        report_terminal_at(store, None, &terminal)?;
         return Ok(Created {
-            dispatch: store.dispatch(dispatch.id())?,
+            dispatch: terminal,
             run: None,
         });
     }
@@ -1656,6 +1678,7 @@ pub fn launch_dispatch(
             // failed with the reason, not a missing row.
             dispatch.fail(format!("the engine did not start it: {error}"), None)?;
             dispatch = store.save_live_dispatch(&dispatch)?;
+            report_terminal_at(store, None, &dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,
@@ -1668,6 +1691,7 @@ pub fn launch_dispatch(
             dispatch = store.save_live_dispatch(&dispatch)?;
             if dispatch.state().is_terminal() {
                 run.park();
+                report_terminal_at(store, None, &dispatch)?;
                 return Ok(Created {
                     dispatch,
                     run: None,
@@ -1678,6 +1702,7 @@ pub fn launch_dispatch(
             run.park();
             dispatch.fail(format!("the engine named no session: {error}"), None)?;
             dispatch = store.save_live_dispatch(&dispatch)?;
+            report_terminal_at(store, None, &dispatch)?;
             return Ok(Created {
                 dispatch,
                 run: None,
@@ -1764,11 +1789,192 @@ pub fn drive_dispatch(
         }
     }
     run.park();
-    if live.state() == DispatchState::Settled {
-        questions_become_asks(store, clock, &live)?;
-    }
-    record_what_it_did(store, clock, &live)?;
+    finish_terminal_dispatch(store, clock, &live)?;
     Ok(live)
+}
+
+/// What every terminal dispatch owes its handing conversation: a durable
+/// parent report, and for a settled one the questions a person must decide.
+/// Runs again at boot through reconciliation and does not write twice.
+fn finish_terminal_dispatch(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<(), UseCaseError> {
+    if !dispatch.state().is_terminal() {
+        return Ok(());
+    }
+    report_dispatch_terminal(store, clock, dispatch)?;
+    if dispatch.state() == DispatchState::Settled {
+        questions_become_asks(store, clock, dispatch)?;
+    }
+    record_what_it_did(store, clock, dispatch)?;
+    Ok(())
+}
+
+/// Reports a terminal dispatch into the conversation that handed it over
+/// (`dispatch.thread()`), once. The entry is identified by the dispatch's work
+/// id and terminal state so a restart or a retry cannot duplicate it. The role
+/// is Routine so the parent bot reads the report in its next prompt turn; the
+/// executing bot's own thread is untouched and no parent transcript is exposed
+/// to the child.
+pub fn report_dispatch_terminal(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<bool, UseCaseError> {
+    report_terminal_at(store, Some(clock.now()), dispatch)
+}
+
+fn report_terminal_at(
+    store: &dyn ProjectStore,
+    now: Option<Timestamp>,
+    dispatch: &Dispatch,
+) -> Result<bool, UseCaseError> {
+    if !dispatch.state().is_terminal() {
+        return Ok(false);
+    }
+    let Some((bot, thread)) = handing_thread(store, dispatch)? else {
+        return Ok(false);
+    };
+    let record = store.thread(&bot, &thread)?;
+    let state = dispatch.state().as_str();
+    if record.entries().iter().any(|entry| {
+        entry.role() == Role::Routine
+            && entry.work() == Some(dispatch.id())
+            && entry.work_state() == Some(state)
+    }) {
+        return Ok(false);
+    }
+    let at = now.unwrap_or_else(|| {
+        record
+            .entries()
+            .last()
+            .map(|entry| entry.at().max(dispatch.at()))
+            .unwrap_or(dispatch.at())
+    });
+    let id = terminal_report_id(dispatch, state)?;
+    let entry = Entry::new(id, at, Role::Routine, terminal_report_text(dispatch))?
+        .with_work(Some(dispatch.id().clone()))
+        .with_work_state(Some(state.to_string()))
+        .with_dispatch_result(dispatch.result().cloned());
+    Ok(store.append_entry_once(&bot, &thread, &entry)?)
+}
+
+fn terminal_report_id(dispatch: &Dispatch, state: &str) -> Result<Id, DomainError> {
+    derived_id("dispatch-report", &[dispatch.id().as_str(), state])
+}
+
+fn terminal_report_text(dispatch: &Dispatch) -> String {
+    match dispatch.state() {
+        DispatchState::Settled => {
+            let result = dispatch.result().expect("a settled dispatch carries its result");
+            let mut text = format!(
+                "Dispatch {} settled: {}",
+                dispatch.id(),
+                result.summary()
+            );
+            if !result.findings().is_empty() {
+                text.push_str("\nFindings: ");
+                text.push_str(&result.findings().join("; "));
+            }
+            if !result.changed().is_empty() {
+                text.push_str("\nChanged: ");
+                text.push_str(&result.changed().join(", "));
+            }
+            if let Some(report) = result.report() {
+                text.push_str("\nReport: ");
+                text.push_str(report);
+            }
+            text
+        }
+        DispatchState::Failed => format!(
+            "Dispatch {} failed: {}",
+            dispatch.id(),
+            dispatch.reason().unwrap_or("no reason given")
+        ),
+        DispatchState::Cancelled => format!(
+            "Dispatch {} cancelled: {}",
+            dispatch.id(),
+            dispatch.reason().unwrap_or("no reason given")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Reports from a child's own thread into the conversation that handed the
+/// dispatch over. The caller's thread must be owned by the bot that ran the
+/// dispatch, the dispatch must have a handing thread, and status is the child's
+/// own `stuck` or `finished` report. The entry lands in the parent thread with
+/// the dispatch's work id; the child's thread is left alone and the parent
+/// thread's transcript is never read back into the answer.
+pub fn report_from_thread(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    thread: &str,
+    dispatch_id: &str,
+    status: &str,
+    body: &str,
+) -> Result<Entry, UseCaseError> {
+    let thread_id = Id::parse(thread)?;
+    let dispatch_id = Id::parse(dispatch_id)?;
+    let status = status.trim();
+    if status != "stuck" && status != "finished" {
+        return Err(DomainError::Invalid(format!(
+            "a dispatch report status is stuck or finished, not {status:?}"
+        ))
+        .into());
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(DomainError::Invalid("a dispatch report needs something to say".into()).into());
+    }
+    let dispatch = store.dispatch(&dispatch_id)?;
+    let named = store.threads()?;
+    let caller = named
+        .iter()
+        .find(|known| known.thread == thread_id)
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "thread",
+            id: thread.to_string(),
+        })?;
+    if caller.bot != *dispatch.bot() {
+        return Err(DomainError::Invalid(format!(
+            "thread {thread} does not belong to the bot that ran dispatch {dispatch_id}"
+        ))
+        .into());
+    }
+    let Some(handing) = dispatch.thread() else {
+        return Err(DomainError::Invalid(format!(
+            "dispatch {dispatch_id} has no handing thread to report to"
+        ))
+        .into());
+    };
+    let parent = named
+        .iter()
+        .find(|known| known.thread == *handing)
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "thread",
+            id: handing.to_string(),
+        })?
+        .clone();
+    let parent_record = store.thread(&parent.bot, &parent.thread)?;
+    if let Some(existing) = parent_record.entries().iter().rev().find(|entry| {
+        entry.work() == Some(&dispatch_id)
+            && entry.work_state() == Some(status)
+            && entry.text() == body
+    }) {
+        return Ok(existing.clone());
+    }
+    let id = derived_id(
+        "dispatch-report",
+        &[dispatch_id.as_str(), status, body],
+    )?;
+    let entry = Entry::new(id, clock.now(), Role::Routine, body)?
+        .with_work(Some(dispatch_id))
+        .with_work_state(Some(status.to_string()));
+    store.append_entry_once(&parent.bot, &parent.thread, &entry)?;
+    Ok(entry)
 }
 
 /// Appends what a linked dispatch did onto its issue. A second call for the
@@ -1822,13 +2028,19 @@ pub fn reconcile_dispatches(store: &dyn ProjectStore) -> Result<usize, UseCaseEr
         }
         dispatch.fail("the daemon stopped before it settled", None)?;
         store.save_dispatch(&dispatch)?;
+        report_terminal_at(store, None, &dispatch)?;
         filed += 1;
     }
     Ok(filed)
 }
 
-/// Turns what a settled dispatch needed a person for into asks in its bot's own
-/// thread. A dispatch never asks mid-flight; this is where its question lands.
+/// Turns what a settled dispatch needed a person for into asks in the root
+/// bot's thread, so what needs the person is always in the root conversation.
+/// An older store with no root thread falls back to the handing conversation,
+/// else the executing bot's own thread. Ids are derived from the dispatch and
+/// question index, so a restart or a retry never duplicates an ask or
+/// overwrites its answer, and unrelated dispatches asking the same text keep
+/// their own asks.
 pub fn questions_become_asks(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
@@ -1841,24 +2053,95 @@ pub fn questions_become_asks(
     if questions.is_empty() {
         return Ok(0);
     }
-    let thread = asking_thread(store, clock, dispatch)?;
-    for question in questions {
+    let (bot, thread) = asking_thread(store, clock, dispatch)?;
+    let known: Vec<Id> = store
+        .asks(&bot, &thread)?
+        .into_iter()
+        .map(|ask| ask.id().clone())
+        .collect();
+    let mut created = 0;
+    for (index, question) in questions.iter().enumerate() {
+        let id = ask_id(dispatch, index)?;
+        if known.contains(&id) {
+            continue;
+        }
+        let detail = if store.bot(&bot)?.is_root() {
+            format!("{question}\n\nDispatch: {}\nBot: {}", dispatch.id(), dispatch.bot())
+        } else {
+            question.clone()
+        };
         let ask = Ask::new(
-            new_id(clock)?,
+            id,
             clock.now(),
             first_line(question),
-            Some(question.clone()),
+            Some(detail),
             Vec::new(),
         )?;
-        store.save_ask(dispatch.bot(), &thread, &ask)?;
+        store.save_ask(&bot, &thread, &ask)?;
+        created += 1;
     }
-    Ok(questions.len())
+    Ok(created)
 }
 
-/// Where a dispatch's question is asked: its bot's own thread, the one in its
-/// project when it has one, else its first, else a new conversation for it. A
-/// question that cannot be asked is work lost.
+fn ask_id(dispatch: &Dispatch, index: usize) -> Result<Id, DomainError> {
+    derived_id(
+        "dispatch-ask",
+        &[
+            dispatch.id().as_str(),
+            &index.to_string(),
+        ],
+    )
+}
+
+/// Where a dispatch's question is asked: the root bot's thread (the root
+/// conversation, no project) when the store has one; otherwise the handing
+/// conversation, else the executing bot's own thread fallback.
 fn asking_thread(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+) -> Result<(Id, Id), UseCaseError> {
+    if let Some(root) = root_thread(store)? {
+        return Ok(root);
+    }
+    if let Some((bot, thread)) = handing_thread(store, dispatch)? {
+        return Ok((bot, thread));
+    }
+    let thread = executing_thread(store, clock, dispatch)?;
+    Ok((dispatch.bot().clone(), thread))
+}
+
+fn root_thread(store: &dyn ProjectStore) -> Result<Option<(Id, Id)>, UseCaseError> {
+    let Some(root) = store.bots()?.into_iter().find(Bot::is_root) else {
+        return Ok(None);
+    };
+    let named = store.threads()?;
+    let thread = named
+        .iter()
+        .find(|named| named.bot == *root.id() && named.project.is_none())
+        .or_else(|| named.iter().find(|named| named.bot == *root.id()));
+    Ok(thread.map(|named| (root.id().clone(), named.thread.clone())))
+}
+
+/// The owner and id of the conversation that handed the dispatch over, when
+/// `dispatch.thread()` names one the store knows.
+fn handing_thread(
+    store: &dyn ProjectStore,
+    dispatch: &Dispatch,
+) -> Result<Option<(Id, Id)>, UseCaseError> {
+    let Some(thread) = dispatch.thread() else {
+        return Ok(None);
+    };
+    Ok(store
+        .threads()?
+        .into_iter()
+        .find(|named| named.thread == *thread)
+        .map(|named| (named.bot, named.thread)))
+}
+
+/// Where the executing bot journals its own work: the thread in its project
+/// when it has one, else its first, else a new conversation for it.
+fn executing_thread(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
     dispatch: &Dispatch,
@@ -1892,7 +2175,7 @@ pub fn dispatch_execution_start(
     clock: &dyn Clock,
     dispatch: &Dispatch,
 ) -> Result<Id, UseCaseError> {
-    let thread = asking_thread(store, clock, dispatch)?;
+    let thread = executing_thread(store, clock, dispatch)?;
     let message = Entry::new(new_id(clock)?, clock.now(), Role::Person, dispatch.assignment())?
         .with_work(Some(dispatch.id().clone()));
     store.append_entry(dispatch.bot(), &thread, &message)?;
@@ -1933,6 +2216,7 @@ pub fn reconcile_dispatch_journals(store: &dyn ProjectStore, clock: &dyn Clock) 
                 dispatch_execution_status(store, clock, &dispatch, &named.thread)?;
             }
         }
+        finish_terminal_dispatch(store, clock, &dispatch)?;
     }
     Ok(())
 }
@@ -2202,6 +2486,7 @@ pub fn cancel_dispatch(
         reason
     })?;
     store.save_dispatch(&dispatch)?;
+    report_terminal_at(store, None, &dispatch)?;
     Ok(dispatch)
 }
 

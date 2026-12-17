@@ -1,8 +1,8 @@
 //! The use cases against in-memory ports: the order of writes, the rules in the
 //! prompt, and the plan gate.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1114,6 +1114,420 @@ impl Session for FakeTurn {
     }
 
     fn park(&self) {}
+}
+
+/// An engine that keeps one session per thread and ignores the system prompt
+/// after the first open, as a cached engine does.
+#[derive(Default)]
+struct CachedEngine {
+    sessions: Mutex<HashMap<String, Arc<CachedTurn>>>,
+    opened: Mutex<usize>,
+    systems: Mutex<Vec<String>>,
+    delay_ms: AtomicU64,
+}
+
+impl CachedEngine {
+    fn cached(&self, session: &str) -> Arc<CachedTurn> {
+        Arc::clone(self.sessions.lock().unwrap().get(session).expect("session opened"))
+    }
+
+    fn opened(&self) -> usize {
+        *self.opened.lock().unwrap()
+    }
+
+    fn systems(&self) -> Vec<String> {
+        self.systems.lock().unwrap().clone()
+    }
+}
+
+impl Engine for CachedEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        *self.opened.lock().unwrap() += 1;
+        self.systems.lock().unwrap().push(request.prompt.system.clone());
+        let key = request.thread.session_id().as_str().to_string();
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get(&key) {
+            return Ok(Arc::clone(session) as Arc<dyn Session>);
+        }
+        let session = Arc::new(CachedTurn {
+            system: request.prompt.system.clone(),
+            delay_ms: self.delay_ms.load(Ordering::SeqCst),
+            ..CachedTurn::default()
+        });
+        sessions.insert(key, Arc::clone(&session));
+        Ok(session as Arc<dyn Session>)
+    }
+}
+
+#[derive(Default)]
+struct CachedTurn {
+    system: String,
+    delay_ms: u64,
+    fail_next: AtomicBool,
+    attempts: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+    answer: Mutex<usize>,
+    events: Mutex<VecDeque<EngineEvent>>,
+}
+
+impl CachedTurn {
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.attempts.lock().unwrap().clone()
+    }
+
+    fn system(&self) -> String {
+        self.system.clone()
+    }
+}
+
+impl Session for CachedTurn {
+    fn prompt(&self, text: &str) -> Result<(), EngineError> {
+        self.attempts.lock().unwrap().push(text.to_string());
+        if self.delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Failed(
+                "the cached engine refused the prompt".into(),
+            ));
+        }
+        self.prompts.lock().unwrap().push(text.to_string());
+        let mut answer = self.answer.lock().unwrap();
+        *answer += 1;
+        let id = format!("msg-{}", *answer);
+        let mut events = self.events.lock().unwrap();
+        events.push_back(EngineEvent::Text {
+            id,
+            text: "cached answer".into(),
+        });
+        events.push_back(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        if let Some(event) = self.events.lock().unwrap().pop_front() {
+            return Ok(Some(event));
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        Ok(None)
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+#[test]
+fn a_reused_session_is_handed_the_current_roster_on_every_turn() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "hello",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+    let first = cached.prompts();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], "hello");
+    assert!(!engine.systems()[0].contains("reviewer"));
+
+    let reviewer = use_cases::create_bot(
+        &*store,
+        &FixedClock,
+        "reviewer",
+        BotKind::Specialist,
+        "Reviews diffs.",
+    )
+    .unwrap();
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "and now?",
+    )
+    .unwrap();
+
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1], "and now?");
+    assert_eq!(engine.opened(), 2, "open was called, but the session stayed cached");
+    assert_eq!(
+        engine.cached(&session).system(),
+        cached.system(),
+        "the fake kept its original system, as a cached adapter did"
+    );
+    let systems = engine.systems();
+    assert!(
+        systems[1].contains("reviewer"),
+        "the turn opened with the current roster: {}",
+        systems[1]
+    );
+    assert!(systems[1].contains(reviewer.id().as_str()), "{}", systems[1]);
+    assert!(systems[1].contains("Reviews diffs."), "{}", systems[1]);
+}
+
+#[test]
+fn a_cached_session_gets_new_parent_reports_once_and_never_system_entries() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "first",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+
+    let dispatch = Id::parse("dispatch-1").unwrap();
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-1 settled: Five crates.",
+    )
+    .unwrap()
+    .with_work(Some(dispatch))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    let system = monkey_domain::Entry::new(
+        Id::parse("system-note-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::System,
+        "SECRET SYSTEM ENTRY",
+    )
+    .unwrap();
+    store.append_entry(&bot, &thread, &system).unwrap();
+    let routine = monkey_domain::Entry::new(
+        Id::parse("routine-wake-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "UNRELATED ROUTINE WAKE",
+    )
+    .unwrap();
+    store.append_entry(&bot, &thread, &routine).unwrap();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "second",
+    )
+    .unwrap();
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "third",
+    )
+    .unwrap();
+
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[1].starts_with("# New parent reports since your last turn"),
+        "{}",
+        prompts[1]
+    );
+    assert!(
+        prompts[1].contains("[routine] Dispatch dispatch-1 settled: Five crates."),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts[1].ends_with("second"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("SECRET SYSTEM ENTRY"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("UNRELATED ROUTINE WAKE"), "{}", prompts[1]);
+    assert_eq!(prompts[2], "third", "a delivered report is not sent again");
+}
+
+#[test]
+fn a_failed_prompt_on_a_cached_session_surfaces_the_error() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "first",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-2").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-2 settled: Done.",
+    )
+    .unwrap()
+    .with_work(Some(Id::parse("dispatch-2").unwrap()))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    cached.fail_next.store(true, Ordering::SeqCst);
+
+    let error = use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "second",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    let attempts = cached.attempts();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1].contains("Dispatch dispatch-2 settled: Done."));
+    assert_eq!(
+        cached.prompts().len(),
+        1,
+        "the refused prompt was never recorded as delivered"
+    );
+}
+
+#[test]
+fn concurrent_turns_on_a_cached_session_deliver_a_new_report_once() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = Arc::new(CachedEngine::default());
+    engine.delay_ms.store(20, Ordering::SeqCst);
+
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-3").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-3 settled: Shared report.",
+    )
+    .unwrap()
+    .with_work(Some(Id::parse("dispatch-3").unwrap()))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+
+    let first = {
+        let store = Arc::clone(&store);
+        let engine = Arc::clone(&engine);
+        let bot = bot.as_str().to_string();
+        let thread = thread.as_str().to_string();
+        std::thread::spawn(move || {
+            use_cases::take_turn(
+                &*store,
+                &*engine,
+                &FixedClock,
+                &bot,
+                &thread,
+                "one",
+            )
+        })
+    };
+    let second = {
+        let store = Arc::clone(&store);
+        let engine = Arc::clone(&engine);
+        let bot = bot.as_str().to_string();
+        let thread = thread.as_str().to_string();
+        std::thread::spawn(move || {
+            use_cases::take_turn(
+                &*store,
+                &*engine,
+                &FixedClock,
+                &bot,
+                &thread,
+                "two",
+            )
+        })
+    };
+    let _ = first.join().unwrap();
+    let _ = second.join().unwrap();
+
+    let cached = engine.cached(&session);
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|text| text.contains("Shared report."))
+            .count(),
+        1,
+        "{prompts:?}"
+    );
+    assert!(prompts.iter().any(|text| text.ends_with("one")), "{prompts:?}");
+    assert!(prompts.iter().any(|text| text.ends_with("two")), "{prompts:?}");
+    assert_eq!(engine.opened(), 2, "one cached session for both turns");
 }
 
 fn ask_store() -> (Arc<MemoryStore>, Project) {
@@ -2660,6 +3074,486 @@ fn a_bot_appends_what_it_did_and_a_person_cannot() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_settled_dispatch_reports_to_its_handing_thread_once_and_child_stays_clean() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "list the crates and their public modules",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Settled {
+        result: a_settled_result(),
+        branch: Some("omp/task/dispatch-1".to_string()),
+        artifact: None,
+        cost: None,
+    });
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Settled);
+
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let reports: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(ended.id()))
+        .collect();
+    assert_eq!(reports.len(), 1, "one durable terminal parent report");
+    assert_eq!(reports[0].role(), monkey_domain::Role::Routine);
+    assert_eq!(reports[0].work_state(), Some("settled"));
+    let result = reports[0]
+        .dispatch_result()
+        .expect("the typed result travels with the parent report");
+    assert_eq!(result.summary(), "Five crates, nine public modules.");
+    assert!(reports[0].text().contains("settled"), "{}", reports[0].text());
+    assert!(reports[0].text().contains("Five crates"), "{}", reports[0].text());
+
+    // Routine entries are part of the parent's model prompt.
+    let prompt = monkey_app::prompt::conversation(&parent);
+    assert!(
+        prompt
+            .iter()
+            .any(|line| line.text.contains("Five crates, nine public modules.")),
+        "the parent bot sees its child's report: {prompt:?}"
+    );
+
+    // The question lands in the handing (root) thread, not the executing bot's.
+    let root_asks = store.asks(&root, &root_thread).unwrap();
+    assert_eq!(root_asks.len(), 1);
+    assert!(
+        root_asks[0].id().as_str().starts_with("dispatch-ask-"),
+        "{}",
+        root_asks[0].id()
+    );
+    assert!(root_asks[0].id().as_str().len() <= 64);
+    let detail = root_asks[0].detail().expect("the question keeps its detail");
+    assert!(detail.contains("Should the report live in reports/ or docs/?"), "question missing: {detail:?}");
+    assert!(detail.contains(&format!("Dispatch: {}", ended.id())), "dispatch missing ({}) vs {detail:?}", ended.id());
+    assert!(detail.contains(&format!("Bot: {}", worker)), "bot missing ({worker}) vs {detail:?}");
+    assert!(store.asks(&worker, &child_thread).unwrap().is_empty());
+    let child = store.thread(&worker, &child_thread).unwrap();
+    assert!(
+        child.entries().iter().all(|entry| entry.work() != Some(ended.id())),
+        "the child's own thread is untouched by the parent report"
+    );
+
+    // Restart reconciliation and retries do not duplicate report or asks.
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    assert!(!use_cases::report_dispatch_terminal(&store, &FixedClock, &ended).unwrap());
+    assert_eq!(
+        use_cases::questions_become_asks(&store, &FixedClock, &ended).unwrap(),
+        0
+    );
+    let parent = store.thread(&root, &root_thread).unwrap();
+    assert_eq!(
+        parent
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(ended.id()))
+            .count(),
+        1
+    );
+    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 1);
+}
+
+#[test]
+fn a_question_from_a_project_handed_dispatch_still_lands_in_the_root_thread() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let handing = thread_of(&store, &project);
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "list the crates",
+        Some(handing.as_str()),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Settled {
+        result: a_settled_result(),
+        branch: Some("omp/task/dispatch-1".to_string()),
+        artifact: None,
+        cost: None,
+    });
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Settled);
+
+    // The terminal report goes to the handing conversation...
+    let handed = store.thread(&worker, &handing).unwrap();
+    let report = handed
+        .entries()
+        .iter()
+        .find(|entry| entry.work() == Some(ended.id()))
+        .expect("the handing thread gets the parent report");
+    assert_eq!(report.role(), monkey_domain::Role::Routine);
+    // ...while the person-facing question always goes to the root bot.
+    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 1);
+    assert!(store.asks(&worker, &handing).unwrap().is_empty());
+}
+
+#[test]
+fn failed_cancelled_and_start_failed_dispatches_report_to_parent_once() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+
+    // Failed while running.
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "count the crates",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Failed {
+        reason: "the agent exited with code 1".to_string(),
+    });
+    let failed = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let failed_rows: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(failed.id()))
+        .collect();
+    assert_eq!(failed_rows.len(), 1);
+    assert_eq!(failed_rows[0].role(), monkey_domain::Role::Routine);
+    assert_eq!(failed_rows[0].work_state(), Some("failed"));
+    assert!(failed_rows[0].text().contains("the agent exited with code 1"));
+    assert!(failed_rows[0].dispatch_result().is_none());
+    assert!(
+        monkey_app::prompt::conversation(&parent)
+            .iter()
+            .any(|line| line.text.contains("the agent exited with code 1")),
+        "a failure is visible to the parent prompt"
+    );
+
+    // Cancelled through the use case before the driver sees it.
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "write a very long report",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    use_cases::cancel_dispatch(&store, created.dispatch.id().as_str(), "the person stopped it")
+        .unwrap();
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let cancelled = parent
+        .entries()
+        .iter()
+        .find(|entry| entry.work() == Some(created.dispatch.id()))
+        .expect("cancel reports to the parent");
+    assert_eq!(cancelled.role(), monkey_domain::Role::Routine);
+    assert_eq!(cancelled.work_state(), Some("cancelled"));
+    assert!(cancelled.text().contains("the person stopped it"));
+
+    // The engine refusing to start is a failed terminal dispatch too.
+    *dispatcher.start_error.lock().unwrap() = Some("no engine: write [engine] in config.toml".into());
+    let refused = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "inspect",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    assert!(refused.run.is_none());
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let refused_row = parent
+        .entries()
+        .iter()
+        .find(|entry| entry.work() == Some(refused.dispatch.id()))
+        .expect("a start failure reports to the parent");
+    assert_eq!(refused_row.role(), monkey_domain::Role::Routine);
+    assert_eq!(refused_row.work_state(), Some("failed"));
+    assert!(refused_row.text().contains("no engine"));
+
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    let parent = store.thread(&root, &root_thread).unwrap();
+    for id in [failed.id(), created.dispatch.id(), refused.dispatch.id()] {
+        assert_eq!(
+            parent
+                .entries()
+                .iter()
+                .filter(|entry| entry.work() == Some(id))
+                .count(),
+            1,
+            "reconciliation does not duplicate {id}"
+        );
+    }
+}
+
+#[test]
+fn restart_reconciliation_reports_an_interrupted_dispatch_once_from_legacy_state() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "list the crates",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    // A daemon that stopped running this dispatch fails it at boot.
+    assert_eq!(use_cases::reconcile_dispatches(&store).unwrap(), 1);
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let rows: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(created.dispatch.id()))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].work_state(), Some("failed"));
+    assert!(rows[0].text().contains("the daemon stopped before it settled"));
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    assert_eq!(
+        store
+            .thread(&root, &root_thread)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(created.dispatch.id()))
+            .count(),
+        1
+    );
+
+    // Existing state written before parent reporting existed is reconciled.
+    let queued = use_cases::file_dispatch(
+        &store,
+        &FixedClock,
+        worker.as_str(),
+        project.id().as_str(),
+        "old state without a report",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    let mut legacy = store.dispatch(queued.id()).unwrap();
+    legacy.fail("stopped before reports existed", None).unwrap();
+    store.save_dispatch(&legacy).unwrap();
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let rows: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(legacy.id()))
+        .collect();
+    assert_eq!(rows.len(), 1, "legacy terminal dispatch gets one report");
+    assert_eq!(rows[0].work_state(), Some("failed"));
+    assert!(rows[0].text().contains("stopped before reports existed"));
+}
+
+#[test]
+fn a_child_reports_stuck_and_finished_from_its_own_thread_only() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let dispatch = use_cases::file_dispatch(
+        &store,
+        &FixedClock,
+        worker.as_str(),
+        project.id().as_str(),
+        "deploy the service",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    let before = store.thread(&worker, &child_thread).unwrap();
+
+    let reported = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "stuck",
+        "need the deploy key",
+    )
+    .unwrap();
+    assert_eq!(reported.role(), monkey_domain::Role::Routine);
+    assert_eq!(reported.work(), Some(dispatch.id()));
+    assert_eq!(reported.work_state(), Some("stuck"));
+    assert_eq!(reported.text(), "need the deploy key");
+
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let rows: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(dispatch.id()))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id(), reported.id());
+    assert!(
+        monkey_app::prompt::conversation(&parent)
+            .iter()
+            .any(|line| line.text.contains("need the deploy key"))
+    );
+
+    // Retrying the same report returns the existing row and appends nothing.
+    let again = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "stuck",
+        "  need the deploy key  ",
+    )
+    .unwrap();
+    assert_eq!(again.id(), reported.id());
+    assert_eq!(
+        store
+            .thread(&root, &root_thread)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(dispatch.id()))
+            .count(),
+        1
+    );
+
+    let finished = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "finished",
+        "deployed",
+    )
+    .unwrap();
+    assert_eq!(finished.work_state(), Some("finished"));
+    assert_eq!(
+        store
+            .thread(&root, &root_thread)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(dispatch.id()))
+            .count(),
+        2
+    );
+
+    // No upward exposure: the child's thread is byte-for-byte unchanged.
+    assert_eq!(store.thread(&worker, &child_thread).unwrap(), before);
+    assert!(store.asks(&worker, &child_thread).unwrap().is_empty());
+
+    // A parent thread cannot report for a child dispatch.
+    let error = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        root_thread.as_str(),
+        dispatch.id().as_str(),
+        "stuck",
+        "spoofed",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("does not belong"), "{error}");
+    assert_eq!(
+        store
+            .thread(&root, &root_thread)
+            .unwrap()
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(dispatch.id()))
+            .count(),
+        2
+    );
+
+    let error = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "done",
+        "not a status",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("stuck or finished"), "{error}");
+    let error = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "stuck",
+        "  ",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("something to say"), "{error}");
+
+    let unparented = use_cases::file_dispatch(
+        &store,
+        &FixedClock,
+        worker.as_str(),
+        project.id().as_str(),
+        "no handing thread",
+        None,
+    )
+    .unwrap();
+    let error = use_cases::report_from_thread(
+        &store,
+        &FixedClock,
+        child_thread.as_str(),
+        unparented.id().as_str(),
+        "stuck",
+        "nowhere to go",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no handing thread"), "{error}");
+    assert_eq!(store.thread(&worker, &child_thread).unwrap(), before);
 }
 
 /// A tiny namespace so the spawn event reads at the call site.

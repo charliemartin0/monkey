@@ -221,6 +221,7 @@ impl Engine for OmpEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -245,15 +246,11 @@ impl Engine for OmpEngine {
             root,
             key.clone(),
             request.prompt.system.clone(),
-            if request.bot.kind() == monkey_domain::BotKind::Root {
-                self.host_dispatch
-                    .lock()
-                    .expect("host dispatch lock poisoned")
-                    .clone()
-                    .map(|handler| (request.thread.id().to_string(), handler))
-            } else {
-                None
-            },
+            self.host_dispatch
+                .lock()
+                .expect("host dispatch lock poisoned")
+                .clone()
+                .map(|handler| (request.thread.id().to_string(), handler)),
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -552,7 +549,8 @@ pub struct OmpSession {
     prepared: Prepared,
     project_dir: PathBuf,
     session_id: String,
-    system: String,
+    system: Mutex<String>,
+    restart: AtomicBool,
     wire: Arc<Wire>,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
@@ -601,7 +599,8 @@ impl OmpSession {
             prepared,
             project_dir,
             session_id,
-            system,
+            system: Mutex::new(system),
+            restart: AtomicBool::new(false),
             wire: Arc::new(Wire::default()),
             outbox,
             inbox: Mutex::new(inbox),
@@ -627,6 +626,30 @@ impl OmpSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        let changed = {
+            let mut current = self.system.lock().expect("session system lock poisoned");
+            if *current == system {
+                false
+            } else {
+                *current = system.to_string();
+                true
+            }
+        };
+        if !changed || !self.is_awake() {
+            return;
+        }
+        let busy = self
+            .state()
+            .map(|state| state.streaming || state.pending_async)
+            .unwrap_or(false);
+        if busy {
+            self.restart.store(true, Ordering::SeqCst);
+        } else {
+            self.park();
+        }
     }
 
     /// Runs one child, or confirms the one already running. A session that was
@@ -686,7 +709,9 @@ impl OmpSession {
         } else {
             command.arg("--session-id").arg(&self.session_id);
         }
-        command.arg("--append-system-prompt").arg(&self.system);
+        command
+            .arg("--append-system-prompt")
+            .arg(self.system.lock().expect("session system lock poisoned").clone());
         command.env_clear();
         for (name, value) in &self.prepared.env {
             command.env(name, value);
@@ -761,6 +786,20 @@ impl OmpSession {
                 .expect("pending lock poisoned")
                 .insert(id.to_string(), sender);
             let definition = json!({ "tools": [{
+                "name": "monkey.report_parent",
+                "description": "Report stuck or finished work to the bot that dispatched it. Use the dispatch ID and a concise report; this does not pause the work.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dispatch": { "type": "string" },
+                        "status": { "type": "string", "enum": ["stuck", "finished"] },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["dispatch", "status", "body"],
+                    "additionalProperties": false
+                }
+            }, {
                 "name": "monkey.dispatch",
                 "description": "Dispatch work to a bot allowed in the target project. Returns the dispatch ID immediately.",
                 "loadMode": "essential",
@@ -914,6 +953,15 @@ impl OmpSession {
 impl Session for OmpSession {
     fn prompt(&self, text: &str) -> Result<(), EngineError> {
         self.touch();
+        if self.restart.load(Ordering::SeqCst)
+            && !self
+                .state()
+                .map(|state| state.streaming || state.pending_async)
+                .unwrap_or(false)
+        {
+            self.restart.store(false, Ordering::SeqCst);
+            self.park();
+        }
         self.request("prompt", json!({ "message": text }))
             .map(|_| ())
     }
