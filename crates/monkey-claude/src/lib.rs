@@ -171,6 +171,7 @@ impl Engine for ClaudeEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -222,7 +223,8 @@ pub struct ClaudeSession {
     /// Claude's session id (a valid UUID, stable for this thread).
     session_uuid: String,
     marker: PathBuf,
-    system: String,
+    system: Mutex<String>,
+    restart: AtomicBool,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
     running: Mutex<Option<Running>>,
@@ -255,7 +257,8 @@ impl ClaudeSession {
             project_dir,
             session_uuid,
             marker,
-            system,
+            system: Mutex::new(system),
+            restart: AtomicBool::new(false),
             outbox,
             inbox: Mutex::new(inbox),
             running: Mutex::new(None),
@@ -279,6 +282,26 @@ impl ClaudeSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        let changed = {
+            let mut current = self.system.lock().expect("session system lock poisoned");
+            if *current == system {
+                false
+            } else {
+                *current = system.to_string();
+                true
+            }
+        };
+        if !changed || !self.is_awake() {
+            return;
+        }
+        if self.is_streaming() {
+            self.restart.store(true, Ordering::SeqCst);
+        } else {
+            self.park();
+        }
     }
 
     fn is_streaming(&self) -> bool {
@@ -329,9 +352,14 @@ impl ClaudeSession {
             args.push("--session-id".to_string());
             args.push(self.session_uuid.clone());
         }
-        if !self.system.trim().is_empty() {
+        let system = self
+            .system
+            .lock()
+            .expect("session system lock poisoned")
+            .clone();
+        if !system.trim().is_empty() {
             args.push("--append-system-prompt".to_string());
-            args.push(self.system.clone());
+            args.push(system);
         }
         let mut command = Command::new(&self.config.bin);
         command
@@ -405,6 +433,10 @@ impl ClaudeSession {
 impl Session for ClaudeSession {
     fn prompt(&self, text: &str) -> Result<(), EngineError> {
         self.touch();
+        if self.restart.load(Ordering::SeqCst) && !self.is_streaming() {
+            self.restart.store(false, Ordering::SeqCst);
+            self.park();
+        }
         self.ensure()?;
         self.state
             .lock()

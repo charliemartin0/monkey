@@ -85,6 +85,27 @@ fn the_root_bot_acts_everywhere_and_another_bot_only_where_listed() {
 }
 
 #[test]
+fn a_bot_sees_only_the_level_below_it_in_its_roster() {
+    let root = Bot::start(id("b0"), "Monkey", BotKind::Root, "Routes work.").unwrap();
+    let resident = Bot::start(id("b1"), "monkey", BotKind::Project, "Keeps this folder.").unwrap();
+    let other = Bot::start(id("b2"), "other", BotKind::Project, "Keeps another folder.").unwrap();
+    let reviewer = Bot::start(id("b3"), "Reviewer", BotKind::Specialist, "Reviews.").unwrap();
+
+    assert!(root.sees_in_roster(&resident));
+    assert!(root.sees_in_roster(&other));
+    assert!(!root.sees_in_roster(&reviewer));
+    assert!(!root.sees_in_roster(&root));
+
+    assert!(resident.sees_in_roster(&reviewer));
+    assert!(!resident.sees_in_roster(&root), "no expanding upward");
+    assert!(!resident.sees_in_roster(&other), "a project bot sees specialists only");
+
+    assert!(!reviewer.sees_in_roster(&root));
+    assert!(!reviewer.sees_in_roster(&resident));
+    assert!(!reviewer.sees_in_roster(&reviewer));
+}
+
+#[test]
 fn a_bot_needs_a_name_a_kind_and_a_charter_of_at_most_two_thousand_characters() {
     assert!(
         Bot::start(id("b1"), "  ", BotKind::Project, "charter").is_err(),

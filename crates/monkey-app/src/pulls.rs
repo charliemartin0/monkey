@@ -181,7 +181,6 @@ fn file_once(
         title,
         Some(detail.to_string()),
         vec!["Action it".into(), "Leave it".into()],
-        false,
     )?;
     store.save_ask(&bot, &thread, &ask)?;
     issue.notice(key, ask.id().clone())?;

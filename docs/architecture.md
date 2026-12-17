@@ -308,6 +308,25 @@ the person, has no transcript the person writes into, and ends forever.
 `DispatchEvent` reports progress, the spawned agent, a `Settled` event carrying the
 typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
 
+At turn assembly the app builds a roster from current bot and project records:
+the root sees project bots, project bots see specialists, and specialists get no
+roster. Entries contain identity, kind, charter and allowed project scope. Every
+turn passes the rebuilt system prompt to `Engine::open`; adapters that keep a
+cached session refresh it, reopening/resuming the engine child when their
+process holds the prompt at spawn time.
+
+A dispatch's handing thread identifies its parent; no additional parent field is
+stored. A terminal dispatch is recorded in that conversation with its typed
+result or failure reason, and reconciliation retries terminal reporting on
+daemon restart. Settlement questions become asks in the root conversation with
+the question text and dispatch/bot provenance. The app derives child reports
+added since the previous person message and feeds them, once, as input ahead of
+the parent's next turn. Isolated dispatch children and vendor engines expose no
+host tools, so a dispatch reports stuck by finishing with its question in the
+typed result's `questions`; conversational omp sessions can additionally call
+`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
+`finished`, which records a report without pausing work.
+
 ### Adapters today
 
 - **`monkey-omp` (`OmpEngine`, `OmpDispatcher`)** is the default engine adapter. It
@@ -316,15 +335,19 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   - `--model` pinned from `[engine]` (a `provider/model-id` never left to a default);
   - `--approval-mode yolo`, `--no-extensions`, and the daemon-written law overlay
     `engine/omp/monkey-law.yml` (telemetry and memory off, built-in providers
-    disabled; the law's bash allow-list is pinned by a test to `ls`, `ls *`, `pwd`);
+    disabled, task isolation on; it does not restrict bash commands by pattern);
   - `PI_CODING_AGENT_DIR` set to the state-root agent dir, telemetry export off, and
     only `HOME`, `TZ` and a minimal `PATH` kept from the environment;
   - the model credential read from a 0600 file and exported under the environment
     variable `models.yml` names for the provider(s). It is never in argv or a log.
 
-  An approval dialog (`approval: true`) from omp is answered as cancelled rather
-  than surfaced as an ask: Monkey has no tool-approval prompts. Other dialogs the
-  adapter can carry become `Ask`s; forms and unsupported dialogs are cancelled.
+  An approval dialog (`approval: true`) from omp is answered with the engine's
+  allow choice (`Approve Once`, or `Approve` when the prompt offers no grants)
+  rather than surfaced as an ask: Monkey has no tool-approval prompts and never
+  denies a tool call for approval. A dispatch reader answers approval dialogs
+  the same way and dismisses any other dialog. Other dialogs a session adapter
+  can carry become `Ask`s; forms and unsupported dialogs are cancelled. Asks
+  record questions only, not permissions, and the wire carries no approval flag.
 
   Sessions are parked after 15 minutes idle; their conversations remain on disk and
   the next open resumes with `--resume <session-id>`. The daemon projects each bot
@@ -333,13 +356,15 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   name the bot as an omp agent.
 
   omp sessions are given host tools registered over the engine RPC:
-  `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue` and
-  `monkey.propose_bot`. The handler lives in `monkeyd::engine` and calls the same
+  `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`,
+  `monkey.propose_bot` and `monkey.report_parent`. The handler lives in `monkeyd::engine` and calls the same
   use cases and dispatch registry as the HTTP routes, binding the handing thread
   from the session rather than trusting a model-supplied id. The root-only tools
   check that the calling thread belongs to the root bot (issues are filed by the
   root from the person's ask; proposals cite the root thread); `comment_issue`
-  comments as the bot that owns the thread.
+  comments as the bot that owns the thread. `report_parent` identifies the work
+  by dispatch id and uses the handing thread as its destination; it does not
+  accept a model-selected parent.
 
   `OmpDispatcher` writes `engine/omp/monkey-dispatch.yml` with
   `task.isolation.merge: branch` and `task.isolation.apply: false`. A dispatch is
@@ -348,7 +373,11 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   whose child is the bot's projected agent definition. The reader watches the
   engine frames for the spawned agent, the yielded result, the worktree branch and
   the agent's artifact and cost, and fails the dispatch if the harness spawns the
-  wrong agent or yields no valid result.
+  wrong agent or yields no valid result. The RPC host tools are registered on
+  conversational sessions, not on the throwaway harness or its isolated task
+  child. In particular, `monkey.report_parent` is not available inside a running
+  omp dispatch; a live child-to-parent tool bridge is not yet built. Dispatches
+  must still yield their typed result rather than waiting on a hidden gate.
 - **`monkey-claude` (`ClaudeEngine`, `ClaudeDispatcher`)** drives Claude Code as a
   subprocess: one `claude -p --input-format stream-json --output-format stream-json
   --verbose --include-partial-messages` child per awake thread, with

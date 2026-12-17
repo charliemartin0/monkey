@@ -26,8 +26,23 @@ pub struct Root {
     pub name: String,
 }
 
+/// One bot this bot can see in its roster, with what it is and where it may act.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RosterEntry {
+    /// The bot's id, so a parent can name it when handing work over.
+    pub id: String,
+    pub name: String,
+    /// `root`, `project`, or `specialist`.
+    pub kind: String,
+    /// The bot's charter: what it does and what it does not.
+    pub charter: String,
+    /// Every project where the bot may act, as `name [id] (roots)`.
+    pub allowed_scope: Vec<String>,
+}
+
 /// The rules a turn is built from, read fresh for every turn: the bot's own
-/// record and prose, and the project's rules when the thread runs in one.
+/// record and prose, the bots it may see, and the project's rules when the
+/// thread runs in one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotRules {
     /// The bot's name, so the system message says who is answering.
@@ -48,6 +63,9 @@ pub struct BotRules {
     /// The bot's own `AGENTS.md`. Empty when the person has not written one.
     /// Injected after the kind scene, so it wins where the two disagree.
     pub agents_md: String,
+    /// The bots this bot may see, read fresh on every turn. Empty for a
+    /// specialist and when a bot has nothing below it.
+    pub roster: Vec<RosterEntry>,
 }
 
 /// A bot's engine tunables: what its generated agent definition grants a
@@ -246,7 +264,7 @@ impl EngineCapabilities {
             },
             // Codex exec is one process per turn with resume by thread id;
             // reasoning and tool items arrive in exec --json, but there is no
-            // steering, approval question or Monkey roster.
+            // steering, ask dialog or Monkey roster.
             EngineKind::Codex => EngineCapabilities {
                 persistent_session: false,
                 resume_by_id: true,
@@ -510,8 +528,6 @@ pub struct AskDraft {
     pub title: String,
     pub detail: Option<String>,
     pub options: Vec<String>,
-    /// A permission request rather than a question.
-    pub approval: bool,
 }
 
 /// One crew member as the engine reports it.
@@ -609,6 +625,14 @@ pub trait ProjectStore: Send + Sync {
     /// wake-up that lands while a turn is in flight is never overwritten by the
     /// turn's write.
     fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
+    /// Appends an entry only if its id is absent, atomically in persistent stores.
+    fn append_entry_once(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<bool, StoreError> {
+        if self.thread(bot, thread)?.entries().iter().any(|known| known.id() == entry.id()) {
+            return Ok(false);
+        }
+        self.append_entry(bot, thread, entry)?;
+        Ok(true)
+    }
     /// Stores an ask and its resolution: one file per ask, overwritten as it is answered.
     fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError>;
     fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError>;

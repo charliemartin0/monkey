@@ -20,6 +20,6 @@ pub use ports::{
     GitHub, GitHubError, GeneratedImage, Image, ImageError, Landing, LandingError, Model, ModelError,
     OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck, PullChecks, PullComment,
     PullCommentItem, PullComments, PullError, PullOverview, PullReader, PullSnapshot, PullView, Root,
-    RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef, Tunables,
-    UseCaseError,
+    RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef,
+    Tunables, UseCaseError,
 };

@@ -467,14 +467,41 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
     let live = get(&api, &format!("{path}/live")).1;
     assert!(live["dispatches"].as_array().unwrap().iter().any(|d| d["id"] == id && d["result"]["summary"] == "done"));
     let deadline = Instant::now() + Duration::from_secs(5);
+    // Contract update (2026-12-17): a child's dispatch questions now surface as
+    // asks in the root conversation, so the person's needs stay on the root bot.
+    // The executing bot's own transcript still keeps the journal and typed result.
     loop {
         let asks = use_cases::open_asks(&*api.store).unwrap();
-        if asks.iter().any(|ask| ask.bot.as_str() == fixture.bot && ask.ask.title() == "Which option?") {
+        if let Some(ask) = asks
+            .iter()
+            .find(|ask| ask.bot == *root.id() && ask.ask.title() == "Which option?")
+        {
+            let detail = ask.ask.detail().unwrap_or_default();
+            assert!(detail.contains(&format!("Dispatch: {id}")), "{detail}");
+            assert!(detail.contains(&format!("Bot: {}", fixture.bot)), "{detail}");
             break;
         }
-        assert!(Instant::now() < deadline, "dispatch question did not become an ask");
+        assert!(Instant::now() < deadline, "dispatch question did not become a root ask");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let child_named = api
+        .store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| named.bot.as_str() == fixture.bot)
+        .expect("executing bot thread");
+    let child = api.store.thread(&child_named.bot, &child_named.thread).unwrap();
+    let work = monkey_domain::Id::parse(id.as_str()).unwrap();
+    assert!(
+        child.entries().iter().any(|entry| {
+            entry.work() == Some(&work)
+                && entry.work_state() == Some("settled")
+                && entry.dispatch_result().is_some()
+        }),
+        "{:?}",
+        child.entries()
+    );
     let other_dir = tmp.path().join("other-project");
     std::fs::create_dir_all(&other_dir).unwrap();
     let other = use_cases::create_project(&*api.store, &SystemClock, other_dir.to_str().unwrap()).unwrap();

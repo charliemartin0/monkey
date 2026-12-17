@@ -48,7 +48,7 @@ pub struct EngineConfig {
     pub key_file: PathBuf,
     /// Where a thread with no project works: the state root, beside the bots.
     pub work_dir: PathBuf,
-    /// `always-ask` for the person's session; a headless crew runs `yolo`.
+    /// The engine's approval mode; `yolo` auto-approves every tool tier.
     pub approval_mode: String,
     pub request_timeout: Duration,
     pub ready_timeout: Duration,
@@ -221,6 +221,7 @@ impl Engine for OmpEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -245,15 +246,11 @@ impl Engine for OmpEngine {
             root,
             key.clone(),
             request.prompt.system.clone(),
-            if request.bot.kind() == monkey_domain::BotKind::Root {
-                self.host_dispatch
-                    .lock()
-                    .expect("host dispatch lock poisoned")
-                    .clone()
-                    .map(|handler| (request.thread.id().to_string(), handler))
-            } else {
-                None
-            },
+            self.host_dispatch
+                .lock()
+                .expect("host dispatch lock poisoned")
+                .clone()
+                .map(|handler| (request.thread.id().to_string(), handler)),
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -354,20 +351,6 @@ telemetry:
   otlpExportEnabled: false
 memory:
   backend: off
-# What the captain may run in the shell without asking first. Listing and the
-# working directory, as literal simple commands only (no pipes, redirects or
-# expansions), so the person is not asked about an `ls` inside their own project.
-# Everything else still asks: writes, any other command, anything outside the
-# roots. Never add `git` here -- git runs repo-defined aliases from .git/config,
-# which is a shell -- and never add a command that has a read-tier tool.
-bash:
-  patterns:
-    - match: ls
-      approval: allow
-    - match: ls *
-      approval: allow
-    - match: pwd
-      approval: allow
 task:
   isolation:
     enabled: true
@@ -396,26 +379,66 @@ disabledProviders:
 
 #[cfg(test)]
 mod tests {
-    use super::LAW_OVERLAY;
+    use super::{LAW_OVERLAY, approval_reply};
+    use crate::codec::{UiRequest, ui_response};
+    use serde_json::json;
 
-    /// The bash commands the captain runs without asking. Every entry widens what
-    /// runs unapproved in every session, so the list is pinned here: change the
-    /// law and this test together, deliberately.
+    fn approval_ui(method: &str, options: &[&str]) -> UiRequest {
+        let options: Vec<String> = options.iter().map(|option| option.to_string()).collect();
+        UiRequest {
+            id: "ui-1".to_string(),
+            method: method.to_string(),
+            raw: json!({
+                "type": "extension_ui_request",
+                "id": "ui-1",
+                "method": method,
+                "options": options,
+                "approval": true
+            }),
+        }
+    }
+
     #[test]
-    fn the_law_allows_listing_and_the_working_directory_only() {
-        let matches: Vec<&str> = LAW_OVERLAY
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("- match: "))
-            .collect();
-        assert_eq!(matches, ["ls", "ls *", "pwd"]);
-        assert_eq!(
-            LAW_OVERLAY.matches("approval: allow").count(),
-            matches.len(),
-            "every bash pattern rule in the law is one of the pinned allows"
+    fn the_law_keeps_telemetry_memory_and_providers_off_without_restricting_commands() {
+        assert!(LAW_OVERLAY.contains("otlpExportEnabled: false"));
+        assert!(LAW_OVERLAY.contains("backend: off"));
+        assert!(LAW_OVERLAY.contains("disabledProviders:"));
+        assert!(
+            !LAW_OVERLAY.contains("bash:"),
+            "the overlay does not restrict bash commands; approval mode yolo runs them all"
         );
         assert!(
-            !matches.iter().any(|rule| rule.contains("git")),
-            "git is never allow-listed: a repo alias is shell"
+            !LAW_OVERLAY.contains("approval:"),
+            "no pattern or tool policy may decide a tool call needs approval"
+        );
+    }
+
+    #[test]
+    fn a_permission_select_is_answered_with_the_engines_allow_choice() {
+        assert_eq!(
+            approval_reply(&approval_ui(
+                "select",
+                &["Approve", "Approve bash for this session", "Deny"]
+            )),
+            ui_response("ui-1", json!({ "value": "Approve" }))
+        );
+        assert_eq!(
+            approval_reply(&approval_ui(
+                "select",
+                &[
+                    "Approve Directory: ~/repo",
+                    "Approve File",
+                    "Always Approve Directory: ~/repo",
+                    "Always Approve File",
+                    "Approve Once",
+                    "Deny"
+                ]
+            )),
+            ui_response("ui-1", json!({ "value": "Approve Once" }))
+        );
+        assert_eq!(
+            approval_reply(&approval_ui("confirm", &[])),
+            ui_response("ui-1", json!({ "confirmed": true }))
         );
     }
 }
@@ -526,7 +549,8 @@ pub struct OmpSession {
     prepared: Prepared,
     project_dir: PathBuf,
     session_id: String,
-    system: String,
+    system: Mutex<String>,
+    restart: AtomicBool,
     wire: Arc<Wire>,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
@@ -575,7 +599,8 @@ impl OmpSession {
             prepared,
             project_dir,
             session_id,
-            system,
+            system: Mutex::new(system),
+            restart: AtomicBool::new(false),
             wire: Arc::new(Wire::default()),
             outbox,
             inbox: Mutex::new(inbox),
@@ -601,6 +626,30 @@ impl OmpSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        let changed = {
+            let mut current = self.system.lock().expect("session system lock poisoned");
+            if *current == system {
+                false
+            } else {
+                *current = system.to_string();
+                true
+            }
+        };
+        if !changed || !self.is_awake() {
+            return;
+        }
+        let busy = self
+            .state()
+            .map(|state| state.streaming || state.pending_async)
+            .unwrap_or(false);
+        if busy {
+            self.restart.store(true, Ordering::SeqCst);
+        } else {
+            self.park();
+        }
     }
 
     /// Runs one child, or confirms the one already running. A session that was
@@ -660,7 +709,9 @@ impl OmpSession {
         } else {
             command.arg("--session-id").arg(&self.session_id);
         }
-        command.arg("--append-system-prompt").arg(&self.system);
+        command
+            .arg("--append-system-prompt")
+            .arg(self.system.lock().expect("session system lock poisoned").clone());
         command.env_clear();
         for (name, value) in &self.prepared.env {
             command.env(name, value);
@@ -735,6 +786,20 @@ impl OmpSession {
                 .expect("pending lock poisoned")
                 .insert(id.to_string(), sender);
             let definition = json!({ "tools": [{
+                "name": "monkey.report_parent",
+                "description": "Report stuck or finished work to the bot that dispatched it. Use the dispatch ID and a concise report; this does not pause the work.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dispatch": { "type": "string" },
+                        "status": { "type": "string", "enum": ["stuck", "finished"] },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["dispatch", "status", "body"],
+                    "additionalProperties": false
+                }
+            }, {
                 "name": "monkey.dispatch",
                 "description": "Dispatch work to a bot allowed in the target project. Returns the dispatch ID immediately.",
                 "loadMode": "essential",
@@ -975,6 +1040,15 @@ impl OmpSession {
 impl Session for OmpSession {
     fn prompt(&self, text: &str) -> Result<(), EngineError> {
         self.touch();
+        if self.restart.load(Ordering::SeqCst)
+            && !self
+                .state()
+                .map(|state| state.streaming || state.pending_async)
+                .unwrap_or(false)
+        {
+            self.restart.store(false, Ordering::SeqCst);
+            self.park();
+        }
         self.request("prompt", json!({ "message": text }))
             .map(|_| ())
     }
@@ -1272,6 +1346,32 @@ fn handle_host_call(
     });
 }
 
+/// The answer to a permission request: the engine protocol's allow choice for a
+/// select dialog, once only (`Approve Once` when the prompt offers remembered
+/// grants, otherwise `Approve`), or a plain confirmation for a confirm dialog.
+fn approval_reply(ui: &UiRequest) -> String {
+    let response = if ui.method == "confirm" {
+        json!({ "confirmed": true })
+    } else {
+        let options = ui.options();
+        let choice = ["Approve Once", "Approve"]
+            .into_iter()
+            .find(|label| options.iter().any(|option| option == label))
+            .or_else(|| {
+                options.iter().find_map(|option| {
+                    let lower = option.to_ascii_lowercase();
+                    ((lower.contains("approve") || lower.contains("allow"))
+                        && !lower.contains("deny"))
+                    .then_some(option.as_str())
+                })
+            })
+            .or_else(|| options.first().map(String::as_str))
+            .unwrap_or("Approve");
+        json!({ "value": choice })
+    };
+    codec::ui_response(&ui.id, response)
+}
+
 fn handle_dialog(
     ui: &UiRequest,
     wire: &Wire,
@@ -1280,10 +1380,7 @@ fn handle_dialog(
     minted: &mut usize,
 ) {
     if ui.is_approval() {
-        let _ = write_line(
-            stdin,
-            &codec::ui_response(&ui.id, json!({ "cancelled": true })),
-        );
+        let _ = write_line(stdin, &approval_reply(ui));
         return;
     }
     if ui.method == "cancel" {

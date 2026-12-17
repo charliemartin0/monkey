@@ -97,6 +97,78 @@ impl Session for EchoTurn {
     fn park(&self) {}
 }
 
+#[derive(Default)]
+struct CapturingEngine {
+    prompts: Mutex<Vec<String>>,
+}
+
+impl CapturingEngine {
+    fn last(&self) -> String {
+        self.prompts
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl Engine for CapturingEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<std::sync::Arc<dyn Session>, EngineError> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push(request.prompt.system.clone());
+        Ok(std::sync::Arc::new(CapturingTurn {
+            events: Mutex::new(VecDeque::new()),
+        }))
+    }
+}
+
+struct CapturingTurn {
+    events: Mutex<VecDeque<EngineEvent>>,
+}
+
+impl Session for CapturingTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        let mut events = self.events.lock().unwrap();
+        events.push_back(EngineEvent::Text {
+            id: String::new(),
+            text: "ok".into(),
+        });
+        events.push_back(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        Ok(self.events.lock().unwrap().pop_front())
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
 fn session(tail: char) -> SessionId {
     SessionId::parse(format!("23557197-b940-4ce3-9c74-aa101cb9e43{tail}")).unwrap()
 }
@@ -210,6 +282,23 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
     assert_eq!(transcript[1].role(), Role::Captain);
     assert_eq!(thread.project(), Some(&made.project), "the folder is where it lives");
     assert_eq!(thread.bot(), &made.bot);
+}
+
+#[test]
+fn concurrent_idempotent_appends_write_one_entry() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path().join("state")).unwrap();
+    let made = created(&store, &tmp, "once");
+    let entry = Entry::new(id("same-report"), FixedClock.now(), Role::Routine, "report").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                store.append_entry_once(&made.bot, &made.thread, &entry).unwrap();
+            });
+        }
+    });
+    let stored = store.thread(&made.bot, &made.thread).unwrap();
+    assert_eq!(stored.entries().iter().filter(|item| item.id() == entry.id()).count(), 1);
 }
 
 #[test]
@@ -371,6 +460,131 @@ fn rules_are_read_fresh_every_time() {
     assert_eq!(rules.rules, "Answer in one line.\n");
     assert_eq!(rules.agents[0].1, "New rule.\n");
     assert_eq!(rules.kind, "project");
+}
+
+#[test]
+fn the_roster_is_leveled_and_read_fresh_for_every_turn() {
+    let tmp = TempDir::new().unwrap();
+    let folder = folder(tmp.path(), "demo");
+    let store = FsStore::open(tmp.path().join("state")).unwrap();
+    let made = created(&store, &tmp, "demo");
+    let canonical = fs::canonicalize(&folder).unwrap().to_string_lossy().to_string();
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(monkey_domain::Bot::is_root)
+        .expect("a store has a root bot");
+    let engine = CapturingEngine::default();
+    let root_thread =
+        use_cases::start_thread(&store, &FixedClock, root.id().as_str(), None).unwrap();
+
+    // The root sees the project bot with its id, name, kind, charter and scope.
+    use_cases::take_turn(
+        &store,
+        &engine,
+        &FixedClock,
+        root.id().as_str(),
+        root_thread.id().as_str(),
+        "who is below me?",
+    )
+    .unwrap();
+    let root_prompt = engine.last();
+    assert!(root_prompt.contains("# Bots you can see"), "{root_prompt}");
+    assert!(root_prompt.contains(&format!("- id: {}", made.bot)), "{root_prompt}");
+    assert!(root_prompt.contains("  name: demo"), "{root_prompt}");
+    assert!(root_prompt.contains("  kind: project"), "{root_prompt}");
+    assert!(root_prompt.contains("the bot for the demo project"), "{root_prompt}");
+    assert!(
+        root_prompt.contains(&format!("demo [{}] ({canonical})", made.project)),
+        "{root_prompt}"
+    );
+    assert!(!root_prompt.contains("  kind: specialist"), "{root_prompt}");
+
+    // Before any specialist exists the project bot's prompt opens no roster.
+    use_cases::take_turn(
+        &store,
+        &engine,
+        &FixedClock,
+        made.bot.as_str(),
+        made.thread.as_str(),
+        "hello",
+    )
+    .unwrap();
+    assert!(!engine.last().contains("# Bots you can see"));
+
+    // A specialist created and added to the project shows up in the project
+    // bot's very next prompt, never in the root's roster.
+    let reviewer = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "reviewer",
+        BotKind::Specialist,
+        "Reviews diffs.",
+    )
+    .unwrap();
+    let mut project = store.project(&made.project).unwrap();
+    project.add_bot(reviewer.id().clone()).unwrap();
+    store.save_project(&project).unwrap();
+
+    use_cases::take_turn(
+        &store,
+        &engine,
+        &FixedClock,
+        made.bot.as_str(),
+        made.thread.as_str(),
+        "and now?",
+    )
+    .unwrap();
+    let project_prompt = engine.last();
+    assert!(project_prompt.contains("# Bots you can see"), "{project_prompt}");
+    assert!(project_prompt.contains(&format!("- id: {}", reviewer.id())), "{project_prompt}");
+    assert!(project_prompt.contains("  name: reviewer"), "{project_prompt}");
+    assert!(project_prompt.contains("  kind: specialist"), "{project_prompt}");
+    assert!(project_prompt.contains("  charter: Reviews diffs."), "{project_prompt}");
+    assert!(
+        project_prompt.contains(&format!("demo [{}] ({canonical})", made.project)),
+        "{project_prompt}"
+    );
+
+    // A second project's bot joins the root's next turn, and a specialist's
+    // prompt carries no roster even with every other bot visible below.
+    let other = created(&store, &tmp, "other");
+    use_cases::take_turn(
+        &store,
+        &engine,
+        &FixedClock,
+        root.id().as_str(),
+        root_thread.id().as_str(),
+        "and now?",
+    )
+    .unwrap();
+    let root_prompt = engine.last();
+    assert!(root_prompt.contains(&format!("- id: {}", made.bot)), "{root_prompt}");
+    assert!(root_prompt.contains(&format!("- id: {}", other.bot)), "{root_prompt}");
+    assert!(!root_prompt.contains(&format!("- id: {}", reviewer.id())), "{root_prompt}");
+
+    let specialist_thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        reviewer.id().as_str(),
+        Some(made.project.as_str()),
+    )
+    .unwrap();
+    use_cases::take_turn(
+        &store,
+        &engine,
+        &FixedClock,
+        reviewer.id().as_str(),
+        specialist_thread.id().as_str(),
+        "take a look",
+    )
+    .unwrap();
+    let specialist_prompt = engine.last();
+    assert!(
+        !specialist_prompt.contains("# Bots you can see"),
+        "{specialist_prompt}"
+    );
 }
 
 #[test]
@@ -793,22 +1007,20 @@ fn an_ask_and_its_answer_read_back_after_reopening() {
     let mut ask = Ask::new(
         id("a1"),
         FixedClock.now(),
-        "Allow tool: bash",
-        Some("Command: echo hi".into()),
-        vec!["Approve".into(), "Deny".into()],
-        true,
+        "Which branch?",
+        Some("main or release".into()),
+        vec!["main".into(), "release".into()],
     )
     .unwrap();
-    ask.answer("Approve").unwrap();
+    ask.answer("main").unwrap();
     store.save_ask(&made.bot, &made.thread, &ask).unwrap();
     drop(store);
 
     let reopened = FsStore::open(&root).unwrap();
     let asks = reopened.asks(&made.bot, &made.thread).unwrap();
     assert_eq!(asks.len(), 1);
-    assert!(asks[0].is_approval());
-    assert_eq!(asks[0].title(), "Allow tool: bash");
-    assert_eq!(asks[0].resolution().answer(), Some("Approve"));
+    assert_eq!(asks[0].title(), "Which branch?");
+    assert_eq!(asks[0].resolution().answer(), Some("main"));
     assert_eq!(
         reopened.ask(&made.bot, &made.thread, &id("a1")).unwrap().id(),
         &id("a1")

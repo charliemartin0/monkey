@@ -1278,7 +1278,6 @@ fn ask_json(ask: &Ask) -> Value {
         "title": ask.title(),
         "detail": ask.detail(),
         "options": ask.options(),
-        "approval": ask.is_approval(),
         "resolution": ask.resolution().as_str(),
         "answer": ask.resolution().answer(),
     })

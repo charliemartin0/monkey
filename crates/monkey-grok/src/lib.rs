@@ -176,6 +176,7 @@ impl Engine for GrokEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -226,7 +227,7 @@ pub struct GrokSession {
     config: Arc<GrokConfig>,
     project_dir: PathBuf,
     marker: PathBuf,
-    system: String,
+    system: Mutex<String>,
     session_id: Arc<Mutex<Option<String>>>,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
@@ -262,7 +263,7 @@ impl GrokSession {
             config,
             project_dir,
             marker,
-            system,
+            system: Mutex::new(system),
             session_id: Arc::new(Mutex::new(stored)),
             outbox,
             inbox: Mutex::new(inbox),
@@ -286,6 +287,10 @@ impl GrokSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        *self.system.lock().expect("session system lock poisoned") = system.to_string();
     }
 
     fn is_streaming(&self) -> bool {
@@ -359,9 +364,14 @@ impl Session for GrokSession {
             args.push("--resume".to_string());
             args.push(session.clone());
         }
-        if !self.system.trim().is_empty() {
+        let system = self
+            .system
+            .lock()
+            .expect("session system lock poisoned")
+            .clone();
+        if !system.trim().is_empty() {
             args.push("--rules".to_string());
-            args.push(self.system.clone());
+            args.push(system);
         }
         args.push("--prompt-file".to_string());
         args.push(prompt_path);

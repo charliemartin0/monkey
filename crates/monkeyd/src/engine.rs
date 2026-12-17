@@ -216,6 +216,10 @@ impl Engine for Binding {
                 let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str)
                     .filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string"));
                 match tool {
+                    "monkey.report_parent" if host_args(args, &["dispatch", "status", "body"], &[]) => {
+                        dispatches.report_to_parent(thread, field("dispatch")?, field("status")?, field("body")?).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({"reported": true}).to_string())
+                    }
                     "monkey.dispatch" if host_args(args, &["bot", "project", "instruction"], &["issue"]) => {
                         let issue = args.get("issue").and_then(serde_json::Value::as_str).filter(|value| !value.trim().is_empty());
                         let dispatch = dispatches.start_promptly(field("bot")?, field("project")?, field("instruction")?, thread, issue).map_err(|e| e.to_string())?;
