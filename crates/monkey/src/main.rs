@@ -125,6 +125,10 @@ const SCENES: &[Scene] = &[
     ("dispatch-landed", monkey::demo::dispatch_landed_scene),
     ("dispatch-apply-refused", monkey::demo::dispatch_apply_refused_scene),
     ("dispatch-pull-refused", monkey::demo::dispatch_pull_refused_scene),
+    ("timeline-long-top", monkey::demo::timeline_long_top_scene),
+    ("timeline-long-bottom", monkey::demo::timeline_long_bottom_scene),
+    ("reply-mid-stream", monkey::demo::reply_mid_stream_scene),
+    ("reply-settled", monkey::demo::reply_settled_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
@@ -223,6 +227,11 @@ fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
     if let Some(key) = state.take_setup_focus() {
         tx.focus_when_shown(key, true);
         changed = true;
+    }
+    if state.stream_pacing() {
+        // Paced reply text advances a character at a time on the frame clock; keep frames
+        // coming while there are characters left to reveal.
+        tx.wake_after(std::time::Duration::from_millis(16));
     }
     if changed {
         // A streaming change keeps motion: appended thoughts and growing rows ease in

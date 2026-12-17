@@ -9,6 +9,33 @@ omp — oh-my-pi (the agent engine monkeyd drives over RPC, pinned to 19.6.1)
   a fork of pi-mono, © Mario Zechner
   https://github.com/can1357/oh-my-pi
 
+opencode — virtualized session timeline (design donor, anomalyco/opencode)
+  MIT, © 2025 opencode
+  https://github.com/anomalyco/opencode
+  Pinned to commit 3b811bd0195e0f5a849920a42d5719b4feb67f95
+  ("feat(app): make session timelines much faster AND without flicker or scroll jumps").
+  The timeline approach — flattening the conversation into granular keyed rows, building
+  only the viewport plus overscan, remembering measured heights by row key, anchoring at
+  the bottom while streaming and keeping the reader's row in place across changes — was
+  ported into Rune in crates/monkey/src/view.rs and crates/monkey/src/state.rs. No
+  opencode source code is vendored or copied; Rune's own El::virtual_rows provides the
+  windowing, measurement and scroll-reveal primitives.
+  MIT license:
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify,
+    merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to the following
+    conditions:
+    The above copyright notice and this permission notice shall be included in all copies
+    or substantial portions of the Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+    HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+    CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+    OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 Apache-2.0 NOTICE obligations
   None: no Apache-2.0 code is vendored, and omp is invoked as a separate process
   through its documented protocol, not copied into this tree.

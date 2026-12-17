@@ -200,7 +200,7 @@ fn tail_of(output: &[String], total: usize, expanded: bool) -> (usize, Vec<&Stri
 /// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
 /// drawn as themselves: a bold run bold, an italic run italic, inline code on the quiet step.
 /// Never an asterisk or a backtick on the page.
-fn prose_line(
+pub(crate) fn prose_line(
     key: &str,
     line: &str,
     font: rune::tok::TextStyle,

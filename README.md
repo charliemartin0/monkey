@@ -316,7 +316,13 @@ decides nothing about the product.
   stable monkey portraits (or a deliberate custom image).
 - **Conversation** is one centred reading column at the theme measure. Entries are
   parts — text, table, graph, report, crew roster, dispatch journal — drawn in Rune.
-  Thinking starts collapsed to a muted hint with its word count and folds open
+  The timeline is virtualized: the conversation is flattened into keyed rows and only
+  the viewport plus one viewport of overscan is built, with measured heights kept by
+  row key, the bottom pinned while turns stream, each tab's scroll position remembered
+  and off-screen rows reachable by focus and scroll-into-view. Bot reply text streams a
+  character at a time at a reader's pace with Rune's word fade — no snap-in chunks, no
+  reflow of lines already read — and the stored entry keeps the same key and words at
+  settle. Thinking starts collapsed to a muted hint with its word count and folds open
   smoothly; streamed thought words fade in as they arrive. Tool calls do not take a
   row each: one compact activity summary counts the real tool names that arrive
   (`bash × 7 · read × 5`), freezing at settle, with every call's name, summary and

@@ -21,6 +21,16 @@ const POLL_QUIET: Duration = Duration::from_secs(1);
 /// re-reads the project, so a filing or a transcript changed by something else still lands.
 const STORE_EVERY: usize = 8;
 
+/// Streaming reply text is revealed a character at a time, never as the whole poll chunk: a
+/// steady reader's pace when the backlog is small, accelerating only enough to drain a chunk
+/// within half a second so the live row keeps up with the wire without snapping.
+const STREAM_PACE_CPS: f64 = 60.0;
+const STREAM_DRAIN_SECS: f64 = 0.5;
+const STREAM_PACE_CAP: f64 = 720.0;
+/// The longest clock step a single tick may turn into characters, so a thread left hidden for
+/// seconds does not burst its whole backlog onto one frame when the view returns.
+const STREAM_TICK_DELTA_MAX: f64 = 0.05;
+
 /// A project as the window shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectView {
@@ -1780,6 +1790,101 @@ pub struct LiveRow {
     pub running: bool,
 }
 
+/// One live row's paced text: how much of the wire's streamed reply is on screen and how
+/// fast the rest is being revealed. Keyed by the conversation and the row's stable key, so
+/// the row that streams and the stored entry it becomes continue from the same position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamPace {
+    /// The wire's latest full text for the row.
+    pub target: String,
+    /// Characters of `target` in the target (Unicode scalar values, so multi-byte text
+    /// never splits mid-codepoint).
+    pub chars: usize,
+    pub shown: usize,
+    /// Frame-clock time of the last tick that could advance this row.
+    pub at: f64,
+    /// Fractional characters carried between frames.
+    pub acc: f64,
+    /// Whether this row was visible in the previous tick; a thread returning after being
+    /// hidden shows its current text whole instead of replaying the stream.
+    pub active: bool,
+    /// The frame-clock time this row last had a live or stored target, for the hold window.
+    pub last_seen: f64,
+}
+
+/// The stable key of a live work row: the same key its block carries, and the stored entry's
+/// key once the turn has settled.
+pub fn live_work_key(row: &LiveWorkRow, index: usize) -> String {
+    if let Some(id) = &row.work {
+        format!("live-dispatch-{id}")
+    } else if !row.entry.is_empty() {
+        format!("entry-{}", row.entry)
+    } else if index == 0 {
+        "live-row".to_string()
+    } else {
+        format!("live-work-{index}")
+    }
+}
+
+fn char_prefix(text: &str, chars: usize) -> &str {
+    text.char_indices().nth(chars).map_or(text, |(at, _)| &text[..at])
+}
+
+fn entry_first_text(entry: &EntryView) -> Option<&str> {
+    entry.parts.iter().find_map(|part| match part {
+        PartView::Text(text) => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// Advances one paced row toward its target at `now`, returning true when the visible prefix
+/// changed. A target that extends the shown prefix keeps the reader's position; a replaced
+/// target lands whole rather than revealing stale words.
+fn advance_pace(pace: &mut StreamPace, target: &str, now: f64) -> bool {
+    if target.is_empty() && pace.chars > 0 {
+        // The wire cleared its copy while the stored entry is on its way: keep the streamed
+        // words where they are rather than blanking the row.
+        return false;
+    }
+    let mut changed = false;
+    let chars = target.chars().count();
+    if pace.target != target || pace.chars != chars {
+        let old_prefix = char_prefix(&pace.target, pace.shown);
+        if target.is_empty() || pace.chars == 0 || target.starts_with(old_prefix) {
+            pace.target = target.to_string();
+            pace.chars = chars;
+            if pace.shown > chars {
+                pace.shown = chars;
+                changed = true;
+            }
+        } else {
+            pace.target = target.to_string();
+            pace.chars = chars;
+            pace.shown = chars;
+            pace.acc = 0.0;
+            changed = true;
+        }
+    }
+    let backlog = pace.chars.saturating_sub(pace.shown);
+    if backlog > 0 {
+        let delta = (now - pace.at).clamp(0.0, STREAM_TICK_DELTA_MAX);
+        let rate = (backlog as f64 / STREAM_DRAIN_SECS).clamp(STREAM_PACE_CPS, STREAM_PACE_CAP);
+        pace.acc += rate * delta;
+        let whole = pace.acc.floor() as usize;
+        if whole > 0 {
+            let step = whole.min(backlog);
+            pace.shown += step;
+            pace.acc -= step as f64;
+            changed = true;
+        }
+        if pace.shown >= pace.chars {
+            pace.acc = 0.0;
+        }
+    }
+    pace.at = now;
+    changed
+}
+
 /// One live row as the column draws it: the conversation turn, or one dispatch. A dispatch
 /// carries its record so the row can name the bot and project it belongs to and say what
 /// state it is in; the window derives none of that.
@@ -1901,6 +2006,8 @@ pub struct State {
     pub clock: f64,
     /// The streamed block being held across a settle, when there is one.
     pub held_live: Option<HeldLive>,
+    /// Per-row paced reveal state for streaming reply text, keyed by (thread, row key).
+    pub stream_pace: std::collections::BTreeMap<(String, String), StreamPace>,
     avatar_cache: rune::ImageCache,
     pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
     pub default_avatars: Vec<rune::Image>,
@@ -2044,6 +2151,7 @@ impl State {
             fixture: false,
             clock: 0.0,
             held_live: None,
+            stream_pace: std::collections::BTreeMap::new(),
             avatar_cache,
             avatars: std::collections::BTreeMap::new(),
             default_avatars,
@@ -2487,23 +2595,22 @@ impl State {
     /// link's snapshot refresh plays this exact role instead.
     pub fn advance(&mut self, clock: f64) -> bool {
         self.clock = clock.max(self.clock);
-        if !self.scripted {
-            return false;
-        }
-        let Some(mut cues) = self.cues.take() else {
-            return false;
-        };
         let mut changed = false;
-        while let Some(step) = cues.steps.get(cues.next) {
-            if clock < cues.offset + step.at {
-                break;
+        if self.scripted
+            && let Some(mut cues) = self.cues.take()
+        {
+            while let Some(step) = cues.steps.get(cues.next) {
+                if self.clock < cues.offset + step.at {
+                    break;
+                }
+                cues.next += 1;
+                self.act(&cues, &step.act);
+                changed = true;
             }
-            cues.next += 1;
-            self.act(&cues, &step.act);
-            changed = true;
+            self.cues = Some(cues);
         }
-        self.cues = Some(cues);
-        changed
+        let paced = self.pace_streams(self.clock);
+        changed || paced
     }
 
     /// The scripted scenes' way to build a mid-flight state without waiting on a clock: run
@@ -2795,6 +2902,224 @@ impl State {
                 thread.live.streaming
                     || thread.live.works.iter().any(|work| work.streaming && !work.settled)
             })
+            || self.stream_pace.values().any(|pace| pace.active)
+    }
+
+    /// Whether any paced reply still has characters left to reveal: the poll keeps frames
+    /// coming at a character cadence while this holds.
+    pub fn stream_pacing(&self) -> bool {
+        self.stream_pace
+            .values()
+            .any(|pace| pace.active && pace.shown < pace.chars)
+    }
+
+    /// The prefix of a live row's streamed text currently on screen, or the whole text when
+    /// the row has not started pacing yet (a still fixture, or text that was already there
+    /// when the window opened it).
+    pub fn paced_live_text(&self, thread: &str, row_key: &str, full: &str) -> String {
+        let Some(pace) = self.stream_pace.get(&(thread.to_string(), row_key.to_string())) else {
+            return full.to_string();
+        };
+        let prefix = char_prefix(&pace.target, pace.shown);
+        if pace.shown < full.chars().count() && full.starts_with(prefix) {
+            char_prefix(full, pace.shown).to_string()
+        } else {
+            full.to_string()
+        }
+    }
+
+    /// The paced prefix of a stored entry's first text part while the streamed row that
+    /// became it is still catching up; `None` when the entry should draw its settled text.
+    pub fn paced_stored_text(&self, thread: &str, entry: &str, full: &str) -> Option<String> {
+        let key = format!("entry-{entry}");
+        let pace = self.stream_pace.get(&(thread.to_string(), key))?;
+        let prefix = char_prefix(&pace.target, pace.shown);
+        let full_chars = full.chars().count();
+        (pace.shown < full_chars && full.starts_with(prefix))
+            .then(|| char_prefix(full, pace.shown).to_string())
+    }
+
+    /// Reveals streamed reply text a character at a time at `now` on the frame clock. New
+    /// rows start with the text already in hand shown whole so a mounted scene or a reopened
+    /// thread is never blank; every later growth of the wire's text is revealed gradually.
+    /// Returns true when the visible text or the set of paced rows changed.
+    fn pace_streams(&mut self, now: f64) -> bool {
+        if self.stream_pace.is_empty()
+            && !self.shown_thread().is_some_and(|thread| {
+                thread.live.streaming
+                    || !thread.live.works.is_empty()
+                    || !thread.live.text.trim().is_empty()
+            })
+        {
+            return false;
+        }
+        let thread_id = self.shown_thread().map(|thread| thread.id.clone()).unwrap_or_default();
+
+        // Snapshot what the live rows on screen say now, keyed the way the view keys them.
+        let works = self.live_works();
+        let mut live: Vec<(String, String)> = Vec::new();
+        for (index, row) in works.iter().enumerate() {
+            let base = live_work_key(row, index);
+            let text = row
+                .dispatch
+                .as_ref()
+                .and_then(|dispatch| dispatch.progress.as_ref())
+                .map_or_else(|| row.text.clone(), |progress| progress.text.clone());
+            live.push((base, text));
+        }
+        // A scripted or store-side live entry (the cues write into the transcript itself)
+        // streams the same way: its row is the live entry while the wire says it is writing.
+        if let Some(thread) = self.shown_thread()
+            && thread.live.streaming
+            && !thread.live.entry.is_empty()
+        {
+            let base = format!("entry-{}", thread.live.entry);
+            if !live.iter().any(|(known, _)| known == &base)
+                && let Some(entry) = thread.entries.iter().find(|entry| entry.id == thread.live.entry)
+                && let Some(text) = entry_first_text(entry)
+            {
+                live.push((base, text.to_string()));
+            }
+        }
+        // Stored entries whose streamed row has handed over: continue pacing their first
+        // text part from the same position instead of snapping the remaining tail in.
+        let mut stored: Vec<((String, String), String)> = Vec::new();
+        for key in self.stream_pace.keys() {
+            if key.0 != thread_id || live.iter().any(|(base, _)| base == &key.1) {
+                continue;
+            }
+            let Some(entry_id) = key.1.strip_prefix("entry-") else {
+                continue;
+            };
+            let Some(text) = self
+                .snapshot
+                .captains
+                .iter()
+                .flat_map(|captain| captain.threads.iter())
+                .find(|thread| thread.id == key.0)
+                .and_then(|thread| thread.entries.iter().find(|entry| entry.id == entry_id))
+                .and_then(entry_first_text)
+                .filter(|text| !text.is_empty())
+            else {
+                continue;
+            };
+            stored.push((key.clone(), text.to_string()));
+        }
+
+        let mut changed = false;
+        let mut handled: Vec<(String, String)> = Vec::new();
+
+        for (base, target) in &live {
+            let key = (thread_id.clone(), base.clone());
+            handled.push(key.clone());
+            if let Some(pace) = self.stream_pace.get_mut(&key) {
+                let was_active = pace.active;
+                if target.is_empty() && pace.chars > 0 {
+                    // Text cleared in flight: hold the pacing state (still active) for the
+                    // stored entry to continue from rather than blanking or jumping it.
+                    pace.last_seen = now;
+                    continue;
+                }
+                pace.active = true;
+                pace.last_seen = now;
+                if !was_active {
+                    let chars = target.chars().count();
+                    if pace.shown != chars {
+                        changed = true;
+                    }
+                    pace.target = target.clone();
+                    pace.chars = chars;
+                    pace.shown = chars;
+                    pace.acc = 0.0;
+                    pace.at = now;
+                } else if advance_pace(pace, target, now) {
+                    changed = true;
+                }
+            } else {
+                let chars = target.chars().count();
+                self.stream_pace.insert(
+                    key,
+                    StreamPace {
+                        target: target.clone(),
+                        chars,
+                        shown: chars,
+                        at: now,
+                        acc: 0.0,
+                        active: true,
+                        last_seen: now,
+                    },
+                );
+            }
+        }
+
+        for (key, text) in &stored {
+            handled.push(key.clone());
+            if let Some(pace) = self.stream_pace.get_mut(key) {
+                let was_active = pace.active;
+                pace.active = true;
+                pace.last_seen = now;
+                if !was_active {
+                    let chars = text.chars().count();
+                    if pace.shown != chars {
+                        changed = true;
+                    }
+                    pace.target = text.clone();
+                    pace.chars = chars;
+                    pace.shown = chars;
+                    pace.acc = 0.0;
+                    pace.at = now;
+                } else if advance_pace(pace, text, now) {
+                    changed = true;
+                }
+            }
+        }
+
+        // Mark anything not seen this tick inactive; keep a pending row across the short
+        // settle gap, then let it go.
+        let mut expired = Vec::new();
+        for (key, pace) in self.stream_pace.iter_mut() {
+            if handled.contains(key) {
+                continue;
+            }
+            // A pending row on this thread may be waiting out the settle gap before its stored
+            // entry arrives: keep it active so it resumes from the same character, then let
+            // it go once the hold window passes. A row on another thread is out of sight.
+            if key.0 == thread_id
+                && pace.shown < pace.chars
+                && now - pace.last_seen <= LIVE_HOLD.as_secs_f64()
+            {
+                continue;
+            }
+            pace.active = false;
+            if now - pace.last_seen > LIVE_HOLD.as_secs_f64() {
+                expired.push(key.clone());
+            }
+        }
+        for key in expired {
+            if self.stream_pace.remove(&key).is_some() {
+                changed = true;
+            }
+        }
+        // Stored rows that have caught up are done: drop them so the settled entry draws its
+        // untouched text and leaves no reveal state behind.
+        let finished: Vec<(String, String)> = self
+            .stream_pace
+            .iter()
+            .filter(|((thread, base), pace)| {
+                thread == &thread_id
+                    && base.starts_with("entry-")
+                    && !live.iter().any(|(live_base, _)| live_base == base)
+                    && pace.shown >= pace.chars
+                    && pace.chars > 0
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in finished {
+            if self.stream_pace.remove(&key).is_some() {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The captain a thread belongs to.

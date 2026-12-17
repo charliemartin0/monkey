@@ -7,6 +7,10 @@
 //! never a badge or a card: the person's is "You" in cream, with no sigil; the bot's leads
 //! with its own sigil and a muted name. The body stays cream on the one column edge.
 
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use rune::tok::motion;
 use rune::{Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
@@ -21,6 +25,15 @@ use crate::theme;
 const FOLD_FEATHER: f32 = 12.0;
 /// The word fade Rune's streaming edge uses: new thought words ease in over a tenth of a second.
 const WORD_FADE: f32 = rune::edge::FEATHER.word_fade;
+/// A transcript row's height before it has ever been mounted and measured: the donor timeline's
+/// 60-point fallback, close to a signed line of prose.
+const TRANSCRIPT_ROW_ESTIMATE: f32 = 60.0;
+/// How much of the timeline stays mounted beyond the viewport, in viewports: one viewport of
+/// overscan on each side keeps a fling from showing blank space without laying out the thread.
+const TRANSCRIPT_OVERSCAN: f32 = 1.0;
+/// How close the viewport may come to the mounted window's edge before the window moves. Half
+/// a viewport leaves headroom without making every small wheel step commit.
+const TRANSCRIPT_OVERSCAN_EDGE: f32 = 0.5;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
@@ -1411,17 +1424,51 @@ fn thread(s: &State) -> El {
         .child(content)
 }
 
-fn transcript(s: &State) -> El {
-    let mut entries = col().key("entries").w_full().gap(theme::TURN_GAP).growth(GrowthSpec::default());
+/// One row in the virtualized timeline, with the stable key its element carries across
+/// commits. Rows are derived from the snapshot the way the flat column used to derive its
+/// children; only the rows the viewport and its overscan touch are built into elements.
+#[derive(Clone)]
+struct TranscriptRowSpec {
+    key: String,
+    kind: TranscriptRowKind,
+}
+
+#[derive(Clone)]
+enum TranscriptRowKind {
+    HomeHeading,
+    ConversationHeading(String),
+    LastAt(String),
+    CatchUp(String),
+    Empty,
+    Entry(usize),
+    ToolGroup(usize, usize),
+    Journal(usize),
+    AloneDispatch(String),
+    ProposalAsk(String),
+    Ask(String),
+    Work(usize),
+}
+
+/// The row key a live work row carries: its entry's own key when the daemon named one, so the
+/// streamed block and the stored entry are the same row, same node, same measured height.
+fn work_row_key(row: &crate::state::LiveWorkRow, index: usize) -> String {
+    crate::state::live_work_key(row, index)
+}
+
+/// Flattens the conversation group into keyed rows for the virtualized timeline: the heading
+/// and its quiet lines, the entries (with contiguous tool runs kept as one row and superseded
+/// journal entries dropped), detached dispatches, proposed and open asks, and live work rows,
+/// in the same reading order the flat column drew them.
+fn transcript_row_specs(s: &State) -> Vec<TranscriptRowSpec> {
+    let mut rows = Vec::new();
+    let mut push = |key: String, kind: TranscriptRowKind| rows.push(TranscriptRowSpec { key, kind });
     // The page title belongs to the content: the root's conversation is the wordmark, and any
     // other conversation is named by its bot, so a page with the rail closed still says where
     // the person is. The name is the daemon's; nothing is derived from an id.
     if s.page == Page::Home {
-        entries = entries.child(text("monkey").key("home-heading")
-            .font(theme::HEADING).color(theme::text()));
+        push("home-heading".to_string(), TranscriptRowKind::HomeHeading);
     } else if let Some(name) = s.conversation_title() {
-        entries = entries.child(text(name).key("conversation-heading")
-            .font(theme::HEADING).color(theme::text()).w_full().wrap());
+        push("conversation-heading".to_string(), TranscriptRowKind::ConversationHeading(name));
     }
     let shown = s.shown_thread();
     let said = shown.map(|thread| thread.entries.as_slice()).unwrap_or_default();
@@ -1431,8 +1478,7 @@ fn transcript(s: &State) -> El {
             .map(|brief| brief.last_at.as_str())
             .filter(|at| !at.is_empty())
     {
-        entries = entries.child(text(format!("Last message · {at}")).key("conversation-last-at")
-            .font(theme::SMALL).color(theme::muted()).w_full());
+        push("conversation-last-at".to_string(), TranscriptRowKind::LastAt(format!("Last message · {at}")));
     }
     if let Some(bot) = s.shown_bot() {
         let catch_up = if bot.kind == crate::state::BotKind::Root {
@@ -1444,14 +1490,13 @@ fn transcript(s: &State) -> El {
                 .unwrap_or(&bot.catch_up)
         };
         if !catch_up.trim().is_empty() {
-            entries = entries.child(text(catch_up.clone()).key("conversation-catch-up")
-                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            push("conversation-catch-up".to_string(), TranscriptRowKind::CatchUp(catch_up.clone()));
         }
     }
     // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
     // under, so it keeps the end of the conversation as its own group. A dispatch the
     // daemon lists is never invisible.
-    let alone: Vec<&crate::state::ConversationDispatch> = shown
+    let alone: Vec<String> = shown
         .map(|thread| {
             let attached: Vec<String> = said
                 .iter()
@@ -1467,6 +1512,7 @@ fn transcript(s: &State) -> El {
                 .values()
                 .filter(|dispatch| !attached.contains(&dispatch.id))
                 .filter(|dispatch| !s.dispatch_work_live(&dispatch.id))
+                .map(|dispatch| dispatch.id.clone())
                 .collect()
         })
         .unwrap_or_default();
@@ -1477,16 +1523,8 @@ fn transcript(s: &State) -> El {
     // Nothing said yet is a claim about the whole conversation: a group or a live turn under
     // it makes the sentence a lie, so it is only said when the column holds nothing else.
     if said.is_empty() && alone.is_empty() && asks.is_empty() && works.is_empty() {
-        entries = entries.child(
-            text("Nothing said yet.")
-                .key("empty")
-                .font(theme::BODY)
-                .color(theme::muted()),
-        );
+        push("empty".to_string(), TranscriptRowKind::Empty);
     }
-    let captain = s.shown_captain();
-    let author = captain.map(|captain| captain.name.clone());
-    let bot_id = captain.map(|captain| captain.id.clone());
     let mut index = 0;
     while index < said.len() {
         let entry = &said[index];
@@ -1495,27 +1533,17 @@ fn transcript(s: &State) -> El {
                 Some((work, state, result)),
             _ => None,
         });
-        if let Some((work, state, result)) = journal {
+        if let Some((work, state, _)) = journal {
             let superseded = said[index + 1..].iter().any(|later| later.parts.iter().any(|part| {
                 matches!(part, PartView::WorkJournal { work: other, state: Some(_), .. } if other == work)
             }));
+            let at = index;
             index += 1;
             if superseded || (s.dispatch_work_live(work)
                 && !matches!(state.as_str(), "settled" | "failed" | "cancelled")) {
                 continue;
             }
-            let bot = s.shown_bot();
-            let captain = s.shown_captain();
-            let dispatch = crate::state::ConversationDispatch {
-                id: work.clone(),
-                bot: bot.map(|bot| bot.id.clone())
-                    .or_else(|| captain.map(|captain| captain.id.clone())).unwrap_or_default(),
-                project: bot.and_then(|bot| bot.project.clone()).unwrap_or_default(),
-                state: state.clone(),
-                result: result.clone(),
-                ..Default::default()
-            };
-            entries = entries.child(dispatch_block(s, &format!("journal-work-{work}"), &dispatch));
+            push(format!("journal-work-{work}"), TranscriptRowKind::Journal(at));
             continue;
         }
         if tool_run_entry(entry) {
@@ -1523,42 +1551,144 @@ fn transcript(s: &State) -> El {
             while index < said.len() && tool_run_entry(&said[index]) {
                 index += 1;
             }
-            entries = entries.child(tool_group_block(
-                s,
-                shown,
-                &said[start..index],
-                author.as_deref(),
-                bot_id.as_deref(),
-            ));
+            push(format!("tool-group-{}", said[start].id), TranscriptRowKind::ToolGroup(start, index));
             continue;
         }
-        entries = entries.child(entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()));
+        push(format!("entry-{}", entry.id), TranscriptRowKind::Entry(index));
         index += 1;
     }
     // The reply in flight follows the transcript. It is never drawn in place of a person's row:
     // that row stays in `said` until the store's own copy replaces it.
-    for dispatch in alone {
-        entries = entries.child(dispatch_block(
-            s,
-            &format!("dispatch-{}", dispatch.id),
-            dispatch,
-        ));
+    for id in alone {
+        push(format!("dispatch-{id}"), TranscriptRowKind::AloneDispatch(id));
     }
     for ask in asks.iter().filter(|ask| ask.proposal.is_some()) {
-        entries = entries.child(ask_row(s, ask));
+        let key = ask.proposal.as_ref()
+            .map(|proposal| format!("proposal-{}", proposal.id))
+            .unwrap_or_else(|| format!("ask-{}", ask.id));
+        push(key, TranscriptRowKind::ProposalAsk(ask.id.clone()));
     }
     // Every work item in flight is its own row, in start order: the conversation turn, then
     // a dispatch streaming the child's own text and tools.
     for (index, row) in works.iter().enumerate() {
-        entries = entries.child(work_block(s, row, index));
+        push(work_row_key(row, index), TranscriptRowKind::Work(index));
     }
     // An ask reads where it was put, in the ask's own language, with the same air above it
     // as a turn — last, so the open question sits nearest the composer that answers it. A
     // proposal is one of these: the ask carries it.
     for ask in asks.iter().filter(|ask| ask.proposal.is_none()) {
-        entries = entries.child(ask_row(s, ask));
+        push(format!("ask-{}", ask.id), TranscriptRowKind::Ask(ask.id.clone()));
     }
-    let open_ask = asks
+    rows
+}
+
+/// Builds one row of the virtualized timeline on demand. Indexes into entries, asks and live
+/// work are resolved against the same state the row list was derived from in this commit.
+fn transcript_row_el(s: &State, rows: &[TranscriptRowSpec], index: usize) -> El {
+    let Some(spec) = rows.get(index) else {
+        return col();
+    };
+    let shown = s.shown_thread();
+    let captain = s.shown_captain();
+    let author = captain.map(|captain| captain.name.clone());
+    let bot_id = captain.map(|captain| captain.id.clone());
+    match &spec.kind {
+        TranscriptRowKind::HomeHeading => text("monkey").key("home-heading")
+            .font(theme::HEADING).color(theme::text()),
+        TranscriptRowKind::ConversationHeading(name) => text(name.clone()).key("conversation-heading")
+            .font(theme::HEADING).color(theme::text()).w_full().wrap(),
+        TranscriptRowKind::LastAt(line) => text(line.clone()).key("conversation-last-at")
+            .font(theme::SMALL).color(theme::muted()).w_full(),
+        TranscriptRowKind::CatchUp(text_line) => text(text_line.clone()).key("conversation-catch-up")
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap(),
+        TranscriptRowKind::Empty => text("Nothing said yet.").key("empty")
+            .font(theme::BODY).color(theme::muted()),
+        TranscriptRowKind::Entry(index) => shown
+            .and_then(|thread| thread.entries.get(*index))
+            .map(|entry| entry_block(s, shown, entry, author.as_deref(), bot_id.as_deref()))
+            .unwrap_or_else(|| col().key(spec.key.clone())),
+        TranscriptRowKind::ToolGroup(start, end) => shown
+            .filter(|thread| *end <= thread.entries.len() && *start < *end)
+            .map(|thread| tool_group_block(
+                s,
+                shown,
+                &thread.entries[*start..*end],
+                author.as_deref(),
+                bot_id.as_deref(),
+            ))
+            .unwrap_or_else(|| col().key(spec.key.clone())),
+        TranscriptRowKind::Journal(index) => {
+            let Some(entry) = shown.and_then(|thread| thread.entries.get(*index)) else {
+                return col().key(spec.key.clone());
+            };
+            let Some((work, state_name, result)) = entry.parts.iter().find_map(|part| match part {
+                PartView::WorkJournal { work, state: Some(state), result } =>
+                    Some((work, state, result)),
+                _ => None,
+            }) else {
+                return col().key(spec.key.clone());
+            };
+            let bot = s.shown_bot();
+            let dispatch = crate::state::ConversationDispatch {
+                id: work.clone(),
+                bot: bot.map(|bot| bot.id.clone())
+                    .or_else(|| captain.map(|captain| captain.id.clone())).unwrap_or_default(),
+                project: bot.and_then(|bot| bot.project.clone()).unwrap_or_default(),
+                state: state_name.clone(),
+                result: result.clone(),
+                ..Default::default()
+            };
+            dispatch_block(s, &format!("journal-work-{work}"), &dispatch)
+        }
+        TranscriptRowKind::AloneDispatch(id) => shown
+            .and_then(|thread| thread.live.dispatches.get(id))
+            .map(|dispatch| dispatch_block(s, &format!("dispatch-{id}"), dispatch))
+            .unwrap_or_else(|| col().key(spec.key.clone())),
+        TranscriptRowKind::ProposalAsk(id) | TranscriptRowKind::Ask(id) => s
+            .snapshot
+            .asks
+            .iter()
+            .find(|ask| &ask.id == id)
+            .map(|ask| ask_row(s, ask))
+            .unwrap_or_else(|| col().key(spec.key.clone())),
+        TranscriptRowKind::Work(index) => {
+            let works = s.live_works();
+            works
+                .get(*index)
+                .map(|row| work_block(s, row, *index))
+                .unwrap_or_else(|| col().key(spec.key.clone()))
+        }
+    }
+}
+
+fn transcript(s: &State) -> El {
+    let rows = Rc::new(transcript_row_specs(s));
+    let keys: Rc<Vec<String>> = Rc::new(rows.iter().map(|row| row.key.clone()).collect());
+    // The key list is hashed once per view: Rune skips asking every row for its key when the
+    // hash is unchanged, so streaming text inside rows commits without rescanning the thread.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    keys.len().hash(&mut hasher);
+    for key in keys.iter() {
+        key.hash(&mut hasher);
+    }
+    let version = hasher.finish();
+    let key_source = Rc::clone(&keys);
+    let build_source = Rc::clone(&rows);
+    let entries = col()
+        .key("entries")
+        .w_full()
+        .gap(theme::TURN_GAP)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            keys.len(),
+            TRANSCRIPT_ROW_ESTIMATE,
+            move |_: &State, index| Cow::Owned(key_source.get(index).cloned().unwrap_or_default()),
+            move |s: &State, index| transcript_row_el(s, &build_source, index),
+        )
+        .virtual_rows_version(version)
+        .virtual_overscan(TRANSCRIPT_OVERSCAN, TRANSCRIPT_OVERSCAN_EDGE);
+    let open_ask = s
+        .asks_here()
         .iter()
         .any(|ask| ask.resolution == crate::state::AskResolution::Open);
     let scroll_key = format!("conversation-scroll-{}", s.conversation_key());
@@ -1574,6 +1704,7 @@ fn transcript(s: &State) -> El {
         .pt(36.0)
         .scroll(ScrollSpec::stick_bottom())
         .scroll_edge_fade(20.0)
+        .scroll_margin(20.0)
         .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
             .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
                 .pb(if open_ask { 28.0 } else { 16.0 })
@@ -1660,6 +1791,14 @@ fn entry_block(
             dispatch_block(s, &key, dispatch)
         } else {
             match part {
+                PartView::Text(prose) if index == 0 && captain => {
+                    let thread = shown.map(|thread| thread.id.as_str()).unwrap_or_default();
+                    if let Some(paced) = s.paced_stored_text(thread, &entry.id, prose) {
+                        crate::parts::prose_line(&key, &paced, theme::BODY, theme::text()).reveal(WORD_FADE)
+                    } else {
+                        crate::parts::draw(part, &key)
+                    }
+                }
                 PartView::Tool { .. } => {
                     if tools_drawn {
                         continue;
@@ -2039,15 +2178,7 @@ fn dispatch_meta(s: &State, id: &str, key: &str) -> Option<El> {
 /// One live row: the conversation turn, or one dispatch. The wire lists them in start order
 /// and they stay separate rows — two things running are two things, never one block.
 fn work_block(s: &State, row: &crate::state::LiveWorkRow, index: usize) -> El {
-    let base = if let Some(id) = &row.work {
-        format!("live-dispatch-{id}")
-    } else if !row.entry.is_empty() {
-        format!("entry-{}", row.entry)
-    } else if index == 0 {
-        "live-row".to_string()
-    } else {
-        format!("live-work-{index}")
-    };
+    let base = crate::state::live_work_key(row, index);
     match &row.work {
         Some(id) => dispatch_work_block(s, row, &base, id),
         None => turn_work_block(s, row, &base),
@@ -2301,20 +2432,25 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
         rows.push(thinking_row(s, &format!("{base}-thinking"), &row.thinking));
     }
     if !row.text.trim().is_empty() {
-        // The words sit where the stored entry's first part sits, under the same key.
+        // The words sit where the stored entry's first part sits, under the same key. Only
+        // the paced prefix is in the element; growing it a character at a time extends the
+        // last line and adds lines below, never re-wrapping what is already read.
         let key = if row.entry.is_empty() {
             format!("{base}-text")
         } else {
             format!("part-{}-0", row.entry)
         };
+        let thread = s.shown_thread_id();
+        let paced = s.paced_live_text(&thread, base, &row.text);
         rows.push(
             fold_row(&format!("{base}-text-row")).child(
-                text(row.text.clone())
+                text(paced)
                     .key(key)
                     .font(theme::BODY)
                     .color(theme::text())
                     .w_full()
-                    .wrap(),
+                    .wrap()
+                    .reveal(WORD_FADE),
             ),
         );
     }
@@ -2389,14 +2525,17 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
     let progress = row.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref());
     let streamed_text = progress.map_or(row.text.as_str(), |progress| progress.text.as_str());
     if !streamed_text.trim().is_empty() {
+        let thread = s.shown_thread_id();
+        let paced = s.paced_live_text(&thread, base, streamed_text);
         rows.push(
             fold_row(&format!("{base}-text-row")).child(
-                text(streamed_text.to_string())
+                text(paced)
                     .key(format!("{base}-text"))
                     .font(theme::BODY)
                     .color(theme::text())
                     .w_full()
-                    .wrap(),
+                    .wrap()
+                    .reveal(WORD_FADE),
             ),
         );
     }
