@@ -1,11 +1,11 @@
 # Engines beyond omp
 
-Status: design, 2026-12-17; Claude Code (`monkey-claude`) and Codex CLI
-(`monkey-codex`) adapters built, Grok Build planned. Charlie: "We should work on
-adding claude, codex and grok build suppport." omp stays the default; Claude Code,
-Codex CLI and Grok Build (`grok`) are additional engines behind the same `Engine` /
-`Dispatcher` ports, each driven as a subprocess in its own headless JSON mode and
-signed in with its own CLI session.
+Status: design, 2026-12-17; Claude Code (`monkey-claude`), Codex CLI
+(`monkey-codex`) and Grok Build (`monkey-grok`) adapters built. Charlie: "We should
+work on adding claude, codex and grok build suppport." omp stays the default; Claude
+Code, Codex CLI and Grok Build (`grok`) are additional engines behind the same
+`Engine` / `Dispatcher` ports, each driven as a subprocess in its own headless JSON
+mode and signed in with its own CLI session.
 
 The port lives in `crates/monkey-app/src/ports.rs`. The omp adapter is
 `crates/monkey-omp`. This document is the contract for the adapters and for the window
@@ -33,7 +33,7 @@ Each adapter declares an `EngineKind` and an `EngineCapabilities`:
 | subagent roster | yes | no (Claude may run its own subagents, but no Monkey roster; `--forward-subagent-text` is not a roster) | no | no (no Monkey roster) |
 | worktree fan-out with per-spawn result | yes (`task` + `yield`) | no (adapter creates one dispatch worktree) | no (adapter creates one dispatch worktree) | no (adapter creates one dispatch worktree) |
 | host tools (`monkey.dispatch`, issues, proposals) | yes (omp host tools) | no in phase 1; needs an MCP bridge | no in phase 1; needs an MCP bridge | no in phase 1; needs an MCP bridge |
-| typed dispatch result | native `yield` + schema | CLI `--json-schema` (`structured_output`) plus Monkey's terminal contract | CLI `--output-schema` plus Monkey's terminal contract | Monkey's terminal contract only |
+| typed dispatch result | native `yield` + schema | CLI `--json-schema` (`structured_output`) plus Monkey's terminal contract | CLI `--output-schema` plus Monkey's terminal contract | Monkey's terminal contract only (prompt + parser; CLI `--json-schema` not used) |
 
 The enum and capabilities live in `monkey-app`; `Engine` exposes `kind()` and
 `capabilities()` with conservative defaults so existing fakes stay valid. Adapters answer
@@ -60,15 +60,24 @@ Monkey's event mapping is the normal form. Each adapter's JSON stream maps onto 
   `turn.completed` with token `usage`; `turn.failed` and `error`. Tool start/complete
   map to `ToolStarted`/`Tool`; `agent_message` maps to `Text`; reasoning items map to
   `ThinkingDelta`/`Text` thinking; no final text delta stream is promised by `exec`.
-- **Grok Build** (`grok -p --output-format streaming-json`): `thought` -> thinking,
-  `text` -> text, `tool_call` (`toolCallId`, `toolName`, `rawInput`, `kind`, `status`)
-  -> `ToolStarted`, `tool_call_update` (`rawOutput`, `content`, `status`) -> `Tool` /
-  `ToolUpdate`, `usage` per response, `end` last with `sessionId`, `stopReason`,
-  spend fields, `error` with `message`. Unknown event types are ignored, as the vendor
-  says the list is non-exhaustive. ACP (`grok agent stdio`, JSON-RPC `initialize` /
-  `authenticate` / `session/new` / `session/prompt` with `session/update` chunks) is the
-  richer long-term transport if persistent sessions/steering are needed; it is not the
-  first transport because it has a larger handshake and a client-side permission surface.
+- **Grok Build** (`grok --prompt-file <path> --output-format streaming-json`): `thought`
+  (`data` chunks) -> `ThinkingDelta`, `text` (`data` chunks) -> `TextDelta`, with the
+  accumulated response text flushed as `Text` at the per-response `usage` boundary (or
+  at `end` when no `usage` line arrived), `tool_call` (`toolCallId`, `title`, `kind`,
+  `status`, `toolName`, `rawInput`, `content`, `locations`) -> `ToolStarted` (or `Tool`
+  when already terminal), `tool_call_update` (`status` pending/in_progress/completed/
+  failed, `rawOutput`, `content`) -> `ToolUpdate` while running and `Tool` on
+  completed/failed (ACP content text extracted, rawOutput fallback), `usage` per
+  response, `end` last with `sessionId`, `stopReason` (snake_case), usage and spend
+  fields (`total_cost_usd` when the server reported a complete cost), `error` with
+  `message` and optional spend fields. Unknown event types (including `plan`,
+  `available_commands`, `auto_compact_*`, memory and future events) are ignored, as the
+  vendor says the list is non-exhaustive. An `end` stop reason other than `end_turn` or
+  `max_tokens` fails the turn (with the CLI's reason), and `error` fails it with the
+  CLI's message. ACP (`grok agent stdio`, JSON-RPC `initialize` / `authenticate` /
+  `session/new` / `session/prompt` with `session/update` chunks) is the richer long-term
+  transport if persistent sessions/steering are needed; it is not the first transport
+  because it has a larger handshake and a client-side permission surface.
 
 ### Flags verified against vendor documentation (2026-12-17)
 
@@ -133,25 +142,65 @@ and `docs/cli/reference.md` (re-verified 2026-12-17 alongside the published
   `codex-cli <version>`); `codex login status` exits 0 when credentials are
   present and 1 when not.
 
-**Grok Build** — `docs.grok.com/build/cli/headless-scripting` and
-`github.com/xai-org/grok-build` user guide `14-headless-mode.md`:
+**Grok Build** — re-verified 2026-12-17 against `docs.grok.com/build/cli/headless-scripting`,
+`docs.grok.com/build/cli/reference`, and `github.com/xai-org/grok-build` at main
+(`crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md`,
+`02-authentication.md`, and the CLI argument definitions in
+`crates/codegen/xai-grok-pager/src/app/cli.rs` and `src/headless/cli.rs`, version 1.0.45):
 
-- Verified: `grok -p/--single <PROMPT>`, `-m/--model`, `-s/--session-id <UUID>`,
-  `-r/--resume <ID>`, `-c/--continue`, `--cwd <path>`, `--output-format
-  plain|json|streaming-json` (user guide also lists `streaming-messages-json` with
-  `--include-partial-messages`), `--always-approve` (docs.grok.com) / `--yolo` (user
-  guide), `--permission-mode bypassPermissions`, `--no-auto-update`,
-  `--no-alt-screen`, `--tools`, `--disallowed-tools`, `--max-turns`, `--allow`, `--deny`,
-  `grok agent stdio` (ACP over JSON-RPC stdio), `grok login`.
-- Verified streaming-json event shapes from the user guide: `thought` (`data`),
-  `text` (`data`), `tool_call` (`toolCallId`, `toolName`, `kind`, `status`, `rawInput`),
-  `tool_call_update` (`status`, `rawOutput`, `content`), `usage`, `plan`, `end`
-  (`stopReason`, `sessionId`, spend fields), `error`; `end` is always last.
+- Verified: `-p/--single <PROMPT>` (alias `--print`), `--prompt-file <PATH>` (a `.json`
+  prompt file is parsed as content blocks, anything else as text), `-m/--model`,
+  `-s/--session-id <UUID>` (new sessions only; errors if the UUID is invalid or already
+  in use), `-r/--resume <ID>` (ID or title; UUID-shaped values take the ID path),
+  `-c/--continue`, `--cwd <PATH>`, `--output-format plain|json|streaming-json`
+  (`streaming-messages-json` also exists), `--always-approve` (alias `--yolo`, same as
+  `--permission-mode bypassPermissions`), `--rules <TEXT>` (alias
+  `--append-system-prompt`; appends extra rules to the system prompt),
+  `--system-prompt-override` (alias `--system-prompt`), `--no-auto-update`,
+  `--tools`, `--disallowed-tools`, `--max-turns`, `--allow`, `--deny`, `--no-plan`,
+  `--no-subagents`, `--disable-web-search`, `grok agent stdio` (ACP over JSON-RPC
+  stdio), `grok login` (`--device-auth` / `--device-code`), `grok logout`,
+  `grok version [--json]`, `grok --version` (also `-v`/`-V`).
+- Verified: headless mode does **not** read piped stdin into the prompt; the adapter
+  uses `--prompt-file` (a private temp file) rather than `-p`, which also keeps prompts
+  off the per-argument argv limit. For sessions the adapter passes the bot's rules with
+  `--rules` and leaves Grok's own system prompt in place; the dispatch prompt carries
+  the rules and contract in the prompt file.
+- Verified: `grok --version` prints `grok <version> (<short-commit>)[ [channel]]`, e.g.
+  `grok 1.0.45 (abc1234)` (source version 1.0.45). The adapter accepts an unparseable
+  version string as compatible, rejects a parsed version below `1.0.0` as
+  `incompatible`, and reports the CLI's first version line as `version`.
+- Verified: **no sign-in status subcommand exists** in the docs or the CLI's command
+  enum (`login`, `logout`, `models`, `inspect`, `doctor`, `sessions`, ...): there is no
+  `grok login status` or `whoami`. The probe therefore checks `grok --version` only and
+  reports `ok` with a detail saying sign-in is checked by the CLI when it runs
+  (`grok login` if signed out); a signed-out turn fails with the CLI's own error text,
+  never an invented `logged_out` state. Credentials live in `~/.grok/auth.json`
+  (override `GROK_HOME`), or from `XAI_API_KEY` in the environment for CI, or OIDC /
+  external-provider configuration; Monkey never reads, stores, or forwards an xAI key
+  (curated env excludes `XAI_API_KEY` and passes `GROK_HOME`).
+- Verified streaming-json shapes: `thought`/`text` (`data` chunks), `tool_call`
+  (`toolCallId`, `title`, `kind`, `status`, `toolName`, `rawInput`, `content`,
+  `locations`), `tool_call_update` (`toolCallId`, `status`
+  pending/in_progress/completed/failed, `content`, `rawOutput`, `locations`), `usage`
+  (`messageId`, `stopReason`, `usage`, `signature`), `plan`, `available_commands`,
+  `max_turns_reached`, `auto_compact_*`, `end` (`stopReason`, `sessionId`, `requestId`,
+  and attached spend fields: `usage`, `num_turns`, `modelUsage`, `total_cost_usd` /
+  `total_cost_usd_ticks` when the server reported a complete cost; omitted when
+  incomplete or on pool/OAuth paths that omit it), `error` (`message`, spend fields if
+  any). `end` is always last; `end.stopReason` is snake_case (`end_turn`, `max_tokens`,
+  `max_turn_requests`, `refusal`, `cancelled`).
+- Reality differs from the earlier plan on one point: the current CLI source defines
+  `--json-schema <SCHEMA>` ("JSON Schema for structured output... Implies
+  `--output-format json`"), and the user guide mentions `structured_output` with
+  `--json-schema` for `streaming-messages-json`. It is not listed in docs.grok.com's
+  flag table and it forces non-streaming `json` output, so the adapter still uses
+  `streaming-json` with Monkey's terminal contract enforced by the prompt and parser,
+  plus the changed+report fallback; schema-validated dispatch would trade live progress
+  events for CLI validation and is a possible follow-up, not chosen here.
 - ACP handshake verified from docs: `initialize` -> `authenticate` (`cached_token` or
   `xai.api_key`) -> `session/new` -> `session/prompt`; `session/update` carries
-  `agent_message_chunk`; `session/prompt` returns completion metadata. No
-  `grok login status` command was verified; phase 3 should probe binary/version and
-  rely on the CLI's own failure text for sign-out rather than inventing one.
+  `agent_message_chunk`; `session/prompt` returns completion metadata.
 
 ## 2. Sign-in is the CLI's own
 
@@ -166,7 +215,8 @@ Monkey never stores, proxies, or passes Claude/OpenAI/xAI keys. It does not read
 file into the child's environment and does not inject `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `XAI_API_KEY`, or a token flag. The child gets a curated environment
 (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` with the resolved binary's directory,
-`TZ`, locale, `TMPDIR`, `XDG_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `SSH_AUTH_SOCK`)
+`TZ`, locale, `TMPDIR`, `XDG_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`,
+`SSH_AUTH_SOCK`)
 so the CLI finds its own logged-in session under the person's home. `--bare` is not
 used for Claude Code because it deliberately does not use the subscription login.
 The CLI remains the source of truth for auth, token refresh, and account switching.
@@ -174,14 +224,17 @@ The CLI remains the source of truth for auth, token refresh, and account switchi
 Availability is a typed state the window shows, never a silent fallback to omp:
 
 - `ok` — binary found and logged in (Claude: `claude auth status` exit 0 with
-  `authMethod != "none"`; omp: version matches `omp/19.6.1`).
+  `authMethod != "none"`; Codex: `codex login status`; Grok Build: version compatible
+  and sign-in is not probeable, so `ok` means installed and compatible and the CLI
+  reports sign-out when it runs; omp: version matches `omp/19.6.1`).
 - `missing_binary` — the CLI is not installed or not on the resolved path.
 - `logged_out` — binary is present, the CLI's own status check says not signed in.
 - `incompatible` — binary exists but is below the documented minimum feature set or
   wrong pinned version (omp 19.6.1; Claude Code requires `--permission-prompts none`
   and the stream-json flags, documented at v2.1.259+).
 - `not_supported` — binary is present, but Monkey's adapter for that kind has not
-  shipped yet (Grok Build until phase 3).
+  shipped yet. No current kind produces this any more; all four (`omp`, `claude-code`,
+  `codex`, `grok-build`) have adapters.
 - `timeout` / `error` — status probe did not answer or failed.
 
 `GET /config` (and `/bootstrap`) returns the selected kind plus a per-kind `engines`
@@ -224,8 +277,9 @@ therefore owns the isolation and honours Monkey's own terminal contract:
    string[], "report"?: string}`. `summary` is required. The object is the final answer
    — no prose after it and no conflicting second object. Claude Code is also passed
    `--json-schema` with the same schema so its CLI validates and returns
-   `structured_output`; Codex uses `--output-schema`. Grok Build has no schema
-   flag verified, so the prompt plus parser is its enforcement.
+   `structured_output`; Codex uses `--output-schema`. Grok Build's docs list no schema
+   flag and its CLI source's `--json-schema` implies non-streaming `json` output, so
+   the adapter keeps `streaming-json` and the prompt plus parser is its enforcement.
 4. **Derivation.** `summary`, `findings`, `questions`, and `report` come from the
    object. `changed` is always derived from git after the run: the adapter stages all
    worktree changes (`git add -A`), commits them to the dispatch branch if there is
@@ -258,10 +312,15 @@ What each engine loses relative to omp:
   `EngineError::Unsupported`), no system-prompt flag (rules are a leading block in
   each prompt), no ask-the-person, no roster, no host tools in phase 1. Adapter owns
   worktree/commit.
-- **Grok Build**: `streaming-json` maps thought/text/tool rows and `end` carries spend;
-  no schema flag verified, so the terminal contract is prompt+parser; no steering in
-  headless, no ask-the-person, no roster, no host tools in phase 1. ACP is the likely
-  upgrade path if persistent/steering/approval needs outgrow headless.
+- **Grok Build**: `streaming-json` maps thought/text/tool rows and `end` carries spend
+  when the server reports a complete cost (`total_cost_usd`), else `None`; no schema
+  flag is used, so the terminal contract is prompt+parser with the changed+report
+  fallback; sessions are process-per-turn resumed with `--resume <session-id>` from
+  `end.sessionId` and carry the bot's rules with `--rules` and prompts via
+  `--prompt-file`; no steering in headless, no ask-the-person, no roster, no host tools
+  in phase 1. Sign-in has no status command, so the probe reports installation and the
+  CLI's error surfaces sign-out at run time. ACP is the likely upgrade path if
+  persistent/steering/approval needs outgrow headless.
 - **All CLI engines**: a CLI may run its own internal subagents/background work that
   Monkey does not see as a `Subagents` roster. The dispatch contract still sees the
   final worktree diff and report.
@@ -291,11 +350,11 @@ a dispatch can never pause for one.
   sandbox the person configured if we had used `--sandbox workspace-write` instead. We
   deliberately choose the "no approvals" switch and isolate dispatch in a worktree;
   sessions run in the project folder as a normal bot turn.
-- **Grok Build**: `--always-approve` (docs) or `--yolo` / `--permission-mode
-  bypassPermissions` (user guide) for headless. It does not cover: explicit `--deny`
-  rules (deny wins over allow/approve), a `--sandbox` profile if configured, or ACP
-  permission requests if the ACP transport is used later (then the adapter would have
-  to auto-approve or deny them explicitly).
+- **Grok Build**: `--always-approve` (alias `--yolo`, same as `--permission-mode
+  bypassPermissions`) for headless. It does not cover: explicit `--deny` rules (deny
+  wins over allow/approve), a `--sandbox` profile if configured, user/project hooks or
+  config, or ACP permission requests if the ACP transport is used later (then the
+  adapter would have to auto-approve or deny them explicitly).
 
 A deny that is not bypassable should end the turn/dispatch with the CLI's error, never
 hang on a question; in phase 1 the Claude adapter passes `--permission-prompts none`
@@ -314,20 +373,24 @@ and treats an error result as `Failed`.
    dispatch result. Codex is next closest but one-shot per `exec`; Grok is third and has
    the ACP alternative. Tests use a fake CLI script over stdio (no vendor install, no
    network, no model calls) covering mapping, resume, thinking, tool rows, dispatch
-   contract/fallback, typed availability, and the daemon routes. Grok Build is
-   accepted in config and reported as `not_supported` (or `missing_binary`) with
-   clear typed state until its adapter ships.
+   contract/fallback, typed availability, and the daemon routes. Grok Build was
+   accepted in config and reported `not_supported` (or `missing_binary`) until phase 3
+   shipped its adapter; it no longer produces `not_supported`.
 2. **Phase 2 — Codex CLI adapter (built).** `monkey-codex` over `codex exec --json`
    and `codex exec resume`; reasoning/tool item mapping; `--output-schema` dispatch
    result with adapter worktree/commit; probe binary (minimum 0.172.0) +
    `codex login status`; wired into the same `[engine] kind = "codex"` path. Session
    is process-per-turn with resume by `thread_id`; no steering or host tools.
-3. **Phase 3 — Grok Build adapter (planned).** `monkey-grok` over `grok -p --output-format
-   streaming-json --always-approve`; thought/text/tool mapping and `end` spend; terminal
-   contract parser; probe binary (and CLI's own login failure text; do not invent a
-   status flag). Evaluate ACP (`grok agent stdio`) for persistent sessions/steering
-   after headless proves the mapping; ACP would add an explicit permission handler that
-   auto-approves or denies without asking.
+3. **Phase 3 — Grok Build adapter (built).** `monkey-grok` over `grok --no-auto-update
+   --always-approve --output-format streaming-json [--model <m>] [--resume <id>] [--rules
+   <system>] --prompt-file <path>`; thought/text/tool mapping, text flushed as `Text` at
+   response boundaries, and `end` spend (`total_cost_usd` when complete, else `None`);
+   terminal contract parser with the changed+report fallback; probe `grok --version`
+   (minimum 1.0.0) with no invented sign-in flag — sign-out surfaces as the CLI's own
+   error text at run time; dispatch worktree on `monkey/dispatch-<id>` with git-derived
+   `changed`, report artifact and typed steering refusal. ACP (`grok agent stdio`)
+   remains the upgrade path for persistent sessions/steering and would add an explicit
+   permission handler that auto-approves or denies without asking.
 4. **Phase 4 — engine-specific window work.** Frontend consumes the wire contract:
    engine picker in onboarding/Settings with typed `status` and install/sign-in hints,
    capability-gated steering/subagent/host-tool affordances, and a clear unavailable

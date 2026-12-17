@@ -568,10 +568,10 @@ fn read(
             Err(_) => break,
         }
         if buffer.len() > MAX_LINE_BYTES {
+            state.lock().expect("session state lock poisoned").streaming = false;
             let _ = outbox.send(EngineEvent::Failed {
                 message: "Codex CLI sent a line over the size cap".to_string(),
             });
-            state.lock().expect("session state lock poisoned").streaming = false;
             break;
         }
         let line = trim(&buffer);
@@ -581,10 +581,10 @@ fn read(
         let value: Value = match serde_json::from_slice(line) {
             Ok(value) => value,
             Err(error) => {
+                state.lock().expect("session state lock poisoned").streaming = false;
                 let _ = outbox.send(EngineEvent::Failed {
                     message: format!("Codex CLI sent a line that is not JSON: {error}"),
                 });
-                state.lock().expect("session state lock poisoned").streaming = false;
                 break;
             }
         };
@@ -602,6 +602,9 @@ fn read(
             let _ = fs::write(&marker, format!("{id}\n"));
         }
         let terminal = step.result.is_some();
+        if terminal {
+            state.lock().expect("session state lock poisoned").streaming = false;
+        }
         for event in step.events {
             if outbox.send(event).is_err() {
                 closed.store(true, Ordering::SeqCst);
@@ -609,7 +612,6 @@ fn read(
             }
         }
         if terminal {
-            state.lock().expect("session state lock poisoned").streaming = false;
             break;
         }
     }

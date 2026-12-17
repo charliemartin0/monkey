@@ -380,12 +380,33 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   the same `Engine` port when `[engine]` is absent. Each turn makes one
   OpenAI-compatible chat-completions call. It has no tools, no asks and no
   dispatcher; it exists so the store, routes and window see one engine shape.
-- **Grok Build (`grok`) is planned, not yet built.** It is accepted in config and
-  reports `not_supported` when the binary is present; no adapter crate exists on
-  `main` today.
-- Claude Code and Codex CLI are exercised in tests against fake CLI scripts over
-  stdio. No vendor CLI is installed on otter-client, so neither adapter has been
-  run against a real vendor binary yet.
+- **`monkey-grok` (`GrokEngine`, `GrokDispatcher`)** drives Grok Build as a subprocess:
+  one `grok --no-auto-update --always-approve --output-format streaming-json
+  [--model <m>] [--resume <id>] [--rules <system>] --prompt-file <path>` child per
+  turn, with the prompt written to a private temp file (Grok headless does not read
+  stdin). It resumes on the next turn with `--resume <session-id>` using the
+  `sessionId` from the previous `end` event (stored under
+  `engine/grok/sessions/<thread-session>.session`). It maps `thought` chunks to
+  `ThinkingDelta`, `text` chunks to `TextDelta` with the accumulated response text
+  flushed as `Text` at each `usage` response boundary (or at `end`), `tool_call` /
+  `tool_call_update` to `ToolStarted`, `ToolUpdate` and `Tool`, and `end` /
+  `error` to `Settled` / `Failed`; `end` spend (`total_cost_usd` when the server
+  reported a complete cost) feeds session cost and dispatch `cost`, else `None`. The
+  probe is `grok --version` (minimum 1.0.0) only: Grok Build documents no sign-in
+  status command, so `ok` means installed and compatible, the detail says sign-in is
+  checked by the CLI at run time, and a signed-out run fails with the CLI's own error
+  text. The child gets a curated environment (home, shell basics, `GROK_HOME`; never
+  `XAI_API_KEY`). `GrokDispatcher` creates a worktree at `engine/grok/worktrees/<dispatch-id>`
+  on branch `monkey/dispatch-<id>` from the project head, relies on Monkey's terminal
+  contract in the prompt plus the parser (no schema flag; `--json-schema` exists in
+  the CLI source but implies non-streaming `json` output), commits the worktree,
+  derives `changed` from git, writes the final message to
+  `engine/grok/dispatches/<dispatch-id>/report.md` with the changed+report fallback,
+  and refuses mid-turn steering with `EngineError::Unsupported` because headless
+  `grok` runs one prompt per process.
+- Claude Code, Codex CLI and Grok Build are exercised in tests against fake CLI scripts
+  over stdio. No vendor CLI is installed on otter-client, so none of the three
+  adapters has been run against a real vendor binary yet.
 
 ## State root layout
 
@@ -437,6 +458,10 @@ The daemon creates the root mode 0700 and the socket mode 0600.
     sessions/<uuid>.thread    Codex thread id for resume
     dispatches/<id>/schema.json, report.md
     worktrees/<id>/           Codex dispatch worktrees
+  engine/grok/
+    sessions/<uuid>.session   Grok Build session id for resume
+    dispatches/<id>/report.md dispatch report artifact
+    worktrees/<id>/           Grok Build dispatch worktrees
   engine/managed/             onboarding's provider projections (models.yml and
                               preserved config/sessions links)
 ```

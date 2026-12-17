@@ -260,7 +260,7 @@ fn engine_hints(kind: EngineKind) -> (&'static str, &'static str) {
         ),
         EngineKind::GrokBuild => (
             "Install Grok Build so `grok` is on PATH (`$MONKEY_GROK` overrides it).",
-            "Run `grok login`; Monkey uses the CLI's own sign-in and never stores a key.",
+            "Run `grok login` (or `grok login --device-auth` on SSH); Monkey uses the CLI's own sign-in and never stores a key.",
         ),
     }
 }
