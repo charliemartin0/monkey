@@ -1121,9 +1121,26 @@ fn sidebar_glyph(open: bool, right_side: bool) -> El {
 fn settings(s: &State) -> El {
     let mut content = col().key("settings-content").w(theme::MEASURE).shrink().pt(44.0).gap(16.0)
         .child(text("Settings").key("settings-title").font(theme::TITLE).color(theme::text()))
-        .child(text("Review model setup and project settings.").key("settings-description").font(theme::BODY).color(theme::muted()).wrap());
+        .child(text("Choose the engine Monkey runs on and review setup.").key("settings-description").font(theme::BODY).color(theme::muted()).wrap());
     if let Some(error) = &s.setup_error {
         content = content.child(text(error.clone()).key("settings-error").font(theme::BODY).color(theme::danger()).wrap());
+    }
+    content = content.child(col().key("settings-engine").w_full().gap(6.0)
+        .child(text("Engine").key("settings-engine-title").font(theme::CAPTION).color(theme::muted()))
+        .child(if s.engine.engines.is_empty() {
+            text("Run setup again to choose an engine and connect a model endpoint.")
+                .key("settings-engine-empty").font(theme::SMALL).color(theme::muted()).w_full().wrap()
+        } else {
+            crate::onboarding::engine_options::<State>(
+                "settings-engine",
+                &s.engine.engines,
+                s.engine.kind.as_deref(),
+                s.engine_busy.as_deref(),
+                |s: &mut State, kind: &str| { s.select_engine(kind); },
+            )
+        }));
+    if let Some(error) = &s.engine_error {
+        content = content.child(text(error.message()).key("settings-engine-error").font(theme::SMALL).color(theme::danger()).wrap());
     }
     content = content.child(row().key("settings-setup").role("button").label("Run setup again").focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
@@ -2237,7 +2254,11 @@ fn composer(s: &State) -> El {
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit());
 
-    let ready = !s.draft.text.trim().is_empty();
+    let working = s
+        .shown_thread()
+        .is_some_and(|thread| thread.live.state == TurnState::Working);
+    let can_steer = !working || s.can_steer_mid_turn();
+    let ready = !s.draft.text.trim().is_empty() && can_steer;
     let send = row()
         .key("send")
         .h(26.0)
@@ -2275,6 +2296,18 @@ fn composer(s: &State) -> El {
         .children(error_strip(s))
         .child(field_row)
         .children(live_meta(s));
+    let mut content = content;
+    if working && !s.can_steer_mid_turn() {
+        content = content.child(
+            text("This engine can't take messages mid-turn. Wait for it to finish.")
+                .key("composer-no-steer")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w(theme::MEASURE)
+                .pl(14.0)
+                .wrap(),
+        );
+    }
     let content = if wide { content.w_full() } else { content.w_full().max_w(theme::MEASURE) };
     let outer = row()
         .key("composer")

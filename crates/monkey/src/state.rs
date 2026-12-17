@@ -1832,6 +1832,13 @@ pub struct State {
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
     pub setup_error: Option<String>,
+    /// The engine part of the last `/config` read: the selected engine, every offered engine
+    /// with its typed state, and the selected engine's declared capabilities.
+    pub engine: crate::engine::EngineConfig,
+    /// The kind a Settings picker choice is currently saving.
+    pub engine_busy: Option<String>,
+    /// A refusal from the engine-kind route, shown under the Settings picker.
+    pub engine_error: Option<crate::onboarding::Failure>,
     /// The page and conversation the person was reading when they opened Settings. A rerun
     /// leaves and returns there: setup was entered to change a binding, not to be moved.
     pub setup_from: Option<(Page, String)>,
@@ -1906,7 +1913,66 @@ impl crate::onboarding::FlowHost for State {
     }
 }
 
+
+
 impl State {
+    /// Whether the selected engine's declared capabilities permit something. A legacy reply
+    /// with no capabilities object keeps the window's existing behaviour.
+    pub fn allows(&self, permitted: impl FnOnce(&crate::engine::EngineCapabilities) -> bool) -> bool {
+        self.engine
+            .capabilities()
+            .is_none_or(|capabilities| permitted(&capabilities))
+    }
+
+    pub fn can_steer_mid_turn(&self) -> bool {
+        self.allows(|capabilities| capabilities.mid_turn_steering)
+    }
+
+    /// Whether the engine can raise new asks. Recorded asks stay answerable regardless:
+    /// this gates only promises about asks the engine may start.
+    pub fn can_ask_person(&self) -> bool {
+        self.allows(|capabilities| capabilities.ask_person)
+    }
+
+    pub fn shows_crew_roster(&self) -> bool {
+        self.allows(|capabilities| capabilities.subagents)
+    }
+
+    pub fn has_host_tools(&self) -> bool {
+        self.allows(|capabilities| capabilities.host_tools)
+    }
+
+    /// Saves one engine pick from Settings through the daemon's kind route. The response
+    /// replaces the engine reading with its typed state, or the refusal is kept as typed.
+    pub fn select_engine(&mut self, kind: &str) -> bool {
+        if self.engine_busy.is_some() {
+            return false;
+        }
+        let Some(option) = self.engine.engines.iter().find(|option| option.kind == kind) else {
+            return false;
+        };
+        let model = if option.model_required && self.engine.kind.as_deref() == Some(kind) {
+            self.engine.model.clone()
+        } else {
+            None
+        };
+        self.engine_error = None;
+        self.engine_busy = Some(kind.to_string());
+        self.link.setup_request(SetupRequest::Action(
+            crate::onboarding::Action::SelectEngine {
+                kind: kind.to_string(),
+                model,
+            },
+        ));
+        true
+    }
+
+    fn absorb_engine(&mut self, reply: &serde_json::Value) {
+        if reply.get("engine").is_some_and(serde_json::Value::is_object) {
+            self.engine = crate::engine::EngineConfig::from_config(&reply["engine"]);
+        }
+    }
+
     pub fn new(link: Link) -> State {
         let wake = Arc::clone(&link.wake);
         let avatar_cache = rune::ImageCache::new(Arc::new(move || {
@@ -1933,6 +1999,9 @@ impl State {
             setup: None,
             setup_loading: false,
             setup_error: None,
+            engine: crate::engine::EngineConfig::default(),
+            engine_busy: None,
+            engine_error: None,
             setup_from: None,
             palette: None,
             status_menu: false,
@@ -2235,6 +2304,7 @@ impl State {
         if self.page != Page::Settings {
             self.setup_from = Some((self.page.clone(), self.thread.clone()));
         }
+        self.engine_error = None;
         self.goto(Page::Settings);
     }
 
@@ -2270,41 +2340,67 @@ impl State {
             SetupResult::Bootstrap(result) => {
                 self.setup_loading = false;
                 match result {
-                    Ok((bootstrap, config)) => match crate::onboarding::Step::from_bootstrap(&bootstrap) {
-                        Ok(crate::onboarding::Step::Configured) => { self.setup = None; self.page = Page::Home; }
-                        Ok(_) => match crate::onboarding::Flow::new(&bootstrap, &config, false) {
-                            Ok(flow) => self.setup = Some(flow),
+                    Ok((bootstrap, config)) => {
+                        self.absorb_engine(&config);
+                        match crate::onboarding::Step::from_bootstrap(&bootstrap) {
+                            Ok(crate::onboarding::Step::Configured) => { self.setup = None; self.page = Page::Home; }
+                            Ok(_) => match crate::onboarding::Flow::new(&bootstrap, &config, false) {
+                                Ok(flow) => {
+                                    self.engine = flow.engine_config.clone();
+                                    self.setup = Some(flow);
+                                }
+                                Err(error) => self.setup_error = Some(error.into()),
+                            },
                             Err(error) => self.setup_error = Some(error.into()),
-                        },
-                        Err(error) => self.setup_error = Some(error.into()),
-                    },
+                        }
+                    }
                     Err(error) => self.setup_error = Some(error.message().into()),
                 }
             }
             SetupResult::Restart(result) => {
                 self.setup_loading = false;
                 match result {
-                    Ok(reply) => match crate::onboarding::Flow::new(&reply, &reply["config"], true) {
-                        Ok(flow) => self.setup = Some(flow),
-                        Err(error) => self.setup_error = Some(error.into()),
-                    },
+                    Ok(reply) => {
+                        self.absorb_engine(&reply["config"]);
+                        match crate::onboarding::Flow::new(&reply, &reply["config"], true) {
+                            Ok(flow) => {
+                                self.engine = flow.engine_config.clone();
+                                self.setup = Some(flow);
+                            }
+                            Err(error) => self.setup_error = Some(error.into()),
+                        }
+                    }
                     Err(error) => self.setup_error = Some(error.message().into()),
                 }
             }
             SetupResult::Action(action, result) => {
+                let mut completed_project = false;
                 if let Some(flow) = &mut self.setup {
                     match result {
                         Ok(reply) => match flow.saved(&action, &reply) {
                             Ok(()) if matches!(action, crate::onboarding::Action::Project(_)) => {
-                                self.setup = None;
-                                self.page = Page::Home;
-                                self.link.refresh();
+                                completed_project = true;
                             }
                             Ok(()) => {}
                             Err(error) => flow.failed(crate::onboarding::Failure { field: None, reason: error.into() }),
                         },
                         Err(error) => flow.failed(error),
                     }
+                    self.engine = flow.engine_config.clone();
+                } else if matches!(action, crate::onboarding::Action::SelectEngine { .. }) {
+                    self.engine_busy = None;
+                    match result {
+                        Ok(reply) => {
+                            self.engine_error = None;
+                            self.absorb_engine(&reply);
+                        }
+                        Err(error) => self.engine_error = Some(error),
+                    }
+                }
+                if completed_project {
+                    self.setup = None;
+                    self.page = Page::Home;
+                    self.link.refresh();
                 }
             }
         }
@@ -2779,13 +2875,15 @@ impl State {
         let Some(captain) = self.shown_captain() else {
             return rows;
         };
-        for thread in &captain.threads {
-            for entry in &thread.entries {
-                for part in &entry.parts {
-                    if let PartView::Crew { name, line } = part {
-                        let row = format!("{name} · {line}");
-                        if !rows.contains(&row) {
-                            rows.push(row);
+        if self.shows_crew_roster() {
+            for thread in &captain.threads {
+                for entry in &thread.entries {
+                    for part in &entry.parts {
+                        if let PartView::Crew { name, line } = part {
+                            let row = format!("{name} · {line}");
+                            if !rows.contains(&row) {
+                                rows.push(row);
+                            }
                         }
                     }
                 }
@@ -3435,6 +3533,20 @@ impl State {
         } else { None };
         if matches!(self.page, Page::Home | Page::Triage) && target.is_none() {
             self.error = Some("The root bot is not available yet.".to_string());
+            return;
+        }
+        let thread_id = target
+            .as_ref()
+            .and_then(|(_, thread)| thread.clone())
+            .unwrap_or_else(|| self.shown_thread_id());
+        let turn_state = self
+            .snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| thread.live.state);
+        if turn_state == Some(TurnState::Working) && !self.can_steer_mid_turn() {
             return;
         }
         self.draft = TextEdit::default();
