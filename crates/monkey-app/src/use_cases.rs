@@ -572,7 +572,9 @@ fn drive_turn(
         thread: thread.id().clone(),
         started: live.begin(&id, thread.id(), started),
     });
-    session.prompt(text)?;
+    let reports = prompt::new_parent_reports(&thread, message.id());
+    let outgoing = prompt::session_prompt(&reports, text);
+    session.prompt(&outgoing)?;
 
     let deadline = Instant::now() + timeout;
     let mut last_refresh = None;

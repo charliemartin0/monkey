@@ -175,6 +175,7 @@ impl Engine for CodexEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -224,7 +225,7 @@ pub struct CodexSession {
     config: Arc<CodexConfig>,
     project_dir: PathBuf,
     marker: PathBuf,
-    system: String,
+    system: Mutex<String>,
     thread_id: Arc<Mutex<Option<String>>>,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
@@ -259,7 +260,7 @@ impl CodexSession {
             config,
             project_dir,
             marker,
-            system,
+            system: Mutex::new(system),
             thread_id: Arc::new(Mutex::new(stored)),
             outbox,
             inbox: Mutex::new(inbox),
@@ -283,6 +284,10 @@ impl CodexSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        *self.system.lock().expect("session system lock poisoned") = system.to_string();
     }
 
     fn is_streaming(&self) -> bool {
@@ -380,7 +385,12 @@ impl Session for CodexSession {
             .stdin
             .take()
             .ok_or_else(|| EngineError::Spawn("Codex CLI gave no stdin".to_string()))?;
-        let prompt = session_prompt(&self.system, text);
+        let system = self
+            .system
+            .lock()
+            .expect("session system lock poisoned")
+            .clone();
+        let prompt = session_prompt(&system, text);
         if let Err(error) = stdin
             .write_all(prompt.as_bytes())
             .and_then(|()| stdin.flush())

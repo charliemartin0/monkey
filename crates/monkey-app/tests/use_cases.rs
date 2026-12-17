@@ -1,8 +1,8 @@
 //! The use cases against in-memory ports: the order of writes, the rules in the
 //! prompt, and the plan gate.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1115,6 +1115,420 @@ impl Session for FakeTurn {
     }
 
     fn park(&self) {}
+}
+
+/// An engine that keeps one session per thread and ignores the system prompt
+/// after the first open, as a cached engine does.
+#[derive(Default)]
+struct CachedEngine {
+    sessions: Mutex<HashMap<String, Arc<CachedTurn>>>,
+    opened: Mutex<usize>,
+    systems: Mutex<Vec<String>>,
+    delay_ms: AtomicU64,
+}
+
+impl CachedEngine {
+    fn cached(&self, session: &str) -> Arc<CachedTurn> {
+        Arc::clone(self.sessions.lock().unwrap().get(session).expect("session opened"))
+    }
+
+    fn opened(&self) -> usize {
+        *self.opened.lock().unwrap()
+    }
+
+    fn systems(&self) -> Vec<String> {
+        self.systems.lock().unwrap().clone()
+    }
+}
+
+impl Engine for CachedEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        *self.opened.lock().unwrap() += 1;
+        self.systems.lock().unwrap().push(request.prompt.system.clone());
+        let key = request.thread.session_id().as_str().to_string();
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get(&key) {
+            return Ok(Arc::clone(session) as Arc<dyn Session>);
+        }
+        let session = Arc::new(CachedTurn {
+            system: request.prompt.system.clone(),
+            delay_ms: self.delay_ms.load(Ordering::SeqCst),
+            ..CachedTurn::default()
+        });
+        sessions.insert(key, Arc::clone(&session));
+        Ok(session as Arc<dyn Session>)
+    }
+}
+
+#[derive(Default)]
+struct CachedTurn {
+    system: String,
+    delay_ms: u64,
+    fail_next: AtomicBool,
+    attempts: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+    answer: Mutex<usize>,
+    events: Mutex<VecDeque<EngineEvent>>,
+}
+
+impl CachedTurn {
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.attempts.lock().unwrap().clone()
+    }
+
+    fn system(&self) -> String {
+        self.system.clone()
+    }
+}
+
+impl Session for CachedTurn {
+    fn prompt(&self, text: &str) -> Result<(), EngineError> {
+        self.attempts.lock().unwrap().push(text.to_string());
+        if self.delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(EngineError::Failed(
+                "the cached engine refused the prompt".into(),
+            ));
+        }
+        self.prompts.lock().unwrap().push(text.to_string());
+        let mut answer = self.answer.lock().unwrap();
+        *answer += 1;
+        let id = format!("msg-{}", *answer);
+        let mut events = self.events.lock().unwrap();
+        events.push_back(EngineEvent::Text {
+            id,
+            text: "cached answer".into(),
+        });
+        events.push_back(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        if let Some(event) = self.events.lock().unwrap().pop_front() {
+            return Ok(Some(event));
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        Ok(None)
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+#[test]
+fn a_reused_session_is_handed_the_current_roster_on_every_turn() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "hello",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+    let first = cached.prompts();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], "hello");
+    assert!(!engine.systems()[0].contains("reviewer"));
+
+    let reviewer = use_cases::create_bot(
+        &*store,
+        &FixedClock,
+        "reviewer",
+        BotKind::Specialist,
+        "Reviews diffs.",
+    )
+    .unwrap();
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "and now?",
+    )
+    .unwrap();
+
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1], "and now?");
+    assert_eq!(engine.opened(), 2, "open was called, but the session stayed cached");
+    assert_eq!(
+        engine.cached(&session).system(),
+        cached.system(),
+        "the fake kept its original system, as a cached adapter did"
+    );
+    let systems = engine.systems();
+    assert!(
+        systems[1].contains("reviewer"),
+        "the turn opened with the current roster: {}",
+        systems[1]
+    );
+    assert!(systems[1].contains(reviewer.id().as_str()), "{}", systems[1]);
+    assert!(systems[1].contains("Reviews diffs."), "{}", systems[1]);
+}
+
+#[test]
+fn a_cached_session_gets_new_parent_reports_once_and_never_system_entries() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "first",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+
+    let dispatch = Id::parse("dispatch-1").unwrap();
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-1 settled: Five crates.",
+    )
+    .unwrap()
+    .with_work(Some(dispatch))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    let system = monkey_domain::Entry::new(
+        Id::parse("system-note-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::System,
+        "SECRET SYSTEM ENTRY",
+    )
+    .unwrap();
+    store.append_entry(&bot, &thread, &system).unwrap();
+    let routine = monkey_domain::Entry::new(
+        Id::parse("routine-wake-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "UNRELATED ROUTINE WAKE",
+    )
+    .unwrap();
+    store.append_entry(&bot, &thread, &routine).unwrap();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "second",
+    )
+    .unwrap();
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "third",
+    )
+    .unwrap();
+
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[1].starts_with("# New parent reports since your last turn"),
+        "{}",
+        prompts[1]
+    );
+    assert!(
+        prompts[1].contains("[routine] Dispatch dispatch-1 settled: Five crates."),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts[1].ends_with("second"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("SECRET SYSTEM ENTRY"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("UNRELATED ROUTINE WAKE"), "{}", prompts[1]);
+    assert_eq!(prompts[2], "third", "a delivered report is not sent again");
+}
+
+#[test]
+fn a_failed_prompt_on_a_cached_session_surfaces_the_error() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = CachedEngine::default();
+
+    use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "first",
+    )
+    .unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+    let cached = engine.cached(&session);
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-2").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-2 settled: Done.",
+    )
+    .unwrap()
+    .with_work(Some(Id::parse("dispatch-2").unwrap()))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    cached.fail_next.store(true, Ordering::SeqCst);
+
+    let error = use_cases::take_turn(
+        &*store,
+        &engine,
+        &FixedClock,
+        bot.as_str(),
+        thread.as_str(),
+        "second",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    let attempts = cached.attempts();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1].contains("Dispatch dispatch-2 settled: Done."));
+    assert_eq!(
+        cached.prompts().len(),
+        1,
+        "the refused prompt was never recorded as delivered"
+    );
+}
+
+#[test]
+fn concurrent_turns_on_a_cached_session_deliver_a_new_report_once() {
+    let store = Arc::new(MemoryStore::with_rules(rules()));
+    let project = use_cases::create_project(&*store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let engine = Arc::new(CachedEngine::default());
+    engine.delay_ms.store(20, Ordering::SeqCst);
+
+    let report = monkey_domain::Entry::new(
+        Id::parse("parent-report-3").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Routine,
+        "Dispatch dispatch-3 settled: Shared report.",
+    )
+    .unwrap()
+    .with_work(Some(Id::parse("dispatch-3").unwrap()))
+    .with_work_state(Some("settled".into()));
+    store.append_entry(&bot, &thread, &report).unwrap();
+    let session = store
+        .thread(&bot, &thread)
+        .unwrap()
+        .session_id()
+        .as_str()
+        .to_string();
+
+    let first = {
+        let store = Arc::clone(&store);
+        let engine = Arc::clone(&engine);
+        let bot = bot.as_str().to_string();
+        let thread = thread.as_str().to_string();
+        std::thread::spawn(move || {
+            use_cases::take_turn(
+                &*store,
+                &*engine,
+                &FixedClock,
+                &bot,
+                &thread,
+                "one",
+            )
+        })
+    };
+    let second = {
+        let store = Arc::clone(&store);
+        let engine = Arc::clone(&engine);
+        let bot = bot.as_str().to_string();
+        let thread = thread.as_str().to_string();
+        std::thread::spawn(move || {
+            use_cases::take_turn(
+                &*store,
+                &*engine,
+                &FixedClock,
+                &bot,
+                &thread,
+                "two",
+            )
+        })
+    };
+    let _ = first.join().unwrap();
+    let _ = second.join().unwrap();
+
+    let cached = engine.cached(&session);
+    let prompts = cached.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|text| text.contains("Shared report."))
+            .count(),
+        1,
+        "{prompts:?}"
+    );
+    assert!(prompts.iter().any(|text| text.ends_with("one")), "{prompts:?}");
+    assert!(prompts.iter().any(|text| text.ends_with("two")), "{prompts:?}");
+    assert_eq!(engine.opened(), 2, "one cached session for both turns");
 }
 
 fn ask_store() -> (Arc<MemoryStore>, Project) {

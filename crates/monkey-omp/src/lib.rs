@@ -221,6 +221,7 @@ impl Engine for OmpEngine {
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");
         if let Some(session) = sessions.get(&key) {
             session.touch();
+            session.refresh_system(&request.prompt.system);
             return Ok(session.clone());
         }
         let root = match request.project {
@@ -522,7 +523,8 @@ pub struct OmpSession {
     prepared: Prepared,
     project_dir: PathBuf,
     session_id: String,
-    system: String,
+    system: Mutex<String>,
+    restart: AtomicBool,
     wire: Arc<Wire>,
     outbox: mpsc::Sender<EngineEvent>,
     inbox: Mutex<mpsc::Receiver<EngineEvent>>,
@@ -571,7 +573,8 @@ impl OmpSession {
             prepared,
             project_dir,
             session_id,
-            system,
+            system: Mutex::new(system),
+            restart: AtomicBool::new(false),
             wire: Arc::new(Wire::default()),
             outbox,
             inbox: Mutex::new(inbox),
@@ -597,6 +600,30 @@ impl OmpSession {
             .lock()
             .expect("session lock poisoned")
             .is_some()
+    }
+
+    fn refresh_system(&self, system: &str) {
+        let changed = {
+            let mut current = self.system.lock().expect("session system lock poisoned");
+            if *current == system {
+                false
+            } else {
+                *current = system.to_string();
+                true
+            }
+        };
+        if !changed || !self.is_awake() {
+            return;
+        }
+        let busy = self
+            .state()
+            .map(|state| state.streaming || state.pending_async)
+            .unwrap_or(false);
+        if busy {
+            self.restart.store(true, Ordering::SeqCst);
+        } else {
+            self.park();
+        }
     }
 
     /// Runs one child, or confirms the one already running. A session that was
@@ -656,7 +683,9 @@ impl OmpSession {
         } else {
             command.arg("--session-id").arg(&self.session_id);
         }
-        command.arg("--append-system-prompt").arg(&self.system);
+        command
+            .arg("--append-system-prompt")
+            .arg(self.system.lock().expect("session system lock poisoned").clone());
         command.env_clear();
         for (name, value) in &self.prepared.env {
             command.env(name, value);
@@ -898,6 +927,15 @@ impl OmpSession {
 impl Session for OmpSession {
     fn prompt(&self, text: &str) -> Result<(), EngineError> {
         self.touch();
+        if self.restart.load(Ordering::SeqCst)
+            && !self
+                .state()
+                .map(|state| state.streaming || state.pending_async)
+                .unwrap_or(false)
+        {
+            self.restart.store(false, Ordering::SeqCst);
+            self.park();
+        }
         self.request("prompt", json!({ "message": text }))
             .map(|_| ())
     }

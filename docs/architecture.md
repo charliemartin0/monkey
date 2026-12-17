@@ -299,19 +299,22 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
 
 At turn assembly the app builds a roster from current bot and project records:
 the root sees project bots, project bots see specialists, and specialists get no
-roster. Entries contain identity, kind, charter and allowed project scope. A
-cached engine session currently retains its original system prompt, so changes
-to that roster do not reach an already-awake session yet.
+roster. Entries contain identity, kind, charter and allowed project scope. Every
+turn passes the rebuilt system prompt to `Engine::open`; adapters that keep a
+cached session refresh it, reopening/resuming the engine child when their
+process holds the prompt at spawn time.
 
 A dispatch's handing thread identifies its parent; no additional parent field is
 stored. A terminal dispatch is recorded in that conversation with its typed
-result or failure reason, and settlement questions become asks in the root
-conversation. Reconciliation retries terminal reporting on daemon restart.
-Conversational omp sessions can also call `monkey.report_parent` for a dispatch
-owned by that bot, using status `stuck` or `finished`; this records a report
-without pausing work. A report is visible in the stored parent transcript, but
-cached engine sessions do not import newly appended transcript entries; delivery
-into an already-awake parent's engine context is not yet implemented.
+result or failure reason, and reconciliation retries terminal reporting on
+daemon restart. Settlement questions become asks in the root conversation with
+the question text and dispatch/bot provenance. The app derives child reports
+added since the previous person message and feeds them, once, as input ahead of
+the parent's next turn. Isolated dispatch children and vendor engines expose no
+host tools, so a dispatch reports stuck by finishing with its question in the
+typed result's `questions`; conversational omp sessions can additionally call
+`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
+`finished`, which records a report without pausing work.
 
 ### Adapters today
 

@@ -16,7 +16,12 @@ for line in sys.stdin:
         ok = {tool["name"] for tool in tools} == {"monkey.dispatch", "monkey.propose_bot", "monkey.file_issue", "monkey.comment_issue", "monkey.report_parent"} and all(tool["loadMode"] == "essential" for tool in tools)
         send({"type": "response", "id": command["id"], "command": kind, "success": ok, "data": {}})
     elif kind == "prompt":
-        arguments = json.loads(command["message"])
+        message = command["message"]
+        try:
+            arguments = json.loads(message)
+        except ValueError:
+            # Monkey prepends new parent reports ahead of the person's text.
+            arguments = json.loads(message.rsplit("\n\n", 1)[-1])
         tool = arguments.pop("__tool", "monkey.dispatch")
         send({"type": "response", "id": command["id"], "command": kind, "success": True, "data": {}})
         send({"type": "agent_start"})
