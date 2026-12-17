@@ -8,13 +8,17 @@ it says so.
 
 Monkey is a local development ADE: a Rust daemon (`monkeyd`), a Rune desktop
 window (`monkey`), and an agent engine behind a port. The daemon owns every
-record and every engine session. The window is a client. No part of the system
-listens on the network: the daemon and window speak HTTP/1.1 over a unix socket
-inside the user's state root.
+record and every engine session. The window, the CLI and `monkeyd mcp` are
+clients of the daemon. No part of the system listens on a network port: the
+daemon, window and CLI speak HTTP/1.1 over a unix socket inside the user's state
+root, and the MCP server speaks JSON-RPC 2.0 on stdio.
 
 ```mermaid
 flowchart LR
     W["monkey (Rune window)"] -->|"HTTP/1.1 JSON over<br/>&lt;state&gt;/monkey.sock"| D["monkeyd (daemon)"]
+    CLI["monkeyd CLI"] -->|"HTTP/1.1 JSON over the same socket"| D
+    M["MCP client (Capy or any stdio client)"] -->|"JSON-RPC 2.0 over stdio"| MCP["monkeyd mcp<br/>(typed tools)"]
+    MCP -->|"HTTP/1.1 JSON over<br/>&lt;state&gt;/monkey.sock"| D
     D --> UC["monkey-app (use cases + ports)"]
     UC --> DOM["monkey-domain (pure model)"]
     UC --> FS["monkey-fs (ProjectStore)"]
@@ -35,7 +39,8 @@ The rule is layering, not preference:
   engine and dispatcher, the daemon's clients are the model, image, landing and
   pull-reader adapters.
 - `monkeyd` is the composition root: it wires adapters, owns the socket,
-  scheduler and supervisor, and translates JSON to use-case calls.
+  scheduler and supervisor, translates JSON to use-case calls, and hosts the thin
+  `monkeyd mcp` stdio adapter over the same daemon client.
 - `monkey` is a driving adapter: it draws state, sends input and holds no product
   rule. A rule in the view or in a wire translation is a bug.
 
@@ -90,7 +95,10 @@ The rule is layering, not preference:
   `Landing` with `git` and `gh`. `pulls.rs` implements `PullReader` with `gh pr
   view`. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
-  `bots.rs` rewrites engine agent definitions from bot records.
+  `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 35 typed tools
+  that sends one request per tool to the same socket the CLI uses; it opens no
+  store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
   hold the snapshot, drafts and navigation; `view.rs` draws the window from that
   state only; `theme.rs` holds the palette and type scale; `parts.rs`,
@@ -162,6 +170,70 @@ Reads and polling:
 
 The live payload's shape, tool tail rules and the full route table are in the
 [README](../README.md#the-socket).
+
+## External agents: `monkeyd mcp`
+
+`monkeyd --state DIR mcp` is a Model Context Protocol server on stdio, with
+newline-delimited JSON-RPC 2.0 in and out. It is a thin typed adapter over the same
+daemon socket the CLI talks to: each tool validates its arguments and sends
+exactly one request through `monkeyd::client::Client` to `<state>/monkey.sock`,
+then returns the daemon's answer. It derives the socket path without opening the
+store, so it never creates or upgrades a state root; it owns no state, opens no
+port, needs no account or token, reimplements no rule, and never starts, stops or
+configures the daemon.
+
+Registration is one client entry:
+
+```json
+{
+  "mcpServers": {
+    "monkey": {
+      "command": "monkeyd",
+      "args": ["--state", "/home/you/.local/share/monkey", "mcp"]
+    }
+  }
+}
+```
+
+The server negotiates the MCP handshake (revisions `2025-11-25`, `2025-06-18`,
+`2025-03-26`, `2024-11-05`, plus the stateless `2026-07-28` revision carried in
+`_meta`) and exposes `tools/list` and `tools/call`. Every result carries the MCP
+`content` text rendering, `structuredContent` with the daemon's JSON, and
+`isError`; an unknown tool or invalid argument is a `-32602` protocol error before
+the daemon is asked. Daemon failures return `isError: true` with
+`structuredContent.error = { type, status, message }`, where `type` includes
+`daemon_not_running`, `invalid_request`, `not_found`, `conflict`, `gone`,
+`store_failed`, `upstream_failed`, `not_configured`, `daemon_io_error` and
+`daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
+socket and the command to start it.
+
+The 35 tools are grouped by noun:
+
+- **projects (3):** `projects_list`, `projects_create`, `projects_get`.
+- **issues (7):** `issues_file`, `issues_list`, `issues_get`,
+  `issues_set_status`, `issues_assign`, `issues_link_pull`, `issues_comment`.
+- **bots (8):** `bots_list`, `bots_get`, `bots_rules`, `bots_threads`,
+  `bots_threads_start`, `bots_thread_get`, `bots_thread_live`, `bots_say`.
+- **dispatches (8):** `dispatches_file`, `dispatches_get`, `dispatches_list`,
+  `dispatches_steer`, `dispatches_cancel`, `dispatches_land`, `dispatches_files`,
+  `dispatches_diff`.
+- **asks (3):** `asks_list`, `asks_answer`, `asks_decline`.
+- **routines (3):** `routines_list`, `routines_create`, `routines_get`.
+- **plans, read-only (2):** `plans_list`, `plans_get`.
+- **home (1):** `home_get`.
+
+What is deliberately withheld: configuration and credential reads or writes
+(`/bootstrap*`, `/config*`), daemon lifecycle (the server never starts or stops
+`monkeyd`), bot creation and avatar routes (a bot is created only through its
+proposal ask accepted with `asks_answer`), `AGENTS.md` writes
+(`POST /bots/:id/agents`), plan writes/revisions/approvals/annotations (Plans are
+retired; the two plan tools read only), and deletes of any state. There is no
+tool-approval workflow: `dispatches_land` with `as: "apply"` or `"pull"` is the
+only call that lands a settled dispatch, it is never a side effect of another
+tool, and it never merges or marks a pull request ready. `bots_say` blocks until
+the engine turn settles; background work uses `dispatches_file`. The full tool
+table, protocol details and a worked end-to-end workflow are in
+[docs/mcp.md](mcp.md).
 
 ## The engine port and its adapters
 

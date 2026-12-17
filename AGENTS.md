@@ -56,6 +56,12 @@ has the full build, test and PR workflow.
   built yet — do not add engine-specific branches to the domain/app/store/window.
   opencode may be a donor for MIT components with attribution and a pin, never the
   app shell.
+- **External agents drive Monkey through its tools.** `monkeyd mcp` is a thin
+  stdio MCP adapter over the daemon socket: 35 typed tools by noun, no state/port/
+  token, never starts the daemon. Keep tools one-to-one with daemon behavior; do
+  not expose config/credential writes, daemon lifecycle, bot creation, `AGENTS.md`
+  writes or plan writes; landing is only the explicit `dispatches_land` call and
+  never merges or marks a PR ready (see `docs/mcp.md`).
 - **The product is not a service.** No account, billing, hosted cloud or upsell.
   A missing endpoint is an error the window shows.
 - **The window is Rune at the pin in `rune-pin.toml`.** No webview, CSS stack or

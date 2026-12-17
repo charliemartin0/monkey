@@ -245,9 +245,9 @@ crates/monkey-domain   domain model and invariants (no serde, files, clock, HTTP
 crates/monkey-app      use cases and ports (store, model, engine, dispatcher, landing, clock)
 crates/monkey-fs       the store over a state root and the on-disk TOML/JSONL shapes
 crates/monkey-omp      the engine adapter for omp over its NDJSON RPC
-crates/monkeyd         the daemon: socket, wiring, config, scheduler, git/gh landing
+crates/monkeyd         the daemon: socket, MCP stdio server, wiring, config, scheduler, git/gh landing
 crates/monkey          the Rune window (client, state, view, scenes, onboarding, theme)
-docs/                  architecture, direction decisions, contributor rules
+docs/                  architecture, direction decisions, contributor rules, MCP server
 scripts/               engine model sample and live smoke scripts
 brand/                 approved brand assets, palette tokens and provenance
 packaging/             Linux desktop entry and icons (no Otter package yet)
@@ -349,9 +349,47 @@ are not part of `cargo test`; they need `omp` 19.6.1, a credential and a model.
 
 - `monkeyd` is the daemon: bots, projects, threads, issues, dispatches, routines,
   asks, the store, the engine supervisor, the model client and the landing actions.
-  It has no window. It speaks HTTP JSON over `<state>/monkey.sock`.
+  It has no window. It speaks HTTP JSON over `<state>/monkey.sock`, and the same
+  binary runs the `monkeyd mcp` stdio server for external agents.
 - `monkey` is the Rune window. It stores nothing that would be a second source of
   truth; everything it shows comes from a local `monkeyd`.
+
+## Drive Monkey from an MCP client (`monkeyd mcp`)
+
+`monkeyd --state DIR mcp` is a Model Context Protocol server on stdio:
+newline-delimited JSON-RPC 2.0 in and out. It is a thin typed adapter over the same
+daemon socket the CLI talks to: every tool sends one request to
+`<state>/monkey.sock` for the state root it was started with and returns the
+daemon's answer. It owns no state, reimplements no product rule, opens no port,
+needs no account or token, and **never starts the daemon**. Start `monkeyd --state
+DIR serve` first; if it is not running, every tool answers with a typed
+`daemon_not_running` error naming the socket and the start command.
+
+Register it with any MCP client that spawns stdio servers:
+
+```json
+{
+  "mcpServers": {
+    "monkey": {
+      "command": "monkeyd",
+      "args": ["--state", "/home/you/.local/share/monkey", "mcp"]
+    }
+  }
+}
+```
+
+There are 35 tools grouped by noun: projects, issues, bots (threads, rules, live,
+say), dispatches (file, get, list, steer, cancel, land, files, diff), asks,
+routines, read-only plans, and `home_get`. External agents use them to exercise
+real workflows end to end — file an issue, dispatch it, read progress, the typed
+result and the journal in the bot's thread — and review what changed before
+anything lands. Configuration and credentials, daemon lifecycle, bot creation,
+`AGENTS.md` writes and plan writes are deliberately withheld. Landing on the
+project tree or opening a draft pull request is a separate explicit
+`dispatches_land` call for a settled dispatch — never a side effect of another
+tool, and it never merges or marks a pull request ready. See
+[docs/mcp.md](docs/mcp.md) for the full tool list, protocol details and a worked
+workflow.
 
 ## The socket
 
@@ -559,6 +597,8 @@ If the network is down, the window says so once and keeps working.
   port, state layout and dispatch execution.
 - [docs/direction.md](docs/direction.md) — dated product and architecture decisions
   a contributor has to respect, and what is planned rather than built.
+- [docs/mcp.md](docs/mcp.md) — `monkeyd mcp` registration, protocol, full tool
+  table and a worked external-agent workflow.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — build, test, CI, branches, draft PRs, the
   engine pin and running without an endpoint.
 - [AGENTS.md](AGENTS.md) — the same direction as short rules for coding agents.
@@ -577,8 +617,9 @@ If the network is down, the window says so once and keeps working.
   RPC, projects its frames into `EngineEvent`, projects bots into agent definitions,
   and runs one dispatch as one headless `task` item in an isolated worktree. It
   holds no product rule.
-- `monkeyd`: the composition root. The socket, the chat-completions and image
-  clients, the scheduler, the supervisor, the git/gh landing, the wiring.
+- `monkeyd`: the composition root. The socket, the MCP stdio server, the
+  chat-completions and image clients, the scheduler, the supervisor, the git/gh
+  landing, the wiring.
 - `monkey`: the Rune window, a driving adapter that holds no rule.
 
 ## Licence

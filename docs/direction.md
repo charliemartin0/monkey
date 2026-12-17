@@ -233,6 +233,40 @@ checked into the repository.
   as a subprocess with the user's own sign-in.
 - Keep omp working as the default while other engines are added.
 
+## 2026-12-17 — External agents drive Monkey through its tools
+
+**Decision.** External agents — Capy or any MCP client — drive Monkey through its
+tools, not by describing what Monkey would do. `monkeyd mcp` is the stdio Model
+Context Protocol server for that: a thin typed adapter over the same daemon socket
+the CLI talks to, with 35 tools by noun (projects, issues, bots, dispatches, asks,
+routines, read-only plans, home). The point is real workflows exercised end to
+end: create or open a project, file an issue, dispatch it, follow its progress, read
+the typed result and the journal in the bot's thread, review files and diff, and
+answer asks. Landing on the project tree or opening a draft pull request remains a
+person's explicit call: it is a separate `dispatches_land` tool for a settled
+dispatch, never a side effect of another call, and no path merges or marks a pull
+request ready.
+
+**What this means for contributors.**
+
+- Each tool validates its arguments and sends exactly one request to the daemon;
+  the MCP layer owns no state, no port and no token, reimplements no rule, and never
+  starts, stops or configures the daemon. When the daemon is not running, tools
+  answer with the typed `daemon_not_running` error naming the socket and the start
+  command.
+- Keep the withholdings honest: no config or credential reads/writes, no daemon
+  lifecycle, no bot creation or avatar writes (a bot is created through its
+  proposal ask, accepted with `asks_answer`), no `AGENTS.md` write, no plan writes
+  or approvals (Plans stay retired; the plan tools are read-only), no state deletes,
+  and no tool-approval workflow.
+- An external-agent workflow goes through the real records — issues, dispatches,
+  asks and bot threads — not a shortcut or a fabricated result. Progress is a live
+  projection; the typed result is the dispatch record; the journal entries are in
+  the executing bot's thread.
+- If a route gains or loses MCP coverage, update `docs/mcp.md`, the README and this
+  architecture together; the tool table stays grouped by noun and one-to-one with
+  daemon behavior.
+
 ## What is built vs planned (2026-12-17)
 
 Built and verified against `main`:
@@ -246,6 +280,10 @@ Built and verified against `main`:
   landing, issue tie-in, files/diff reads.
 - omp 19.6.1 adapter over RPC, process laws, idle parking and resume, host tools,
   recorded-frame tests; plain OpenAI-compatible model endpoint fallback.
+- `monkeyd mcp`: stdio MCP server with 35 typed tools over the daemon socket
+  (projects, issues, bots, dispatches, asks, routines, read-only plans, home), no
+  state/port/token, typed errors including `daemon_not_running`, and honest
+  withholdings for config, lifecycle, bot creation, `AGENTS.md` and plan writes.
 - Routines; release check and update ask; Linux packaging files; GitHub release
   workflow with a pull-request test job.
 
