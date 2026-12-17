@@ -126,9 +126,7 @@ impl Server {
             ));
         };
         // No id means a notification: never answered, whatever it says.
-        let Some(id) = id else {
-            return None;
-        };
+        let id = id?;
         let params = object.get("params").cloned().unwrap_or(Value::Null);
         let declared = declared_version(&params);
         if let Some(version) = declared
