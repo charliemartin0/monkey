@@ -1,0 +1,260 @@
+# Direction
+
+This is the product and architecture direction a contributor has to respect to
+avoid building the wrong thing. Each section records a decision with the date it
+was set (or recorded with the base decision), followed by what it means for the
+code. The state of the code was checked against `main` on 2026-12-17. Where a
+decision is planned rather than built, this document says so plainly.
+
+## 2026-12-14 — Our own app, an engine behind a port
+
+**Decision.** Monkey is our own application — Rune window, Rust daemon, our
+domain and store — and `omp` (`can1357/oh-my-pi`) is the **default agent engine
+behind it**. omp is spawned and supervised as a subprocess and driven over its own
+RPC (`omp --mode rpc`, newline-delimited JSON over stdio). We pin the version we
+use (19.6.1 today), never fork omp, and never add a second agent runtime beside it.
+The window never talks to omp itself: the daemon owns every session.
+
+**What this means for contributors.**
+
+- The engine is a port in `monkey-app` (`Engine`/`Session` and
+  `Dispatcher`/`DispatchRun`), not a dependency spread through the app.
+- An engine adapter translates protocol frames and spawns processes; it holds no
+  product rule. Product rules live in `monkey-domain` and `monkey-app`.
+- `monkey-omp` is the only engine adapter built today.
+
+**Standing companion rules (2026-12-14 base).**
+
+- **No account, no billing, no hosted cloud, no upsell.** Monkey is local
+  software. The daemon can run on a laptop, a personal computer or a VPS someone
+  controls — that is a placement, never a product. A missing model endpoint is an
+  error the window shows, not a sales pitch. There is no telemetry or memory
+  storage in the engine by default.
+- **No tool-approval prompts.** A tool call is never gated on the person. The
+  adapter refuses an engine permission dialog instead of turning it into an ask.
+  Safety comes from the worktree/landing boundary, not from interrupting the
+  person: a dispatch cannot ask mid-work, and nothing lands on the project tree
+  or as a pull request until the person chooses it for that dispatch.
+- **opencode is a donor, never the shell.** Standalone MIT component crates from
+  opencode's tree may be borrowed with attribution and a pin; do not adopt its app
+  shell, and do not build an "omp behind an opencode-protocol server" seam. We are
+  building our own app.
+- **No webview, CSS stack or chart crate in the window.** The window is Rune,
+  pinned to one revision in `rune-pin.toml`; the palette and mark come from
+  `brand/`. The approved look is direction A: no header, one centred reading
+  column at the theme measure, a quiet rail of bots, no fill behind the person's
+  message, a status glyph per rail row. Graphite `#17191C` ground, cream `#FFF5DC`
+  text, banana `#F7CA45` as the only accent (send control, an open item's mark),
+  never body text. The mascot is the no-hat monkey over a banana-outlined terminal
+  with a `>_` prompt; lowercase `monkey` wordmark; tagline "Your project. Your
+  captain. Your machine." The brand is © 2026 Charlie Martin and is not GPL; see
+  `NOTICES` and `brand/README.md`.
+
+## 2026-12-14 — Bots own threads
+
+**Decision.** One root bot, **Monkey**, is created with the store, is never
+deleted, and owns the person's attention. A **project gets its own bot** when the
+project is created. Specialist bots sit beside them for repeated processes. A bot
+owns every thread — no thread exists without one — and the optional project is the
+thread's execution context, not its owner. The root bot acts everywhere; other bots
+act only where the project's bot list allows them.
+
+Monkey proposes a specialist when it sees the person repeat a process ("any process
+a user does more than once should have its own bot"). A proposal is an ask with a
+resolution and must cite at least two durable pieces of evidence from the root
+thread; the person accepts (a specialist is created) or dismisses it (that pattern
+is dismissed).
+
+**What this means for contributors.**
+
+- New product surfaces are bot-first: `/home`, `/bots/...`, bot-owned threads. The
+  `/projects/...` routes stay for compatibility, populated from the same records.
+- A project is folder context, not an owner. Thread records name their bot and
+  optional project; the store locates them by where they live.
+- The persisted vocabulary still has `captain` in compatibility places
+  (`Role::Captain`, `captains`/`captain` payload keys, `Issue::captain()`, a legacy
+  `/projects/:id/captains/:bot/issues` route). Those are old names for the same
+  records. Use **bot** in new prose and code; do not build new surfaces around the
+  old word and do not add a second owner concept.
+- Specialist creation is a person decision through an ask; do not auto-create
+  bots behind their back.
+
+## 2026-12-14 — Dispatches are background work with a typed result
+
+**Decision.** A **dispatch** is one engine `task` item a bot hands to another bot:
+headless, isolated in a worktree of the project folder, ending in a typed result
+record (`summary`, `changed`, `findings`, `questions`, `report`). It is not a
+conversation thread: there is no transcript the person writes into, it cannot ask
+the person mid-work, and when it settles it never comes back to life. Questions
+only a person can decide go in `questions`; on settlement they become asks in the
+owning bot's thread.
+
+A dispatch's changes stay on its branch (`omp/task/<dispatch id>`), with
+`task.isolation.apply: false`. Nothing lands on the project folder and no pull
+request is opened until the person chooses, per dispatch, to apply it or open a
+**draft** pull request. A daemon that stops mid-dispatch fails it at next boot
+rather than leaving it looking alive. Live work streams in the executing bot's
+own conversation and the dispatch record with progress appears in the handing
+thread (a bot can have several dispatches at once); the child's whole session is
+not copied into the store.
+
+**What this means for contributors.**
+
+- Do not ask a person mid-dispatch, and do not fake a resumable question bridge
+  from steering or a typed result. If the engine's isolated child gains a verified
+  live-question/resume API, a bridge can be designed then.
+- Do not infer a result from prose. The schema is the contract; a result without a
+  summary or outside the schema fails the dispatch.
+- Landing is two explicit person actions (`apply`, `pull`). Never mark a pull
+  request ready or merge it from background work, and never write into a dirty
+  project tree. `files` and `diff` reads are read-only.
+- A cancelled or failed dispatch cannot land. A late engine frame must never walk
+  back a cancellation — writes from the driver go through compare-and-set.
+
+## 2026-12-14, reaffirmed 2026-12-16 — Asking is a person-facing act
+
+**Decision.** An **ask** is a question with a resolution: open, answered with one
+of its options (or free text), or declined. It is answered in the window (Home and
+the bot's conversation) or with the CLI. A bot does not decide for the person. If
+something needs the person, it is an ask in that bot's conversation — not a plan
+gate, not a hidden prompt, not an automatic action.
+
+**What this means for contributors.**
+
+- Asks are durable records (`Ask`) with an answer or decline; they survive a
+  restart and are listed open-first on Home.
+- A dispatch's questions become asks only after it settles; the dispatch itself
+  never blocks on the person.
+- A bot proposal is an ask with a resolution; accepting it creates the bot,
+  dismissing it closes the ask and dismisses the pattern.
+- A tool-approval dialog is **not** an ask. The adapter cancels it; there are no
+  approval prompts and no approval ask.
+- Nothing lands unasked: no merge, no apply to the project tree, no draft pull
+  request, unless the person chose that action for that dispatch.
+
+## 2026-12-16 — Home is mission control
+
+**Decision.** **Home is the root bot's full-width mission-control dashboard**, not
+the previous messages and not a chooser between two doors. It shows what needs the
+person and what the projects are doing: the root bot's catch-up, projects with
+their open issues (title, status, assignee, whether a dispatch is working it),
+sessions, and a control to open the root conversation. Chat stays centred in its
+own reading column. Suggestions for unworked issues or failing pull-request checks
+are asks, so the bot asks before acting. A project can be added from a local folder
+or a GitHub repository; the window clones `owner/name` with the machine's `gh`
+authentication.
+
+**What this means for contributors.**
+
+- Do not turn Home back into a transcript or a landing page with two big actions.
+  The dashboard is the front door; the root conversation is one click away.
+- Suggestions must not act on their own: they surface as asks the person answers in
+  place.
+- Project-level issues are the work shown on Home; a project with no open issues
+  says so.
+- GitHub **issue** import and external work state (Jira, sprint boards) are
+  deferred; do not present them as built. What is built: GitHub repo cloning,
+  linked pull-request polling (`gh pr view`, every 60s) that asks once about a
+  failing check, a new comment or an unreadable repo, and opening draft PRs from a
+  settled dispatch.
+
+## 2026-12-16 — Issues are the unit of work, and issues carry the goal
+
+**Decision.** An **issue** is the unit of work a bot files. It is not a ticket, not
+a task, and it is local to Monkey. It has a title, description, status (`todo`,
+`in_progress`, `in_review`, `done`, `canceled`), a filing bot, an optional assignee
+bot, bot-authored comments (there is no person comment), an optional linked pull
+request URL and a reserved external-ticket field. **Because Plans are retired, an
+issue is also the record that carries a piece of work's goal.** When a dispatch is
+linked to an issue, the issue's persisted title and description travel to the agent
+as context — context, not permission to bypass rules.
+
+**What this means for contributors.**
+
+- Issues are filed by bots (the root bot via `monkey.file_issue` for an ask the
+  person brings; the pull flow files one if a dispatch is not already tied to one).
+  The window has no "New issue" button; a bot files issues.
+- Statuses are the five above; moving between them is not gated. Assignment is to a
+  bot that may act in the project.
+- A dispatch can be tied to an issue; filing a linked dispatch assigns the issue to
+  the executing bot and moves it to `in_progress`. The issue stays the durable goal
+  record; the dispatch result is the work record.
+- The window's right-hand **Issues pane** is the issue surface: a wider sidebar
+  with the list grouped by status and a detail tab (title, status control, filing
+  bot, description, comments), alongside the conversation. Per-issue history is
+  distinct from a global activity list. There is no separate Issues nav row in the
+  bot rail.
+- Jira/external tickets are deferred; `external_ticket` is stored as a field and
+  nothing calls an external tracker.
+
+## 2026-12-16 — Plans are retired as a user surface
+
+**Decision.** **Plans are retired as a user surface.** The domain record (a
+versioned markdown plan, annotations and a gate) and its daemon/API routes still
+exist for compatibility, and `/home` still reports open plan gates on the wire,
+but no window surface renders a plan, the palette offers no plan action, and no bot
+parks work on a plan. If something needs the person, it is an ask in that bot's
+conversation. Issues carry the goal.
+
+**What this means for contributors.**
+
+- Do not restore plan UI, a plan sidebar, a plan nav item or a plan palette entry
+  because a row went missing. Tests pin that Plans stay hidden in the window.
+- Do not add new plan-centric flows (no bot parking work at a gate, no Home card
+  for a plan). Existing plan records and routes may remain for compatibility and
+  migration.
+- Work that predates the retirement and still works: files and diffs, git landing
+  and draft pull requests from a dispatch. Keep those; the user surface is the
+  conversation, Issues pane, asks and dispatch journal, not a document gate.
+- Conversation tabs and the Issues pane are the current window layout; keep them
+  alongside each other.
+
+## 2026-12-17 — Other vendor CLIs are engines too
+
+**Decision.** Claude Code, Codex CLI and Grok Build (`grok`) are to become
+additional **engines** behind the same `Engine` port as omp. They are driven as
+subprocesses in their own headless JSON modes, with their own sign-in, never
+reimplemented and never forked. **omp stays the default.** We still do not write a
+second agent runtime: we wrap the CLIs that exist.
+
+**Status.** Planned, not yet built. On `main` today there is one engine adapter,
+`monkey-omp`, plus the plain OpenAI-compatible model fallback behind the same port.
+There is no Claude Code, Codex or Grok adapter crate yet, and no design for one is
+checked into the repository.
+
+**What this means for contributors.**
+
+- New engine work implements the existing ports; it does not add engine-specific
+  branches to the domain, the use cases, the store or the window.
+- Engine selection must not change the product: bots own threads, issues carry
+  goals, asks are person-facing, dispatch results stay typed records, and nothing
+  lands unasked regardless of which engine runs.
+- Do not vendor or copy a vendor CLI's code or prompts. Drive the installed CLI
+  as a subprocess with the user's own sign-in.
+- Keep omp working as the default while other engines are added.
+
+## What is built vs planned (2026-12-17)
+
+Built and verified against `main`:
+
+- Root bot, project bots, specialists; bot-owned threads; proposals as asks.
+- Home mission control; conversation tabs; right-hand Issues pane; Settings and
+  first-run onboarding; optional bot avatars via an image endpoint.
+- Issues with statuses, bot comments, assignee, linked pull request and poll asks.
+- Dispatches: worktree isolation, typed result, steering and cancellation, live
+  projection and bot-thread journal, questions becoming asks, apply/draft-pull
+  landing, issue tie-in, files/diff reads.
+- omp 19.6.1 adapter over RPC, process laws, idle parking and resume, host tools,
+  recorded-frame tests; plain OpenAI-compatible model endpoint fallback.
+- Routines; release check and update ask; Linux packaging files; GitHub release
+  workflow with a pull-request test job.
+
+Planned or deferred, not built:
+
+- Claude Code, Codex CLI and Grok Build engine adapters (direction set
+  2026-12-17; no crate exists yet).
+- GitHub issue import / external work state on Home (GitHub pull requests are
+  polled when linked; Jira and sprint boards are deferred).
+- Any Otter package or tailnet distribution (there is no `otter-monkey` package;
+  the release path is GitHub release attachments).
+- Restoring or extending the plan UI (retired; do not build).
