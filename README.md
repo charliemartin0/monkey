@@ -380,9 +380,10 @@ Register it with any MCP client that spawns stdio servers:
 }
 ```
 
-There are 35 tools grouped by noun: projects, issues, bots (threads, rules, live,
-say), dispatches (file, get, list, steer, cancel, land, files, diff), asks,
-routines, read-only plans, and `home_get`. External agents use them to exercise
+There are 41 tools grouped by noun: projects, issues, bots (threads, rules, live,
+say), dispatches (file, get, list, steer, cancel, land, files, diff), pull
+requests (get, checks, comments, create a draft, comment, edit), asks, routines,
+read-only plans, and `home_get`. External agents use them to exercise
 real workflows end to end — file an issue, dispatch it, read progress, the typed
 result and the journal in the bot's thread — and review what changed before
 anything lands. Configuration and credentials, daemon lifecycle, bot creation,

@@ -817,6 +817,186 @@ fn plans_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
     get(client, &format!("/projects/{project}/plans/{plan}"))
 }
 
+// --- pull requests ----------------------------------------------------------
+
+fn pull_ref_properties() -> Value {
+    json!({
+        "repo": string("Repository as owner/name, with \"number\"."),
+        "number": positive("Pull request number, with \"repo\"."),
+        "url": string("GitHub pull request URL, instead of repo and number."),
+    })
+}
+
+/// Resolves the pull request locally so an invalid URL, repo or number is
+/// refused before the daemon is asked.
+fn pull_target(args: &Args) -> Result<(String, u64), ToolFailure> {
+    if let Some(url) = args.maybe("url")? {
+        let pull = monkey_domain::pull_url(url)
+            .map_err(|error| ToolFailure::Invalid(error.to_string()))?;
+        return Ok((pull.name(), pull.number()));
+    }
+    let repo = args.text("repo")?.to_string();
+    let parts: Vec<&str> = repo.split('/').collect();
+    let valid = parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    if !valid {
+        return Err(ToolFailure::Invalid(
+            "\"repo\" must be owner/name".to_string(),
+        ));
+    }
+    let number = args.uint("number")?;
+    Ok((repo, number))
+}
+
+fn pr_get_schema() -> Value {
+    object(pull_ref_properties(), &[])
+}
+
+fn pr_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "number", "url"])?;
+    let (repo, number) = pull_target(args)?;
+    post(
+        client,
+        "/pulls/get",
+        json!({ "repo": repo, "number": number }),
+    )
+}
+
+fn pr_checks_schema() -> Value {
+    object(pull_ref_properties(), &[])
+}
+
+fn pr_checks(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "number", "url"])?;
+    let (repo, number) = pull_target(args)?;
+    post(
+        client,
+        "/pulls/checks",
+        json!({ "repo": repo, "number": number }),
+    )
+}
+
+fn pr_comments_schema() -> Value {
+    object(pull_ref_properties(), &[])
+}
+
+fn pr_comments(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "number", "url"])?;
+    let (repo, number) = pull_target(args)?;
+    post(
+        client,
+        "/pulls/comments",
+        json!({ "repo": repo, "number": number }),
+    )
+}
+
+fn pr_create_schema() -> Value {
+    let mut properties = pull_ref_properties();
+    // Create names the repository directly; a PR url is for existing ones.
+    properties["repo"] = string("Repository as owner/name.");
+    properties["title"] = string("Pull request title.");
+    properties["body"] = string("Pull request body.");
+    properties["base"] = string("Base branch.");
+    properties["head"] = string("Head branch, already on the remote.");
+    properties["project"] =
+        string("Project id, with \"issue\", to link the pull request URL onto an issue.");
+    properties["issue"] = string("Issue id to link the pull request URL onto.");
+    if let Some(map) = properties.as_object_mut() {
+        map.remove("number");
+        map.remove("url");
+    }
+    object(properties, &["repo", "title", "base", "head"])
+}
+
+fn pr_create(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "title", "body", "base", "head", "project", "issue"])?;
+    let repo = args.text("repo")?;
+    let parts: Vec<&str> = repo.split('/').collect();
+    let valid = parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    if !valid {
+        return Err(ToolFailure::Invalid(
+            "\"repo\" must be owner/name".to_string(),
+        ));
+    }
+    let project = args.maybe("project")?.map(str::to_string);
+    let issue = args.maybe("issue")?.map(str::to_string);
+    if project.is_some() != issue.is_some() {
+        return Err(ToolFailure::Invalid(
+            "linking an issue needs both \"project\" and \"issue\"".to_string(),
+        ));
+    }
+    let mut body = json!({
+        "repo": repo,
+        "title": args.text("title")?,
+        "body": args.maybe("body")?.unwrap_or_default(),
+        "base": args.text("base")?,
+        "head": args.text("head")?,
+    });
+    if let (Some(project), Some(issue)) = (project, issue) {
+        body["project"] = json!(project);
+        body["issue"] = json!(issue);
+    }
+    post(client, "/pulls/create", body)
+}
+
+fn pr_comment_schema() -> Value {
+    let mut properties = pull_ref_properties();
+    properties["body"] = string("Comment text.");
+    object(properties, &["body"])
+}
+
+fn pr_comment(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "number", "url", "body"])?;
+    let (repo, number) = pull_target(args)?;
+    post(
+        client,
+        "/pulls/comment",
+        json!({ "repo": repo, "number": number, "body": args.text("body")? }),
+    )
+}
+
+fn pr_edit_schema() -> Value {
+    let mut properties = pull_ref_properties();
+    properties["title"] = string("New title.");
+    properties["body"] = string("New body.");
+    object(properties, &[])
+}
+
+fn pr_edit(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["repo", "number", "url", "title", "body"])?;
+    let (repo, number) = pull_target(args)?;
+    let title = args.maybe("title")?;
+    let body = args.maybe("body")?;
+    if title.is_none() && body.is_none() {
+        return Err(ToolFailure::Invalid(
+            "give a \"title\", a \"body\", or both".to_string(),
+        ));
+    }
+    let mut payload = json!({ "repo": repo, "number": number });
+    if let Some(title) = title {
+        payload["title"] = json!(title);
+    }
+    if let Some(body) = body {
+        payload["body"] = json!(body);
+    }
+    post(client, "/pulls/edit", payload)
+}
+
 // --- home -------------------------------------------------------------------
 
 fn home_get_schema() -> Value {
@@ -1034,6 +1214,42 @@ pub static TOOLS: &[Tool] = &[
         description: "Read one plan with its versions, gate and annotations (read-only).",
         schema: plans_get_schema,
         call: plans_get,
+    },
+    Tool {
+        name: "pr_get",
+        description: "Read a GitHub pull request overview with this machine's gh login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body and url. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        schema: pr_get_schema,
+        call: pr_get,
+    },
+    Tool {
+        name: "pr_checks",
+        description: "Read a pull request's check rollup: verdict plus failing and pending checks (name, status, conclusion, url). Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        schema: pr_checks_schema,
+        call: pr_checks,
+    },
+    Tool {
+        name: "pr_comments",
+        description: "List a pull request's issue and inline review comments, newest first, with path/line and resolved state for inline threads. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        schema: pr_comments_schema,
+        call: pr_comments,
+    },
+    Tool {
+        name: "pr_create",
+        description: "Open a draft pull request from a branch already on the remote through the machine's gh login. Always a draft: never merges, marks ready or approves. Optionally link the pull request URL onto an issue with project + issue.",
+        schema: pr_create_schema,
+        call: pr_create,
+    },
+    Tool {
+        name: "pr_comment",
+        description: "Post a comment on a pull request. Never merges, marks ready or approves.",
+        schema: pr_comment_schema,
+        call: pr_comment,
+    },
+    Tool {
+        name: "pr_edit",
+        description: "Edit a pull request's title and/or body. Never merges, marks ready or approves.",
+        schema: pr_edit_schema,
+        call: pr_edit,
     },
     Tool {
         name: "home_get",

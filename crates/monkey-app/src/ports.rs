@@ -829,6 +829,112 @@ pub enum LandingError {
     Refused(String),
 }
 
+/// One pull request's overview, read through the machine's own GitHub login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullOverview {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub draft: bool,
+    pub url: String,
+    pub base: String,
+    pub head: String,
+    pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub approvals: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub body: String,
+}
+
+/// One check on a pull request: a check run or a commit status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckItem {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub url: Option<String>,
+}
+
+/// A pull request's check rollup: one verdict and the checks that fail or wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullChecks {
+    pub repo: String,
+    pub number: u64,
+    /// `passing`, `failing`, `pending` or `none`.
+    pub verdict: String,
+    pub total: usize,
+    pub failing: Vec<CheckItem>,
+    pub pending: Vec<CheckItem>,
+}
+
+/// One comment on a pull request: an issue comment or an inline review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCommentItem {
+    pub id: String,
+    /// `issue` or `review`.
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<String>,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    /// Review threads carry their resolved state; issue comments do not.
+    pub resolved: Option<bool>,
+}
+
+/// A pull request's comments, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullComments {
+    pub repo: String,
+    pub number: u64,
+    pub comments: Vec<PullCommentItem>,
+}
+
+/// The GitHub surface the PR tools use. The implementation uses the machine's
+/// own `gh` login, puts no token in a result, and never merges a pull request,
+/// marks one ready or approves one.
+pub trait GitHub: Send + Sync {
+    fn pull(&self, repo: &str, number: u64) -> Result<PullOverview, GitHubError>;
+    fn checks(&self, repo: &str, number: u64) -> Result<PullChecks, GitHubError>;
+    fn comments(&self, repo: &str, number: u64) -> Result<PullComments, GitHubError>;
+    /// Opens a draft pull request from a branch already on the remote. Always a
+    /// draft; it never marks one ready.
+    fn open_draft(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<PullOverview, GitHubError>;
+    /// Posts a comment and returns its URL.
+    fn comment(&self, repo: &str, number: u64, body: &str) -> Result<String, GitHubError>;
+    /// Edits a pull request's title and/or body. Nothing else changes.
+    fn edit(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<PullOverview, GitHubError>;
+}
+
+/// Why a GitHub call did not answer. Typed so the person is told what to fix:
+/// install `gh`, log in, or fix the request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GitHubError {
+    #[error("gh is not available on this machine; install the GitHub CLI")]
+    GhMissing,
+    #[error("gh is not logged in; run `gh auth login` on this machine")]
+    NotLoggedIn,
+    #[error("GitHub has no such pull request")]
+    NotFound,
+    #[error("{0}")]
+    Refused(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
     #[error(transparent)]
@@ -843,4 +949,6 @@ pub enum UseCaseError {
     Image(#[from] ImageError),
     #[error(transparent)]
     Landing(#[from] LandingError),
+    #[error(transparent)]
+    GitHub(#[from] GitHubError),
 }

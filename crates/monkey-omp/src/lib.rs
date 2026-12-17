@@ -793,6 +793,93 @@ impl OmpSession {
                     "required": ["pattern", "name", "charter", "evidence"],
                     "additionalProperties": false
                 }
+            }, {
+                "name": "monkey.pr_get",
+                "description": "Read a GitHub pull request overview with this machine's gh login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body, url. Give repo (owner/name) and number, or a url. Read-only; never merges, never marks ready, never approves.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name, with number" },
+                        "number": { "type": "integer", "minimum": 1, "description": "Pull request number, with repo" },
+                        "url": { "type": "string", "description": "GitHub pull request URL, instead of repo and number" }
+                    },
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.pr_checks",
+                "description": "Read a pull request's check rollup: verdict plus failing and pending checks (name, status, conclusion, url). Give repo and number, or a url. Read-only; never merges, never marks ready, never approves.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name, with number" },
+                        "number": { "type": "integer", "minimum": 1, "description": "Pull request number, with repo" },
+                        "url": { "type": "string", "description": "GitHub pull request URL, instead of repo and number" }
+                    },
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.pr_comments",
+                "description": "List a pull request's issue and inline review comments, newest first, with path/line and resolved state for inline threads. Give repo and number, or a url. Read-only; never merges, never marks ready, never approves.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name, with number" },
+                        "number": { "type": "integer", "minimum": 1, "description": "Pull request number, with repo" },
+                        "url": { "type": "string", "description": "GitHub pull request URL, instead of repo and number" }
+                    },
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.pr_create",
+                "description": "Open a draft pull request from a branch already on the remote (repo, title, body, base, head). Always a draft: never merges, never marks ready, never approves. Optionally link it to an issue with project and issue ids.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "base": { "type": "string", "description": "Base branch" },
+                        "head": { "type": "string", "description": "Head branch already on the remote" },
+                        "project": { "type": "string", "description": "Project id, with issue, to link the PR URL onto an issue" },
+                        "issue": { "type": "string", "description": "Issue id to link the PR URL onto" }
+                    },
+                    "required": ["repo", "title", "base", "head"],
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.pr_comment",
+                "description": "Comment on a pull request. Give repo and number, or a url, plus body. Never merges, never marks ready, never approves.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name, with number" },
+                        "number": { "type": "integer", "minimum": 1, "description": "Pull request number, with repo" },
+                        "url": { "type": "string", "description": "GitHub pull request URL, instead of repo and number" },
+                        "body": { "type": "string", "description": "Comment text" }
+                    },
+                    "required": ["body"],
+                    "additionalProperties": false
+                }
+            }, {
+                "name": "monkey.pr_edit",
+                "description": "Edit a pull request's title and/or body. Give repo and number, or a url, plus title and/or body. Never merges, never marks ready, never approves.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": { "type": "string", "description": "Repository as owner/name, with number" },
+                        "number": { "type": "integer", "minimum": 1, "description": "Pull request number, with repo" },
+                        "url": { "type": "string", "description": "GitHub pull request URL, instead of repo and number" },
+                        "title": { "type": "string", "description": "New title" },
+                        "body": { "type": "string", "description": "New body" }
+                    },
+                    "additionalProperties": false
+                }
             }] });
             if let Err(error) =
                 write_line(&stdin, &codec::command(id, "set_host_tools", definition))

@@ -171,6 +171,7 @@ fn fixture(tmp: &TempDir) -> Fixture {
         live: Arc::new(Live::new()),
         dispatches,
         image,
+        github: Arc::new(monkeyd::github::GhCli::new()),
     });
     Fixture {
         api,

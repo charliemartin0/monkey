@@ -160,6 +160,7 @@ fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
         live,
         dispatches,
         image: Arc::new(monkeyd::Images::new(store_root)),
+        github: Arc::new(monkeyd::github::GhCli::new()),
     });
     Fixture {
         api,
@@ -390,6 +391,7 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
         live: Arc::new(Live::new()),
         dispatches: Arc::clone(&fixture.api.dispatches),
         image: Arc::new(monkeyd::Images::new(tmp.path())),
+        github: Arc::new(monkeyd::github::GhCli::new()),
     };
     let path = format!("/bots/{}/threads/{}", root.id(), thread);
     let send = |instruction: &str| {
@@ -563,6 +565,7 @@ fn root_turn_proposals_are_decided_through_their_asks() {
         live: Arc::new(Live::new()),
         dispatches: Arc::clone(&fixture.api.dispatches),
         image: Arc::new(monkeyd::Images::new(tmp.path())),
+        github: Arc::new(monkeyd::github::GhCli::new()),
     };
     let path = format!("/bots/{}/threads/{}", root.id(), thread);
     let count = store.bots().unwrap().len();
@@ -851,6 +854,7 @@ fn files_and_diff_read_a_dispatched_branch_without_landing_it() {
         live: Arc::new(Live::new()),
         dispatches,
         image: Arc::new(monkeyd::Images::new(store_root)),
+        github: Arc::new(monkeyd::github::GhCli::new()),
     });
     let fixture = Fixture {
         api,
@@ -1314,5 +1318,255 @@ fn a_failed_dispatch_cannot_be_applied_or_opened_as_a_pull() {
     assert!(
         !log.exists() || fs::read_to_string(&log).unwrap().is_empty(),
         "a failed dispatch does not call gh"
+    );
+}
+
+struct HostFakeGitHub {
+    opened: Mutex<Vec<String>>,
+}
+
+fn host_overview(
+    repo: &str,
+    number: u64,
+    title: &str,
+    base: &str,
+    head: &str,
+) -> monkey_app::PullOverview {
+    monkey_app::PullOverview {
+        repo: repo.to_string(),
+        number,
+        title: title.to_string(),
+        state: "open".to_string(),
+        draft: true,
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        base: base.to_string(),
+        head: head.to_string(),
+        mergeable: None,
+        review_decision: None,
+        approvals: 0,
+        additions: 1,
+        deletions: 0,
+        body: String::new(),
+    }
+}
+
+impl monkey_app::ports::GitHub for HostFakeGitHub {
+    fn pull(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        Ok(host_overview(
+            repo,
+            number,
+            "Host PR",
+            "main",
+            "feat/pr-tools",
+        ))
+    }
+    fn checks(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullChecks, monkey_app::GitHubError> {
+        Ok(monkey_app::PullChecks {
+            repo: repo.to_string(),
+            number,
+            verdict: "passing".to_string(),
+            total: 0,
+            failing: Vec::new(),
+            pending: Vec::new(),
+        })
+    }
+    fn comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullComments, monkey_app::GitHubError> {
+        Ok(monkey_app::PullComments {
+            repo: repo.to_string(),
+            number,
+            comments: Vec::new(),
+        })
+    }
+    fn open_draft(
+        &self,
+        repo: &str,
+        title: &str,
+        _body: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        self.opened
+            .lock()
+            .unwrap()
+            .push(format!("{repo} {base}<-{head} {title}"));
+        Ok(host_overview(repo, 12, title, base, head))
+    }
+    fn comment(
+        &self,
+        repo: &str,
+        number: u64,
+        _body: &str,
+    ) -> Result<String, monkey_app::GitHubError> {
+        Ok(format!(
+            "https://github.com/{repo}/pull/{number}#issuecomment-1"
+        ))
+    }
+    fn edit(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        _body: Option<&str>,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        Ok(host_overview(
+            repo,
+            number,
+            title.unwrap_or("Host PR"),
+            "main",
+            "feat/pr-tools",
+        ))
+    }
+}
+
+#[test]
+fn host_tools_read_and_open_a_draft_pull_through_the_github_port() {
+    use monkeyd::engine::{Binding, Started, VersionStatus};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let store = Arc::clone(&fixture.api.store);
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.bot == *root.id())
+        .unwrap()
+        .thread;
+    let issue = use_cases::file_issue(
+        &*store,
+        &SystemClock,
+        &fixture.project,
+        &fixture.bot,
+        "Add PR tools",
+        "Read and open a draft.",
+        monkey_domain::IssueStatus::Todo,
+    )
+    .unwrap();
+    let engine_dir = tmp.path().join("engine");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    std::fs::write(engine_dir.join("models.yml"), "apiKey: TEST_KEY\n").unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "local-test").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = tmp.path().join("omp-double");
+    std::fs::write(&executable, include_str!("fixtures/host-tool-engine.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let omp = Arc::new(
+        monkey_omp::OmpEngine::start(monkey_omp::EngineConfig {
+            bin: executable,
+            model: "local/test".into(),
+            agent_dir: engine_dir,
+            key_file: key,
+            work_dir: tmp.path().to_path_buf(),
+            request_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let binding = Arc::new(Binding::new(
+        Started {
+            engine: Arc::clone(&omp) as Arc<dyn Engine>,
+            omp: Some(omp),
+            dispatcher: Some(Arc::clone(&fixture.dispatcher) as Arc<dyn Dispatcher>),
+        },
+        VersionStatus::Ok,
+    ));
+    binding.set_dispatches(&fixture.api.dispatches);
+    let github = Arc::new(HostFakeGitHub {
+        opened: Mutex::new(Vec::new()),
+    });
+    binding.set_github(Arc::clone(&github) as Arc<dyn monkey_app::ports::GitHub>);
+    let api = Api {
+        store: Arc::clone(&store),
+        engine: binding.clone(),
+        omp: None,
+        binding: Some(binding),
+        clock: Arc::new(SystemClock),
+        live: Arc::new(Live::new()),
+        dispatches: Arc::clone(&fixture.api.dispatches),
+        image: Arc::new(monkeyd::Images::new(tmp.path())),
+        github: Arc::new(monkeyd::github::GhCli::new()),
+    };
+    let path = format!("/bots/{}/threads/{}", root.id(), thread);
+    let send = |input: Value, tool: &str| {
+        let (status, turn) = post(
+            &api,
+            &format!("{path}/messages"),
+            json!({ "text": input.to_string() }),
+        );
+        assert_eq!(status, 201, "{turn}");
+        let (_, transcript) = get(&api, &path);
+        assert!(
+            transcript["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["parts"].as_array().unwrap().iter().any(|part| {
+                        part["name"] == tool
+                            && part["output"].as_array().is_some_and(|output| {
+                                output.iter().any(|line| {
+                                    line.as_str().is_some_and(|line| line.contains("\"url\""))
+                                })
+                            })
+                    })
+                }),
+            "{tool} output missing: {transcript}"
+        );
+        transcript
+    };
+
+    let transcript = send(
+        json!({"__tool": "monkey.pr_get", "url": "https://github.com/acme/demo/pull/12"}),
+        "monkey.pr_get",
+    );
+    assert!(transcript.to_string().contains("Host PR"), "{transcript}");
+
+    send(
+        json!({
+            "__tool": "monkey.pr_create",
+            "repo": "acme/demo",
+            "title": "Add PR tools",
+            "body": "read and open a draft",
+            "base": "main",
+            "head": "feat/pr-tools",
+            "project": fixture.project,
+            "issue": issue.id().as_str(),
+        }),
+        "monkey.pr_create",
+    );
+    assert_eq!(
+        github.opened.lock().unwrap().as_slice(),
+        ["acme/demo main<-feat/pr-tools Add PR tools"]
+    );
+    let stored = store
+        .issue(
+            &monkey_domain::Id::parse(&fixture.project).unwrap(),
+            issue.id(),
+        )
+        .unwrap();
+    assert_eq!(
+        stored.pull_request(),
+        Some("https://github.com/acme/demo/pull/12")
     );
 }

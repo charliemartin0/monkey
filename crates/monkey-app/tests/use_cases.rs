@@ -2590,6 +2590,263 @@ fn a_bot_appends_what_it_did_and_a_person_cannot() {
     );
 }
 
+struct FakeGitHub {
+    calls: Mutex<Vec<String>>,
+    overview: monkey_app::PullOverview,
+}
+
+impl FakeGitHub {
+    fn new() -> FakeGitHub {
+        FakeGitHub {
+            calls: Mutex::new(Vec::new()),
+            overview: monkey_app::PullOverview {
+                repo: "acme/demo".to_string(),
+                number: 12,
+                title: "Add PR tools".to_string(),
+                state: "open".to_string(),
+                draft: true,
+                url: "https://github.com/acme/demo/pull/12".to_string(),
+                base: "main".to_string(),
+                head: "feat/pr-tools".to_string(),
+                mergeable: Some("mergeable".to_string()),
+                review_decision: Some("approved".to_string()),
+                approvals: 1,
+                additions: 40,
+                deletions: 7,
+                body: "body".to_string(),
+            },
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl monkey_app::ports::GitHub for FakeGitHub {
+    fn pull(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        self.record(format!("pull {repo}#{number}"));
+        Ok(self.overview.clone())
+    }
+
+    fn checks(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullChecks, monkey_app::GitHubError> {
+        self.record(format!("checks {repo}#{number}"));
+        Ok(monkey_app::PullChecks {
+            repo: repo.to_string(),
+            number,
+            verdict: "passing".to_string(),
+            total: 1,
+            failing: Vec::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<monkey_app::PullComments, monkey_app::GitHubError> {
+        self.record(format!("comments {repo}#{number}"));
+        Ok(monkey_app::PullComments {
+            repo: repo.to_string(),
+            number,
+            comments: vec![monkey_app::PullCommentItem {
+                id: "1".to_string(),
+                kind: "issue".to_string(),
+                author: "ada".to_string(),
+                body: "looks good".to_string(),
+                created_at: Some("2026-12-17T10:00:00Z".to_string()),
+                path: None,
+                line: None,
+                resolved: None,
+            }],
+        })
+    }
+
+    fn open_draft(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        self.record(format!(
+            "open_draft {repo} {base}<-{head} {title:?} {body:?}"
+        ));
+        Ok(self.overview.clone())
+    }
+
+    fn comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<String, monkey_app::GitHubError> {
+        self.record(format!("comment {repo}#{number} {body:?}"));
+        Ok(format!(
+            "https://github.com/{repo}/pull/{number}#issuecomment-1"
+        ))
+    }
+
+    fn edit(
+        &self,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<monkey_app::PullOverview, monkey_app::GitHubError> {
+        self.record(format!("edit {repo}#{number} {title:?} {body:?}"));
+        Ok(self.overview.clone())
+    }
+}
+
+#[test]
+fn a_pull_is_named_by_url_or_by_repo_and_number() {
+    let by_repo = monkey_app::prs::pull_ref(Some("acme/demo"), Some(12), None).unwrap();
+    assert_eq!(by_repo.repo, "acme/demo");
+    assert_eq!(by_repo.number, 12);
+    let by_url = monkey_app::prs::pull_ref(
+        None,
+        None,
+        Some("https://github.com/acme/demo/pull/12?token=secret"),
+    )
+    .unwrap();
+    assert_eq!(by_url, by_repo);
+    assert!(monkey_app::prs::pull_ref(Some("not-a-repo"), Some(12), None).is_err());
+    assert!(monkey_app::prs::pull_ref(Some("acme/demo"), Some(0), None).is_err());
+    assert!(monkey_app::prs::pull_ref(None, None, None).is_err());
+    assert!(
+        monkey_app::prs::pull_ref(None, None, Some("https://example.com/acme/demo/pull/12"))
+            .is_err()
+    );
+}
+
+#[test]
+fn reading_pulls_goes_through_the_github_port() {
+    let github = FakeGitHub::new();
+    let pull = monkey_app::prs::pull_ref(Some("acme/demo"), Some(12), None).unwrap();
+    let overview = monkey_app::prs::overview(&github, &pull).unwrap();
+    assert_eq!(overview.title, "Add PR tools");
+    assert_eq!(overview.approvals, 1);
+    let checks = monkey_app::prs::checks(&github, &pull).unwrap();
+    assert_eq!(checks.verdict, "passing");
+    let comments = monkey_app::prs::comments(&github, &pull).unwrap();
+    assert_eq!(comments.comments[0].author, "ada");
+    assert_eq!(
+        github.calls(),
+        vec![
+            "pull acme/demo#12",
+            "checks acme/demo#12",
+            "comments acme/demo#12"
+        ]
+    );
+}
+
+#[test]
+fn opening_a_pull_is_always_a_draft_and_can_link_an_issue() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = project.default_bot().to_string();
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        &bot,
+        "Add PR tools",
+        "Read, comment, edit.",
+        IssueStatus::Todo,
+    )
+    .unwrap();
+    let github = FakeGitHub::new();
+    let created = monkey_app::prs::create(
+        &github,
+        "acme/demo",
+        "Add PR tools",
+        "body",
+        "main",
+        "feat/pr-tools",
+        Some(monkey_app::prs::IssueLink {
+            store: &store,
+            project: project.id().as_str(),
+            issue: issue.id().as_str(),
+        }),
+    )
+    .unwrap();
+    assert!(created.pull.draft);
+    assert_eq!(
+        github.calls(),
+        vec!["open_draft acme/demo main<-feat/pr-tools \"Add PR tools\" \"body\""]
+    );
+    assert_eq!(created.linked_issue.as_ref().unwrap().id(), issue.id());
+    let stored = store.issue(project.id(), issue.id()).unwrap();
+    assert_eq!(
+        stored.pull_request(),
+        Some("https://github.com/acme/demo/pull/12")
+    );
+
+    // A missing issue is refused before GitHub is asked.
+    let before = github.calls().len();
+    let missing = monkey_app::prs::create(
+        &github,
+        "acme/demo",
+        "Add PR tools",
+        "body",
+        "main",
+        "feat/pr-tools",
+        Some(monkey_app::prs::IssueLink {
+            store: &store,
+            project: project.id().as_str(),
+            issue: "nope",
+        }),
+    );
+    assert!(missing.is_err());
+    // A flag-shaped head branch is refused before GitHub is asked.
+    let evil = monkey_app::prs::create(
+        &github,
+        "acme/demo",
+        "Add PR tools",
+        "body",
+        "main",
+        "--repo",
+        None,
+    );
+    assert!(evil.is_err());
+    assert_eq!(github.calls().len(), before);
+}
+
+#[test]
+fn commenting_and_editing_need_their_text() {
+    let github = FakeGitHub::new();
+    let pull = monkey_app::prs::pull_ref(Some("acme/demo"), Some(12), None).unwrap();
+    assert!(monkey_app::prs::comment(&github, &pull, "  ").is_err());
+    let url = monkey_app::prs::comment(&github, &pull, "looks good").unwrap();
+    assert!(url.contains("#issuecomment-1"));
+    assert!(monkey_app::prs::edit(&github, &pull, None, None).is_err());
+    assert!(monkey_app::prs::edit(&github, &pull, Some("  "), None).is_err());
+    let edited = monkey_app::prs::edit(&github, &pull, Some("Better title"), None).unwrap();
+    assert_eq!(edited.title, "Add PR tools");
+    assert_eq!(
+        github.calls(),
+        vec![
+            "comment acme/demo#12 \"looks good\"",
+            "edit acme/demo#12 Some(\"Better title\") None"
+        ]
+    );
+}
+
 /// A tiny namespace so the spawn event reads at the call site.
 mod use_cases_dispatch_event {
     use super::DispatchEvent;

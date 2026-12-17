@@ -122,6 +122,19 @@ plan.
 | `dispatches_files` | `dispatch*` | Read the paths the dispatch's branch changed against where it diverged: `{ status, path, from }`. Read-only. |
 | `dispatches_diff` | `dispatch*` | Read the unified diff of the dispatch's branch, capped at 512 KiB with `truncated` when cut. Read-only. |
 
+### pull requests
+
+| tool | arguments | what it does |
+|---|---|---|
+| `pr_get` | `repo` (owner/name) + `number`, **or** `url` | Read a pull request overview through the machine's `gh` login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body and url. Read-only. |
+| `pr_checks` | `repo` + `number`, **or** `url` | Read the check rollup: verdict (`passing`\|`failing`\|`pending`\|`none`), `total`, and failing/pending checks (name, status, conclusion, url). Read-only. |
+| `pr_comments` | `repo` + `number`, **or** `url` | List issue and inline review comments, newest first, with `kind`, author, body, created-at, path/line and resolved state for inline review threads. Read-only. |
+| `pr_create` | `repo*`, `title*`, `base*`, `head*`, `body`, `project` + `issue` | Open a draft pull request from a branch already on the remote. Always `--draft`; never merges, marks ready or approves. With both `project` and `issue`, the pull request URL is linked onto that issue after it opens. |
+| `pr_comment` | `repo` + `number` **or** `url`, `body*` | Post a comment on a pull request; returns its URL. Never merges, marks ready or approves. |
+| `pr_edit` | `repo` + `number` **or** `url`, `title` and/or `body` | Edit a pull request's title and/or body. Never merges, marks ready or approves. |
+
+No tool merges, marks a pull request ready, approves, or force-pushes: those stay the person's call. There is no `pr_merge`, `pr_ready` or `pr_approve`.
+
 ### asks
 
 | tool | arguments | what it does |
@@ -284,5 +297,11 @@ What is deliberately withheld:
 - `dispatches_land` with `as: "apply"` or `"pull"` runs git and `gh` under the
   machine's own credentials, exactly as the daemon's routes do; it never merges
   or marks a pull request ready.
+- The pull-request tools (`pr_get`, `pr_checks`, `pr_comments`, `pr_create`,
+  `pr_comment`, `pr_edit`) shell out to the machine's `gh` CLI with its own login;
+  no token is passed in argv, returned or stored. They never merge, mark a pull
+  request ready, approve or force-push. A missing or logged-out `gh` is a typed
+  `503 not_configured` error; a refusal is `502 upstream_failed` with credentials
+  redacted; a missing pull request is `404 not_found`.
 - `bots_say` drives the engine and blocks until the turn settles; it is not a
   background call. Use `dispatches_file` for background work.

@@ -10,7 +10,8 @@ use std::thread;
 
 use monkey_app::ports::{EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
-    BotRules, Clock, Engine, Image, Live, ProjectStore, UseCaseError, avatar, use_cases,
+    BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image, Live, ProjectStore, PullChecks,
+    PullComments, PullOverview, UseCaseError, avatar, prs, use_cases,
 };
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssueStatus, Plan, Project,
@@ -101,6 +102,9 @@ pub struct Api {
     /// only when a route asks or a bot is created, and it says plainly when it
     /// has no endpoint to reach.
     pub image: Arc<dyn Image>,
+    /// The GitHub adapter the PR tools use. It shells out to the machine's `gh`
+    /// login and never merges, marks ready or approves.
+    pub github: Arc<dyn GitHub>,
 }
 
 impl Api {
@@ -682,6 +686,92 @@ impl Api {
                 Ok(Response::ok(&one_issue_json(self.store(), &issue)?))
             }
 
+            // --- pull requests --------------------------------------------
+            ("POST", ["pulls", "get"]) => {
+                let pull = pull_ref_of(&request.body)?;
+                Ok(Response::ok(&pull_json(&prs::overview(
+                    &*self.github,
+                    &pull,
+                )?)))
+            }
+            ("POST", ["pulls", "checks"]) => {
+                let pull = pull_ref_of(&request.body)?;
+                Ok(Response::ok(&checks_json(&prs::checks(
+                    &*self.github,
+                    &pull,
+                )?)))
+            }
+            ("POST", ["pulls", "comments"]) => {
+                let pull = pull_ref_of(&request.body)?;
+                Ok(Response::ok(&comments_json(&prs::comments(
+                    &*self.github,
+                    &pull,
+                )?)))
+            }
+            ("POST", ["pulls", "comment"]) => {
+                let pull = pull_ref_of(&request.body)?;
+                let body = field(&request.body, "body")?;
+                let url = prs::comment(&*self.github, &pull, &body)?;
+                Ok(Response::json(201, &json!({ "url": url })))
+            }
+            ("POST", ["pulls", "edit"]) => {
+                let pull = pull_ref_of(&request.body)?;
+                let value = json_body(&request.body)?;
+                let title = value.get("title").and_then(Value::as_str);
+                let body = value.get("body").and_then(Value::as_str);
+                let updated = prs::edit(&*self.github, &pull, title, body)?;
+                Ok(Response::ok(&pull_json(&updated)))
+            }
+            ("POST", ["pulls", "create"]) => {
+                let value = json_body(&request.body)?;
+                let required = |name: &str| -> Result<String, UseCaseError> {
+                    value
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| invalid(format!("body must include {name:?}")))
+                };
+                let repo = required("repo")?;
+                let title = required("title")?;
+                let base = required("base")?;
+                let head = required("head")?;
+                let body = value
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let project = value
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let issue = value
+                    .get("issue")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let link = match (project, issue) {
+                    (Some(project), Some(issue)) => Some(prs::IssueLink {
+                        store: self.store(),
+                        project,
+                        issue,
+                    }),
+                    (None, None) => None,
+                    _ => return Err(invalid("linking an issue needs both project and issue")),
+                };
+                let created = prs::create(&*self.github, &repo, &title, &body, &base, &head, link)?;
+                let mut out = pull_json(&created.pull);
+                out["linked_issue"] = json!(
+                    created
+                        .linked_issue
+                        .as_ref()
+                        .map(|issue| issue.id().as_str())
+                );
+                Ok(Response::json(201, &out))
+            }
+
             ("GET", ["config"]) => Ok(crate::onboarding::config(self)),
 
             // --- routines and plans --------------------------------------
@@ -1018,6 +1108,11 @@ fn failure(error: UseCaseError) -> Response {
             _ => 502,
         },
         UseCaseError::Landing(_) => 409,
+        UseCaseError::GitHub(github) => match github {
+            GitHubError::NotFound => 404,
+            GitHubError::GhMissing | GitHubError::NotLoggedIn => 503,
+            GitHubError::Refused(_) => 502,
+        },
     };
     Response::error(status, error.to_string())
 }
@@ -1026,6 +1121,79 @@ fn failure(error: UseCaseError) -> Response {
 /// not a fault in the store.
 fn invalid(message: impl Into<String>) -> UseCaseError {
     UseCaseError::Domain(monkey_domain::DomainError::Invalid(message.into()))
+}
+
+fn json_body(body: &str) -> Result<Value, UseCaseError> {
+    serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))
+}
+
+fn pull_ref_of(body: &str) -> Result<prs::PullRef, UseCaseError> {
+    let value = json_body(body)?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let number = value.get("number").and_then(Value::as_u64);
+    prs::pull_ref(text("repo"), number, text("url"))
+}
+
+pub(crate) fn pull_json(pull: &PullOverview) -> Value {
+    json!({
+        "repo": pull.repo,
+        "number": pull.number,
+        "title": pull.title,
+        "state": pull.state,
+        "draft": pull.draft,
+        "url": pull.url,
+        "base": pull.base,
+        "head": pull.head,
+        "mergeable": pull.mergeable,
+        "review_decision": pull.review_decision,
+        "approvals": pull.approvals,
+        "additions": pull.additions,
+        "deletions": pull.deletions,
+        "body": pull.body,
+    })
+}
+
+fn check_json(check: &CheckItem) -> Value {
+    json!({
+        "name": check.name,
+        "status": check.status,
+        "conclusion": check.conclusion,
+        "url": check.url,
+    })
+}
+
+pub(crate) fn checks_json(checks: &PullChecks) -> Value {
+    json!({
+        "repo": checks.repo,
+        "number": checks.number,
+        "verdict": checks.verdict,
+        "total": checks.total,
+        "failing": checks.failing.iter().map(check_json).collect::<Vec<_>>(),
+        "pending": checks.pending.iter().map(check_json).collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn comments_json(comments: &PullComments) -> Value {
+    json!({
+        "repo": comments.repo,
+        "number": comments.number,
+        "comments": comments.comments.iter().map(|comment| json!({
+            "id": comment.id,
+            "kind": comment.kind,
+            "author": comment.author,
+            "body": comment.body,
+            "created_at": comment.created_at,
+            "path": comment.path,
+            "line": comment.line,
+            "resolved": comment.resolved,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn field(body: &str, name: &str) -> Result<String, UseCaseError> {

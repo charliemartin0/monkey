@@ -26,7 +26,7 @@ flowchart LR
     ENG -->|"omp --mode rpc<br/>NDJSON over stdio"| OMP["omp 19.6.1 child"]
     UC --> MOD["OpenAI-compatible model client"]
     UC --> IMG["optional images client"]
-    D --> GH["git / gh landing + PR poll"]
+    D --> GH["git / gh landing, PR tools + poll"]
 ```
 
 The rule is layering, not preference:
@@ -61,10 +61,12 @@ The rule is layering, not preference:
   projects, bots and proposals; threads and turns; asks; issues; dispatches and
   their lifecycle; plans (legacy); routines; home; pull polling. `ports.rs`
   declares `Clock`, `Model`, `Image`, `ProjectStore`, `Engine`, `Session`,
-  `Dispatcher`, `DispatchRun`, `PullReader` and `Landing`. `prompt.rs` assembles
+  `Dispatcher`, `DispatchRun`, `PullReader`, `Landing` and `GitHub`. `prompt.rs` assembles
   the system message and conversation from fresh rules; `live.rs` folds engine
   events into an in-memory live projection; `tail.rs` bounds streaming and tool
-  output; `pulls.rs` turns pull snapshots into asks; `release.rs` compares release
+  output; `pulls.rs` turns pull snapshots into asks; `prs.rs` holds the pull
+  request use cases (read overview/checks/comments, open a draft, comment, edit
+  title/body, optionally link the URL onto an issue); `release.rs` compares release
   versions; `avatar.rs` builds the avatar brief and validates generation;
   `dispatch` result parsing and dispatch transitions also live here. It depends
   on `monkey-domain`, `thiserror`, `uuid` and `sha2`, and on no filesystem, HTTP
@@ -93,10 +95,14 @@ The rule is layering, not preference:
   and supplies the host-tool handler. `config.rs`, `model.rs`, `image.rs` and
   `onboarding.rs` handle configuration and endpoint clients. `landing.rs` implements
   `Landing` with `git` and `gh`. `pulls.rs` implements `PullReader` with `gh pr
-  view`. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
+  view`. `github.rs` implements `GitHub` with `gh pr view/create/comment/edit` and
+  `gh api` (issue comments plus GraphQL review threads for resolved state): it
+  strips token env vars so the machine's own `gh` login is used, types `gh`
+  missing/not logged in/not found/refused, redacts credentials, and never merges,
+  marks ready or approves. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
-  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 35 typed tools
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 41 typed tools
   that sends one request per tool to the same socket the CLI uses; it opens no
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
@@ -207,7 +213,7 @@ the daemon is asked. Daemon failures return `isError: true` with
 `daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
 socket and the command to start it.
 
-The 35 tools are grouped by noun:
+The 41 tools are grouped by noun:
 
 - **projects (3):** `projects_list`, `projects_create`, `projects_get`.
 - **issues (7):** `issues_file`, `issues_list`, `issues_get`,
@@ -217,6 +223,10 @@ The 35 tools are grouped by noun:
 - **dispatches (8):** `dispatches_file`, `dispatches_get`, `dispatches_list`,
   `dispatches_steer`, `dispatches_cancel`, `dispatches_land`, `dispatches_files`,
   `dispatches_diff`.
+- **pull requests (6):** `pr_get`, `pr_checks`, `pr_comments`, `pr_create`,
+  `pr_comment`, `pr_edit`. They use the machine's `gh` login; the same six are
+  registered as `monkey.pr_*` omp host tools. No tool merges, marks ready or
+  approves.
 - **asks (3):** `asks_list`, `asks_answer`, `asks_decline`.
 - **routines (3):** `routines_list`, `routines_create`, `routines_get`.
 - **plans, read-only (2):** `plans_list`, `plans_get`.
@@ -230,7 +240,8 @@ proposal ask accepted with `asks_answer`), `AGENTS.md` writes
 retired; the two plan tools read only), and deletes of any state. There is no
 tool-approval workflow: `dispatches_land` with `as: "apply"` or `"pull"` is the
 only call that lands a settled dispatch, it is never a side effect of another
-tool, and it never merges or marks a pull request ready. `bots_say` blocks until
+tool, and it never merges or marks a pull request ready. The PR tools never merge,
+mark ready, approve or force-push either; `pr_create` is always a draft. `bots_say` blocks until
 the engine turn settles; background work uses `dispatches_file`. The full tool
 table, protocol details and a worked end-to-end workflow are in
 [docs/mcp.md](mcp.md).
