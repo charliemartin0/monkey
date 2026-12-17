@@ -13,10 +13,10 @@ pub mod use_cases;
 pub use avatar::{AVATAR_BRIEF, AvatarGeneration, avatar_prompt, generate_avatar};
 pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
 pub use ports::{
-    AskDraft, AskKind, BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchProgress,
-    DispatchRequest, DispatchRun, DispatchTool, Dispatcher, Engine, EngineError, EngineEvent,
-    EngineState, GeneratedImage, Image, ImageError, Landing, LandingError, Model, ModelError,
-    OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck, PullComment, PullError, PullReader,
-    PullSnapshot, PullView, Root, RosterThread, Session, SessionRequest, Speaker, StoreError,
-    Subagent, ThreadRef, Tunables, UseCaseError,
+    AskDraft, AskKind, BotRules, CatchUp, ChangedPath, Clock, Cost, DIFF_LIMIT, DiffRead,
+    DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
+    Engine, EngineError, EngineEvent, EngineState, GeneratedImage, Image, ImageError, Landing,
+    LandingError, Model, ModelError, OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck,
+    PullComment, PullError, PullReader, PullSnapshot, PullView, Root, RosterThread, Session,
+    SessionRequest, Speaker, StoreError, Subagent, ThreadRef, Tunables, UseCaseError,
 };

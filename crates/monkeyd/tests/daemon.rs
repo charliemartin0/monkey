@@ -255,6 +255,56 @@ fn an_issue_lists_its_comment_linked_pull_and_poll_asks() {
 }
 
 #[test]
+fn an_issue_is_assigned_to_a_bot_that_may_act_in_the_project() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let project_folder = folder(tmp.path(), "otter-notes");
+    let daemon = Daemon::start(&state);
+    let client = daemon.client();
+    let project = client
+        .post(
+            "/projects",
+            &serde_json::json!({ "folder": project_folder }),
+        )
+        .unwrap();
+    let id = project["id"].as_str().unwrap();
+    let read = client.get(&format!("/projects/{id}")).unwrap();
+    let bot = read["bots"][0].as_str().unwrap();
+    let issue = client
+        .post(
+            &format!("/projects/{id}/issues"),
+            &serde_json::json!({ "title": "Assign me", "description": "A body." }),
+        )
+        .unwrap();
+    let issue_id = issue["id"].as_str().unwrap();
+    assert!(issue["assignee"].is_null());
+
+    let assigned = client
+        .post(
+            &format!("/projects/{id}/issues/{issue_id}/assign"),
+            &serde_json::json!({ "bot": bot }),
+        )
+        .unwrap();
+    assert_eq!(assigned["assignee"], bot);
+    assert_eq!(assigned["status"], "todo", "assigning moves nothing else");
+    let reread = client
+        .get(&format!("/projects/{id}/issues/{issue_id}"))
+        .unwrap();
+    assert_eq!(reread["assignee"], bot);
+
+    let unknown = client.post(
+        &format!("/projects/{id}/issues/{issue_id}/assign"),
+        &serde_json::json!({ "bot": "nobody" }),
+    );
+    assert!(unknown.is_err(), "an unknown bot cannot be assigned: {unknown:?}");
+    let missing = client.post(
+        &format!("/projects/{id}/issues/{issue_id}/assign"),
+        &serde_json::json!({}),
+    );
+    assert!(missing.is_err(), "a missing bot is refused: {missing:?}");
+}
+
+#[test]
 fn a_project_lists_its_bots_with_their_threads() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

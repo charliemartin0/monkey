@@ -832,6 +832,89 @@ fn a_cancel_is_not_overwritten_by_the_failure_it_causes() {
 }
 
 #[test]
+fn files_and_diff_read_a_dispatched_branch_without_landing_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let store_root = tmp.path().join("state");
+    let store = Arc::new(FsStore::open(&store_root).unwrap());
+    let project = use_cases::create_project(&*store, &SystemClock, root.to_str().unwrap()).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let dispatches = Arc::new(Dispatches::new(Arc::clone(&store), Arc::clone(&clock), None));
+    let api = Arc::new(Api {
+        store,
+        engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
+        omp: None,
+        binding: None,
+        clock,
+        live: Arc::new(Live::new()),
+        dispatches,
+        image: Arc::new(monkeyd::Images::new(store_root)),
+    });
+    let fixture = Fixture {
+        api,
+        project: project.id().to_string(),
+        bot: project.default_bot().to_string(),
+        dispatcher: Arc::new(FakeDispatcher::new(Arc::new(Script::default()))),
+        script: Arc::new(Script::default()),
+    };
+    branch_with_changes(&root, "omp/task/d1");
+    save_dispatch(&fixture, "d1", Some("omp/task/d1"), false);
+
+    let (status, files) = get(&fixture.api, "/dispatches/d1/files");
+    assert_eq!(status, 200, "{files}");
+    assert_eq!(files["branch"], "omp/task/d1");
+    assert!(!files["base"].as_str().unwrap().is_empty());
+    let changes = files["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let modified = changes
+        .iter()
+        .find(|change| change["path"] == "notes.txt")
+        .expect("notes.txt is listed");
+    assert_eq!(modified["status"], "modified");
+    assert!(modified["from"].is_null());
+    let added = changes
+        .iter()
+        .find(|change| change["path"] == "extra.txt")
+        .expect("extra.txt is listed");
+    assert_eq!(added["status"], "added");
+
+    let (status, diff) = get(&fixture.api, "/dispatches/d1/diff");
+    assert_eq!(status, 200, "{diff}");
+    assert_eq!(diff["truncated"], false);
+    let text = diff["diff"].as_str().unwrap();
+    assert!(text.contains("diff --git a/notes.txt b/notes.txt"), "{text}");
+    assert!(text.contains("+after"), "{text}");
+    assert!(text.contains("+extra"), "{text}");
+    assert!(text.contains("-before"), "{text}");
+
+    // Reading is not landing: the branch is still there and the project folder
+    // still holds what it did.
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "before\n");
+    assert!(!root.join("extra.txt").exists());
+    let record = use_cases::dispatch(&*fixture.api.store, "d1").unwrap();
+    assert!(!record.applied());
+    assert_eq!(record.branch(), Some("omp/task/d1"));
+    assert!(record.pull().is_none());
+}
+
+#[test]
+fn a_dispatch_without_a_branch_has_no_files_or_diff_to_read() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    save_dispatch(&fixture, "d2", None, false);
+    for path in ["/dispatches/d2/files", "/dispatches/d2/diff"] {
+        let (status, body) = get(&fixture.api, path);
+        assert_eq!(status, 400, "{body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(message.contains("no branch"), "{message}");
+    }
+    let (status, body) = get(&fixture.api, "/dispatches/missing/files");
+    assert_eq!(status, 404, "{body}");
+}
+
+#[test]
 fn a_daemon_with_no_engine_refuses_to_file_work() {
     let tmp = TempDir::new().unwrap();
     let fixture = fixture(&tmp, false);

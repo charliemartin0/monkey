@@ -1420,6 +1420,31 @@ pub fn set_issue_status(
     Ok(issue)
 }
 
+/// Assigns an issue to a bot that may act in its project. Nothing else about
+/// the issue changes.
+pub fn assign_issue(
+    store: &dyn ProjectStore,
+    project: &str,
+    issue: &str,
+    bot: &str,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let bot_id = Id::parse(bot)?;
+    let stored = store.project(&project_id)?;
+    let record = store.bot(&bot_id)?;
+    if !record.may_act_in(&stored) {
+        return Err(StoreError::NotFound {
+            kind: "bot",
+            id: bot_id.to_string(),
+        }
+        .into());
+    }
+    let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
+    issue.assign(bot_id);
+    store.save_issue(&project_id, &issue)?;
+    Ok(issue)
+}
+
 /// How long a dispatch may run before the daemon stops it. The engine's own wall
 /// clock cap (`task.maxRuntimeMs`) is thirty minutes; the daemon gives it a
 /// minute more so the engine's own stop is the one that reports.
@@ -1905,6 +1930,75 @@ pub fn apply_dispatch(
     dispatch.mark_applied()?;
     store.save_dispatch(&dispatch)?;
     Ok(dispatch)
+}
+
+/// What a dispatch's branch changed, and where it diverged: the read an agent
+/// reviews before it decides to land the work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DispatchChanges {
+    pub dispatch: Dispatch,
+    pub branch: String,
+    pub base: String,
+    pub changes: Vec<crate::ports::ChangedPath>,
+}
+
+/// A dispatch's unified diff, cut at [`crate::ports::DIFF_LIMIT`] bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DispatchDiff {
+    pub dispatch: Dispatch,
+    pub branch: String,
+    pub base: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// The branch a dispatch left its work on, or why there is nothing to read.
+fn readable_branch(dispatch: &Dispatch) -> Result<&str, DomainError> {
+    dispatch.branch().ok_or_else(|| {
+        DomainError::Invalid(format!(
+            "dispatch {} has no branch to read: it has not settled, or the engine recorded none",
+            dispatch.id()
+        ))
+    })
+}
+
+/// Reads the paths a dispatch's branch changed. Read-only; nothing is landed.
+pub fn dispatch_changes(
+    store: &dyn ProjectStore,
+    landing: &dyn Landing,
+    id: &str,
+) -> Result<DispatchChanges, UseCaseError> {
+    let dispatch = store.dispatch(&Id::parse(id)?)?;
+    let branch = readable_branch(&dispatch)?.to_string();
+    let project = project_of(store, &dispatch)?;
+    let changes = landing.changes(project.roots(), &branch)?;
+    let base = landing.base(project.roots(), &branch)?;
+    Ok(DispatchChanges {
+        dispatch,
+        branch,
+        base,
+        changes,
+    })
+}
+
+/// Reads the unified diff of a dispatch's branch. Read-only; nothing is landed.
+pub fn dispatch_diff(
+    store: &dyn ProjectStore,
+    landing: &dyn Landing,
+    id: &str,
+) -> Result<DispatchDiff, UseCaseError> {
+    let dispatch = store.dispatch(&Id::parse(id)?)?;
+    let branch = readable_branch(&dispatch)?.to_string();
+    let project = project_of(store, &dispatch)?;
+    let read = landing.diff(project.roots(), &branch)?;
+    let base = landing.base(project.roots(), &branch)?;
+    Ok(DispatchDiff {
+        dispatch,
+        branch,
+        base,
+        text: read.text,
+        truncated: read.truncated,
+    })
 }
 
 /// Opens a draft pull request from a settled dispatch's branch.
