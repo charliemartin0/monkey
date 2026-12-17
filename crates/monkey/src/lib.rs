@@ -13,6 +13,7 @@ pub mod onboarding;
 pub mod parts;
 pub mod shortcuts;
 pub mod sigil;
+pub mod avatars;
 pub mod state;
 pub mod theme;
 pub mod view;

@@ -556,19 +556,18 @@ fn home_uses_root_ownership_and_sidebars_toggle_independently() {
     let mut runtime = runtime_collapsed(fake);
     assert_eq!(runtime.state.page, Page::Home);
     assert_eq!(runtime.state.shown_thread_id(), "t1");
-    assert!(!runtime.state.rail_open && !runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && !runtime.state.issues_open);
     assert!(!runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-heading")));
     assert!(!shown(&runtime).contains("See existing work and sessions"));
     assert!(!shown(&runtime).contains("Triage a new issue"));
     assert!(!shown(&runtime).contains("hello captain"));
     assert!(!shown(&runtime).contains("NEEDS YOU"));
-    // The sidebars toggle from the palette, and independently: opening one never opens the other.
     run_command(&mut runtime, "Open bots sidebar");
-    assert!(runtime.state.rail_open && !runtime.state.plan_open);
-    run_command(&mut runtime, "Open plan sidebar");
-    assert!(runtime.state.rail_open && runtime.state.plan_open);
+    assert!(runtime.state.rail_open && !runtime.state.issues_open);
+    click(&mut runtime, "titlebar-issues");
+    assert!(runtime.state.rail_open && runtime.state.issues_open);
     run_command(&mut runtime, "Close bots sidebar");
-    assert!(!runtime.state.rail_open && runtime.state.plan_open);
+    assert!(!runtime.state.rail_open && runtime.state.issues_open);
     runtime.state.open_captain("c2");
     runtime.state.go_home();
     assert_eq!(runtime.state.shown_thread_id(), "t1");
@@ -663,8 +662,7 @@ fn sidebar_controls_work_from_the_keyboard() {
     assert!(runtime.state.palette.is_none());
     run_command(&mut runtime, "Close bots sidebar");
     assert!(!runtime.state.rail_open);
-    run_command(&mut runtime, "Open plan sidebar");
-    assert!(runtime.state.plan_open);
+    assert!(runtime.state.palette.is_none());
 
 }
 
@@ -725,7 +723,11 @@ fn selecting_a_captain_opens_its_conversation() {
     assert_eq!(runtime.state.thread, "t2", "the second captain's conversation");
     let shown = shown(&runtime);
     assert!(shown.contains("reviewer"), "the header names the captain: {shown}");
-    assert!(!shown.contains("hello captain"), "and the other conversation is off screen");
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("conversation-tab-t1")),
+        "the previous conversation remains available as a tab");
+    assert!(!runtime.state.shown_thread().unwrap().entries.iter()
+        .any(|entry| entry.parts.iter().any(|part| matches!(part, PartView::Text(text) if text == "hello captain"))),
+        "the other conversation is not the displayed transcript");
 }
 
 #[test]
@@ -837,12 +839,9 @@ fn a_plan_reads_as_a_document_in_its_pane() {
 
     assert!(!shown.contains("**"), "no literal bold markers: {shown}");
     assert!(!shown.contains('|'), "no table pipes: {shown}");
-    assert!(shown.contains("The catch-up."), "{shown}");
-    assert!(shown.contains("1."), "the ordered list keeps its numbers: {shown}");
-    assert!(shown.contains("3."), "{shown}");
-    assert!(shown.contains("Surface"), "the table's header: {shown}");
-    assert!(shown.contains("Jo"), "the table's rows: {shown}");
-    unique_keys(&runtime, "the plan pane");
+    assert!(!shown.contains("The catch-up."), "stored plan is not surfaced: {shown}");
+    assert!(runtime.state.snapshot.plan.is_some(), "the underlying plan remains in the snapshot");
+    unique_keys(&runtime, "the conversation without a plan pane");
 }
 
 #[test]
@@ -1319,7 +1318,7 @@ fn the_thread_shows_the_parts_the_plan_and_the_composer() {
     assert!(shown.contains("Summary"), "a report's heading: {shown}");
     assert!(shown.contains("three deploys"), "a report's list: {shown}");
     assert!(shown.contains("Ask") && shown.contains("Plan"), "a mermaid fence drawn: {shown}");
-    assert!(shown.contains("Ship it"), "the stored plan's title: {shown}");
+    assert!(!shown.contains("Ship it"), "the stored plan stays hidden: {shown}");
     assert!(shown.contains("read the notes"), "the routine's wake-up: {shown}");
 
     for label in ["[table:", "[graph:", "[report:"] {
@@ -2015,8 +2014,8 @@ fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
     let words: Vec<&str> = names.iter().map(|(_, name)| name.as_str()).collect();
     assert_eq!(
         words,
-        ["Monkey", "reviewer", "release notes writer"],
-        "root first, then the rest in the order `/bots` gave them"
+        ["reviewer", "release notes writer"],
+        "non-root bots keep the order `/bots` gave them"
     );
     let tops: Vec<f32> = names.iter().map(|(top, _)| *top).collect();
     assert!(
@@ -2024,7 +2023,7 @@ fn the_rail_is_bots_in_the_routes_order_and_carries_no_thread_title() {
         "one row under the next: {tops:?}"
     );
     // The row of a bot with no thread is a row like any other: same key, same height.
-    let rail: Vec<f32> = ["bot-c1", "bot-c2", "bot-c3"]
+    let rail: Vec<f32> = ["bot-c2", "bot-c3"]
         .iter()
         .map(|key| boxed(&runtime, key)[3])
         .collect();
@@ -2297,22 +2296,64 @@ fn the_lockup_and_root_bot_survive_a_long_cyrillic_project_name() {
     }
     let runtime = runtime_with(Arc::new(fake));
     let rail = rail_texts(&runtime);
-    assert!(rail.iter().any(|name| name == "Monkey"), "{rail:?}");
+    assert!(!rail.iter().any(|name| name == "Monkey"), "{rail:?}");
     assert!(!rail.iter().any(|name| name.contains("Вероника")), "{rail:?}");
     let lockup = boxed(&runtime, "rail-lockup");
-    let root = boxed(&runtime, "bot-c1");
+    let root = boxed(&runtime, "home-link");
     assert!(root[1] >= lockup[1] + lockup[3]);
     assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("project")));
+    let home = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-link")).unwrap();
+    assert_eq!(home.label.as_deref(), Some("Home"));
+    assert_eq!(home.help.as_deref(), Some("Home"));
+    assert!(home.focusable);
+    assert!((home.rect[0] + home.rect[2] / 2.0 - 104.0).abs() < 0.5);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("bot-c1")));
+}
+
+#[test]
+fn home_control_and_palette_keep_the_root_conversation_reachable() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    click(&mut runtime, "bot-c2");
+    assert_eq!(runtime.state.thread, "t2");
+    click(&mut runtime, "home-link");
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")));
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")));
+    let root = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-root-conversation")).unwrap();
+    assert_eq!(root.label.as_deref(), Some("Open root conversation"));
+    assert!(root.focusable);
+    click(&mut runtime, "home-root-conversation");
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
+    for _ in 0..80 {
+        if runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused) {
+            break;
+        }
+        runtime.key(key(Key::Tab));
+        runtime.frame(0.0);
+    }
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("home-root-conversation") && element.focused));
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "home-link");
+    run_command(&mut runtime, "Talk to monkey");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t1");
 }
 
 #[test]
 fn an_avatar_lands_without_moving_its_bot_row() {
-    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    let fake = Fake::railed();
+    fake.snapshot.lock().unwrap().as_mut().unwrap().issues[0].captain = "c2".into();
+    let mut runtime = runtime_with(Arc::new(fake));
     let before = [
-        boxed(&runtime, "bot-c1"),
-        boxed(&runtime, "bot-c1-avatar"),
-        boxed(&runtime, "bot-c1-caret"),
-        boxed(&runtime, "bot-c1-name"),
+        boxed(&runtime, "bot-c2"),
+        boxed(&runtime, "bot-c2-avatar"),
+        boxed(&runtime, "bot-c2-caret"),
+        boxed(&runtime, "bot-c2-name"),
     ];
     let png: &[u8] = &[
         137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,16,8,2,0,0,0,
@@ -2321,31 +2362,34 @@ fn an_avatar_lands_without_moving_its_bot_row() {
         168,6,98,0,201,161,4,0,104,0,1,59,172,168,65,130,0,0,0,0,73,69,78,68,174,66,96,130,
     ];
     runtime.update(|state, tx| {
-        state.snapshot.bots[0].avatar = Some(monkey::state::AvatarView {
+        state.snapshot.bots[1].avatar = Some(monkey::state::AvatarView {
             at: "v1".into(),
             bytes: Arc::from(png),
         });
         state.sync_avatars();
-        assert!(state.avatars["c1"].1.wait().is_ok());
+        assert!(state.avatars["c2"].1.wait().is_ok());
+        assert_eq!(state.avatar_image("c2").id(), state.avatars["c2"].1.id());
         assert!(state.apply(), "a completed decode requests a fresh view");
         tx.instant();
     });
     runtime.frame(0.05);
     let after = [
-        boxed(&runtime, "bot-c1"),
-        boxed(&runtime, "bot-c1-avatar"),
-        boxed(&runtime, "bot-c1-caret"),
-        boxed(&runtime, "bot-c1-name"),
+        boxed(&runtime, "bot-c2"),
+        boxed(&runtime, "bot-c2-avatar"),
+        boxed(&runtime, "bot-c2-caret"),
+        boxed(&runtime, "bot-c2-name"),
     ];
     assert_eq!(before, after);
-    assert_eq!((after[1][2], after[1][3]), (20.0, 20.0));
+    assert_eq!((after[1][2], after[1][3]), (28.0, 28.0));
 }
 
 #[test]
 fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
-    let mut runtime = runtime_with(Arc::new(Fake::railed()));
-    let avatar = boxed(&runtime, "bot-c1-avatar");
-    let caret = boxed(&runtime, "bot-c1-caret");
+    let fake = Fake::railed();
+    fake.snapshot.lock().unwrap().as_mut().unwrap().issues[0].captain = "c2".into();
+    let mut runtime = runtime_with(Arc::new(fake));
+    let avatar = boxed(&runtime, "bot-c2-avatar");
+    let caret = boxed(&runtime, "bot-c2-caret");
     assert!(
         avatar[0] + avatar[2] <= caret[0] || caret[0] + caret[2] <= avatar[0],
         "avatar and caret must not overlap: {avatar:?}, {caret:?}"
@@ -2353,8 +2397,8 @@ fn a_bot_caret_has_its_own_slot_and_expands_without_opening_the_thread() {
     assert_eq!((caret[2], caret[3]), (20.0, 20.0));
     let page = runtime.state.page.clone();
     let thread = runtime.state.thread.clone();
-    click(&mut runtime, "bot-c1-caret");
-    assert!(runtime.state.expanded.iter().any(|id| id == "c1"));
+    click(&mut runtime, "bot-c2-caret");
+    assert!(runtime.state.expanded.iter().any(|id| id == "c2"));
     assert_eq!(runtime.state.page, page);
     assert_eq!(runtime.state.thread, thread);
     assert!(runtime.elements().iter().any(|element| {

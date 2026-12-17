@@ -234,7 +234,7 @@ fn the_plan_keeps_its_floor_clear() {
         demo::thread_scene(state);
         state.plan_open = true;
     });
-    assert_eq!(element(&runtime, "plan-lines").inset[3], 24.0,
-        "the plan's prose ends above the pane's floor");
-    assert!(element(&runtime, "plan").rect[3] > 0.0);
+    assert!(runtime.elements().iter().all(|element| element.exiting
+        || !matches!(element.key.as_deref(), Some("plan" | "plan-lines"))));
+    assert!(element(&runtime, "thread-column").rect[2] > 0.0);
 }

@@ -11,7 +11,7 @@ use rune::tok::motion;
 use rune::{Cx, El, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{
-    AskView, CaptainView, EntryView, IssueView, Page, PartView, PlanView, State, Status, ThreadView,
+    AskView, CaptainView, EntryView, IssueView, Page, PartView, State, Status, ThreadView,
     TurnState, UpdateNotice,
 };
 use crate::theme;
@@ -95,6 +95,9 @@ fn rail(s: &State) -> El {
         .gap(2.0);
     if s.snapshot.bots.is_empty() {
         for captain in &s.snapshot.captains {
+            if !s.snapshot.home.root_bot.is_empty() && captain.id == s.snapshot.home.root_bot {
+                continue;
+            }
             rows = rows.child(captain_row(s, captain));
             if s.expanded.iter().any(|known| known == &captain.id) {
                 for issue in s.issues_of(&captain.id) {
@@ -104,6 +107,9 @@ fn rail(s: &State) -> El {
         }
     } else {
         for (bot, turn) in s.rail() {
+            if bot.kind == crate::state::BotKind::Root {
+                continue;
+            }
             rows = rows.child(bot_row(s, bot, turn));
             if s.expanded.iter().any(|known| known == &bot.id) {
                 for issue in s.issues_of(&bot.id) {
@@ -135,17 +141,7 @@ fn rail(s: &State) -> El {
                     crate::mark::wordmark(13.0, theme::text()).key("rail-wordmark"),
                 ),
         )
-        .child(row().key("home-link").px(16.0).py(10.0)
-            .role("button").label_static("Home").focusable(true).tab_always(true)
-            .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.go_home())
-            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
-                    s.go_home();
-                    true
-                } else { false }
-            })
-            .child(text("Home").font(theme::SMALL).color(theme::muted())))
+        .child(row().w_full().py(8.0).justify_center().child(home_control(s)))
         .child(
             col()
                 .key("rail-scroll")
@@ -157,6 +153,38 @@ fn rail(s: &State) -> El {
                 .child(rows),
         )
         .child(project_control(s))
+}
+
+fn home_control(s: &State) -> El {
+    let active = s.page == Page::Home;
+    row().key("home-link").size(36.0, 36.0).center_y().justify_center()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if active { theme::raised() } else { theme::clear() })
+        .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
+        .role("button").label_static("Home").help("Home")
+        .focusable(true).tab_always(true)
+        .on_press(|s: &mut State| s.go_home())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.go_home();
+                true
+            } else { false }
+        })
+        .child(house_icon(active).key("home-icon"))
+}
+
+fn house_icon(active: bool) -> El {
+    canvas_with(move |size, _| {
+        let scale = size[0] / 20.0;
+        let points = |p: &[[f32; 2]]| p.iter().map(|[x, y]| [x * scale, y * scale]).collect::<Vec<_>>();
+        let color = if active { theme::text() } else { theme::muted() };
+        Shape::new()
+            .stroke(points(&[[2.0, 9.0], [10.0, 3.0], [18.0, 9.0]]), 1.5, color)
+            .stroke(points(&[[4.5, 8.0], [4.5, 17.0], [15.5, 17.0], [15.5, 8.0]]), 1.5, color)
+            .stroke(points(&[[8.0, 17.0], [8.0, 12.0], [12.0, 12.0], [12.0, 17.0]]), 1.5, color)
+    }).size(20.0, 20.0).shrink()
 }
 
 /// A captain: its caret on one line with its name, and the turn's state at the name's left,
@@ -237,14 +265,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         .fill(if active { theme::panel() } else { theme::clear() })
         .hover_fill(theme::panel())
         .on_press(move |s: &mut State| s.open_bot(&id));
-    let avatar = match s.avatars.get(&bot.id) {
-        Some((_, image)) if image.size().is_some() => el()
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-            .shrink(),
-        _ => crate::sigil::sigil(&bot.id),
-    };
+    let avatar = bot_avatar(s, &bot.id, 28.0);
     item = item.child(avatar.key(format!("bot-{}-avatar", bot.id)));
     item = item.child(turn_glyph(&format!("bot-{}-turn", bot.id), turn));
     if has_work {
@@ -273,6 +294,15 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         );
     }
     item
+}
+
+fn bot_avatar(s: &State, id: &str, size: f32) -> El {
+    if s.bot(id).is_some_and(|bot| bot.kind == crate::state::BotKind::Root) {
+        return house_icon(false).size(size, size);
+    }
+    let image = s.avatar_image(id);
+    el().size(size, size).radius(size * 0.18)
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink()
 }
 
 /// The state of a captain's turn, in the filing glyph's ink and at its size: a half-filled
@@ -756,19 +786,44 @@ fn title_bar(s: &State) -> El {
         "rail",
         |s: &mut State| s.rail_open = !s.rail_open,
     ));
-    // The plan panel only draws beside a conversation, so its control appears only where a
-    // stored plan can actually be shown.
-    if matches!(s.page, Page::Home | Page::Thread) && s.snapshot.plan.is_some() {
-        bar = bar.child(sidebar_control(
-            "titlebar-plan",
-            &places.plan_label(),
-            s.plan_open,
-            "plan",
-            |s: &mut State| s.plan_open = !s.plan_open,
-        ));
+    let mut tabs = row().key("conversation-tabs").h_full().gap(4.0).center_y()
+        .role("tablist").label("Conversations");
+    for id in &s.conversation_tabs {
+        let name = s.captain_of(id)
+            .and_then(|captain| captain.threads.iter().find(|thread| thread.id == *id)
+                .map(|thread| thread.title.clone()))
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| s.captain_of(id).map(|captain| captain.name.clone()))
+            .unwrap_or_else(|| "Conversation".to_string());
+        let selected = s.page == Page::Thread && s.thread == *id;
+        let open = id.clone();
+        let close = id.clone();
+        let close_key = close.clone();
+        tabs = tabs.child(row().key(format!("conversation-tab-group-{id}"))
+            .shrink().center_y().radius(theme::RADIUS_CONTROL)
+            .fill(if selected { theme::raised() } else { theme::clear() })
+            .child(issue_tab(&format!("conversation-tab-{id}"), &name,
+                format!("Conversation: {name}"), selected,
+                move |s: &mut State| s.open_thread(&open)))
+            .child(row().key(format!("conversation-tab-close-{id}"))
+                .px(6.0).py(6.0).role("button")
+                .label(format!("Close {name} tab"))
+                .help(format!("Close {name} tab"))
+                .focusable(true).tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent()).hover_fill(theme::hover())
+                .on_press(move |s: &mut State| s.close_thread_tab(&close))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.close_thread_tab(&close_key);
+                        true
+                    } else { false }
+                })
+                .child(text("×").font(theme::LABEL).color(theme::muted()))));
     }
+    bar = bar.child(row().grow(1.0).min_w(0.0).h_full().scroll_x().child(tabs));
     if matches!(s.page, Page::Home | Page::Thread) && s.snapshot.project.is_some() {
-        bar = bar.child(el().grow(1.0).min_w(0.0));
         bar = bar.child(sidebar_control(
             "titlebar-issues",
             if s.issues_open { "Close issues sidebar" } else { "Open issues sidebar" },
@@ -783,9 +838,6 @@ fn title_bar(s: &State) -> El {
 fn page_with_sidebar(s: &State) -> El {
     let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
-    if s.page == Page::Home && s.plan_open && let Some(plan) = &s.snapshot.plan {
-        main = main.child(plan_panel(plan));
-    }
     if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.snapshot.project.is_some() {
         main = main.child(issues_pane(s));
     }
@@ -824,7 +876,12 @@ fn issues_pane(s: &State) -> El {
             },
         ));
     }
-    tabs = tabs.child(el().grow(1.0).min_w(0.0));
+    if let Some(project) = &s.snapshot.project {
+        tabs = tabs.child(el().grow(1.0).min_w(0.0))
+            .child(text(project.name.clone()).key("issues-project-scope")
+                .font(theme::SMALL).color(theme::muted()).max_w(140.0)
+                .min_w(0.0).shrink().truncate());
+    }
     col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
         .h_full().shrink().min_h(0.0).fill(theme::ground())
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
@@ -1004,11 +1061,11 @@ fn sidebar_control(
         .shrink()
         .px(8.0)
         .py(4.0)
-        .gap(6.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .role("button")
         .label(label.to_string())
+        .help(label.to_string())
         .expanded(open)
         .controls(controls.to_string())
         .focusable(true)
@@ -1027,14 +1084,12 @@ fn sidebar_control(
                 false
             }
         })
-        .child(sidebar_glyph(open).key(format!("{key}-glyph")))
-        .child(text(label.to_string()).key(format!("{key}-label"))
-            .font(theme::SMALL).color(theme::muted()))
+        .child(sidebar_glyph(open, controls == "issues-pane").key(format!("{key}-glyph")))
 }
 
 /// A sidebar in miniature: its frame, and its first column filled when it is open. Muted ink
 /// only; focus is the one banana mark, and it belongs to the control, not the glyph.
-fn sidebar_glyph(open: bool) -> El {
+fn sidebar_glyph(open: bool, right_side: bool) -> El {
     canvas_with(move |size, _scale| {
         let [width, height] = size;
         let (left, top) = (width * 0.16, height * 0.18);
@@ -1043,7 +1098,8 @@ fn sidebar_glyph(open: bool) -> El {
         let mut shape = Shape::new().stroke_with(frame, true, 1.0, LineCap::Round, theme::muted());
         if open {
             shape = shape.rect(
-                [left + 1.2, top + 1.2, width * 0.26, bottom - top - 2.4],
+                [if right_side { right - width * 0.26 - 1.2 } else { left + 1.2 },
+                    top + 1.2, width * 0.26, bottom - top - 2.4],
                 theme::muted(),
             );
         }
@@ -1323,17 +1379,13 @@ fn thread(s: &State) -> El {
         .child(transcript(s))
         .child(composer(s));
 
-    let mut page = row()
+    row()
         .key("thread")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .fill(theme::panel())
-        .child(content);
-    if s.plan_open && let Some(plan) = &s.snapshot.plan {
-        page = page.child(plan_panel(plan));
-    }
-    page
+        .child(content)
 }
 
 fn transcript(s: &State) -> El {
@@ -1371,16 +1423,6 @@ fn transcript(s: &State) -> El {
         if !catch_up.trim().is_empty() {
             entries = entries.child(text(catch_up.clone()).key("conversation-catch-up")
                 .font(theme::SMALL).color(theme::muted()).w_full().wrap());
-        }
-        for plan in &s.snapshot.home.changed_plans {
-            if plan.bot.as_deref() == Some(bot.id.as_str())
-                && plan.thread.is_some()
-                && plan.thread.as_deref() == shown.map(|thread| thread.id.as_str())
-            {
-                entries = entries.child(text(format!("{} — gate {}", plan.title, plan.gate))
-                    .key(format!("conversation-plan-{}", plan.plan))
-                    .font(theme::SMALL).color(theme::muted()).w_full().wrap());
-            }
         }
     }
     // A dispatch filed outside a turn — `monkeyd dispatch new` — has no tool part to sit
@@ -1478,6 +1520,33 @@ fn transcript(s: &State) -> El {
     let open_ask = asks
         .iter()
         .any(|ask| ask.resolution == crate::state::AskResolution::Open);
+    let scroll_key = format!("conversation-scroll-{}", s.conversation_key());
+    let scroll = s.conversation_scrolls.get(&s.conversation_key()).cloned();
+    let saved = scroll.as_ref().map(|value| value.get()).unwrap_or(-1.0);
+    let restore_key = scroll_key.clone();
+    let mut viewport = col()
+        .key(scroll_key)
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .pt(36.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .scroll_edge_fade(20.0)
+        .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
+            .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
+                .pb(if open_ask { 28.0 } else { 16.0 })
+                .child(entries)));
+    if let Some(scroll) = scroll {
+        viewport = viewport.on_scroll_offset(move |position: rune::ScrollPos| {
+            let value = if position.offset[1] >= position.max[1] - 1.0 { -1.0 } else { position.offset[1] };
+            scroll.set(value);
+        }).on_mount(move |_: &mut State, tx: &mut rune::Tx| {
+            if saved >= 0.0 {
+                tx.scroll_to_y(restore_key.clone(), saved);
+            }
+        });
+    }
     col()
         .key("transcript")
         .grow(1.0)
@@ -1485,19 +1554,8 @@ fn transcript(s: &State) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(
-            col()
-                .key("transcript-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .pt(36.0)
-                .scroll(ScrollSpec::stick_bottom())
-                .scroll_edge_fade(20.0)
-                .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
-                    .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
-                        .pb(if open_ask { 28.0 } else { 16.0 })
-                        .child(entries))),
+            col().key("transcript-scroll").w_full().grow(1.0).shrink().min_h(0.0)
+                .child(viewport),
         )
 }
 
@@ -1523,7 +1581,7 @@ fn entry_block(
     let signed = person || captain;
     let mut block = col().key(format!("entry-{}", entry.id)).w_full();
     if captain {
-        block = block.child(attribution(entry, author, bot_id, live, running));
+        block = block.child(attribution(s, entry, author, bot_id, live, running));
     } else if person {
         block = block.child(you_line(&format!("entry-{}", entry.id)));
     }
@@ -1789,13 +1847,14 @@ fn you_line(key: &str) -> El {
 /// The dot rides inside the line's own height, so mounting it moves nothing above or below
 /// it, holding it still moves nothing either, and the line's left edge never travels.
 fn attribution(
+    s: &State,
     entry: &EntryView,
     author: Option<&str>,
     bot_id: Option<&str>,
     live: bool,
     running: bool,
 ) -> El {
-    activity_line(&format!("entry-{}", entry.id), author, bot_id, live, running)
+    activity_line(s, &format!("entry-{}", entry.id), author, bot_id, live, running)
 }
 
 /// An attribution line under a stable key: the bot's sigil, who is speaking, and — when
@@ -1803,14 +1862,14 @@ fn attribution(
 /// scene path (a hand-built entry with an id) and the wired path (the daemon's stream,
 /// which has no entry id yet). The body under this line starts at the same left edge as
 /// the sigil, not under the name.
-fn activity_line(key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
+fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
     let mut line = row()
         .key(format!("{key}-attribution"))
         .w_full()
         .gap(7.0)
         .center_y();
     if let Some(id) = bot_id {
-        line = line.child(crate::sigil::sigil(id).key(format!("{key}-sigil")));
+        line = line.child(bot_avatar(s, id, 20.0).key(format!("{key}-sigil")));
     }
     line = line.child(
         text(author.unwrap_or("the captain"))
@@ -1951,7 +2010,7 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
     let mut block = col()
         .key(base.to_string())
         .w_full()
-        .child(activity_line(base, author.as_deref(), bot_id.as_deref(), true, row.running));
+        .child(activity_line(s, base, author.as_deref(), bot_id.as_deref(), true, row.running));
     let mut followed = false;
     if !row.thinking.trim().is_empty() {
         block = block.child(thinking_block(&format!("{base}-thinking"), &row.thinking, theme::ATTR_GAP));
@@ -2117,60 +2176,6 @@ fn thinking_block(key: &str, thinking: &str, gap: f32) -> El {
                 .color(theme::muted())
                 .w_full()
                 .wrap(),
-        )
-}
-
-/// A stored plan: a side panel on the same edge, holding the plan as the document #14 reads
-/// it — the parsed blocks, drawn by `document_view` in this window's type — under a caption
-/// and a title of this pane's own.
-fn plan_panel(plan: &PlanView) -> El {
-    let mut document = crate::markdown::document(&plan.markdown);
-    if document
-        .first()
-        .is_some_and(|block| block.plain() == plan.title)
-    {
-        document.remove(0);
-    }
-
-    col()
-        .key("plan")
-        .w(theme::SIDE_W)
-        .h_full()
-        .shrink()
-        .px(20.0)
-        .pt(36.0)
-        .gap(10.0)
-        .fill(theme::panel())
-        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
-        .child(
-            col()
-                .key("plan-title-block")
-                .w_full()
-                .gap(8.0)
-                .child(
-                    text(format!("Plan — gate: {}", plan.gate))
-                        .key("plan-gate")
-                        .font(theme::CAPTION)
-                        .color(theme::muted()),
-                )
-                .child(
-                    text(plan.title.clone())
-                        .key("plan-title")
-                        .font(theme::HEADING)
-                        .color(theme::text())
-                        .w_full()
-                        .wrap(),
-                ),
-        )
-        .child(
-            col()
-                .key("plan-scroll")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(crate::markdown::document_view(&document, "plan-lines").pb(24.0)),
         )
 }
 
@@ -2495,57 +2500,51 @@ fn work_contents(s: &State) -> El {
             }
 
         }
-        for plan in s.snapshot.home.changed_plans.iter().filter(|plan| plan.project == project.id) {
-            let (Some(bot), Some(thread)) = (&plan.bot, &plan.thread) else { continue };
-            let label = format!("{} — gate {}", plan.title, plan.gate);
-            let thread_press = thread.clone();
-            let thread_key = thread.clone();
-            let bot_press = bot.clone();
-            let bot_key = bot.clone();
-            body = body.child(row().key(format!("work-plan-{}", plan.plan))
-                .w_full().pt(12.0).role("button").label(label.clone())
-                .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-                .on_press(move |s: &mut State| {
-                    if s.bot(&bot_press).is_some() {
-                        s.thread = thread_press.clone();
-                        s.goto(Page::Thread);
-                    }
-                })
-                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                    if matches!(event.key, rune::Key::Enter)
-                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                    {
-                        if s.bot(&bot_key).is_some() {
-                            s.thread = thread_key.clone();
-                            s.goto(Page::Thread);
-                        }
-                        true
-                    } else { false }
-                })
-                .child(text(label).font(theme::SMALL).color(theme::muted()).w_full().wrap()));
-        }
+    }
+    if let Some(root) = s.snapshot.bots.iter().find(|bot| bot.kind == crate::state::BotKind::Root)
+        && let Some(thread) = root.thread.as_deref()
+        && s.captain_of(thread).is_some()
+    {
+        let id = thread.to_string();
+        let keyboard_id = id.clone();
+        body = body.child(row().key("home-root-conversation").w_fit().mt(32.0)
+            .px(12.0).py(8.0).gap(10.0).center_y()
+            .role("button").label("Open root conversation").help("Open root conversation")
+            .focusable(true).tab_always(true).radius(theme::RADIUS_CONTROL)
+            .hover_fill(theme::raised()).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| s.open_thread(&id))
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.open_thread(&keyboard_id);
+                    true
+                } else { false }
+            })
+            .child(house_icon(false))
+            .child(text("Open root conversation").font(theme::BODY).color(theme::text())));
     }
     body = body.child(text("Sessions").font(theme::HEADING).color(theme::text()).pt(32.0));
-    if s.snapshot.home.threads.is_empty() {
+    let sessions: Vec<_> = s.snapshot.home.threads.iter().filter(|brief|
+        brief.bot_kind != crate::state::BotKind::Root
+            && !s.bot(&brief.bot).is_some_and(|bot| bot.kind == crate::state::BotKind::Root)
+    ).collect();
+    if sessions.is_empty() {
         body = body.child(text("No sessions yet.").font(theme::SMALL).color(theme::muted()).pt(16.0));
     } else {
-        for brief in &s.snapshot.home.threads {
+        for brief in sessions {
             let id = brief.id.clone();
             let keyboard_id = id.clone();
             let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());
-            let avatar = match s.avatars.get(&brief.bot) {
-                Some((_, image)) if image.size().is_some() => el().size(20.0, 20.0)
-                    .radius(10.0).pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink(),
-                _ => crate::sigil::sigil(&brief.bot),
-            };
+            let avatar = bot_avatar(s, &brief.bot, 20.0);
             body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
                 .role("button").label(name.clone()).focusable(true).tab_always(true)
                 .hover_fill(theme::raised()).focus_fill(theme::raised())
                 .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
-                .on_press(move |s: &mut State| { s.thread = id.clone(); s.goto(Page::Thread); })
+                .on_press(move |s: &mut State| s.open_thread(&id))
                 .on_key(move |s: &mut State, e: &rune::KeyEvent, _: &mut rune::Tx| {
                     if matches!(e.key, rune::Key::Enter) || matches!(&e.key, rune::Key::Text(v) if v == " ") {
-                        s.thread = keyboard_id.clone(); s.goto(Page::Thread); true
+                        s.open_thread(&keyboard_id); true
                     } else { false }
                 })
                 .child(avatar).child(text(name).font(theme::BODY).color(theme::text())));
