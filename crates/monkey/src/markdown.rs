@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn a_plan_reads_as_a_document() {
         let blocks = document(rich());
-        assert!(matches!(blocks[0], DocBlock::Heading(_)), "{blocks:?}");
+        assert!(matches!(blocks[0], DocBlock::Heading { level: 1, .. }), "{blocks:?}");
         let DocBlock::Paragraph(runs) = &blocks[1] else {
             panic!("a paragraph second: {blocks:?}");
         };
@@ -145,7 +145,7 @@ mod tests {
         assert!(matches!(blocks[2], DocBlock::Ordered { number: 1, .. }), "{:?}", blocks[2]);
         assert!(matches!(blocks[3], DocBlock::Ordered { number: 2, .. }));
         assert!(matches!(blocks[4], DocBlock::Ordered { number: 3, .. }));
-        assert!(matches!(blocks[5], DocBlock::Subheading(_)));
+        assert!(matches!(blocks[5], DocBlock::Heading { level: 2, .. }), "{:?}", blocks[5]);
         let DocBlock::Paragraph(runs) = &blocks[6] else {
             panic!("the decision paragraph: {blocks:?}");
         };
@@ -160,7 +160,38 @@ mod tests {
                 rows: vec![vec!["Queue".to_string(), "3".to_string()]],
             }
         );
-        assert_eq!(blocks[10], DocBlock::Code(vec!["ls".to_string()]));
+        assert_eq!(
+            blocks[10],
+            DocBlock::Code {
+                language: "sh".to_string(),
+                lines: vec!["ls".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn heading_levels_and_fence_languages_are_kept() {
+        let blocks = document("# One\n\n## Two\n\n### Three\n\n```rust\nfn main() {}\n```\n");
+        let levels: Vec<usize> = blocks.iter().filter_map(|block| match block {
+            DocBlock::Heading { level, .. } => Some(*level),
+            _ => None,
+        }).collect();
+        assert_eq!(levels, vec![1, 2, 3]);
+        assert_eq!(
+            blocks[3],
+            DocBlock::Code {
+                language: "rust".to_string(),
+                lines: vec!["fn main() {}".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn links_images_and_quotes_stay_the_words_that_were_typed() {
+        let blocks = document("A [link](https://example.com), an ![image](x.png), and a\n\n> quote line.\n");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0].plain(), "A [link](https://example.com), an ![image](x.png), and a");
+        assert_eq!(blocks[1].plain(), "> quote line.");
     }
 
     #[test]
@@ -213,17 +244,18 @@ pub struct Run {
     pub code: bool,
 }
 
-/// A block of the document a person reads: a plan's headings, paragraphs, lists, code and
-/// tables. A report still reads through [`blocks`]; this is the richer shape, for the pane that
-/// shows a stored plan.
+/// A block of the document a person reads: headings, paragraphs, lists, fenced code and
+/// tables. Entries, reports and issue bodies all draw through this shape; inline bold, italic
+/// and code stay as runs inside the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocBlock {
-    Heading(Vec<Run>),
-    Subheading(Vec<Run>),
+    Heading { level: usize, runs: Vec<Run> },
     Paragraph(Vec<Run>),
     Bullet(Vec<Run>),
     Ordered { number: usize, runs: Vec<Run> },
-    Code(Vec<String>),
+    /// A fenced block: its info-string word and one line per entry. A `mermaid` language is
+    /// drawn as a diagram when it parses and as code with its reason when it does not.
+    Code { language: String, lines: Vec<String> },
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
 }
 
@@ -231,7 +263,7 @@ impl DocBlock {
     /// The block's words with no markup, for a heading to compare against a plan's title.
     pub fn plain(&self) -> String {
         match self {
-            DocBlock::Heading(runs) | DocBlock::Subheading(runs) | DocBlock::Paragraph(runs) => {
+            DocBlock::Heading { runs, .. } | DocBlock::Paragraph(runs) => {
                 runs.iter().map(|run| run.text.as_str()).collect()
             }
             DocBlock::Bullet(runs) => runs.iter().map(|run| run.text.as_str()).collect(),
@@ -239,36 +271,39 @@ impl DocBlock {
                 let words: String = runs.iter().map(|run| run.text.as_str()).collect();
                 format!("{number}. {words}")
             }
-            DocBlock::Code(lines) => lines.join("\n"),
+            DocBlock::Code { lines, .. } => lines.join("\n"),
             DocBlock::Table { columns, .. } => columns.join(" "),
         }
     }
 }
 
-/// Reads markdown as the document a plan pane draws: headings and subheadings, paragraphs
-/// (consecutive lines join into one), ordered and unordered lists, fenced code, tables, and
-/// inline bold, italic and code.
+/// Reads markdown as the document a person reads: headings, paragraphs (consecutive lines join
+/// into one), ordered and unordered lists, fenced code with its info-string language, tables,
+/// and inline bold, italic and code. Links, images and block quotes are not parsed and stay
+/// the words that were typed.
 pub fn document(markdown: &str) -> Vec<DocBlock> {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut out = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
-    let mut fence: Option<Vec<String>> = None;
+    let mut fence: Option<(String, Vec<String>)> = None;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index].trim_end();
         let trimmed = line.trim_start();
-        if let Some(body) = &mut fence {
+        if let Some((_, body)) = &mut fence {
             if trimmed.starts_with("```") {
-                out.push(DocBlock::Code(fence.take().expect("the open fence")));
+                let (language, lines) = fence.take().expect("the open fence");
+                out.push(DocBlock::Code { language, lines });
             } else {
                 body.push(line.to_string());
             }
             index += 1;
             continue;
         }
-        if trimmed.starts_with("```") {
+        if let Some(info) = trimmed.strip_prefix("```") {
             flush_paragraph(&mut paragraph, &mut out);
-            fence = Some(Vec::new());
+            let language = info.split_whitespace().next().unwrap_or_default().to_string();
+            fence = Some((language, Vec::new()));
             index += 1;
             continue;
         }
@@ -279,11 +314,9 @@ pub fn document(markdown: &str) -> Vec<DocBlock> {
         }
         if let Some((level, text)) = heading(trimmed) {
             flush_paragraph(&mut paragraph, &mut out);
-            let runs = runs(text);
-            out.push(if level == 1 {
-                DocBlock::Heading(runs)
-            } else {
-                DocBlock::Subheading(runs)
+            out.push(DocBlock::Heading {
+                level,
+                runs: runs(text),
             });
             index += 1;
             continue;
@@ -326,8 +359,8 @@ pub fn document(markdown: &str) -> Vec<DocBlock> {
         paragraph.push(trimmed.to_string());
         index += 1;
     }
-    if let Some(body) = fence {
-        out.push(DocBlock::Code(body));
+    if let Some((language, lines)) = fence {
+        out.push(DocBlock::Code { language, lines });
     }
     flush_paragraph(&mut paragraph, &mut out);
     out
@@ -446,160 +479,11 @@ fn push_plain(out: &mut Vec<Run>, plain: &mut String) {
 
 // ---- drawing it -------------------------------------------------------------------------
 
-use rune::{El, Span, col, row, text};
+use rune::El;
 
-use crate::theme;
-
-/// The document drawn: headings with air above them, paragraphs as prose, a list on its own
-/// tighter grid, code on the raised step, a table as a grid with a hairline between its rows.
+/// Draws parsed blocks with the window's own renderer: headings on the type ramp, prose with
+/// chip inline code, hanging lists, fenced code on the raised step and a ruled table. Entries,
+/// reports and issue bodies all reach it through [`crate::parts::prose`].
 pub fn document_view(blocks: &[DocBlock], key: &str) -> El {
-    let mut document = col().key(key).w_full().gap(10.0);
-    let mut index = 0;
-    while index < blocks.len() {
-        match &blocks[index] {
-            DocBlock::Bullet(_) | DocBlock::Ordered { .. } => {
-                let mut list = col().key(format!("{key}-list-{index}")).w_full().gap(4.0);
-                while index < blocks.len() {
-                    let item_key = format!("{key}-{index}");
-                    match &blocks[index] {
-                        DocBlock::Bullet(runs) => {
-                            list = list.child(item("•", runs, &item_key, 10.0));
-                        }
-                        DocBlock::Ordered { number, runs } => {
-                            list = list.child(item(&format!("{number}."), runs, &item_key, 18.0));
-                        }
-                        _ => break,
-                    }
-                    index += 1;
-                }
-                document = document.child(list);
-            }
-            block => {
-                document = document.child(block_view(block, &format!("{key}-{index}")));
-                index += 1;
-            }
-        }
-    }
-    document
-}
-
-fn block_view(block: &DocBlock, key: &str) -> El {
-    match block {
-        DocBlock::Heading(runs) => run_text(runs, key, theme::HEADING, theme::text()).pt(4.0),
-        DocBlock::Subheading(runs) => run_text(runs, key, theme::LABEL, theme::text()).pt(2.0),
-        DocBlock::Paragraph(runs) => run_text(runs, key, theme::BODY, theme::muted()),
-        DocBlock::Bullet(runs) => item("•", runs, key, 10.0),
-        DocBlock::Ordered { number, runs } => item(&format!("{number}."), runs, key, 18.0),
-        DocBlock::Code(lines) => code_block(lines, key),
-        DocBlock::Table { columns, rows } => table(columns, rows, key),
-    }
-}
-
-/// One list item: its marker in a column of its own, so the text of every item hangs together.
-fn item(marker: &str, runs: &[Run], key: &str, marker_width: f32) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .gap(4.0)
-        .child(
-            text(marker.to_string())
-                .key(format!("{key}-mark"))
-                .font(theme::BODY)
-                .color(theme::muted())
-                .w(marker_width)
-                .shrink(),
-        )
-        .child(run_text(runs, &format!("{key}-text"), theme::BODY, theme::muted()).grow(1.0))
-}
-
-fn run_text(runs: &[Run], key: &str, font: rune::tok::TextStyle, color: rune::Color) -> El {
-    let mut content = String::new();
-    let mut spans = Vec::new();
-    for run in runs {
-        let start = content.len();
-        content.push_str(&run.text);
-        let end = content.len();
-        let mut span = Span::new(start, end);
-        let mut styled = false;
-        if run.bold {
-            span = span.bold();
-            styled = true;
-        }
-        if run.italic {
-            span = span.italic();
-            styled = true;
-        }
-        if run.code {
-            span = span.bg(theme::raised(), 1.5).size(12.0);
-            styled = true;
-        }
-        if styled {
-            spans.push(span);
-        }
-    }
-    let mut element = text(content)
-        .key(key)
-        .font(font)
-        .color(color)
-        .w_full()
-        .wrap();
-    if !spans.is_empty() {
-        element = element.spans(spans);
-    }
-    element
-}
-
-fn code_block(lines: &[String], key: &str) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .gap(2.0)
-        .padding(8.0)
-        .radius(theme::RADIUS_CONTROL)
-        .fill(theme::raised())
-        .children(lines.iter().enumerate().map(|(index, line)| {
-            text(line.clone())
-                .key(format!("{key}-line-{index}"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap()
-        }))
-}
-
-fn table(columns: &[String], rows: &[Vec<String>], key: &str) -> El {
-    let head = row()
-        .key(format!("{key}-head"))
-        .w_full()
-        .gap(8.0)
-        .pb(4.0)
-        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-        .children(columns.iter().enumerate().map(|(index, column)| {
-            text(column.clone())
-                .key(format!("{key}-head-{index}"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .grow(1.0)
-                .wrap()
-        }));
-    let mut body = col().key(format!("{key}-rows")).w_full();
-    for (row_index, cells) in rows.iter().enumerate() {
-        body = body.child(
-            row()
-                .key(format!("{key}-row-{row_index}"))
-                .w_full()
-                .gap(8.0)
-                .py(4.0)
-                .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
-                .children(cells.iter().enumerate().map(|(index, cell)| {
-                    text(cell.clone())
-                        .key(format!("{key}-cell-{row_index}-{index}"))
-                        .font(theme::SMALL)
-                        .color(theme::text())
-                        .grow(1.0)
-                        .wrap()
-                })),
-        );
-    }
-    col().key(key).w_full().child(head).child(body)
+    crate::parts::prose_blocks(blocks, key)
 }

@@ -1794,7 +1794,7 @@ fn entry_block(
                 PartView::Text(prose) if index == 0 && captain => {
                     let thread = shown.map(|thread| thread.id.as_str()).unwrap_or_default();
                     if let Some(paced) = s.paced_stored_text(thread, &entry.id, prose) {
-                        crate::parts::prose_line(&key, &paced, theme::BODY, theme::text()).reveal(WORD_FADE)
+                        crate::parts::prose_paced(&key, &paced, theme::BODY, theme::text(), WORD_FADE)
                     } else {
                         crate::parts::draw(part, &key)
                     }
@@ -1938,8 +1938,7 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         let mut report_group = col().key(format!("{key}-report-group")).w_full().gap(4.0)
             .child(quiet_action(&report_key, if report_open { "Hide report" } else { "Show report" }));
         if report_open {
-            report_group = report_group.child(text(report.clone()).key(format!("{key}-report-body"))
-                .font(theme::BODY).color(theme::text()).w_full().min_w(0.0).wrap());
+            report_group = report_group.child(crate::parts::prose(&format!("{key}-report-body"), report));
         }
         block = block.child(report_group);
     }
@@ -2443,15 +2442,13 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
         let thread = s.shown_thread_id();
         let paced = s.paced_live_text(&thread, base, &row.text);
         rows.push(
-            fold_row(&format!("{base}-text-row")).child(
-                text(paced)
-                    .key(key)
-                    .font(theme::BODY)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap()
-                    .reveal(WORD_FADE),
-            ),
+            fold_row(&format!("{base}-text-row")).child(crate::parts::prose_paced(
+                &key,
+                &paced,
+                theme::BODY,
+                theme::text(),
+                WORD_FADE,
+            )),
         );
     }
     let counts = crate::state::tool_counts(row.tools.iter().map(|tool| tool.name.as_str()));
@@ -2528,15 +2525,13 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
         let thread = s.shown_thread_id();
         let paced = s.paced_live_text(&thread, base, streamed_text);
         rows.push(
-            fold_row(&format!("{base}-text-row")).child(
-                text(paced)
-                    .key(format!("{base}-text"))
-                    .font(theme::BODY)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap()
-                    .reveal(WORD_FADE),
-            ),
+            fold_row(&format!("{base}-text-row")).child(crate::parts::prose_paced(
+                &format!("{base}-text"),
+                &paced,
+                theme::BODY,
+                theme::text(),
+                WORD_FADE,
+            )),
         );
     }
     if let Some(progress) = progress {

@@ -6,10 +6,10 @@
 //! numbered lists drawn as numbers, code in the mono family, and a bold run a real bold run,
 //! never asterisks on the page.
 
-use rune::{Align, El, LineCap, Shape, Span, canvas_with, col, row, text};
+use rune::{Align, El, LineCap, PillStyle, Shape, Span, canvas_with, col, row, text};
 use rune::tok::motion;
 
-use crate::markdown::{self, Block};
+use crate::markdown::{self, DocBlock, Run};
 use crate::mermaid;
 use crate::state::{PartView, SeriesView, State};
 use crate::theme;
@@ -23,7 +23,7 @@ pub fn draw(part: &PartView, key: &str) -> El {
 /// at `LEAD`, the captain's reply reads at `BODY`, and a report or a table is prose either way.
 pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
     match part {
-        PartView::Text(prose) => prose_line(key, prose, font, theme::text()),
+        PartView::Text(prose) => prose_in(key, prose, font, theme::text()),
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
@@ -197,21 +197,37 @@ fn tail_of(output: &[String], total: usize, expanded: bool) -> (usize, Vec<&Stri
     (total.saturating_sub(shown.len()), shown)
 }
 
-/// One plain line of prose, wrapped, with the inline runs [`crate::markdown::runs`] reads
-/// drawn as themselves: a bold run bold, an italic run italic, inline code on the quiet step.
-/// Never an asterisk or a backtick on the page.
-pub(crate) fn prose_line(
-    key: &str,
-    line: &str,
-    font: rune::tok::TextStyle,
-    ink: rune::Color,
-) -> El {
+/// Inline code's chip: a quiet raised pill with a hairline, its label in mono, kept whole
+/// across a line break; selection and copy still take its words as text.
+fn inline_code_pill(ink: rune::Color) -> PillStyle {
+    PillStyle::new()
+        .bg(theme::raised())
+        .fg(ink)
+        .ring(theme::line(), 1.0)
+        .radius(4.0)
+        .pad_x(4.0)
+        .margin_x(2.0)
+}
+
+/// The selection highlight: banana at a light step, so cream ink stays readable on it.
+fn selection_fill() -> rune::Color {
+    theme::accent().alpha(0.28)
+}
+
+/// Runs as one wrapped text element: inline code gets a mono span and a pill chip, bold and
+/// italic are real spans, and the text can be selected and copied. No width is set, so a row
+/// cell or list body can grow inside its row.
+fn styled_runs(key: &str, runs: &[Run], font: rune::tok::TextStyle, ink: rune::Color) -> El {
     let mut content = String::new();
     let mut spans: Vec<Span> = Vec::new();
-    for run in markdown::runs(line) {
+    let mut pills: Vec<(std::ops::Range<usize>, PillStyle)> = Vec::new();
+    for run in runs {
         let start = content.len();
         content.push_str(&run.text);
         let end = content.len();
+        if start == end {
+            continue;
+        }
         let mut span = Span::new(start, end);
         let mut styled = false;
         if run.bold {
@@ -223,16 +239,26 @@ pub(crate) fn prose_line(
             styled = true;
         }
         if run.code {
-            span = span.bg(theme::raised(), 1.5).size(12.0);
+            span = span.mono().size(theme::CODE.size);
+            pills.push((start..end, inline_code_pill(ink)));
             styled = true;
         }
         if styled {
             spans.push(span);
         }
     }
-    let mut element = text(content).key(key).font(font).color(ink).w_full().wrap();
+    let mut element = text(content)
+        .key(key)
+        .font(font)
+        .color(ink)
+        .wrap()
+        .selectable(true)
+        .selection_color(selection_fill());
     if !spans.is_empty() {
         element = element.spans(spans);
+    }
+    if !pills.is_empty() {
+        element = element.pills(pills);
     }
     element
 }
@@ -523,7 +549,7 @@ fn report(key: &str, title: &str, body: &str) -> El {
         .child(
             text(title.to_string())
                 .key(format!("{key}-title"))
-                .font(theme::HEADING)
+                .font(theme::TITLE)
                 .color(theme::text())
                 .w_full()
                 .wrap(),
@@ -545,60 +571,329 @@ fn prose_pt(key: &str, body: &str, pt: f32) -> El {
     prose(key, body).pt(pt)
 }
 
-/// Markdown as the window reads it: headings with air before them, paragraphs led, lists
-/// hanging, code mono on the quiet step. Every block's place in the rhythm says what it is.
+/// Markdown as the window reads it: headings on the type ramp, paragraphs led, lists hanging,
+/// inline code in chips, fenced code on the raised step with its language named, tables ruled
+/// under the header. Every block's place in the rhythm says what it is.
 pub fn prose(key: &str, body: &str) -> El {
-    let mut prose = col().key(key).w_full().gap(0.0);
-    for (index, block) in markdown::blocks(body).into_iter().enumerate() {
-        let block_key = format!("{key}-{index}");
-        prose = prose.child(match block {
-            Block::Heading(line) => text(line)
-                .key(block_key)
-                .font(theme::HEADING)
-                .color(theme::text())
-                .pt(16.0)
-                .w_full()
-                .wrap(),
-            Block::Subheading(line) => text(line)
-                .key(block_key)
-                .font(theme::LABEL)
-                .color(theme::text())
-                .pt(12.0)
-                .w_full()
-                .wrap(),
-            Block::Bullet(line) => crate::view::bullet(block_key, &line)
-                .pt(3.0)
-                .color(theme::text()),
-            Block::Body(line) => prose_line(&block_key, &line, theme::BODY, theme::text()).pt(6.0),
-            Block::Code(lines) => col()
-                .key(block_key)
-                .w_full()
-                .gap(2.0)
-                .pt(8.0)
-                .py(10.0).px(14.0)
-                .fill(theme::raised())
-                .radius(8.0)
-                .children(lines.into_iter().map(|line| {
-                    text(line)
-                        .font(theme::CODE)
-                        .color(theme::muted())
-                        .w_full()
-                        .wrap()
-                })),
-            Block::Mermaid(source) => diagram(&block_key, &source),
-        });
+    prose_in(key, body, theme::BODY, theme::text())
+}
+
+/// The same markdown in a speaker's style: the person's ask leads at `LEAD`, a reply reads at
+/// `BODY`, and inline runs keep their chips and weights either way.
+pub fn prose_in(key: &str, body: &str, font: rune::tok::TextStyle, ink: rune::Color) -> El {
+    let blocks = markdown::document(body);
+    prose_blocks_with(&blocks, key, font, ink, None)
+}
+
+/// The markdown a reply is still writing: the same parsed blocks, with new words fading in on
+/// the text elements so a streamed block grows without snapping.
+pub(crate) fn prose_paced(
+    key: &str,
+    body: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+    reveal: f32,
+) -> El {
+    let blocks = markdown::document(body);
+    prose_blocks_with(&blocks, key, font, ink, Some(reveal))
+}
+
+/// Parsed blocks drawn with the window's ordinary prose type. Kept for the markdown module's
+/// renderer test.
+pub fn prose_blocks(blocks: &[DocBlock], key: &str) -> El {
+    prose_blocks_with(blocks, key, theme::BODY, theme::text(), None)
+}
+
+fn prose_blocks_with(
+    blocks: &[DocBlock],
+    key: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+    reveal: Option<f32>,
+) -> El {
+    if blocks.is_empty() {
+        return fading(styled_runs(key, &[], font, ink).w_full(), reveal);
     }
-    prose
+    if let [block] = blocks {
+        return block_view(block, key, font, ink, 0.0, reveal);
+    }
+    let mut document = col().key(key).w_full().gap(0.0).selection_group(true);
+    let mut index = 0;
+    while index < blocks.len() {
+        match &blocks[index] {
+            DocBlock::Bullet(_) | DocBlock::Ordered { .. } => {
+                let mut list = col()
+                    .key(format!("{key}-list-{index}"))
+                    .w_full()
+                    .gap(4.0)
+                    .selection_group(true);
+                if index > 0 {
+                    list = list.mt(4.0);
+                }
+                while index < blocks.len() {
+                    let item_key = format!("{key}-{index}");
+                    let item = match &blocks[index] {
+                        DocBlock::Bullet(runs) => {
+                            Some(item_view("•", "- ", runs, &item_key, font, ink, reveal))
+                        }
+                        DocBlock::Ordered { number, runs } => {
+                            let marker = format!("{number}.");
+                            Some(item_view(
+                                &marker,
+                                &format!("{marker} "),
+                                runs,
+                                &item_key,
+                                font,
+                                ink,
+                                reveal,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let Some(item) = item else { break };
+                    list = list.child(item);
+                    index += 1;
+                }
+                document = document.child(list);
+            }
+            block => {
+                let top = if index == 0 { 0.0 } else { block_top(block) };
+                document = document.child(block_view(
+                    block,
+                    &format!("{key}-{index}"),
+                    font,
+                    ink,
+                    top,
+                    reveal,
+                ));
+                index += 1;
+            }
+        }
+    }
+    document
+}
+
+fn fading(element: El, reveal: Option<f32>) -> El {
+    match reveal {
+        Some(seconds) if seconds > 0.0 => element.reveal(seconds),
+        _ => element,
+    }
+}
+
+fn spaced(element: El, top: f32) -> El {
+    if top > 0.0 { element.mt(top) } else { element }
+}
+
+fn block_top(block: &DocBlock) -> f32 {
+    match block {
+        DocBlock::Heading { level, .. } => match level {
+            1 => 16.0,
+            2 => 14.0,
+            _ => 12.0,
+        },
+        DocBlock::Code { .. } | DocBlock::Table { .. } => 8.0,
+        _ => 6.0,
+    }
+}
+
+fn block_view(
+    block: &DocBlock,
+    key: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+    top: f32,
+    reveal: Option<f32>,
+) -> El {
+    match block {
+        DocBlock::Heading { level, runs } => {
+            let style = match level {
+                1 => theme::TITLE,
+                2 => theme::HEADING,
+                _ => theme::LABEL,
+            };
+            spaced(fading(styled_runs(key, runs, style, ink), reveal).w_full(), top)
+        }
+        DocBlock::Paragraph(runs) => {
+            spaced(fading(styled_runs(key, runs, font, ink), reveal).w_full(), top)
+        }
+        DocBlock::Bullet(runs) => {
+            spaced(item_view("•", "- ", runs, key, font, ink, reveal), top)
+        }
+        DocBlock::Ordered { number, runs } => {
+            let marker = format!("{number}.");
+            spaced(
+                item_view(&marker, &format!("{marker} "), runs, key, font, ink, reveal),
+                top,
+            )
+        }
+        DocBlock::Code { language, lines } => {
+            if language.eq_ignore_ascii_case("mermaid") {
+                diagram(key, &lines.join("\n"), top)
+            } else {
+                spaced(code_block(key, language, lines, reveal), top)
+            }
+        }
+        DocBlock::Table { columns, rows } => {
+            spaced(table_markdown(key, columns, rows, reveal), top)
+        }
+    }
+}
+
+/// One list item: its marker in a column of its own, so the text of every item hangs together.
+fn item_view(
+    marker: &str,
+    prefix: &str,
+    runs: &[Run],
+    key: &str,
+    font: rune::tok::TextStyle,
+    ink: rune::Color,
+    reveal: Option<f32>,
+) -> El {
+    let marker_width = if marker == "•" { 10.0 } else { 18.0 };
+    row()
+        .key(key)
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(marker.to_string())
+                .key(format!("{key}-mark"))
+                .font(font)
+                .color(theme::muted())
+                .w(marker_width)
+                .shrink(),
+        )
+        .child(
+            fading(styled_runs(&format!("{key}-text"), runs, font, ink), reveal)
+                .grow(1.0)
+                .min_w(0.0)
+                .copy_prefix(prefix.to_string()),
+        )
+}
+
+/// Fenced code on the raised step, its language named above the lines in muted caps, the code
+/// itself in mono cream. The lines share one selection so a drag copies them as written.
+fn code_block(key: &str, language: &str, lines: &[String], reveal: Option<f32>) -> El {
+    let labeled = !language.is_empty();
+    let mut block = col()
+        .key(key)
+        .w_full()
+        .gap(if labeled { 6.0 } else { 2.0 })
+        .py(10.0)
+        .px(14.0)
+        .fill(theme::raised())
+        .radius(8.0)
+        .selection_group(true);
+    if labeled {
+        block = block.child(fading(
+            text(language.to_string())
+                .key(format!("{key}-lang"))
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .selection_color(selection_fill()),
+            reveal,
+        ));
+    }
+    let mut code = col().key(format!("{key}-lines")).w_full().gap(2.0);
+    for (index, line) in lines.iter().enumerate() {
+        let line_el = text(line.clone())
+            .key(format!("{key}-line-{index}"))
+            .font(theme::CODE)
+            .color(theme::text())
+            .w_full()
+            .wrap()
+            .min_h(theme::CODE.line_height)
+            .selectable(true)
+            .selection_color(selection_fill());
+        code = code.child(fading(line_el, reveal));
+    }
+    block.child(code)
+}
+
+/// A markdown table: header hairline, proportional columns that wrap instead of clipping, and
+/// inline runs in every cell.
+fn table_markdown(
+    key: &str,
+    columns: &[String],
+    rows: &[Vec<String>],
+    reveal: Option<f32>,
+) -> El {
+    let mut widths: Vec<usize> = columns.iter().map(|column| column.chars().count()).collect();
+    for row in rows {
+        for (index, cell) in row.iter().take(columns.len()).enumerate() {
+            widths[index] = widths[index].max(cell.chars().count());
+        }
+    }
+    let weights: Vec<f32> = widths
+        .iter()
+        .map(|width| (*width).clamp(4, 32) as f32)
+        .collect();
+    let head = row()
+        .key(format!("{key}-head"))
+        .w_full()
+        .gap(12.0)
+        .pb(6.0)
+        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
+        .children(columns.iter().enumerate().map(|(index, column)| {
+            let weight = weights.get(index).copied().unwrap_or(1.0);
+            fading(
+                styled_runs(
+                    &format!("{key}-head-{index}"),
+                    &markdown::runs(column),
+                    theme::SMALL,
+                    theme::muted(),
+                ),
+                reveal,
+            )
+            .grow(weight)
+            .min_w(0.0)
+        }));
+    let mut body = col()
+        .key(format!("{key}-rows"))
+        .w_full()
+        .selection_group(true);
+    for (row_index, cells) in rows.iter().enumerate() {
+        body = body.child(
+            row()
+                .key(format!("{key}-row-{row_index}"))
+                .w_full()
+                .gap(12.0)
+                .py(6.0)
+                .children((0..columns.len()).map(|index| {
+                    let value = cells.get(index).map(String::as_str).unwrap_or_default();
+                    let weight = weights.get(index).copied().unwrap_or(1.0);
+                    fading(
+                        styled_runs(
+                            &format!("{key}-cell-{row_index}-{index}"),
+                            &markdown::runs(value),
+                            theme::BODY,
+                            theme::text(),
+                        ),
+                        reveal,
+                    )
+                    .grow(weight)
+                    .min_w(0.0)
+                })),
+        );
+    }
+    col()
+        .key(key)
+        .w_full()
+        .selection_group(true)
+        .child(head)
+        .child(body)
 }
 
 /// A mermaid fence drawn, or the fence as code with the reason it could not be read.
-fn diagram(key: &str, source: &str) -> El {
+fn diagram(key: &str, source: &str, top: f32) -> El {
     let drawing = match mermaid::parse(source) {
         Ok(diagram) => mermaid::draw(&diagram),
-        Err(reason) => return preformatted(key, source, &reason),
+        Err(reason) => return preformatted(key, source, &reason, top),
     };
     if drawing.boxes.is_empty() {
-        return preformatted(key, source, "the flowchart has no boxes to draw");
+        return preformatted(key, source, "the flowchart has no boxes to draw", top);
     }
     let lines = drawing.lines.clone();
     let boxes = drawing.boxes.clone();
@@ -627,7 +922,7 @@ fn diagram(key: &str, source: &str) -> El {
                 .truncate_middle(),
         );
     }
-    surface.pt(8.0).motion(motion::SNAPPY)
+    spaced(surface.motion(motion::SNAPPY), top)
 }
 
 fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
@@ -653,21 +948,25 @@ fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
     shape
 }
 
-fn preformatted(key: &str, source: &str, reason: &str) -> El {
-    col()
+fn preformatted(key: &str, source: &str, reason: &str, top: f32) -> El {
+    let block = col()
         .key(key)
         .w_full()
         .gap(3.0)
-        .pt(8.0)
-        .py(10.0).px(14.0)
+        .py(10.0)
+        .px(14.0)
         .fill(theme::raised())
         .radius(8.0)
-        .children(source.lines().map(|line| {
+        .selection_group(true)
+        .children(source.lines().enumerate().map(|(index, line)| {
             text(line.to_string())
+                .key(format!("{key}-line-{index}"))
                 .font(theme::CODE)
-                .color(theme::muted())
+                .color(theme::text())
                 .w_full()
                 .wrap()
+                .selectable(true)
+                .selection_color(selection_fill())
         }))
         .child(
             text(format!("Shown as code: {reason}."))
@@ -676,8 +975,11 @@ fn preformatted(key: &str, source: &str, reason: &str) -> El {
                 .color(theme::muted())
                 .pt(4.0)
                 .w_full()
-                .wrap(),
-        )
+                .wrap()
+                .selectable(true)
+                .selection_color(selection_fill()),
+        );
+    spaced(block, top)
 }
 
 #[cfg(test)]
