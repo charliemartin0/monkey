@@ -456,6 +456,26 @@ fn bots_threads(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> 
     get(client, &format!("/bots/{bot}/threads"))
 }
 
+fn bots_thread_start_schema() -> Value {
+    object(
+        json!({
+            "bot": string(BOT),
+            "project": string("Project the new thread runs in. Omit for a thread about no project."),
+        }),
+        &["bot"],
+    )
+}
+
+fn bots_thread_start(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "project"])?;
+    let bot = args.id("bot")?;
+    post(
+        client,
+        &format!("/bots/{bot}/threads"),
+        json!({ "project": args.maybe("project")? }),
+    )
+}
+
 fn bots_thread_get_schema() -> Value {
     object(json!({ "bot": string(BOT), "thread": string(THREAD) }), &["bot", "thread"])
 }
@@ -894,6 +914,12 @@ pub static TOOLS: &[Tool] = &[
         description: "List a bot's threads with the project each runs in and their engine session ids.",
         schema: bots_threads_schema,
         call: bots_threads,
+    },
+    Tool {
+        name: "bots_threads_start",
+        description: "Start a new thread for a bot, optionally in a project, and return its id and session id. A thread belongs to exactly one bot.",
+        schema: bots_thread_start_schema,
+        call: bots_thread_start,
     },
     Tool {
         name: "bots_thread_get",

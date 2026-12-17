@@ -104,6 +104,7 @@ plan.
 | `bots_get` | `bot*` | Read one bot with its threads, rules and dispatches. |
 | `bots_rules` | `bot*`, `project` | Read the rules a turn is built from: scene, AGENTS.md, charter, rules, crew notes, project AGENTS.md files. |
 | `bots_threads` | `bot*` | List a bot's threads with the project each runs in and their session ids. |
+| `bots_threads_start` | `bot*`, `project` | Start a new thread for a bot, optionally in a project; returns its id and session id. |
 | `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), asks, cost, dispatches. |
 | `bots_thread_live` | `bot*`, `thread*` | Read what is happening right now: the live view and the `works` in flight with their progress. |
 | `bots_say` | `bot*`, `thread*`, `text*` | Say something to a bot in its thread; returns when the turn settles, with entries, asks and cost. Drives the engine directly and can take minutes. |
@@ -256,7 +257,19 @@ the JSON object inside the line) and the next line is the response.
 
 The tools cover every route the CLI and the window use, plus two read routes
 added for external review (`dispatches_files`, `dispatches_diff`) and one write
-route the API lacked (`issues_assign`). What is deliberately withheld:
+route the API lacked (`issues_assign`). Routes with no tool, and why:
+
+| route | why no tool |
+|---|---|
+| `GET /health` | The MCP server is only reachable through the daemon; a tool call already proves it answers. |
+| `/bootstrap*`, `/config*` | Config reads and writes can carry credentials, key paths and endpoints. |
+| `GET|POST|DELETE /bots/:id/avatar`, `POST /bots` | Avatar bytes and generation are a window concern; a bot is created through its proposal ask, accepted with `asks_answer` (`Accept`). |
+| `POST /bots/:id/agents` | Writes a bot's AGENTS.md. |
+| `GET /projects/:id/threads/:t`, `POST .../messages`, `GET /projects/:id/live`, `GET /projects/:id/asks` | Project-scoped aliases of `bots_thread_get`, `bots_say`, `bots_thread_live` and `asks_list`. |
+| `GET .../tools/:call` | A live tool call's output is carried by `bots_thread_live`; settled output is an entry in `bots_thread_get`. |
+| `POST /projects/:id/plans*` | Plans are retired as a user surface; reads only. |
+
+What is deliberately withheld:
 
 - No engine key bytes or paths; no config read or write that changes
   credentials or endpoints; no avatar generation or clearing; no daemon
