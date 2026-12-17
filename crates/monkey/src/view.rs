@@ -95,7 +95,7 @@ fn rail(s: &State) -> El {
         .gap(2.0);
     if s.snapshot.bots.is_empty() {
         for captain in &s.snapshot.captains {
-            if !s.snapshot.home.root_bot.is_empty() && captain.id == s.snapshot.home.root_bot {
+            if s.is_root(&captain.id) {
                 continue;
             }
             rows = rows.child(captain_row(s, captain));
@@ -107,7 +107,7 @@ fn rail(s: &State) -> El {
         }
     } else {
         for (bot, turn) in s.rail() {
-            if bot.kind == crate::state::BotKind::Root {
+            if s.is_root(&bot.id) {
                 continue;
             }
             rows = rows.child(bot_row(s, bot, turn));
@@ -297,7 +297,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
 }
 
 fn bot_avatar(s: &State, id: &str, size: f32) -> El {
-    if s.bot(id).is_some_and(|bot| bot.kind == crate::state::BotKind::Root) {
+    if s.is_root(id) {
         return house_icon(false).size(size, size);
     }
     let image = s.avatar_image(id);
@@ -2501,11 +2501,7 @@ fn work_contents(s: &State) -> El {
 
         }
     }
-    if let Some(root) = s.snapshot.bots.iter().find(|bot| bot.kind == crate::state::BotKind::Root)
-        && let Some(thread) = root.thread.as_deref()
-        && s.captain_of(thread).is_some()
-    {
-        let id = thread.to_string();
+    if let Some(id) = s.root_conversation() {
         let keyboard_id = id.clone();
         body = body.child(row().key("home-root-conversation").w_fit().mt(32.0)
             .px(12.0).py(8.0).gap(10.0).center_y()
@@ -2527,7 +2523,7 @@ fn work_contents(s: &State) -> El {
     body = body.child(text("Sessions").font(theme::HEADING).color(theme::text()).pt(32.0));
     let sessions: Vec<_> = s.snapshot.home.threads.iter().filter(|brief|
         brief.bot_kind != crate::state::BotKind::Root
-            && !s.bot(&brief.bot).is_some_and(|bot| bot.kind == crate::state::BotKind::Root)
+            && !s.is_root(&brief.bot)
     ).collect();
     if sessions.is_empty() {
         body = body.child(text("No sessions yet.").font(theme::SMALL).color(theme::muted()).pt(16.0));
