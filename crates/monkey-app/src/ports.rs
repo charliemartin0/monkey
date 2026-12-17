@@ -697,6 +697,8 @@ pub enum EngineError {
     Protocol(String),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    Unsupported(String),
     #[error("the engine went away")]
     Closed,
 }

@@ -1798,6 +1798,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "monkey-codex"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "monkey-app",
+ "monkey-domain",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "monkey-domain"
 version = "0.1.0"
 dependencies = [
@@ -1841,6 +1854,7 @@ dependencies = [
  "chrono",
  "monkey-app",
  "monkey-claude",
+ "monkey-codex",
  "monkey-domain",
  "monkey-fs",
  "monkey-omp",

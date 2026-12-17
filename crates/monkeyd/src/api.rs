@@ -1008,6 +1008,7 @@ fn failure(error: UseCaseError) -> Response {
         },
         UseCaseError::Engine(engine) => match engine {
             EngineError::Unconfigured(_) | EngineError::Unavailable { .. } => 503,
+            EngineError::Unsupported(_) => 501,
             _ => 502,
         },
         // An install with no image endpoint is not a broken service: the route
