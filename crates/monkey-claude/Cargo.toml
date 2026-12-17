@@ -1,0 +1,19 @@
+[package]
+name = "monkey-claude"
+description = "The Claude Code engine adapter: stream-json over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+monkey-app = { path = "../monkey-app" }
+monkey-domain = { path = "../monkey-domain" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+libc = { workspace = true }
+uuid = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

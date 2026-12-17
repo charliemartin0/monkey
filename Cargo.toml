@@ -5,6 +5,7 @@ members = [
     "crates/monkey-app",
     "crates/monkey-fs",
     "crates/monkey-omp",
+    "crates/monkey-claude",
     "crates/monkeyd",
     "crates/monkey",
 ]
