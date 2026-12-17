@@ -17,6 +17,7 @@ monkey-fs = { path = "../monkey-fs" }
 monkey-omp = { path = "../monkey-omp" }
 monkey-claude = { path = "../monkey-claude" }
 monkey-codex = { path = "../monkey-codex" }
+monkey-grok = { path = "../monkey-grok" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"

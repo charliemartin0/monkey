@@ -99,9 +99,9 @@ incompatible; the live smoke scripts check the same string. The pin also appears
   code and live scripts together, replay the recorded frame fixtures in
   `crates/monkey-omp/tests`, and run the live smoke scripts against the new
   version. Do not bump it as a drive-by.
-- Claude Code (`monkey-claude`) and Codex CLI (`monkey-codex`) are built adapters
-  behind the same engine port; Grok Build (`grok`) is planned and not built yet.
-  Do not add an engine-specific branch to the domain, use cases, store or window.
+- Claude Code (`monkey-claude`), Codex CLI (`monkey-codex`) and Grok Build
+  (`monkey-grok`) are built adapters behind the same engine port. Do not add an
+  engine-specific branch to the domain, use cases, store or window.
 
 `scripts/omp-models.yml` is a sample `models.yml` for the engine's agent directory.
 The provider id and model id there must match `[engine] model` in `config.toml`.
