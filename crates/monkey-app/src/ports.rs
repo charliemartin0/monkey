@@ -132,12 +132,200 @@ pub struct SessionRequest<'a> {
     pub prompt: &'a Prompt,
 }
 
+/// The agent engine behind the port. `[engine] kind` selects it; omp is the
+/// default for an existing config and the other three are vendor CLIs driven as
+/// subprocesses in their own headless modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineKind {
+    Omp,
+    ClaudeCode,
+    Codex,
+    GrokBuild,
+}
+
+impl EngineKind {
+    pub const ALL: [EngineKind; 4] = [
+        EngineKind::Omp,
+        EngineKind::ClaudeCode,
+        EngineKind::Codex,
+        EngineKind::GrokBuild,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineKind::Omp => "omp",
+            EngineKind::ClaudeCode => "claude-code",
+            EngineKind::Codex => "codex",
+            EngineKind::GrokBuild => "grok-build",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<EngineKind> {
+        match value.trim() {
+            "omp" => Some(EngineKind::Omp),
+            "claude-code" => Some(EngineKind::ClaudeCode),
+            "codex" => Some(EngineKind::Codex),
+            "grok-build" => Some(EngineKind::GrokBuild),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineKind::Omp => "omp",
+            EngineKind::ClaudeCode => "Claude Code",
+            EngineKind::Codex => "Codex CLI",
+            EngineKind::GrokBuild => "Grok Build",
+        }
+    }
+
+    /// The executable each CLI installs under.
+    pub fn binary(self) -> &'static str {
+        match self {
+            EngineKind::Omp => "omp",
+            EngineKind::ClaudeCode => "claude",
+            EngineKind::Codex => "codex",
+            EngineKind::GrokBuild => "grok",
+        }
+    }
+
+    pub fn model_required(self) -> bool {
+        matches!(self, EngineKind::Omp)
+    }
+}
+
+impl std::fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What an engine can actually do, declared by its adapter. The window gates
+/// controls on these; nothing promises omp's shape for another engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    pub persistent_session: bool,
+    pub resume_by_id: bool,
+    pub mid_turn_steering: bool,
+    pub thinking_stream: bool,
+    pub tool_events: bool,
+    pub ask_person: bool,
+    pub subagents: bool,
+    pub worktree_fan_out: bool,
+    pub host_tools: bool,
+}
+
+impl EngineCapabilities {
+    pub fn for_kind(kind: EngineKind) -> EngineCapabilities {
+        match kind {
+            EngineKind::Omp => EngineCapabilities {
+                persistent_session: true,
+                resume_by_id: true,
+                mid_turn_steering: true,
+                thinking_stream: true,
+                tool_events: true,
+                ask_person: true,
+                subagents: true,
+                worktree_fan_out: true,
+                host_tools: true,
+            },
+            // Claude Code stream-json keeps one process across turns and
+            // resumes by session id; a message written mid-turn is queued to
+            // Claude (not an interrupt). Headless runs deny permission prompts
+            // rather than asking, and expose no subagent roster or host tools.
+            EngineKind::ClaudeCode => EngineCapabilities {
+                persistent_session: true,
+                resume_by_id: true,
+                mid_turn_steering: true,
+                thinking_stream: true,
+                tool_events: true,
+                ask_person: false,
+                subagents: false,
+                worktree_fan_out: false,
+                host_tools: false,
+            },
+            // Codex exec is one process per turn with resume by thread id;
+            // reasoning and tool items arrive in exec --json, but there is no
+            // steering, approval question or Monkey roster.
+            EngineKind::Codex => EngineCapabilities {
+                persistent_session: false,
+                resume_by_id: true,
+                mid_turn_steering: false,
+                thinking_stream: true,
+                tool_events: true,
+                ask_person: false,
+                subagents: false,
+                worktree_fan_out: false,
+                host_tools: false,
+            },
+            // Grok Build headless is one prompt per process; streaming-json has
+            // thought/text/tool events. ACP is a later option, not promised here.
+            EngineKind::GrokBuild => EngineCapabilities {
+                persistent_session: false,
+                resume_by_id: true,
+                mid_turn_steering: false,
+                thinking_stream: true,
+                tool_events: true,
+                ask_person: false,
+                subagents: false,
+                worktree_fan_out: false,
+                host_tools: false,
+            },
+        }
+    }
+}
+
+/// Why an engine can or cannot answer right now. The window shows this as a
+/// typed state; a missing binary or a logged-out CLI never falls back to omp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineStatus {
+    Ok,
+    MissingBinary,
+    LoggedOut,
+    NotSupported,
+    Incompatible,
+    Timeout,
+    Error,
+    Unchecked,
+}
+
+impl EngineStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineStatus::Ok => "ok",
+            EngineStatus::MissingBinary => "missing_binary",
+            EngineStatus::LoggedOut => "logged_out",
+            EngineStatus::NotSupported => "not_supported",
+            EngineStatus::Incompatible => "incompatible",
+            EngineStatus::Timeout => "timeout",
+            EngineStatus::Error => "error",
+            EngineStatus::Unchecked => "unchecked",
+        }
+    }
+}
+
+impl std::fmt::Display for EngineStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The agent engine. Its protocol, its processes and its history are the
 /// adapter's business; this crate only drives a session.
 pub trait Engine: Send + Sync {
     /// The session for one thread, woken if it was parked. Opening the same
     /// thread twice gives the same session.
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError>;
+
+    /// Which engine this is, when it is one of the configured kinds.
+    fn kind(&self) -> Option<EngineKind> {
+        None
+    }
+
+    /// What this adapter can honestly do. Conservative by default.
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities::default()
+    }
 }
 
 /// What one dispatch asks the engine to do: one `task` item run by a bot in a
@@ -497,6 +685,12 @@ pub enum ModelError {
 pub enum EngineError {
     #[error("{0}")]
     Unconfigured(String),
+    #[error("{engine} is unavailable ({status}): {detail}")]
+    Unavailable {
+        engine: EngineKind,
+        status: EngineStatus,
+        detail: String,
+    },
     #[error("could not start the engine: {0}")]
     Spawn(String),
     #[error("the engine broke its protocol: {0}")]

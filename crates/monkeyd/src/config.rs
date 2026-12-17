@@ -32,7 +32,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use monkey_app::ModelError;
+use monkey_app::{EngineKind, ModelError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +61,8 @@ pub enum ConfigError {
     },
     #[error("{0} is missing from {1}")]
     MissingField(&'static str, PathBuf),
+    #[error("[engine] kind {kind:?} in {path} is not one of omp, claude-code, codex, grok-build")]
+    UnknownEngineKind { path: PathBuf, kind: String },
     #[error("the model key is missing: put it in {0} with `monkeyd config key`")]
     KeyMissing(PathBuf),
     #[error("the model key at {0} is readable by other users ({1:04o}); chmod 600 it")]
@@ -223,13 +225,15 @@ impl ImageConfig {
 /// Where the engine is, which model it answers with, and where its state lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// `provider/model-id`, pinned so no environment default can move it.
+    /// Which engine answers: omp, or one of the vendor CLIs.
+    pub kind: EngineKind,
+    /// `provider/model-id` for omp (required); optional model for a CLI engine.
     pub model: String,
     /// An extra omp overlay, after the one the adapter writes.
     pub overlay: Option<PathBuf>,
-    /// The 0600 file holding the credential.
+    /// The 0600 file holding the credential. Used by omp only.
     pub key_file: PathBuf,
-    /// omp's agent directory, inside monkey's state root.
+    /// The engine's own state directory inside monkey's state root.
     pub agent_dir: PathBuf,
 }
 
@@ -250,7 +254,17 @@ impl EngineConfig {
         let Some(engine) = file.engine else {
             return Ok(None);
         };
-        if engine.model.trim().is_empty() {
+        // An existing `[engine]` written before kinds existed is omp.
+        let kind = match engine.kind.as_deref().map(str::trim) {
+            None | Some("") => EngineKind::Omp,
+            Some(value) => {
+                EngineKind::parse(value).ok_or_else(|| ConfigError::UnknownEngineKind {
+                    path: path.clone(),
+                    kind: value.to_string(),
+                })?
+            }
+        };
+        if kind.model_required() && engine.model.trim().is_empty() {
             return Err(ConfigError::MissingField("engine.model", path));
         }
         let key_file = match engine.key_file.as_deref() {
@@ -260,9 +274,15 @@ impl EngineConfig {
                 _ => state_root.join("model.key"),
             },
         };
+        let default_dir = match kind {
+            EngineKind::Omp => "omp",
+            EngineKind::ClaudeCode => "claude",
+            EngineKind::Codex => "codex",
+            EngineKind::GrokBuild => "grok",
+        };
         let agent_dir = match engine.agent_dir.as_deref() {
             Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
-            _ => state_root.join("engine").join("omp"),
+            _ => state_root.join("engine").join(default_dir),
         };
         let overlay = engine
             .overlay
@@ -270,6 +290,7 @@ impl EngineConfig {
             .filter(|relative| !relative.trim().is_empty())
             .map(|relative| resolve(state_root, relative));
         Ok(Some(EngineConfig {
+            kind,
             model: engine.model.trim().to_string(),
             overlay,
             key_file,
@@ -339,8 +360,10 @@ struct ImageSection {
     probed: Option<bool>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct EngineSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     #[serde(default)]
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +439,7 @@ pub fn save_engine(
         .and_then(|text| toml::from_str(&text).ok())
         .unwrap_or_default();
     file.engine = Some(EngineSection {
+        kind: Some(EngineKind::Omp.as_str().to_string()),
         model: model.trim().to_string(),
         overlay: overlay.map(str::to_string),
         key_file: key_file.map(str::to_string),
@@ -435,6 +459,58 @@ pub fn save_engine(
         source,
     })?;
     fs::write(&path, text).map_err(|source| ConfigError::Io { path, source })
+}
+
+/// Selects the engine kind in `[engine]`, keeping the model section and the
+/// image section. Switching kind clears the fields that only the old engine
+/// understood; it never rewrites the selected engine to omp behind the person.
+pub fn set_engine_kind(
+    state_root: &Path,
+    kind: EngineKind,
+    model: Option<&str>,
+) -> Result<(), ConfigError> {
+    let path = ModelConfig::path(state_root);
+    let mut file: ConfigFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    let previous = file.engine.clone().unwrap_or_default();
+    let previous_kind = previous
+        .kind
+        .as_deref()
+        .and_then(EngineKind::parse)
+        .unwrap_or(EngineKind::Omp);
+    let same = previous_kind == kind;
+    let requested = model.map(str::trim).filter(|value| !value.is_empty());
+    let model = match requested {
+        Some(model) => model.to_string(),
+        None if same => previous.model.trim().to_string(),
+        None => String::new(),
+    };
+    if kind.model_required() && model.is_empty() {
+        return Err(ConfigError::MissingField("engine.model", path));
+    }
+    file.engine = Some(EngineSection {
+        kind: Some(kind.as_str().to_string()),
+        model,
+        overlay: if same { previous.overlay } else { None },
+        key_file: previous.key_file,
+        agent_dir: if same { previous.agent_dir } else { None },
+        base_url: if same { previous.base_url } else { None },
+        probed: if same { previous.probed } else { None },
+        legacy_agent_dir: if same {
+            previous.legacy_agent_dir
+        } else {
+            None
+        },
+        context_window: if same { previous.context_window } else { None },
+        max_output_tokens: if same {
+            previous.max_output_tokens
+        } else {
+            None
+        },
+    });
+    write_config(state_root, &path, &file)
 }
 
 /// Writes the `[image]` section, keeping everything else as it is.
@@ -613,6 +689,57 @@ mod tests {
         .unwrap();
         let image = ImageConfig::load(root).unwrap().unwrap();
         assert_eq!(image.key_file, root.join("pictures.key"));
+    }
+
+    #[test]
+    fn engine_kind_defaults_to_omp_and_selects_a_cli_without_a_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        save_engine(root, "synthetic/a-model", None, None, None).unwrap();
+        let omp = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(omp.kind, EngineKind::Omp);
+
+        // An older [engine] without kind is still omp.
+        let path = root.join("config.toml");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("kind = \"omp\"\n", "");
+        fs::write(&path, text).unwrap();
+        let legacy = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(legacy.kind, EngineKind::Omp);
+        assert_eq!(legacy.model, "synthetic/a-model");
+
+        // A CLI kind does not need omp's provider/model fields.
+        set_engine_kind(root, EngineKind::ClaudeCode, None).unwrap();
+        let claude = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(claude.kind, EngineKind::ClaudeCode);
+        assert_eq!(claude.model, "");
+        assert_eq!(claude.agent_dir, root.join("engine/claude"));
+        assert_eq!(claude.key_file, root.join("model.key"));
+
+        // Switching kinds clears the previous engine's omp-only model.
+        set_engine_kind(root, EngineKind::Codex, None).unwrap();
+        let codex = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(codex.kind, EngineKind::Codex);
+        assert_eq!(codex.model, "");
+        assert_eq!(codex.agent_dir, root.join("engine/codex"));
+
+        // An unknown kind is a config error, not a fallback.
+        fs::write(&path, "[model]\nbase_url=\"http://127.0.0.1:1/v1\"\nmodel=\"m\"\n[engine]\nkind=\"opencode\"\n").unwrap();
+        assert!(matches!(
+            EngineConfig::load(root),
+            Err(ConfigError::UnknownEngineKind { .. })
+        ));
+
+        // omp still requires its model selector.
+        assert!(matches!(
+            set_engine_kind(root, EngineKind::Omp, None),
+            Err(ConfigError::MissingField("engine.model", _))
+        ));
+        set_engine_kind(root, EngineKind::Omp, Some("synthetic/a-model")).unwrap();
+        let back = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(back.kind, EngineKind::Omp);
+        assert_eq!(back.agent_dir, root.join("engine/omp"));
     }
 
     #[test]

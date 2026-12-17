@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use monkey_app::ProjectStore;
+use monkey_app::{EngineKind, EngineStatus, ProjectStore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -229,6 +229,90 @@ fn path_for(root: &Path, path: Option<&str>, default: &str) -> PathBuf {
     }
 }
 
+fn capabilities_json(kind: EngineKind) -> Value {
+    let caps = monkey_app::EngineCapabilities::for_kind(kind);
+    json!({
+        "persistent_session": caps.persistent_session,
+        "resume_by_id": caps.resume_by_id,
+        "mid_turn_steering": caps.mid_turn_steering,
+        "thinking_stream": caps.thinking_stream,
+        "tool_events": caps.tool_events,
+        "ask_person": caps.ask_person,
+        "subagents": caps.subagents,
+        "worktree_fan_out": caps.worktree_fan_out,
+        "host_tools": caps.host_tools,
+    })
+}
+
+fn engine_hints(kind: EngineKind) -> (&'static str, &'static str) {
+    match kind {
+        EngineKind::Omp => (
+            "Install omp 19.6.1 and make `omp` available (`$MONKEY_OMP` or PATH).",
+            "Configure a model key with `monkeyd config key` and models.yml in the agent directory.",
+        ),
+        EngineKind::ClaudeCode => (
+            "Install Claude Code so `claude` is on PATH (`$MONKEY_CLAUDE` overrides it).",
+            "Run `claude auth login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        ),
+        EngineKind::Codex => (
+            "Install the Codex CLI so `codex` is on PATH (`$MONKEY_CODEX` overrides it).",
+            "Run `codex login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        ),
+        EngineKind::GrokBuild => (
+            "Install Grok Build so `grok` is on PATH (`$MONKEY_GROK` overrides it).",
+            "Run `grok login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        ),
+    }
+}
+
+fn engine_entries(
+    selected: Option<EngineKind>,
+    omp_version: crate::engine::VersionStatus,
+) -> (Value, Value) {
+    let mut entries = Vec::new();
+    let mut selected_entry = Value::Null;
+    for kind in EngineKind::ALL {
+        let probe =
+            if kind == EngineKind::Omp && omp_version != crate::engine::VersionStatus::Unchecked {
+                let status = match omp_version {
+                    crate::engine::VersionStatus::Ok => EngineStatus::Ok,
+                    crate::engine::VersionStatus::Missing => EngineStatus::MissingBinary,
+                    crate::engine::VersionStatus::Incompatible => EngineStatus::Incompatible,
+                    crate::engine::VersionStatus::Timeout => EngineStatus::Timeout,
+                    crate::engine::VersionStatus::Error => EngineStatus::Error,
+                    crate::engine::VersionStatus::Unchecked => EngineStatus::Unchecked,
+                };
+                crate::engine::Probe {
+                    status,
+                    version: (status == EngineStatus::Ok).then(|| "omp/19.6.1".to_string()),
+                    detail: (status == EngineStatus::Incompatible)
+                        .then(|| "omp must be 19.6.1".to_string()),
+                }
+            } else {
+                crate::engine::probe(kind)
+            };
+        let (install_hint, sign_in_hint) = engine_hints(kind);
+        let bin = crate::engine::bin_for(kind);
+        let entry = json!({
+            "kind": kind.as_str(),
+            "label": kind.label(),
+            "bin": bin.to_string_lossy(),
+            "status": probe.status.as_str(),
+            "detail": probe.detail,
+            "version": probe.version,
+            "install_hint": install_hint,
+            "sign_in_hint": sign_in_hint,
+            "model_required": kind.model_required(),
+            "capabilities": capabilities_json(kind),
+        });
+        if selected == Some(kind) {
+            selected_entry = entry.clone();
+        }
+        entries.push(entry);
+    }
+    (Value::Array(entries), selected_entry)
+}
+
 pub fn config(api: &Api) -> Response {
     let root = api.store.root();
     let config = match load(root) {
@@ -252,11 +336,21 @@ pub fn config(api: &Api) -> Response {
     };
     let engine_model = str_at(&config, "engine", "model");
     let managed = str_at(&config, "engine", "base_url").is_some();
+    let engine_section = config.get("engine").is_some();
+    let engine_kind_raw = engine_section.then(|| {
+        str_at(&config, "engine", "kind")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("omp")
+            .to_string()
+    });
+    let engine_kind = engine_kind_raw.as_deref().and_then(EngineKind::parse);
     let version = api
         .binding
         .as_ref()
         .map(|binding| binding.version())
         .unwrap_or(crate::engine::VersionStatus::Unchecked);
+    let (engine_entries_json, selected_entry) = engine_entries(engine_kind, version);
     let legacy = (!managed)
         .then(|| engine_model.and_then(|model| legacy_metadata(root, model)))
         .flatten()
@@ -304,7 +398,31 @@ pub fn config(api: &Api) -> Response {
             }
         }
     };
-    let step = if managed && (version != crate::engine::VersionStatus::Ok || !limits_valid) {
+    let selected_status = selected_entry
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or(if engine_section {
+            "error"
+        } else {
+            "unconfigured"
+        });
+    let selected_detail = selected_entry.get("detail").cloned().unwrap_or(Value::Null);
+    let selected_version = selected_entry
+        .get("version")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let cli_engine = engine_kind.filter(|kind| *kind != EngineKind::Omp);
+    let step = if let Some(_kind) = cli_engine {
+        if selected_status != EngineStatus::Ok.as_str() {
+            Some("engine")
+        } else if (!image_set || key(&image_key).is_err()) && !image_skipped {
+            Some("image")
+        } else if projects.is_empty() {
+            Some("project")
+        } else {
+            None
+        }
+    } else if managed && (version != crate::engine::VersionStatus::Ok || !limits_valid) {
         Some("engine")
     } else if legacy_ready {
         None
@@ -324,7 +442,15 @@ pub fn config(api: &Api) -> Response {
         "key_file":path_for(root, legacy_key, "model.key"),
         "key": if legacy_key_usable(&path_for(root, legacy_key, "model.key")) {"present"} else {"missing"},
         "bootstrap": if let Some(step) = step { json!({"state":"unconfigured", "step":step}) } else {json!({"state":"configured", "step":null})},
-        "engine": {"model":engine_model, "base_url":engine_url, "base_url_status":engine_url_status,
+        "engine": {
+            "kind": engine_kind.map(EngineKind::as_str).or(engine_kind_raw.as_deref()),
+            "label": engine_kind.map(EngineKind::label),
+            "status": selected_status,
+            "detail": selected_detail,
+            "version": selected_version,
+            "capabilities": engine_kind.map(capabilities_json),
+            "engines": engine_entries_json,
+            "model":engine_model, "base_url":engine_url, "base_url_status":engine_url_status,
             "context_window":context_window, "max_output_tokens":max_output_tokens,
             "limits_status":if limits_valid {"set"} else {"needs_input"},
             "omp":{"bin":crate::engine::omp_bin(), "expected_version":"19.6.1", "status":version.as_str()},
@@ -387,6 +513,7 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
     let mut replacement = None;
     let mut replacement_version = None;
     if section == "engine" {
+        section_value.insert("kind".into(), EngineKind::Omp.as_str().into());
         let dir_root = root.join("engine").join("managed");
         if fs::create_dir_all(&dir_root).is_err() {
             return Response::error(500, "cannot create engine projection");
@@ -506,6 +633,73 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
 
 fn config_response(api: &Api) -> Response {
     config(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineKindInput {
+    kind: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// Selects the engine kind. The selection is saved even when the CLI is
+/// missing or logged out; the response carries the typed state and the binding
+/// stays unavailable rather than falling back to omp.
+pub fn save_engine_kind(api: &Api, body: &str) -> Response {
+    let input: EngineKindInput = match serde_json::from_str(body) {
+        Ok(input) => input,
+        Err(_) => return invalid("engine", "body", "invalid_fields"),
+    };
+    let Some(kind) = EngineKind::parse(&input.kind) else {
+        return invalid("engine", "kind", "invalid_kind");
+    };
+    let Some(binding) = &api.binding else {
+        return Response::error(503, "configuration unavailable");
+    };
+    let Ok(_guard) = binding.activity.try_write() else {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    };
+    if api.live.running() != 0 || api.dispatches.running() != 0 {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    }
+    let root = api.store.root();
+    if let Err(error) = crate::config::set_engine_kind(root, kind, input.model.as_deref()) {
+        return match error {
+            crate::config::ConfigError::MissingField("engine.model", _) => {
+                invalid("engine", "model", "required")
+            }
+            other => Response::error(400, other.to_string()),
+        };
+    }
+    let section = match crate::config::EngineConfig::load(root) {
+        Ok(Some(section)) => section,
+        Ok(None) => return config_response(api),
+        Err(error) => return Response::error(500, error.to_string()),
+    };
+    let started = if kind == EngineKind::Omp {
+        let checked = crate::engine::check_version();
+        binding.set_version(checked);
+        if checked != crate::engine::VersionStatus::Ok {
+            crate::engine::unavailable()
+        } else {
+            match crate::engine::start_section(root, section) {
+                Ok(started) => started,
+                Err(error) => crate::engine::unavailable_for(kind, EngineStatus::Error, error),
+            }
+        }
+    } else {
+        match crate::engine::start_section(root, section) {
+            Ok(started) => started,
+            Err(error) => crate::engine::unavailable_for(kind, EngineStatus::Error, error),
+        }
+    };
+    if let Some(omp) = started.omp.as_ref() {
+        crate::bots::project(api.store.as_ref(), omp);
+        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+    }
+    binding.replace(started);
+    config_response(api)
 }
 
 pub fn skip_image(api: &Api) -> Response {
