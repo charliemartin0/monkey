@@ -11,54 +11,158 @@ An open-source development ADE for the [Otter](https://github.com/charliemartin0
 distribution: one root bot, **Monkey**, that routes to a bot per project — each
 project is created with one — and to the specialists you add for processes you
 repeat. Every thread belongs to a bot, and a project is the folder that thread runs
-in. No account, no plan, no cloud to rent. If the model endpoint is missing, that is
-an error the window shows, not an upsell.
+in. No account, no billing, no cloud to rent. If the model endpoint is missing, that
+is an error the window shows, not an upsell.
 
-This repository is being built in slices. The first slice proves the loop on one
-machine, before the `otter-monkey` package and the tailnet exist:
+Monkey is a Rust daemon (`monkeyd`) and a Rune window (`monkey`). The daemon owns
+every record, every engine session and every process; the window is a client of the
+daemon over a unix socket and holds no product rule. The default agent engine is
+[`omp`](https://github.com/can1357/oh-my-pi), pinned to **19.6.1** and driven as a
+subprocess over its RPC. Other engines are planned behind the same engine port; see
+[Direction](docs/direction.md).
 
-1. `monkeyd` creates a project from a folder, and its project bot with it.
-2. A message reaches an OpenAI-compatible model and the reply survives a restart.
-3. The bot's charter and notes, the project's `crew.md` and an `AGENTS.md` in the
-   project folder are in the prompt, read fresh on every turn.
-4. A routine wakes a bot on an interval and leaves a transcript entry, with no
-   model call.
-5. The model URL and name come from a config file; the key from a file only its
-   owner can read.
-6. A plan document is stored as versioned markdown, and an annotation record
-   carries an anchor, a kind, a body and an optional replacement. The window shows
-   the plan; it does not edit annotations yet.
-7. The Rune window lists the project, shows the transcript, renders the plan and
-   sends what the person types.
+## The shape of it
 
-A transcript entry is a sequence of parts — text, table, graph, report. The first
-slice stores all four; the window draws text, a report's body, and names a table
-or a graph until the slice that draws them.
+- **Bots.** One root bot, **Monkey**, is created with the state root, cannot be
+  deleted, and owns the person's attention. Every project gets its own bot when it
+  is created, and the person can add **specialist** bots beside them for a repeated
+  process (CI/CD, a PR reviewer, and so on). The root bot can act in every project;
+  every other bot acts only in projects whose bot list names it. The root bot
+  proposes a new specialist when it sees the same process repeated, as an ask the
+  person accepts or dismisses.
+- **Projects and threads.** A project is one or more folders on this machine, not an
+  owner. A **thread** belongs to exactly one bot and may name a project as its
+  execution context; the root bot's own threads have none and work in the state
+  root. A thread is bound to one engine session whose id is minted when the thread
+  is created and never changes. The transcript in Monkey's store is the truth the
+  window draws.
+- **Issues.** An issue is the unit of work a bot files — not a ticket, not an
+  external task tracker. It has a title, a description, a status
+  (`todo`, `in_progress`, `in_review`, `done`, `canceled`), a filing bot, an
+  optional assignee bot, bot comments, and an optional linked GitHub pull request.
+  It is also the record that carries a piece of work's goal. Issues are worked by
+  bots and shown in the window's right-hand Issues pane.
+- **Dispatches.** A dispatch is background work one bot hands to another: one `task`
+  item run headless in an isolated git worktree of the project folder, with a typed
+  result. It is not a conversation thread and it can never ask the person anything
+  mid-work. Questions only a person can decide go in its typed result and become
+  asks in the owning bot's thread after it settles. Its changes stay on a branch
+  until the person chooses to apply them or open a draft pull request.
+- **Asks.** An ask is a question with a resolution — open, answered, or declined —
+  answered in the window or with `monkeyd ask answer`. Bots ask instead of deciding
+  for the person. A bot proposal is also an ask. Tool-approval prompts are not asks
+  and do not exist in Monkey: no tool call is gated on the person.
+- **Routines.** A routine wakes a bot on an interval by appending a routine entry
+  to a project thread; it makes no model call by itself. The bot answers on its next
+  turn.
+- **Plans.** The plan document, annotations and gate still exist as daemon records
+  and API routes for compatibility, but Plans are retired as a user surface: the
+  window renders no plan surface, no bot parks work on one, and an issue carries the
+  goal instead. Do not restore plan UI.
+- **Engines.** The agent behind a thread is an engine behind one port
+  (`Engine` / `Dispatcher`). `omp` 19.6.1 is the default and the only adapter built
+  today. Claude Code, Codex CLI and Grok Build (`grok`) are planned as additional
+  adapters driving those CLIs as subprocesses behind the same port, with their own
+  sign-in, never reimplemented or forked. That work is planned; no adapter crate for
+  them exists yet.
 
-Out of the first slice, in order: the annotation gestures and the diff viewer,
-crew threads, git and draft pull requests from a bot, then the tailnet and
-the package.
+## Deliberately out of scope
 
-## The engine
+- **No account, no billing, no hosted cloud, no upsell.** The daemon runs on a
+  laptop, another personal computer, or a VPS the person controls — the same daemon
+  in all three. A missing model endpoint is an error the window shows, not a sales
+  pitch.
+- **No tool-approval prompts.** A tool call is never gated on the person. The
+  engine adapter refuses a permission dialog rather than turning it into an ask.
+  What still holds: a dispatch cannot ask mid-work, and nothing lands on the
+  project tree or as a pull request until the person chooses it for that dispatch.
+- **No fork of omp and no second agent runtime.** Monkey spawns the engine and
+  speaks its protocol; it does not vendor a copy. Other vendor CLIs are wrapped, not
+  reimplemented.
+- **No webview, CSS stack or chart crate in the window.** The window is Rune at a
+  pin recorded in [`rune-pin.toml`](rune-pin.toml), and the palette and mark come
+  from [`brand/`](brand).
 
-The agent behind a thread is [`omp`](https://github.com/can1357/oh-my-pi), pinned to
-**19.6.1** and driven over its RPC (`omp --mode rpc`, newline-delimited JSON on
-stdio). `monkeyd` owns every child: one per awake thread, parked when quiet,
-resumed with `--resume <session-id>` when the person comes back. The window never
-talks to omp itself.
+## Build and run
 
-A thread is bound to one engine session: the uuid is minted when the thread is
-created and never changes, and the transcript in our store is the one the window
-draws.
+### Requirements
+
+- Linux with Rust and Cargo. `Cargo.toml` states `rust-version = "1.85"`, but the
+  pinned Rune revision builds with **Rust 1.99.1**, which is what the Actions
+  workflow pins.
+- For real agent turns: `omp` 19.6.1 on `PATH`, at `$MONKEY_OMP`, or at
+  `~/.bun/bin/omp`, plus a model endpoint and its key. `omp` on this install is a
+  Bun script, so Bun and the directory holding `omp` need to be usable by the
+  daemon's children.
+- Optional: `git` and a signed-in `gh` for dispatch landing and draft pull
+  requests; `gh` authentication also lets the window clone a GitHub repository into
+  a project.
+
+### Build and test
+
+```sh
+cargo build
+cargo test --workspace
+cargo clippy --all-targets --workspace
+```
+
+Tests need no network, no model endpoint and no `omp`: they use in-process fakes
+and a mock OpenAI-compatible server on localhost. Live smoke scripts under
+`scripts/` need the real engine and a credential and are not part of `cargo test`.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Start the daemon
+
+```sh
+./target/debug/monkeyd --state ~/.local/share/monkey serve
+```
+
+`--state DIR` selects the state root; when omitted, `$MONKEY_STATE` is used, then
+`$XDG_DATA_HOME/monkey`, then `~/.local/share/monkey`. A server install uses
+`/var/lib/otter/monkey`; nothing here needs root. The daemon creates the state root
+if needed, makes the root bot, and listens on `<state>/monkey.sock`. A second
+daemon on the same state root refuses to start.
+
+The window's first-run onboarding configures the model endpoint, the optional image
+endpoint (for bot avatars) and the first project. Everything can also be done on the
+command line.
+
+### Add a project
+
+```sh
+# from a folder on this machine, with its project bot
+./target/debug/monkeyd project new ~/code/some-folder
+```
+
+The window can also add a project from a local folder or a GitHub repository
+(`owner/name`, cloned with the machine's `gh` authentication into `~/Projects`).
+Creating a project creates its resident project bot and that bot's first thread. A
+project folder's own `AGENTS.md` stays in that folder and is read fresh on every
+turn; the project's `crew.md` lives in the state root and is read fresh too.
+
+### Configure a model endpoint
+
+There are two endpoint shapes in `<state>/config.toml`:
+
+- **`[engine]` — the engine path (default product path).** With a model pinned and
+  `omp` 19.6.1, one `omp` child per awake thread answers, and dispatches run as
+  `omp` `task` items.
+- **`[model]` — the plain endpoint path.** Without `[engine]`, the daemon answers
+  turns through one OpenAI-compatible `POST <base_url>/chat/completions` call behind
+  the same engine port. This is the pre-engine path and still works; conversations
+  do not get tools, dispatches or asks from it.
+
+Command-line setup for the engine path:
 
 ```sh
 # omp's agent dir lives inside monkey's state root; models.yml names the provider
 mkdir -p ~/.local/share/monkey/engine/omp
 cp scripts/omp-models.yml ~/.local/share/monkey/engine/omp/models.yml   # then edit it
 
-monkeyd config engine set --model synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
-monkeyd ask list                       # what a bot is waiting on
-monkeyd ask answer <ask> Approve
+./target/debug/monkeyd config engine set \
+    --model synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017
+./target/debug/monkeyd ask list
+./target/debug/monkeyd ask answer <ask> Approve
 ```
 
 `<state>/config.toml` grows:
@@ -71,73 +175,21 @@ model = "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"
 # agent_dir = "engine/omp"       # defaults to inside the state root
 ```
 
-The daemon refuses to start without the laws the spike found: the model pinned, the
-credential read from a 0600 file and exported under the name `models.yml` gives its
-provider, `--no-extensions`, telemetry off, memory off, and every built-in provider
-disabled, so a stray `ANTHROPIC_API_KEY` cannot move the session to another model.
-Without `[engine]`, the plain model endpoint answers through the same port.
+The omp adapter refuses to start without the daemon's laws: the model is pinned,
+`models.yml` names the provider and the environment variable for the key, the
+credential is read from a 0600 file and exported under that name, `--no-extensions`
+is set, telemetry and memory are off, and every built-in provider is disabled so a
+stray environment key cannot move the session. The engine runs with approval mode
+`yolo`: no tool-approval prompts; a permission dialog is cancelled. The daemon
+writes `engine/omp/monkey-law.yml` and `engine/omp/monkey-dispatch.yml` fresh; edit
+`config.toml` or pass an overlay rather than editing those files.
 
-`scripts/smoke-engine.sh` runs the real thing (a real model, a permission ask, a
-kill mid-turn, a resumed session) and prints what it proved. It is not part of
-`cargo test`: it needs omp and a credential.
-
-## Two binaries
-
-- `monkeyd` is the agent: bots, projects, threads, routines, and the model
-  client. It has no window. It speaks HTTP JSON over `<state>/monkey.sock`.
-- `monkey` is the Rune window. It is a view of one project on a local `monkeyd`;
-  it stores nothing that would be a second source of truth.
-
-## Releases
-
-A tag `vMAJOR.MINOR.PATCH` — the same number as `workspace.package.version`
-in `Cargo.toml`, for example `v0.1.0` — builds the Linux binaries and attaches
-`monkey`, `monkeyd` and `SHA256SUMS` to a GitHub release. The workflow also
-runs on `workflow_dispatch` when that tag is given. Nothing is published to a
-package registry, and there is no Otter package.
-
-The window reads the latest public release once. A newer tag becomes an ask.
-Accepting downloads the assets to a temp directory, checks the checksum, and
-stops with that path. It does not replace a running binary. Declining installs
-nothing. If the network is down, the window says so once and keeps working.
-
-## Run it
+The plain endpoint is configured with:
 
 ```sh
-cargo build
-
-# 1. the agent
-./target/debug/monkeyd --state ~/.local/share/monkey serve &
-
-# 2. a project, with its bot
-./target/debug/monkeyd project new ~/code/some-folder
-
-# 3. the model endpoint and its key
 ./target/debug/monkeyd config set --base-url http://127.0.0.1:8080/v1 --model some-model
 ./target/debug/monkeyd config key          # reads the key from stdin, mode 0600
-
-# 4. talk to it
-./target/debug/monkeyd say "what should I do next?"
-
-# 5. a routine, an interval
-./target/debug/monkeyd routine new --name morning --every 3600 \
-    --prompt "read the notes and report what changed"
-
-# 6. a plan
-./target/debug/monkeyd plan new --title "Ship the loop" --file plan.md
-
-# 7. the window
-./target/debug/monkey
 ```
-
-`monkey` takes the same `--state`, plus `--project ID` when more than one project
-exists. The window is a client: start `monkeyd` first.
-
-State lives in `~/.local/share/monkey` unless `--state DIR` (or `$MONKEY_STATE`)
-says otherwise. A server install uses `/var/lib/otter/monkey`; nothing here needs
-root.
-
-## Model configuration
 
 `<state>/config.toml`:
 
@@ -148,39 +200,236 @@ model = "some-model"
 # key_file = "model.key"   # relative to the state root
 ```
 
-The key lives in `<state>/model.key`, mode 0600. A key file other users can read
-is refused rather than used. The key is never in argv, never in a log, never in
-the window and never in a request body: it travels as `Authorization: Bearer`.
+Keys live in 0600 files (`model.key`, and `image.key` for the optional image
+endpoint). A key file other users can read is refused rather than used. The key is
+never in argv, never in a log, never in the window and never in a request body: it
+travels as `Authorization: Bearer` or in the engine child's environment. The image
+endpoint is optional and additive; absent, bots simply have no generated avatar.
+
+### Start the window
+
+```sh
+./target/debug/monkey
+```
+
+`monkey` takes the same `--state`, plus `--project ID` when more than one project
+exists. Start `monkeyd` first: the window is a client and says so when the daemon is
+not there. The window opens Home, the root bot's mission-control dashboard, with a
+rail of bots, a centred conversation column, conversation tabs, and a right-hand
+Issues pane. Onboarding opens when the endpoint is not configured.
+
+You can also render a named window scene without a daemon or a model:
+
+```sh
+./target/debug/monkey --scene home --snap /tmp/monkey-home.png
+./target/debug/monkey --scene issue --snap /tmp/monkey-issue.png
+```
+
+### Run without a model endpoint
+
+- `cargo test --workspace` works with no endpoint, no key and no `omp`.
+- `monkey --scene NAME --snap OUT.png` renders the window from fixtures with no
+  daemon and no model. `monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png`
+  drives a scripted scene on the clock. `--tree` prints the element tree.
+- `monkeyd --state /tmp/monkey-dev serve` starts without `config.toml`; `/health`
+  answers, `/bootstrap` reports `{"state":"unconfigured","step":"engine"}`, projects
+  can be created, and the window opens onboarding. Anything that needs a model turn
+  fails with an `Unconfigured` error rather than crashing or inventing an answer.
+
+## Where things live
+
+In the repository:
+
+```text
+crates/monkey-domain   domain model and invariants (no serde, files, clock, HTTP or processes)
+crates/monkey-app      use cases and ports (store, model, engine, dispatcher, landing, clock)
+crates/monkey-fs       the store over a state root and the on-disk TOML/JSONL shapes
+crates/monkey-omp      the engine adapter for omp over its NDJSON RPC
+crates/monkeyd         the daemon: socket, MCP stdio server, wiring, config, scheduler, git/gh landing
+crates/monkey          the Rune window (client, state, view, scenes, onboarding, theme)
+docs/                  architecture, direction decisions, contributor rules, MCP server
+scripts/               engine model sample and live smoke scripts
+brand/                 approved brand assets, palette tokens and provenance
+packaging/             Linux desktop entry and icons (no Otter package yet)
+.github/workflows/     pull-request test job and GitHub release workflow
+rune-pin.toml          the single Rune revision pin
+NOTICES                third-party and brand attribution
+```
+
+State lives under `<state>/`:
+
+```text
+<state>/
+  config.toml              endpoint/model configuration, never the key
+  model.key                the model key, mode 0600
+  image.key                the optional image endpoint's key, mode 0600
+  monkey.sock              the daemon's unix socket, mode 0600
+  bots/<id>/
+    bot.toml               record: id, name, kind, charter, engine tunables
+    avatar.toml, avatar.png  optional generated or custom avatar
+    rules.md               the bot's own rules, read fresh every turn
+    notes.md               the bot's notes, editable
+    AGENTS.md              the person's rules for this bot, read fresh every turn
+    catch-up.md            what changed, rewritten by the daemon from facts
+    threads/<id>/thread.toml, transcript.jsonl, cost.toml
+    asks/<id>.toml         asks of threads that belong to this bot
+    proposals/<id>.toml    the root bot's suggested specialists
+  projects/<id>/
+    project.toml           version 2: id, name, roots, created, bots allowed
+    project.toml.v1        the old file, kept by the in-place upgrade
+    crew.md                rules every thread in the project reads
+    threads/<id>/thread.toml, transcript.jsonl, cost.toml
+    asks/<id>.toml         asks for project threads
+    issues/<id>.toml
+    routines/<name>.toml
+    plans/<id>/plan.toml, v1.md, ..., annotations.jsonl   # legacy record
+  dispatches/<id>.toml     state, typed result, branch, handles, artifact, cost
+  engine/omp/              omp's agent dir: sessions/, agents/<bot-id>.md (projected
+                           from bot records), models.yml, monkey-law.yml,
+                           monkey-dispatch.yml
+  engine/managed/          provider projections written by window onboarding
+```
+
+A project's `AGENTS.md` is never copied into the state root: it stays in the project
+folder and is injected into every turn from there. A bot's own `AGENTS.md` lives in
+the bot's folder and is created empty; an existing file is never overwritten. See
+[Architecture](docs/architecture.md) for the full layout and the wire.
+
+## The window
+
+The window is a Rune application, pinned by [`rune-pin.toml`](rune-pin.toml) to one
+revision; every Rune crate and patch in `Cargo.toml` uses that revision. It is a
+driving adapter: it draws what `monkeyd` last said, sends what the person types and
+decides nothing about the product.
+
+- **Home** is the root bot's full-width mission control, not the previous messages:
+  projects and their open issues, each with status, assignee and whether a dispatch
+  is working it; sessions; and a control to open the root conversation. Suggestions
+  for unworked issues or failing pull-request checks are asks, so the bot asks before
+  acting.
+- **The rail** lists the bots, root first, then project bots, then specialists, with
+  a status glyph. The root conversation has a Home glyph at the top; other bots get
+  stable monkey portraits (or a deliberate custom image).
+- **Conversation** is one centred reading column at the theme measure. Entries are
+  parts — text, table, graph, report, tool, crew roster, dispatch journal — drawn in
+  Rune. Several conversations can be open as tabs; each tab keeps its draft.
+- **Issues pane** is a right-hand sidebar (wider than the bot rail) with the issue
+  list and an issue detail tab: title, status control, filing bot, description, and
+  comments. It stays alongside the conversation.
+- **Lists.** Plans have no window surface and the palette does not offer one. The
+  banana accent is used only for accents such as the send control and an open
+  item's mark, never body text. The palette is graphite `#17191C` ground, cream
+  `#FFF5DC` text and banana `#F7CA45` accent; see [`brand/README.md`](brand/README.md).
+- **Onboarding and settings.** First run asks for the model endpoint, model id,
+  context and output limits, key file, optional image endpoint, and first project.
+  Settings can rerun the same flow. A newer public GitHub release becomes an ask;
+  accepting downloads the assets to a temp directory, checks `SHA256SUMS`, and stops
+  with the path without replacing a running binary.
+
+## The engine
+
+[`omp`](https://github.com/can1357/oh-my-pi) is pinned to **19.6.1** and driven over
+its RPC (`omp --mode rpc`, newline-delimited JSON on stdio). `monkeyd` owns every
+child: one per awake thread, parked when quiet, resumed with `--resume <session-id>`
+when the person comes back. The window never talks to `omp` itself.
+
+A thread is bound to one engine session: the uuid is minted when the thread is
+created and never changes, and the transcript in our store is the one the window
+draws. The engine keeps its own history alongside it. Each bot is projected into an
+omp agent definition at `engine/omp/agents/<bot-id>.md` from its record, charter,
+rules and `AGENTS.md`, so a dispatch can name the bot as a `task` agent.
+
+`scripts/omp-models.yml` is a sample provider entry for `models.yml`. The daemon
+checks `omp --version` and treats anything other than `omp/19.6.1` as incompatible.
+`scripts/smoke-engine.sh`, `smoke-home.sh`, `smoke-live.sh`, `smoke-live-ids.sh` and
+`smoke-dispatch.sh` exercise the real daemon and engine, print what they proved, and
+are not part of `cargo test`; they need `omp` 19.6.1, a credential and a model.
+
+## Two binaries
+
+- `monkeyd` is the daemon: bots, projects, threads, issues, dispatches, routines,
+  asks, the store, the engine supervisor, the model client and the landing actions.
+  It has no window. It speaks HTTP JSON over `<state>/monkey.sock`, and the same
+  binary runs the `monkeyd mcp` stdio server for external agents.
+- `monkey` is the Rune window. It stores nothing that would be a second source of
+  truth; everything it shows comes from a local `monkeyd`.
+
+## Drive Monkey from an MCP client (`monkeyd mcp`)
+
+`monkeyd --state DIR mcp` is a Model Context Protocol server on stdio:
+newline-delimited JSON-RPC 2.0 in and out. It is a thin typed adapter over the same
+daemon socket the CLI talks to: every tool sends one request to
+`<state>/monkey.sock` for the state root it was started with and returns the
+daemon's answer. It owns no state, reimplements no product rule, opens no port,
+needs no account or token, and **never starts the daemon**. Start `monkeyd --state
+DIR serve` first; if it is not running, every tool answers with a typed
+`daemon_not_running` error naming the socket and the start command.
+
+Register it with any MCP client that spawns stdio servers:
+
+```json
+{
+  "mcpServers": {
+    "monkey": {
+      "command": "monkeyd",
+      "args": ["--state", "/home/you/.local/share/monkey", "mcp"]
+    }
+  }
+}
+```
+
+There are 35 tools grouped by noun: projects, issues, bots (threads, rules, live,
+say), dispatches (file, get, list, steer, cancel, land, files, diff), asks,
+routines, read-only plans, and `home_get`. External agents use them to exercise
+real workflows end to end — file an issue, dispatch it, read progress, the typed
+result and the journal in the bot's thread — and review what changed before
+anything lands. Configuration and credentials, daemon lifecycle, bot creation,
+`AGENTS.md` writes and plan writes are deliberately withheld. Landing on the
+project tree or opening a draft pull request is a separate explicit
+`dispatches_land` call for a settled dispatch — never a side effect of another
+tool, and it never merges or marks a pull request ready. See
+[docs/mcp.md](docs/mcp.md) for the full tool list, protocol details and a worked
+workflow.
 
 ## The socket
 
 `monkeyd` answers HTTP/1.1 on `<state>/monkey.sock`: one request per connection,
-JSON in and JSON out. A turn runs on its own connection's thread, so every other
-route keeps answering while the bot works.
+JSON in and JSON out, `Connection: close`. A turn runs on its own connection's
+thread, so every other route keeps answering while the bot works. Errors are
+`{"error": "..."}` with an HTTP status. The socket is mode 0600 under a state root
+the daemon creates 0700; there is no network listener and no authentication layer.
 
 | Route | What it answers |
 | --- | --- |
 | `GET /health` | the daemon is up |
-| `GET /projects`, `POST /projects` | projects; create from a folder |
-| `GET /projects/:id` | one project with its bots and threads |
-| `GET /projects/:id/threads/:thread` | the transcript, the session, the cost, the asks |
-| `POST /projects/:id/threads/:thread/messages` | one turn; answers when it settles |
-| `GET /projects/:id/asks` | open asks first, then the recent settled ones |
-| `POST /projects/:id/asks/:ask/answer` | `{"answer": "..."}`, or `{"decline": true}` |
-| `GET /projects/:id/live` | what is happening **now**, per thread and per bot |
-| `GET /projects/:id/threads/:thread/tools/:call_id` | one tool call's whole output while the turn is live; 410 with the transcript row after it settles |
-| `GET /projects/:id/issues`, `POST …`, `POST …/status` | issues |
-| `GET /projects/:id/plans`, `POST …`, `…/versions`, `…/approve`, `…/annotations` | plans |
-| `GET /projects/:id/routines`, `POST …` | routines |
-| `GET /home` | one read: the root bot's line, what needs you, what changed, threads |
+| `GET /bootstrap`; `POST /bootstrap/restart`, `/bootstrap/engine`, `/bootstrap/image`, `/bootstrap/engine/probe`, `/bootstrap/image/probe`, `/bootstrap/image/skip`, `/bootstrap/project` | first-run setup and settings rerun |
+| `GET /config`, `POST /config/engine`, `POST /config/image` | the current configuration, with keys reported as a status, never a value |
+| `GET /home` | one read: the root bot's catch-up, what needs the person, what changed, projects with open issues, threads |
 | `GET /bots`, `POST /bots`, `GET /bots/:id` | bots, their rules and their threads |
+| `POST /bots/:id/rules`, `POST /bots/:id/agents` | the rules a turn is built from; explicit set of a bot's `AGENTS.md` |
+| `GET /bots/:id/avatar`, `POST /bots/:id/avatar`, `DELETE /bots/:id/avatar` | a bot's avatar bytes, generate one, clear it |
+| `GET /bots/:id/threads`, `POST /bots/:id/threads` | a bot's threads; start one |
+| `GET /bots/:id/threads/:thread`, `GET …/live`, `POST …/messages` | the transcript; what is happening now; one turn (answers when it settles) |
+| `GET /bots/:id/threads/:thread/tools/:call_id` | one tool call's whole output while live; 410 with the stored row after it settles |
+| `GET /projects`, `POST /projects` | projects; create from an absolute folder or a GitHub `repo` |
+| `GET /projects/:id`, `GET /projects/:id/threads/:thread`, `POST …/messages` | one project; a thread's transcript; a turn (legacy aliases over bots) |
+| `GET /projects/:id/live` | what is happening **now**, per thread and per bot |
+| `GET /asks`, `POST /asks/:ask/answer` | open asks, answer or decline in place |
+| `GET /projects/:id/asks`, `POST /projects/:id/asks/:ask/answer`, `GET /projects/:id/threads/:thread/asks`, `POST /projects/:id/threads/:thread/asks/:ask` | asks by project or thread, answered or declined |
+| `GET /projects/:id/issues`, `POST /projects/:id/issues`, `GET /projects/:id/issues/:issue` | issues |
+| `POST /projects/:id/issues/:issue/status`, `…/comments`, `…/pull`, `…/assign` | move status; add a bot comment; link a pull-request URL; assign to a bot |
+| `GET /projects/:id/captains/:bot/issues` | issues filed by one bot (legacy `captains` name) |
+| `GET /projects/:id/routines`, `POST /projects/:id/routines` | routines |
+| `GET /projects/:id/plans`, `POST …`; `GET …/:plan`; `POST …/:plan/versions`, `…/approve`, `…/annotations`; `GET …/:plan/annotations` | legacy plan record; the window renders no plan surface |
 | `POST /dispatches`, `GET /dispatches`, `GET /dispatches/:id` | background work: file one, list them, read one in full |
-| `POST /dispatches/:id/steer`, `POST /dispatches/:id/cancel` | hand a running agent new words; stop it |
+| `POST /dispatches/:id/steer`, `…/cancel` | hand a running agent new words; stop it |
+| `POST /dispatches/:id/apply`, `…/pull` | copy a settled branch into the project folder; push it and open a draft PR |
+| `GET /dispatches/:id/files`, `…/diff` | what a settled branch changed, and its diff (read-only, capped at 512 KiB) |
 
 The live route is an ephemeral projection of engine state, not a record: a poll
 every ~100 ms is fine. When a turn settles its entry is dropped and the store is
-the only truth again, so a thread with nothing running reads as settled and
-empty rather than missing.
+the only truth again, so a thread with nothing running reads as settled and empty
+rather than missing.
 
 ```json
 {
@@ -189,6 +438,7 @@ empty rather than missing.
   "threads": [{
     "id": "01m9jp43f1002",
     "captain": "01m9jp43f1001",
+    "bot": "01m9jp43f1001",
     "status": "working",
     "open_asks": 0,
     "live": {
@@ -217,7 +467,7 @@ empty rather than missing.
 
 `status` is `waiting` while the bot is blocked on an ask, `working` while a turn is
 in flight, and `idle` otherwise; a bot's status is the worst of its threads'.
-`captains` and `captain` are the names the window in flight still reads — the values
+`captains` and `captain` are compatibility names the wire still carries; the values
 are bots, and a thread carries `bot` beside them. `text` is the message being
 streamed — a finished message is cleared, because by then it is in the transcript.
 
@@ -238,16 +488,20 @@ GET /projects/:id/threads/:thread/tools/:call_id   ->  200 text/plain, every lin
 
 Once the turn settles that fetch answers `410` with `{ "settled": true, "entry":
 "<row>", "transcript": "/projects/:id/threads/:thread" }`: the store is the truth,
-and the row it names carries the call as a `tool` part (`call`, `name`, `command`,
-`output[]`, `done`). An unknown call is `404` either way.
+and the row it names carries the call as a `tool` part. An unknown call is `404`
+either way. The `/bots/:bot/threads/:thread/...` routes have the same shapes.
+
+The full architecture — crates, wire, engine port, state layout, dispatch worktree
+lifecycle — is in [docs/architecture.md](docs/architecture.md).
 
 ## Dispatches
 
 A dispatch is background work one bot hands to another: one omp `task` item, run
-headless in a worktree of the project folder, with a typed result. It is not a
-thread — there is no conversation to steer into and no transcript in the window —
-and **it can never ask the person anything**: a headless subagent runs `yolo`, so
-the only place its question can go is its result.
+headless in an isolated git worktree of the project folder, with a typed result. It
+is not a conversation thread — the person does not write into it — and it can be
+steered or cancelled while running. The window shows its progress and typed result
+as a dispatch block in the handing thread's conversation, and the executing bot's
+own thread receives the work journal entries.
 
 ```sh
 # file one: the project bot takes the work, and the conversation that handed it
@@ -261,20 +515,22 @@ the only place its question can go is its result.
 ./target/debug/monkeyd dispatch cancel <id> "the person stopped it"
 ```
 
-A dispatch moves `queued → running → settled | failed | cancelled` and never
-moves again; a cancellation is a terminal state, not a missing row. A cancel
-writes the record before it stops the engine, and the driver's own writes go
-through a compare-and-set, so the aborted result the stop causes can never turn
-a cancel into a failure. A daemon that stops mid-dispatch fails what it was
-running, with that reason, at its next boot.
+A dispatch moves `queued → running → settled | failed | cancelled` and never moves
+again; a cancellation is a terminal state, not a missing row. A cancel writes the
+record before it stops the engine, and the driver's own writes go through a
+compare-and-set, so the aborted result the stop causes can never turn a cancel into
+a failure. A daemon that stops mid-dispatch fails what it was running, with that
+reason, at its next boot.
 
 The root bot can also call the host tool `monkey.dispatch` with `bot`, `project`,
-and `instruction` strings. The daemon binds the handing thread itself, checks
-the target bot's project scope, and returns a queued dispatch ID without waiting
-for the engine to start or finish. `GET /bots/:bot/threads/:thread` and its
-`/live` route include a `dispatches` array for that handing thread; each record
-contains the lifecycle state and, on settlement, the typed `result` below. This
-does not change the executing bot's own dispatch list.
+`instruction` and an optional `issue` id. The daemon binds the handing thread
+itself, checks the target bot's project scope, assigns the issue to the executing
+bot and moves it to `in_progress` when an issue is given, and returns a queued
+dispatch ID without waiting for the engine to start or finish. `GET
+/bots/:bot/threads/:thread` and its `/live` route include a `dispatches` array for
+that handing thread; each record contains the lifecycle state and, on settlement,
+the typed `result` below. This does not change the executing bot's own dispatch
+list.
 
 **The result is a record, not prose.** The engine is handed this schema and the
 dispatch stores exactly what it yields:
@@ -289,76 +545,82 @@ dispatch stores exactly what it yields:
 }
 ```
 
-`summary` is required; the rest may be empty. A result that does not fit the
-schema fails the dispatch — nothing about a dispatch is inferred from text.
-A settled dispatch also keeps the engine's own handles: its session, the
-subagent id, the worktree branch (only when something changed), the engine's
-artifact file for the agent's report, and the agent's per-spawn cost.
-A failed or cancelled dispatch stores why, and no result.
+`summary` is required; the rest may be empty. A result that does not fit the schema
+fails the dispatch — nothing about a dispatch is inferred from text. A settled
+dispatch also keeps the engine's own handles: its session, the subagent id, the
+worktree branch (only when something changed), the engine's artifact file for the
+agent's report, and the agent's per-spawn cost in dollars. A failed or cancelled
+dispatch stores why, and no result.
 
 **Where a dispatch's question goes.** `questions` is how a dispatch asks. When it
-settles, each question becomes an `Ask` in the owning bot's own thread — the
-thread in the project when it has one, else its first, else a new conversation —
-so it appears under "what needs you" and is answered like any other ask. The
-window never shows a dispatch's transcript: an ask is conversational, work is
-not.
+settles, each question becomes an `Ask` in the owning bot's own thread — the thread
+in the project when it has one, else its first, else a new conversation — so it
+appears under "what needs you" and is answered like any other ask. The window shows
+the bot's journal, progress and typed result, not the child's whole session; an ask
+is conversational, work is not.
 
 **What happens to its worktree branch.** A dispatch's changes are committed to
 `omp/task/<dispatch id>` and left there: the dispatch overlay sets
-`task.isolation.apply: false`, so nothing is written to the project folder and
-no pull request is opened until the person chooses, per dispatch. The branch
-stays either way.
+`task.isolation.apply: false`, so nothing is written to the project folder and no
+pull request is opened until the person chooses, per dispatch. The branch stays
+either way. At least one project root must be a git repository; a dispatch refuses
+to start without one.
 
-`POST /dispatches/:id/apply` copies that branch's changes into the project
-folder and records that it was applied. It refuses a dispatch that is not
-settled, one already applied, and one whose paths already have uncommitted
-changes, and it names those paths. `POST /dispatches/:id/pull` pushes the
-branch with the machine's existing `gh` auth and opens a draft pull request.
-The work is an issue: if the dispatch is not already tied to one, the pull
-files it from the instruction and assigns it to the executing bot, then links
-the draft to it. A retry returns the same draft and does not file a second
-issue. Neither route marks a pull request ready or merges it. A failed or
-cancelled dispatch cannot land.
+`POST /dispatches/:id/apply` copies that branch's changes into the project folder
+and records that it was applied. It refuses a dispatch that is not settled, one
+already applied, and one whose paths already have uncommitted changes, and it names
+those paths. `POST /dispatches/:id/pull` pushes the branch with the machine's
+existing `gh` auth and opens a draft pull request. The work is an issue: if the
+dispatch is not already tied to one, the pull files it from the instruction and
+assigns it to the executing bot, then links the draft to it. A retry returns the
+same draft and does not file a second issue. Neither route marks a pull request
+ready or merges it. A failed or cancelled dispatch cannot land. `GET
+/dispatches/:id/files` and `/diff` show what the branch changed without landing it.
 
-## State
+## Releases
 
-```text
-<state>/
-  config.toml              the endpoint and the model id, never the key
-  model.key                the key, mode 0600
-  monkey.sock              the daemon's socket
-  bots/<id>/bot.toml       the record: id, name, kind, charter, engine tunables
-  bots/<id>/rules.md       the bot's own rules, read fresh every turn
-  bots/<id>/notes.md       the bot's notes, editable
-  bots/<id>/catch-up.md    what changed since the person was last here
-  bots/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
-  bots/<id>/proposals/<id>.toml
-  projects/<id>/project.toml   version 2: id, name, roots, created, the bots that may act here
-  projects/<id>/crew.md        rules every thread in the project reads
-  projects/<id>/threads/<id>/transcript.jsonl, cost.toml, asks/<id>.toml
-  projects/<id>/routines/<name>.toml, plans/<id>/plan.toml, v1.md, ..., annotations.jsonl
-  dispatches/<id>.toml     one dispatch: state, typed result, branch, artifact, agent, cost, reason
-  engine/omp/              omp's agent dir: sessions/, agents/ (one file per bot), models.yml,
-                           the law overlay and the dispatch overlay
-```
+A tag `vMAJOR.MINOR.PATCH` — the same number as `workspace.package.version` in
+`Cargo.toml`, for example `v0.1.0` — builds the Linux binaries and attaches
+`monkey`, `monkeyd` and `SHA256SUMS` to a GitHub release. The workflow also runs on
+`workflow_dispatch` when that tag is given. Pull requests run the `test` job
+(`cargo test --workspace` on Ubuntu with Rust 1.99.1). Nothing is published to a
+package registry, and there is no Otter package.
 
-`AGENTS.md` is never copied here. It stays in the project folder it belongs to and
-is injected into every turn from there.
+The window reads the latest public release once. A newer tag becomes an ask.
+Accepting downloads the assets to a temp directory, checks the checksum, and stops
+with that path. It does not replace a running binary. Declining installs nothing.
+If the network is down, the window says so once and keeps working.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — crates, daemon/window wire, engine
+  port, state layout and dispatch execution.
+- [docs/direction.md](docs/direction.md) — dated product and architecture decisions
+  a contributor has to respect, and what is planned rather than built.
+- [docs/mcp.md](docs/mcp.md) — `monkeyd mcp` registration, protocol, full tool
+  table and a worked external-agent workflow.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — build, test, CI, branches, draft PRs, the
+  engine pin and running without an endpoint.
+- [AGENTS.md](AGENTS.md) — the same direction as short rules for coding agents.
 
 ## Crates
 
-- `monkey-domain`: `Bot` (with its kinds and charter), `Project`, `Thread`,
-  `Routine`, `Plan`, `Annotation`, `Gate`, `Part`, `Dispatch`, and the invariants.
-  No serde, no files, no clock, no HTTP.
+- `monkey-domain`: the pure model and invariants — `Bot` (with kinds and charter),
+  `Project`, `Thread` with its parts, `Issue`, `Ask`, `Plan`/`Annotation`/`Gate`,
+  `Routine`, `Dispatch` with its states and typed result, `Proposal`, avatar and
+  release records. No serde, no files, no clock, no HTTP, no processes.
 - `monkey-app`: the use cases and the ports they need — `ProjectStore`, `Model`,
-  `Engine`, `Dispatcher`, `Clock`. No filesystem, no HTTP client, no processes.
-- `monkey-fs`: `ProjectStore` over a state root; the TOML and JSON shapes live here.
+  `Image`, `Engine`/`Session`, `Dispatcher`/`DispatchRun`, `Clock`, `PullReader`,
+  `Landing`. No filesystem, no HTTP client, no processes.
+- `monkey-fs`: `ProjectStore` over a state root; the TOML and JSONL shapes live here.
 - `monkey-omp`: the engine adapter. Spawns and supervises `omp`, speaks its NDJSON
-  RPC, projects its frames into `EngineEvent`, and runs one dispatch as one
-  headless `task` item. It holds no product rule.
-- `monkeyd`: the composition root. The socket, the chat-completions client, the
-  scheduler, the supervisor, the wiring.
-- `monkey`: the Rune window, a driving adapter.
+  RPC, projects its frames into `EngineEvent`, projects bots into agent definitions,
+  and runs one dispatch as one headless `task` item in an isolated worktree. It
+  holds no product rule.
+- `monkeyd`: the composition root. The socket, the MCP stdio server, the
+  chat-completions and image clients, the scheduler, the supervisor, the git/gh
+  landing, the wiring.
+- `monkey`: the Rune window, a driving adapter that holds no rule.
 
 ## Licence
 
