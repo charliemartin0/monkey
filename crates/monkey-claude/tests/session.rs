@@ -332,6 +332,7 @@ fn an_error_result_fails_the_turn_and_never_settles() {
         })
     );
     assert!(!events.contains(&EngineEvent::Settled));
+    assert!(!session.state().unwrap().streaming);
 }
 
 #[test]
@@ -355,6 +356,7 @@ fn a_broken_protocol_line_is_a_failure_not_a_hang() {
         matches!(events.last(), Some(EngineEvent::Failed { .. })),
         "{events:?}"
     );
+    assert!(!session.state().unwrap().streaming);
 }
 
 #[test]

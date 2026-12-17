@@ -576,10 +576,10 @@ fn read(
             Err(_) => break,
         }
         if buffer.len() > MAX_LINE_BYTES {
+            state.lock().expect("session state lock poisoned").streaming = false;
             let _ = outbox.send(EngineEvent::Failed {
                 message: "Grok Build sent a line over the size cap".to_string(),
             });
-            state.lock().expect("session state lock poisoned").streaming = false;
             break;
         }
         let line = trim(&buffer);
@@ -589,10 +589,10 @@ fn read(
         let value: Value = match serde_json::from_slice(line) {
             Ok(value) => value,
             Err(error) => {
+                state.lock().expect("session state lock poisoned").streaming = false;
                 let _ = outbox.send(EngineEvent::Failed {
                     message: format!("Grok Build sent a line that is not JSON: {error}"),
                 });
-                state.lock().expect("session state lock poisoned").streaming = false;
                 break;
             }
         };
