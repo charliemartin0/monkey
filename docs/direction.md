@@ -32,7 +32,8 @@ The window never talks to omp itself: the daemon owns every session.
   error the window shows, not a sales pitch. There is no telemetry or memory
   storage in the engine by default.
 - **No tool-approval prompts.** A tool call is never gated on the person. The
-  adapter refuses an engine permission dialog instead of turning it into an ask.
+  adapter auto-approves an engine permission dialog with the engine's allow
+  response instead of turning it into an ask.
   Safety comes from the worktree/landing boundary, not from interrupting the
   person: a dispatch cannot ask mid-work, and nothing lands on the project tree
   or as a pull request until the person chooses it for that dispatch.
@@ -128,8 +129,8 @@ gate, not a hidden prompt, not an automatic action.
   never blocks on the person.
 - A bot proposal is an ask with a resolution; accepting it creates the bot,
   dismissing it closes the ask and dismisses the pattern.
-- A tool-approval dialog is **not** an ask. The adapter cancels it; there are no
-  approval prompts and no approval ask.
+- A tool-approval dialog is **not** an ask. The adapter auto-approves it with the
+  engine's allow response; there are no approval prompts and no approval ask.
 - Nothing lands unasked: no merge, no apply to the project tree, no draft pull
   request, unless the person chose that action for that dispatch.
 

@@ -246,7 +246,7 @@ impl EngineCapabilities {
             },
             // Codex exec is one process per turn with resume by thread id;
             // reasoning and tool items arrive in exec --json, but there is no
-            // steering, approval question or Monkey roster.
+            // steering, ask dialog or Monkey roster.
             EngineKind::Codex => EngineCapabilities {
                 persistent_session: false,
                 resume_by_id: true,
@@ -510,8 +510,6 @@ pub struct AskDraft {
     pub title: String,
     pub detail: Option<String>,
     pub options: Vec<String>,
-    /// A permission request rather than a question.
-    pub approval: bool,
 }
 
 /// One crew member as the engine reports it.

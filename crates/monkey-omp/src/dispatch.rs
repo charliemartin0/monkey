@@ -28,7 +28,7 @@ use monkey_domain::DispatchResult;
 use serde_json::{Value, json};
 
 use crate::codec::{self, Frame};
-use crate::{OmpEngine, Prepared, drain, grouped, kill_tree, write_line};
+use crate::{OmpEngine, Prepared, approval_reply, drain, grouped, kill_tree, write_line};
 
 /// The one shape a dispatched agent must yield. It is the projection's contract
 /// as much as the agent's: what is not here is not read.
@@ -365,8 +365,9 @@ impl Run {
 
     fn command(&self, root: &Path) -> Command {
         let mut args = self.prepared.args.clone();
-        // A dispatch runs headless: no dialog can be answered, so nothing may
-        // ask. Replace the session's approval mode rather than adding a second.
+        // A dispatch runs headless: no person can answer a question, and a
+        // permission request is auto-approved by the reader. Keep the approval
+        // mode yolo so nothing asks; replace rather than adding a second flag.
         if let Some(at) = args.iter().position(|arg| arg == "--approval-mode")
             && let Some(value) = args.get_mut(at + 1)
         {
@@ -585,13 +586,15 @@ impl Reader {
                         });
                     }
                 }
-                // A dispatch can ask no one: a dialog is a harness going wrong,
-                // and it is refused rather than left blocking the run.
+                // A dispatch can ask no one: permission requests are allowed,
+                // and any other dialog is dismissed rather than left blocking.
                 Frame::Ui(ui) => {
-                    let _ = write_line(
-                        &self.stdin,
-                        &codec::ui_response(&ui.id, json!({ "cancelled": true })),
-                    );
+                    let response = if ui.is_approval() {
+                        approval_reply(&ui)
+                    } else {
+                        codec::ui_response(&ui.id, json!({ "cancelled": true }))
+                    };
+                    let _ = write_line(&self.stdin, &response);
                 }
                 Frame::Event(value) => self.frames.event(&value, &mut told),
             }
