@@ -943,10 +943,16 @@ fn dispatch_view(value: &Value) -> crate::state::DispatchView {
         assignment: value["assignment"].as_str().unwrap_or_default().to_string(),
         state: value["state"].as_str().unwrap_or_default().to_string(),
         at: value["at"].as_str().map(clock_of).unwrap_or_default(),
-        cost: value["cost"].as_str().map(str::to_string)
-            .or_else(|| value["cost"].as_f64().map(|cost| format!("Cost {cost}")))
-            .unwrap_or_default(),
+        cost: dispatch_cost(&value["cost"]),
     }
+}
+
+/// A dispatch's spend as the person reads it: a fixed two-decimal dollar string for the
+/// daemon's numeric cost, and the daemon's own words when it sends one.
+fn dispatch_cost(value: &Value) -> String {
+    value.as_str().map(str::to_string)
+        .or_else(|| value.as_f64().map(|cost| format!("${cost:.2}")))
+        .unwrap_or_default()
 }
 
 fn plan_gate_view(value: &Value) -> crate::state::PlanGateView {
@@ -1397,9 +1403,15 @@ mod avatar_tests {
     #[test]
     fn changed_dispatch_preserves_numeric_cost() {
         let dispatch = dispatch_view(&json!({"id":"d1","cost":0.41}));
-        assert_eq!(dispatch.cost, "Cost 0.41");
+        assert_eq!(dispatch.cost, "$0.41");
         let absent = dispatch_view(&json!({"id":"d2","cost":null}));
         assert!(absent.cost.is_empty());
+        let written = dispatch_view(&json!({"id":"d3","cost":"$1.25"}));
+        assert_eq!(written.cost, "$1.25", "a string cost is drawn as the daemon sent it");
+        let sub_cent = dispatch_view(&json!({"id":"d4","cost":0.004}));
+        assert_eq!(sub_cent.cost, "$0.00", "a numeric cost keeps two decimals");
+        let large = dispatch_view(&json!({"id":"d5","cost":2.5}));
+        assert_eq!(large.cost, "$2.50");
     }
 
     #[test]
