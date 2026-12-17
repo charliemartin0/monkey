@@ -106,7 +106,10 @@ fn selecting_an_engine_kind_is_saved_and_reports_typed_states() {
     let tmp = TempDir::new().unwrap();
     let state = cli_state(&tmp, EngineKind::Omp);
     let fake_codex = tmp.path().join("codex");
-    executable(&fake_codex, "#!/bin/sh\nprintf 'codex-cli 0.172.0\\n'\n");
+    executable(
+        &fake_codex,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'codex-cli 0.172.0\\n'; else printf 'Logged in using ChatGPT\\n'; fi\n",
+    );
     let missing_claude = tmp.path().join("no-such-claude");
     let daemon = Daemon::start_with_env(
         &state,
@@ -120,9 +123,9 @@ fn selecting_an_engine_kind_is_saved_and_reports_typed_states() {
         .post("/config/engine/kind", &json!({ "kind": "codex" }))
         .unwrap();
     assert_eq!(saved["engine"]["kind"], "codex");
-    assert_eq!(saved["engine"]["status"], "not_supported");
+    assert_eq!(saved["engine"]["status"], "ok");
     assert_eq!(saved["engine"]["version"], "codex-cli 0.172.0");
-    assert_eq!(saved["bootstrap"]["step"], "engine");
+    assert_eq!(saved["bootstrap"]["step"], "image");
     assert_eq!(
         config::EngineConfig::load(&state).unwrap().unwrap().kind,
         EngineKind::Codex

@@ -52,10 +52,10 @@ has the full build, test and PR workflow.
   result from prose.
 - **Engines behind one port.** `omp` 19.6.1 is the default and is never forked or
   vendored; `monkeyd` owns every child and the window never talks to omp. Claude
-  Code, Codex CLI and Grok Build are planned adapters behind the same port, not
-  built yet — do not add engine-specific branches to the domain/app/store/window.
-  opencode may be a donor for MIT components with attribution and a pin, never the
-  app shell.
+  Code (`monkey-claude`) and Codex CLI (`monkey-codex`) are built adapters behind
+  the same port; Grok Build is planned, not built yet. Do not add engine-specific
+  branches to the domain/app/store/window. opencode may be a donor for MIT
+  components with attribution and a pin, never the app shell.
 - **External agents drive Monkey through its tools.** `monkeyd mcp` is a thin
   stdio MCP adapter over the daemon socket: 35 typed tools by noun, no state/port/
   token, never starts the daemon. Keep tools one-to-one with daemon behavior; do

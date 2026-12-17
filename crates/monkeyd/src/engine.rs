@@ -351,6 +351,7 @@ pub fn start_section(state: &Path, section: EngineConfig) -> Result<Started, Str
     match section.kind {
         EngineKind::Omp => start_omp(state, section),
         EngineKind::ClaudeCode => start_claude(state, section),
+        EngineKind::Codex => start_codex(state, section),
         kind => {
             let probe = probe(kind);
             let detail = probe
@@ -388,6 +389,40 @@ fn start_claude(state: &Path, section: EngineConfig) -> Result<Started, String> 
         }
     };
     let dispatcher = monkey_claude::ClaudeDispatcher::new(&engine);
+    Ok(Started {
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: None,
+        dispatcher: Some(Arc::new(dispatcher) as Arc<dyn Dispatcher>),
+    })
+}
+
+fn start_codex(state: &Path, section: EngineConfig) -> Result<Started, String> {
+    let bin = codex_bin();
+    let checked = monkey_codex::probe(&bin, Duration::from_secs(5));
+    if checked.status != EngineStatus::Ok {
+        let detail = checked
+            .detail
+            .unwrap_or_else(|| "Codex CLI is not available".to_string());
+        return Ok(unavailable_for(EngineKind::Codex, checked.status, detail));
+    }
+    let config = monkey_codex::CodexConfig {
+        bin,
+        model: section.model,
+        state_dir: section.agent_dir,
+        work_dir: state.to_path_buf(),
+        probe_timeout: Duration::from_secs(5),
+    };
+    let engine = match monkey_codex::CodexEngine::start(config) {
+        Ok(engine) => Arc::new(engine),
+        Err(error) => {
+            return Ok(unavailable_for(
+                EngineKind::Codex,
+                EngineStatus::Error,
+                error.to_string(),
+            ));
+        }
+    };
+    let dispatcher = monkey_codex::CodexDispatcher::new(&engine);
     Ok(Started {
         engine: Arc::clone(&engine) as Arc<dyn Engine>,
         omp: None,
@@ -625,6 +660,14 @@ pub fn probe(kind: EngineKind) -> Probe {
     }
     if kind == EngineKind::ClaudeCode {
         let checked = monkey_claude::probe(&claude_bin(), Duration::from_secs(5));
+        return Probe {
+            status: checked.status,
+            version: checked.version,
+            detail: checked.detail,
+        };
+    }
+    if kind == EngineKind::Codex {
+        let checked = monkey_codex::probe(&codex_bin(), Duration::from_secs(5));
         return Probe {
             status: checked.status,
             version: checked.version,

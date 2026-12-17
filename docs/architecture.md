@@ -299,7 +299,7 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
 
 ### Adapters today
 
-- **`monkey-omp` (`OmpEngine`, `OmpDispatcher`)** is the only engine adapter. It
+- **`monkey-omp` (`OmpEngine`, `OmpDispatcher`)** is the default engine adapter. It
   spawns `omp --mode rpc` per awake thread, sends commands as newline-delimited JSON,
   and reads responses and events back. The process is started with:
   - `--model` pinned from `[engine]` (a `provider/model-id` never left to a default);
@@ -338,15 +338,54 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   engine frames for the spawned agent, the yielded result, the worktree branch and
   the agent's artifact and cost, and fails the dispatch if the harness spawns the
   wrong agent or yields no valid result.
+- **`monkey-claude` (`ClaudeEngine`, `ClaudeDispatcher`)** drives Claude Code as a
+  subprocess: one `claude -p --input-format stream-json --output-format stream-json
+  --verbose --include-partial-messages` child per awake thread, with
+  `--permission-mode bypassPermissions --permission-prompts none`, optional
+  `--model`, `--session-id <uuid>` on the first turn and `--resume <uuid>` after
+  park or restart, and `--append-system-prompt` for the bot's rules. It maps
+  `system/init`, partial text/thinking deltas, assistant `text`/`thinking`/`tool_use`
+  blocks, `user` `tool_result` blocks and the final `result` (text,
+  `structured_output`, `total_cost_usd`, usage) onto Monkey's events. Its probe is
+  `claude --version` (minimum 2.1.259) plus `claude auth status`. The child gets a
+  curated environment (home, shell basics, `CLAUDE_CONFIG_DIR`; never an API key).
+  `ClaudeDispatcher` creates a worktree at `engine/claude/worktrees/<dispatch-id>`
+  on branch `monkey/dispatch-<id>` from the project HEAD, passes the result schema
+  with `--json-schema`, commits the worktree, derives `changed` from git, writes
+  the final message to `engine/claude/dispatches/<dispatch-id>/report.md`, and can
+  steer a queued message through stdin. It has no ask-the-person, subagent roster
+  or host tools.
+- **`monkey-codex` (`CodexEngine`, `CodexDispatcher`)** drives Codex CLI as
+  `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check
+  [--model <m>] -` with the prompt on stdin: one process per turn, resumed on the
+  next turn with `codex exec [options] resume <thread-id> -` using the `thread_id`
+  from `thread.started` (stored under `engine/codex/sessions/<thread-session>.thread`).
+  It maps `turn.started` to `Started`, `reasoning` items to `ThinkingDelta`,
+  `command_execution` / `file_change` / `mcp_tool_call` / `web_search` / `tool_call`
+  items to tool rows, `agent_message` items to `Text`, and `turn.completed` /
+  `turn.failed` / `error` to `Settled` / `Failed`; usage carries tokens, not
+  dollars, so a session reports no dollar cost and a dispatch reports `cost: None`.
+  Codex has no system-prompt flag, so the bot's rules are carried as a leading block
+  in each prompt. The probe is `codex --version` (minimum 0.172.0) plus
+  `codex login status` (exit 0 when signed in). The child gets a curated environment
+  (home, shell basics, `CODEX_HOME`; never `OPENAI_API_KEY` or `CODEX_API_KEY`).
+  `CodexDispatcher` creates a worktree at `engine/codex/worktrees/<dispatch-id>` on
+  branch `monkey/dispatch-<id>` from the project HEAD, writes Monkey's schema to
+  `engine/codex/dispatches/<dispatch-id>/schema.json` and passes `--output-schema`,
+  commits the worktree, derives `changed` from git, writes the final message to
+  `report.md`, parses the terminal JSON with the changed+report fallback, and
+  refuses mid-turn steering with `EngineError::Unsupported` because `codex exec`
+  cannot steer.
 - **`ModelEngine` (in `monkeyd::engine`)** is the plain-endpoint fallback behind
   the same `Engine` port when `[engine]` is absent. Each turn makes one
   OpenAI-compatible chat-completions call. It has no tools, no asks and no
   dispatcher; it exists so the store, routes and window see one engine shape.
-- **Other engines are planned, not yet built.** The direction is that Claude Code,
-  Codex CLI and Grok Build (`grok`) become adapters behind the same `Engine` /
-  `Dispatcher` ports, driving those vendor CLIs as subprocesses in their own
-  headless JSON modes with their own sign-in, never reimplemented and never forked,
-  with omp remaining the default. No adapter crate for them exists on `main` today.
+- **Grok Build (`grok`) is planned, not yet built.** It is accepted in config and
+  reports `not_supported` when the binary is present; no adapter crate exists on
+  `main` today.
+- Claude Code and Codex CLI are exercised in tests against fake CLI scripts over
+  stdio. No vendor CLI is installed on otter-client, so neither adapter has been
+  run against a real vendor binary yet.
 
 ## State root layout
 
@@ -390,6 +429,14 @@ The daemon creates the root mode 0700 and the socket mode 0600.
     monkey-law.yml            daemon-written process law overlay
     monkey-dispatch.yml       daemon-written worktree overlay
     sessions/...              omp's own session transcripts
+  engine/claude/
+    sessions/<uuid>.started   session marker
+    dispatches/<id>/report.md dispatch report artifact
+    worktrees/<id>/           Claude dispatch worktrees
+  engine/codex/
+    sessions/<uuid>.thread    Codex thread id for resume
+    dispatches/<id>/schema.json, report.md
+    worktrees/<id>/           Codex dispatch worktrees
   engine/managed/             onboarding's provider projections (models.yml and
                               preserved config/sessions links)
 ```

@@ -60,11 +60,10 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   window renders no plan surface, no bot parks work on one, and an issue carries the
   goal instead. Do not restore plan UI.
 - **Engines.** The agent behind a thread is an engine behind one port
-  (`Engine` / `Dispatcher`). `omp` 19.6.1 is the default and the only adapter built
-  today. Claude Code, Codex CLI and Grok Build (`grok`) are planned as additional
-  adapters driving those CLIs as subprocesses behind the same port, with their own
-  sign-in, never reimplemented or forked. That work is planned; no adapter crate for
-  them exists yet.
+  (`Engine` / `Dispatcher`). `omp` 19.6.1 is the default. Claude Code
+  (`monkey-claude`) and Codex CLI (`monkey-codex`) are built adapters driving those
+  CLIs as subprocesses behind the same port, with their own sign-in, never
+  reimplemented or forked. Grok Build (`grok`) is planned and not built yet.
 
 ## Deliberately out of scope
 
@@ -245,6 +244,8 @@ crates/monkey-domain   domain model and invariants (no serde, files, clock, HTTP
 crates/monkey-app      use cases and ports (store, model, engine, dispatcher, landing, clock)
 crates/monkey-fs       the store over a state root and the on-disk TOML/JSONL shapes
 crates/monkey-omp      the engine adapter for omp over its NDJSON RPC
+crates/monkey-claude   the Claude Code engine adapter over stream-json
+crates/monkey-codex    the Codex CLI engine adapter over exec --json
 crates/monkeyd         the daemon: socket, MCP stdio server, wiring, config, scheduler, git/gh landing
 crates/monkey          the Rune window (client, state, view, scenes, onboarding, theme)
 docs/                  architecture, direction decisions, contributor rules, MCP server
@@ -613,10 +614,14 @@ If the network is down, the window says so once and keeps working.
   `Image`, `Engine`/`Session`, `Dispatcher`/`DispatchRun`, `Clock`, `PullReader`,
   `Landing`. No filesystem, no HTTP client, no processes.
 - `monkey-fs`: `ProjectStore` over a state root; the TOML and JSONL shapes live here.
-- `monkey-omp`: the engine adapter. Spawns and supervises `omp`, speaks its NDJSON
-  RPC, projects its frames into `EngineEvent`, projects bots into agent definitions,
-  and runs one dispatch as one headless `task` item in an isolated worktree. It
-  holds no product rule.
+- `monkey-omp`: the default engine adapter. Spawns and supervises `omp`, speaks its
+  NDJSON RPC, projects its frames into `EngineEvent`, projects bots into agent
+  definitions, and runs one dispatch as one headless `task` item in an isolated
+  worktree. It holds no product rule.
+- `monkey-claude` / `monkey-codex`: the vendor-CLI engine adapters. Each spawns its
+  CLI in its headless JSON mode with a curated environment (the CLI's own sign-in),
+  maps the stream to `EngineEvent`, probes version and sign-in, and runs a dispatch
+  in its own worktree with Monkey's terminal contract. They hold no product rule.
 - `monkeyd`: the composition root. The socket, the MCP stdio server, the
   chat-completions and image clients, the scheduler, the supervisor, the git/gh
   landing, the wiring.
