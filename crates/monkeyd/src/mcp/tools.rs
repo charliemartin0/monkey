@@ -1,0 +1,1044 @@
+//! The tool table: one tool per thing the daemon can be asked to do.
+//!
+//! Each tool validates its arguments against the schema it declares, then sends
+//! exactly one request to the daemon socket and returns its answer. No tool
+//! decides anything the daemon does not already decide.
+
+use monkey_domain::{DispatchState, IssueStatus};
+use serde_json::{Map, Value, json};
+
+use crate::client::{Client, ClientError};
+
+/// One tool on the wire: its name, what it does, its input schema and the
+/// request it sends.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: fn() -> Value,
+    pub call: fn(&mut Client, &Args) -> Result<Value, ToolFailure>,
+}
+
+/// Why a tool call did not produce a value.
+pub enum ToolFailure {
+    /// The arguments do not fit the schema: refused before the daemon is asked.
+    Invalid(String),
+    /// The daemon has nothing by that name.
+    Missing { kind: &'static str, message: String },
+    /// The daemon refused, was not running, or answered something unreadable.
+    Daemon(ClientError),
+}
+
+pub fn definitions() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": (tool.schema)(),
+            })
+        })
+        .collect()
+}
+
+pub fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
+
+/// The arguments of one call, checked field by field.
+pub struct Args {
+    value: Map<String, Value>,
+}
+
+impl Args {
+    pub fn parse(value: Option<&Value>) -> Result<Args, ToolFailure> {
+        match value {
+            None | Some(Value::Null) => Ok(Args {
+                value: Map::new(),
+            }),
+            Some(Value::Object(map)) => Ok(Args { value: map.clone() }),
+            Some(_) => Err(ToolFailure::Invalid(
+                "arguments must be a JSON object".to_string(),
+            )),
+        }
+    }
+
+    /// Refuses any argument the schema does not name, so a typo is never
+    /// silently ignored.
+    fn check(&self, allowed: &[&str]) -> Result<(), ToolFailure> {
+        if let Some(unknown) = self
+            .value
+            .keys()
+            .find(|key| !allowed.contains(&key.as_str()))
+        {
+            let expected = if allowed.is_empty() {
+                "no arguments".to_string()
+            } else {
+                allowed.join(", ")
+            };
+            return Err(ToolFailure::Invalid(format!(
+                "unknown argument {unknown:?}; this tool takes {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A required, non-empty string.
+    fn text(&self, name: &str) -> Result<&str, ToolFailure> {
+        self.value
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                ToolFailure::Invalid(format!(
+                    "{name:?} is required and must be a non-empty string"
+                ))
+            })
+    }
+
+    /// An optional string; an empty or absent one reads as `None`.
+    fn maybe(&self, name: &str) -> Result<Option<&str>, ToolFailure> {
+        match self.value.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(ToolFailure::Invalid(format!(
+                "{name:?} must be a string"
+            ))),
+        }
+    }
+
+    /// A required string that is used as one path segment: it may not hold a
+    /// slash, a query, a fragment or whitespace.
+    fn id(&self, name: &str) -> Result<String, ToolFailure> {
+        let value = self.text(name)?;
+        if value.chars().any(|c| {
+            c == '/' || c == '?' || c == '#' || c == '%' || c.is_whitespace() || c.is_control()
+        }) {
+            return Err(ToolFailure::Invalid(format!(
+                "{name:?} is not an id: {value:?}"
+            )));
+        }
+        Ok(value.to_string())
+    }
+
+    /// A required positive integer.
+    fn uint(&self, name: &str) -> Result<u64, ToolFailure> {
+        self.value
+            .get(name)
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                ToolFailure::Invalid(format!("{name:?} is required and must be a positive integer"))
+            })
+    }
+}
+
+fn get(client: &mut Client, path: &str) -> Result<Value, ToolFailure> {
+    client.get(path).map_err(ToolFailure::Daemon)
+}
+
+fn post(client: &mut Client, path: &str, body: Value) -> Result<Value, ToolFailure> {
+    client.post(path, &body).map_err(ToolFailure::Daemon)
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn string(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn positive(description: &str) -> Value {
+    json!({ "type": "integer", "minimum": 1, "description": description })
+}
+
+fn choice(description: &str, values: &[&str]) -> Value {
+    json!({ "type": "string", "enum": values, "description": description })
+}
+
+const PROJECT: &str = "Project id.";
+const ISSUE: &str = "Issue id.";
+const BOT: &str = "Bot id.";
+const THREAD: &str = "Thread id, owned by the named bot.";
+const DISPATCH: &str = "Dispatch id.";
+
+// --- projects ---------------------------------------------------------------
+
+fn projects_list_schema() -> Value {
+    object(json!({}), &[])
+}
+
+fn projects_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[])?;
+    get(client, "/projects")
+}
+
+fn projects_create_schema() -> Value {
+    object(
+        json!({
+            "folder": string("Absolute path of a local folder to adopt as a project. Give exactly one of \"folder\" or \"repo\"."),
+            "repo": string("GitHub repository as owner/name, cloned with the machine's gh login into ~/Projects. Give exactly one of \"folder\" or \"repo\"."),
+        }),
+        &[],
+    )
+}
+
+fn projects_create(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["folder", "repo"])?;
+    match (args.maybe("folder")?, args.maybe("repo")?) {
+        (Some(folder), None) => {
+            if !std::path::Path::new(folder).is_absolute() {
+                return Err(ToolFailure::Invalid(
+                    "\"folder\" must be an absolute path".to_string(),
+                ));
+            }
+            post(client, "/projects", json!({ "folder": folder }))
+        }
+        (None, Some(repo)) => post(client, "/projects", json!({ "repo": repo })),
+        _ => Err(ToolFailure::Invalid(
+            "exactly one of \"folder\" (an absolute path) or \"repo\" (owner/name) is required"
+                .to_string(),
+        )),
+    }
+}
+
+fn projects_get_schema() -> Value {
+    object(json!({ "project": string(PROJECT) }), &["project"])
+}
+
+fn projects_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project"])?;
+    let project = args.id("project")?;
+    get(client, &format!("/projects/{project}"))
+}
+
+// --- issues -----------------------------------------------------------------
+
+fn issues_file_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "title": string("One-line title of the issue."),
+            "description": string("What the issue is about. May be empty."),
+            "status": choice("Starting status; defaults to todo.", &["todo", "in_progress", "in_review", "done", "canceled"]),
+            "bot": string("Bot that files the issue. Defaults to the project's own bot; the bot must be allowed to act in the project."),
+            "external_ticket": string("An external ticket key to record on the issue, such as a Jira key."),
+        }),
+        &["project", "title"],
+    )
+}
+
+fn issues_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[
+        "project",
+        "title",
+        "description",
+        "status",
+        "bot",
+        "external_ticket",
+    ])?;
+    let project = args.id("project")?;
+    let title = args.text("title")?;
+    let mut body = json!({ "title": title });
+    if let Some(description) = args.maybe("description")? {
+        body["description"] = json!(description);
+    }
+    if let Some(status) = args.maybe("status")? {
+        let status = IssueStatus::parse(status)
+            .map_err(|error| ToolFailure::Invalid(format!("\"status\": {error}")))?;
+        body["status"] = json!(status.as_str());
+    }
+    if let Some(bot) = args.maybe("bot")? {
+        body["bot"] = json!(bot);
+    }
+    if let Some(ticket) = args.maybe("external_ticket")? {
+        body["external_ticket"] = json!(ticket);
+    }
+    post(client, &format!("/projects/{project}/issues"), body)
+}
+
+fn issues_list_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "status": choice("Only issues in this status.", &["todo", "in_progress", "in_review", "done", "canceled"]),
+        }),
+        &["project"],
+    )
+}
+
+fn issues_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "status"])?;
+    let project = args.id("project")?;
+    let wanted = match args.maybe("status")? {
+        Some(status) => Some(
+            IssueStatus::parse(status)
+                .map_err(|error| ToolFailure::Invalid(format!("\"status\": {error}")))?,
+        ),
+        None => None,
+    };
+    let mut listing = get(client, &format!("/projects/{project}/issues"))?;
+    if let Some(wanted) = wanted {
+        let kept: Vec<Value> = listing["issues"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|issue| issue["status"].as_str() == Some(wanted.as_str()))
+            .collect();
+        listing["issues"] = json!(kept);
+    }
+    Ok(listing)
+}
+
+fn issues_get_schema() -> Value {
+    object(
+        json!({ "project": string(PROJECT), "issue": string(ISSUE) }),
+        &["project", "issue"],
+    )
+}
+
+fn issues_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "issue"])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    get(client, &format!("/projects/{project}/issues/{issue}"))
+}
+
+fn issues_set_status_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "issue": string(ISSUE),
+            "status": choice("The new status.", &["todo", "in_progress", "in_review", "done", "canceled"]),
+        }),
+        &["project", "issue", "status"],
+    )
+}
+
+fn issues_set_status(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "issue", "status"])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    let status = IssueStatus::parse(args.text("status")?)
+        .map_err(|error| ToolFailure::Invalid(format!("\"status\": {error}")))?;
+    post(
+        client,
+        &format!("/projects/{project}/issues/{issue}/status"),
+        json!({ "status": status.as_str() }),
+    )
+}
+
+fn issues_assign_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "issue": string(ISSUE),
+            "bot": string("Bot id to assign the issue to. It must be allowed to act in the project."),
+        }),
+        &["project", "issue", "bot"],
+    )
+}
+
+fn issues_assign(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "issue", "bot"])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    let bot = args.id("bot")?;
+    post(
+        client,
+        &format!("/projects/{project}/issues/{issue}/assign"),
+        json!({ "bot": bot }),
+    )
+}
+
+fn issues_link_pull_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "issue": string(ISSUE),
+            "url": string("Pull request URL to link to the issue."),
+        }),
+        &["project", "issue", "url"],
+    )
+}
+
+fn issues_link_pull(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "issue", "url"])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    post(
+        client,
+        &format!("/projects/{project}/issues/{issue}/pull"),
+        json!({ "url": args.text("url")? }),
+    )
+}
+
+fn issues_comment_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "issue": string(ISSUE),
+            "bot": string("Bot that writes the comment. It must be allowed to act in the project."),
+            "body": string("The comment's text."),
+        }),
+        &["project", "issue", "bot", "body"],
+    )
+}
+
+fn issues_comment(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "issue", "bot", "body"])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    let bot = args.id("bot")?;
+    post(
+        client,
+        &format!("/projects/{project}/issues/{issue}/comments"),
+        json!({ "bot": bot, "body": args.text("body")? }),
+    )
+}
+
+// --- bots -------------------------------------------------------------------
+
+fn bots_list_schema() -> Value {
+    object(json!({}), &[])
+}
+
+fn bots_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[])?;
+    get(client, "/bots")
+}
+
+fn bots_get_schema() -> Value {
+    object(json!({ "bot": string(BOT) }), &["bot"])
+}
+
+fn bots_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot"])?;
+    let bot = args.id("bot")?;
+    get(client, &format!("/bots/{bot}"))
+}
+
+fn bots_rules_schema() -> Value {
+    object(
+        json!({
+            "bot": string(BOT),
+            "project": string("Project id to read the bot's rules for. Omit for its own rules only."),
+        }),
+        &["bot"],
+    )
+}
+
+fn bots_rules(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "project"])?;
+    let bot = args.id("bot")?;
+    post(
+        client,
+        &format!("/bots/{bot}/rules"),
+        json!({ "project": args.maybe("project")? }),
+    )
+}
+
+fn bots_threads_schema() -> Value {
+    object(json!({ "bot": string(BOT) }), &["bot"])
+}
+
+fn bots_threads(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot"])?;
+    let bot = args.id("bot")?;
+    get(client, &format!("/bots/{bot}/threads"))
+}
+
+fn bots_thread_start_schema() -> Value {
+    object(
+        json!({
+            "bot": string(BOT),
+            "project": string("Project the new thread runs in. Omit for a thread about no project."),
+        }),
+        &["bot"],
+    )
+}
+
+fn bots_thread_start(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "project"])?;
+    let bot = args.id("bot")?;
+    post(
+        client,
+        &format!("/bots/{bot}/threads"),
+        json!({ "project": args.maybe("project")? }),
+    )
+}
+
+fn bots_thread_get_schema() -> Value {
+    object(json!({ "bot": string(BOT), "thread": string(THREAD) }), &["bot", "thread"])
+}
+
+fn bots_thread_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "thread"])?;
+    let bot = args.id("bot")?;
+    let thread = args.id("thread")?;
+    get(client, &format!("/bots/{bot}/threads/{thread}"))
+}
+
+fn bots_thread_live_schema() -> Value {
+    object(json!({ "bot": string(BOT), "thread": string(THREAD) }), &["bot", "thread"])
+}
+
+fn bots_thread_live(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "thread"])?;
+    let bot = args.id("bot")?;
+    let thread = args.id("thread")?;
+    get(client, &format!("/bots/{bot}/threads/{thread}/live"))
+}
+
+fn bots_say_schema() -> Value {
+    object(
+        json!({
+            "bot": string(BOT),
+            "thread": string(THREAD),
+            "text": string("What to say to the bot in this thread."),
+        }),
+        &["bot", "thread", "text"],
+    )
+}
+
+fn bots_say(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "thread", "text"])?;
+    let bot = args.id("bot")?;
+    let thread = args.id("thread")?;
+    post(
+        client,
+        &format!("/bots/{bot}/threads/{thread}/messages"),
+        json!({ "text": args.text("text")? }),
+    )
+}
+
+// --- dispatches -------------------------------------------------------------
+
+fn dispatches_file_schema() -> Value {
+    object(
+        json!({
+            "bot": string("Bot that executes the dispatch. It must be allowed to act in the project."),
+            "project": string(PROJECT),
+            "instruction": string("What the bot is to do. It runs in the background, in an isolated worktree, and it cannot ask questions mid-work."),
+            "thread": string("Optional thread the bot journals the dispatch into. Defaults to its thread in this project."),
+            "issue": string("Optional issue id the dispatch works; the issue is assigned to the executing bot and moved to in_progress."),
+        }),
+        &["bot", "project", "instruction"],
+    )
+}
+
+fn dispatches_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["bot", "project", "instruction", "thread", "issue"])?;
+    let bot = args.id("bot")?;
+    let project = args.id("project")?;
+    let instruction = args.text("instruction")?;
+    let mut body = json!({ "bot": bot, "project": project, "instruction": instruction });
+    if let Some(thread) = args.maybe("thread")? {
+        body["thread"] = json!(thread);
+    }
+    if let Some(issue) = args.maybe("issue")? {
+        body["issue"] = json!(issue);
+    }
+    post(client, "/dispatches", body)
+}
+
+fn dispatches_get_schema() -> Value {
+    object(json!({ "dispatch": string(DISPATCH) }), &["dispatch"])
+}
+
+fn dispatches_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch"])?;
+    let dispatch = args.id("dispatch")?;
+    get(client, &format!("/dispatches/{dispatch}"))
+}
+
+fn dispatches_list_schema() -> Value {
+    object(
+        json!({
+            "project": string("Only dispatches in this project."),
+            "bot": string("Only dispatches executed by this bot."),
+            "thread": string("Only dispatches tied to this thread."),
+            "state": choice("Only dispatches in this state.", &["queued", "running", "settled", "failed", "cancelled"]),
+        }),
+        &[],
+    )
+}
+
+fn dispatches_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "bot", "thread", "state"])?;
+    let project = args.maybe("project")?.map(str::to_string);
+    let bot = args.maybe("bot")?.map(str::to_string);
+    let thread = args.maybe("thread")?.map(str::to_string);
+    let state = match args.maybe("state")? {
+        Some(state) => Some(DispatchState::parse(state).ok_or_else(|| {
+            ToolFailure::Invalid(format!(
+                "\"state\" must be queued, running, settled, failed or cancelled, not {state:?}"
+            ))
+        })?),
+        None => None,
+    };
+    let listing = get(client, "/dispatches")?;
+    let kept: Vec<Value> = listing["dispatches"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| project.as_deref().is_none_or(|id| row["project"].as_str() == Some(id)))
+        .filter(|row| bot.as_deref().is_none_or(|id| row["bot"].as_str() == Some(id)))
+        .filter(|row| thread.as_deref().is_none_or(|id| row["thread"].as_str() == Some(id)))
+        .filter(|row| state.is_none_or(|state| row["state"].as_str() == Some(state.as_str())))
+        .collect();
+    Ok(json!({ "dispatches": kept }))
+}
+
+fn dispatches_steer_schema() -> Value {
+    object(
+        json!({
+            "dispatch": string(DISPATCH),
+            "text": string("What to tell the running dispatch."),
+        }),
+        &["dispatch", "text"],
+    )
+}
+
+fn dispatches_steer(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch", "text"])?;
+    let dispatch = args.id("dispatch")?;
+    post(
+        client,
+        &format!("/dispatches/{dispatch}/steer"),
+        json!({ "text": args.text("text")? }),
+    )
+}
+
+fn dispatches_cancel_schema() -> Value {
+    object(
+        json!({
+            "dispatch": string(DISPATCH),
+            "reason": string("Why it was stopped. Recorded on the dispatch."),
+        }),
+        &["dispatch"],
+    )
+}
+
+fn dispatches_cancel(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch", "reason"])?;
+    let dispatch = args.id("dispatch")?;
+    post(
+        client,
+        &format!("/dispatches/{dispatch}/cancel"),
+        json!({ "reason": args.maybe("reason")?.unwrap_or("") }),
+    )
+}
+
+fn dispatches_land_schema() -> Value {
+    object(
+        json!({
+            "dispatch": string(DISPATCH),
+            "as": choice("How to land it: \"apply\" copies the branch's changes into the project folder; \"pull\" pushes the branch and opens a draft pull request through the machine's gh login. Neither merges anything.", &["apply", "pull"]),
+        }),
+        &["dispatch", "as"],
+    )
+}
+
+fn dispatches_land(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch", "as"])?;
+    let dispatch = args.id("dispatch")?;
+    let path = match args.text("as")? {
+        "apply" => format!("/dispatches/{dispatch}/apply"),
+        "pull" => format!("/dispatches/{dispatch}/pull"),
+        other => {
+            return Err(ToolFailure::Invalid(format!(
+                "\"as\" must be \"apply\" or \"pull\", not {other:?}"
+            )));
+        }
+    };
+    post(client, &path, json!({}))
+}
+
+fn dispatches_files_schema() -> Value {
+    object(json!({ "dispatch": string(DISPATCH) }), &["dispatch"])
+}
+
+fn dispatches_files(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch"])?;
+    let dispatch = args.id("dispatch")?;
+    get(client, &format!("/dispatches/{dispatch}/files"))
+}
+
+fn dispatches_diff_schema() -> Value {
+    object(json!({ "dispatch": string(DISPATCH) }), &["dispatch"])
+}
+
+fn dispatches_diff(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch"])?;
+    let dispatch = args.id("dispatch")?;
+    get(client, &format!("/dispatches/{dispatch}/diff"))
+}
+
+// --- asks -------------------------------------------------------------------
+
+fn asks_list_schema() -> Value {
+    object(json!({}), &[])
+}
+
+fn asks_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[])?;
+    get(client, "/asks")
+}
+
+fn asks_answer_schema() -> Value {
+    object(
+        json!({
+            "ask": string("Ask id."),
+            "answer": string("The answer. Accept or Decline for a bot-proposal ask; otherwise the answer the question asks for."),
+        }),
+        &["ask", "answer"],
+    )
+}
+
+fn asks_answer(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["ask", "answer"])?;
+    let ask = args.id("ask")?;
+    post(
+        client,
+        &format!("/asks/{ask}/answer"),
+        json!({ "answer": args.text("answer")? }),
+    )
+}
+
+fn asks_decline_schema() -> Value {
+    object(json!({ "ask": string("Ask id.") }), &["ask"])
+}
+
+fn asks_decline(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["ask"])?;
+    let ask = args.id("ask")?;
+    post(
+        client,
+        &format!("/asks/{ask}/answer"),
+        json!({ "decline": true }),
+    )
+}
+
+// --- routines ---------------------------------------------------------------
+
+fn routines_list_schema() -> Value {
+    object(json!({ "project": string(PROJECT) }), &["project"])
+}
+
+fn routines_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project"])?;
+    let project = args.id("project")?;
+    get(client, &format!("/projects/{project}/routines"))
+}
+
+fn routines_create_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "name": string("Name of the routine. A routine with the same name is replaced."),
+            "every_secs": positive("How often it fires, in seconds."),
+            "prompt": string("What the routine asks the bot when it fires."),
+        }),
+        &["project", "name", "every_secs", "prompt"],
+    )
+}
+
+fn routines_create(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "name", "every_secs", "prompt"])?;
+    let project = args.id("project")?;
+    post(
+        client,
+        &format!("/projects/{project}/routines"),
+        json!({
+            "name": args.text("name")?,
+            "every_secs": args.uint("every_secs")?,
+            "prompt": args.text("prompt")?,
+        }),
+    )
+}
+
+fn routines_get_schema() -> Value {
+    object(
+        json!({ "project": string(PROJECT), "name": string("Name of the routine.") }),
+        &["project", "name"],
+    )
+}
+
+fn routines_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "name"])?;
+    let project = args.id("project")?;
+    let name = args.text("name")?;
+    let listing = get(client, &format!("/projects/{project}/routines"))?;
+    listing["routines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|routine| routine["name"].as_str() == Some(name))
+        .cloned()
+        .ok_or_else(|| ToolFailure::Missing {
+            kind: "not_found",
+            message: format!("no routine named {name:?} in project {project}"),
+        })
+}
+
+// --- plans (read only) ------------------------------------------------------
+
+fn plans_list_schema() -> Value {
+    object(json!({ "project": string(PROJECT) }), &["project"])
+}
+
+fn plans_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project"])?;
+    let project = args.id("project")?;
+    get(client, &format!("/projects/{project}/plans"))
+}
+
+fn plans_get_schema() -> Value {
+    object(
+        json!({ "project": string(PROJECT), "plan": string("Plan id.") }),
+        &["project", "plan"],
+    )
+}
+
+fn plans_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "plan"])?;
+    let project = args.id("project")?;
+    let plan = args.id("plan")?;
+    get(client, &format!("/projects/{project}/plans/{plan}"))
+}
+
+// --- home -------------------------------------------------------------------
+
+fn home_get_schema() -> Value {
+    object(json!({}), &[])
+}
+
+fn home_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[])?;
+    get(client, "/home")
+}
+
+// --- the table --------------------------------------------------------------
+
+pub static TOOLS: &[Tool] = &[
+    Tool {
+        name: "projects_list",
+        description: "List every project with its bots, threads and folder roots.",
+        schema: projects_list_schema,
+        call: projects_list,
+    },
+    Tool {
+        name: "projects_create",
+        description: "Create a project from a local folder or by cloning a GitHub repository. Its own bot and thread are created with it. Fails if the folder overlaps an existing project.",
+        schema: projects_create_schema,
+        call: projects_create,
+    },
+    Tool {
+        name: "projects_get",
+        description: "Read one project: its name, folder roots, bots and their threads.",
+        schema: projects_get_schema,
+        call: projects_get,
+    },
+    Tool {
+        name: "issues_file",
+        description: "File an issue in a project. The bot that files it must be allowed to act in the project; it defaults to the project's own bot. The assignee starts empty.",
+        schema: issues_file_schema,
+        call: issues_file,
+    },
+    Tool {
+        name: "issues_list",
+        description: "List a project's issues, oldest first, optionally only those in one status.",
+        schema: issues_list_schema,
+        call: issues_list,
+    },
+    Tool {
+        name: "issues_get",
+        description: "Read one issue: its status, description, assignee, comments, linked pull request and open asks.",
+        schema: issues_get_schema,
+        call: issues_get,
+    },
+    Tool {
+        name: "issues_set_status",
+        description: "Move an issue to another status: todo, in_progress, in_review, done or canceled.",
+        schema: issues_set_status_schema,
+        call: issues_set_status,
+    },
+    Tool {
+        name: "issues_assign",
+        description: "Assign an issue to a bot that may act in its project.",
+        schema: issues_assign_schema,
+        call: issues_assign,
+    },
+    Tool {
+        name: "issues_link_pull",
+        description: "Record a pull request URL on an issue. Credentials in the URL are stripped.",
+        schema: issues_link_pull_schema,
+        call: issues_link_pull,
+    },
+    Tool {
+        name: "issues_comment",
+        description: "Add a comment to an issue as a bot that may act in its project.",
+        schema: issues_comment_schema,
+        call: issues_comment,
+    },
+    Tool {
+        name: "bots_list",
+        description: "List every bot: the root bot, each project's own bot and specialists, with their kind and catch-up line.",
+        schema: bots_list_schema,
+        call: bots_list,
+    },
+    Tool {
+        name: "bots_get",
+        description: "Read one bot with its threads, rules and dispatches.",
+        schema: bots_get_schema,
+        call: bots_get,
+    },
+    Tool {
+        name: "bots_rules",
+        description: "Read the rules a turn of this bot is built from: its scene, AGENTS.md, charter, rules, crew notes and the project's AGENTS.md files.",
+        schema: bots_rules_schema,
+        call: bots_rules,
+    },
+    Tool {
+        name: "bots_threads",
+        description: "List a bot's threads with the project each runs in and their engine session ids.",
+        schema: bots_threads_schema,
+        call: bots_threads,
+    },
+    Tool {
+        name: "bots_threads_start",
+        description: "Start a new thread for a bot, optionally in a project, and return its id and session id. A thread belongs to exactly one bot.",
+        schema: bots_thread_start_schema,
+        call: bots_thread_start,
+    },
+    Tool {
+        name: "bots_thread_get",
+        description: "Read a bot's thread: its entries (including dispatch journal entries), asks, cost and dispatches.",
+        schema: bots_thread_get_schema,
+        call: bots_thread_get,
+    },
+    Tool {
+        name: "bots_thread_live",
+        description: "Read what is happening in a bot's thread right now: its live view and the works in flight with their progress.",
+        schema: bots_thread_live_schema,
+        call: bots_thread_live,
+    },
+    Tool {
+        name: "bots_say",
+        description: "Say something to a bot in one of its threads and return when the turn settles, with its entries, asks and cost. This drives the engine directly and can take minutes.",
+        schema: bots_say_schema,
+        call: bots_say,
+    },
+    Tool {
+        name: "dispatches_file",
+        description: "File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person; questions it yields become asks once it settles. Returns the dispatch as it starts; poll dispatches_get for progress and the typed result.",
+        schema: dispatches_file_schema,
+        call: dispatches_file,
+    },
+    Tool {
+        name: "dispatches_get",
+        description: "Read one dispatch: its state, live progress (text and tools), typed result (summary, changed files, findings, questions, report path), branch, reason, cost, issue and pull request.",
+        schema: dispatches_get_schema,
+        call: dispatches_get,
+    },
+    Tool {
+        name: "dispatches_list",
+        description: "List dispatches, newest first, optionally filtered by project, bot, thread or state.",
+        schema: dispatches_list_schema,
+        call: dispatches_list,
+    },
+    Tool {
+        name: "dispatches_steer",
+        description: "Send a message to a running dispatch without stopping it.",
+        schema: dispatches_steer_schema,
+        call: dispatches_steer,
+    },
+    Tool {
+        name: "dispatches_cancel",
+        description: "Cancel a dispatch, recording why. A cancelled dispatch is not settled and cannot be landed.",
+        schema: dispatches_cancel_schema,
+        call: dispatches_cancel,
+    },
+    Tool {
+        name: "dispatches_land",
+        description: "Land a settled dispatch. \"apply\" copies the branch's changes into the project folder; \"pull\" pushes the branch and opens a draft pull request through the machine's gh login. This is the only call that lands anything; neither option merges or marks a pull request ready.",
+        schema: dispatches_land_schema,
+        call: dispatches_land,
+    },
+    Tool {
+        name: "dispatches_files",
+        description: "Read the paths a dispatch's branch changed against where it diverged (status, path, and the old path of a rename). Read-only.",
+        schema: dispatches_files_schema,
+        call: dispatches_files,
+    },
+    Tool {
+        name: "dispatches_diff",
+        description: "Read the unified diff of a dispatch's branch, capped at 512 KiB (the result says when it was truncated). Read-only.",
+        schema: dispatches_diff_schema,
+        call: dispatches_diff,
+    },
+    Tool {
+        name: "asks_list",
+        description: "List every ask still waiting on the person, across all bots and threads, with the bot, project and thread each lives in and any bot proposal it carries.",
+        schema: asks_list_schema,
+        call: asks_list,
+    },
+    Tool {
+        name: "asks_answer",
+        description: "Answer an ask. For a bot-proposal ask the answer is Accept or Decline; a proposal resolved as Accept creates the bot.",
+        schema: asks_answer_schema,
+        call: asks_answer,
+    },
+    Tool {
+        name: "asks_decline",
+        description: "Decline an ask, or turn down a bot proposal.",
+        schema: asks_decline_schema,
+        call: asks_decline,
+    },
+    Tool {
+        name: "routines_list",
+        description: "List a project's routines: what each prompts, how often it fires and whether it has run.",
+        schema: routines_list_schema,
+        call: routines_list,
+    },
+    Tool {
+        name: "routines_create",
+        description: "Add or replace a project routine that prompts its bot every N seconds.",
+        schema: routines_create_schema,
+        call: routines_create,
+    },
+    Tool {
+        name: "routines_get",
+        description: "Read one routine of a project by name.",
+        schema: routines_get_schema,
+        call: routines_get,
+    },
+    Tool {
+        name: "plans_list",
+        description: "List a project's plans (read-only).",
+        schema: plans_list_schema,
+        call: plans_list,
+    },
+    Tool {
+        name: "plans_get",
+        description: "Read one plan with its versions, gate and annotations (read-only).",
+        schema: plans_get_schema,
+        call: plans_get,
+    },
+    Tool {
+        name: "home_get",
+        description: "Read home: what needs the person (open asks and bot proposals), what changed (bots, dispatches, plans), and every thread with its status.",
+        schema: home_get_schema,
+        call: home_get,
+    },
+];

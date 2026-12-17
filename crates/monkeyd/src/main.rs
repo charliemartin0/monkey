@@ -43,10 +43,16 @@ Usage:
   monkeyd [--state DIR] config image set --base-url URL --model NAME [--key-file FILE]
   monkeyd [--state DIR] config image show
   monkeyd [--state DIR] config image off
+  monkeyd [--state DIR] mcp
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
 The daemon listens on <state>/monkey.sock.
+
+`mcp` speaks the Model Context Protocol on stdin and stdout, newline-delimited
+JSON-RPC 2.0, as a thin adapter over the same daemon socket. It owns no state
+and never starts the daemon: if monkeyd is not running, tools answer with a
+typed error saying so.
 ";
 
 fn main() -> ExitCode {
@@ -75,6 +81,14 @@ fn run() -> Result<(), String> {
     }
 
     let state = state.unwrap_or_else(default_state_root);
+    // The MCP server never opens the store: it only talks to the daemon, and it
+    // must not create or upgrade a state root to answer a tool call.
+    if words.first().map(String::as_str) == Some("mcp") {
+        if words.len() > 1 {
+            return Err("usage: monkeyd [--state DIR] mcp".into());
+        }
+        return monkeyd::mcp::serve(&state).map_err(|error| error.to_string());
+    }
     let store = FsStore::open(&state).map_err(|error| error.to_string())?;
     let client = Client::new(store.socket_path());
 

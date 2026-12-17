@@ -71,3 +71,9 @@ pub fn socket_for(state_root: &Path) -> PathBuf {
         .map(|store| store.socket_path())
         .unwrap_or_else(|_| state_root.join("monkey.sock"))
 }
+
+/// The same path without opening the store: a client that must not write to the
+/// state root, and must not create it, still knows where the daemon listens.
+pub fn socket_in(state_root: &Path) -> PathBuf {
+    state_root.join("monkey.sock")
+}
