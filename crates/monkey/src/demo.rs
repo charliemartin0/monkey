@@ -2106,6 +2106,136 @@ pub fn reply_settled_scene(state: &mut State) {
     }
 }
 
+
+/// FIXTURE DATA, not the daemon: a unified diff across three files with a long hunk whose
+/// leading, middle and trailing context runs fold, a whitespace-only change beside a real one,
+/// a second hunk separated by omitted lines, a new file and a small edit.
+pub const DIFF_FIXTURE_PATCH: &str = r##"diff --git a/crates/monkey/src/diff.rs b/crates/monkey/src/diff.rs
+index 1c4b6a0..e8f2d31 100644
+--- a/crates/monkey/src/diff.rs
++++ b/crates/monkey/src/diff.rs
+@@ -10,28 +10,29 @@ impl DiffState {
+ //! The diff viewer: a self-contained window component for unified patches.
+ //!
+ //! The module owns its own parsing, view state and Rune layout so a dispatch
+ //! result or a pull request can drop it in later without touching the transcript.
+ //! It parses git-style unified diffs into files, hunks and lines; renders
+ //! unified or side-by-side rows; folds long context runs that can be opened a
+ //! step at a time; can hide whitespace-only changes; and reports file and
+ //! change statistics, binary files and empty diffs.
+-    let mut parts = raw.split(',');
+-    let start = parts.next()?.trim().parse().ok()?;
++    let mut parts = raw.split(",");
++    let start = parts.next()?.trim().parse::<u32>().ok()?;
++    let count = parts.next().map(|v| v.trim().parse().ok()).transpose()?;
+     // The first number is the start line, the second the count.
+     // A range without a comma means one line.
+     if raw.is_empty() {
+         return None;
+     }
+     let text = raw.trim();
+     let (start, count) = text.split_once(',')?;
+     Some((start.parse().ok()?, count.parse().ok()?))
+ }
+-    let ready = true;
+-    let count = files.len();
++  let ready = true;
++    let count = state.doc.files.len();
+
+ /// The header as a patch writes it.
+ pub fn header(&self) -> String {
+     let range = |start: u32, count: u32| {
+         if count == 1 { format!("{start}") } else { format!("{start},{count}") }
+     };
+     format!("@@ -{range} +{range} @@")
+@@ -44,8 +45,8 @@ fn draw(part: &PartView, key: &str) -> El {
+ fn draw(part: &PartView, key: &str) -> El {
+     draw_in(part, key, theme::BODY)
+ }
+-
++    let pane = diff_pane::<S>(s, diff);
+
+ /// One plain line of prose, wrapped.
+ fn prose_line(key: &str, line: &str) -> El {
+     text(line).key(key).w_full()
+diff --git a/crates/monkey/src/theme.rs b/crates/monkey/src/theme.rs
+index 2222222..3333333 100644
+--- a/crates/monkey/src/theme.rs
++++ b/crates/monkey/src/theme.rs
+@@ -119,5 +119,6 @@ pub fn line() -> Color {
+     Color::WHITE.alpha(0.08)
+ }
+
++/// Additions use a quiet cream wash.
+ pub fn ground() -> Color {
+     ink("#17191C")
+diff --git a/docs/diff-viewer.md b/docs/diff-viewer.md
+new file mode 100644
+index 0000000..4444444
+--- /dev/null
++++ b/docs/diff-viewer.md
+@@ -0,0 +1,4 @@
++# Diff viewer
++
++Unified and side-by-side views over one virtualized row list.
++Context folds open with the lines the diff carries.
+"##;
+
+/// FIXTURE DATA: binary content and a mode-only change, appended to the main fixture and
+/// marked truncated to show the large-diff notice honestly.
+const DIFF_FIXTURE_EXTRA: &str = r##"diff --git a/assets/mark.png b/assets/mark.png
+index 1111111..2222222 100644
+Binary files a/assets/mark.png and b/assets/mark.png differ
+diff --git a/scripts/deploy.sh b/scripts/deploy.sh
+old mode 100644
+new mode 100755
+"##;
+
+/// The fixture document the diff scenes share.
+pub fn diff_fixture_doc() -> crate::diff::DiffDoc {
+    crate::diff::DiffDoc::parse(DIFF_FIXTURE_PATCH)
+}
+
+fn diff_fixture(state: &mut State, doc: crate::diff::DiffDoc) -> &mut crate::diff::DiffState {
+    state.rail_open = false;
+    state.diff_fixture = Some(crate::diff::DiffState::new(doc));
+    state.diff_fixture.as_mut().expect("the diff fixture is installed")
+}
+
+/// FIXTURE DATA: the diff viewer on its fixture route, unified view.
+pub fn diff_unified_fixture_scene(state: &mut State) {
+    diff_fixture(state, diff_fixture_doc());
+}
+
+/// FIXTURE DATA: the same diff in side-by-side view.
+pub fn diff_side_by_side_fixture_scene(state: &mut State) {
+    diff_fixture(state, diff_fixture_doc()).set_mode(crate::diff::DiffMode::SideBySide);
+}
+
+/// FIXTURE DATA: every folded context run in the first hunk opened a step at a time.
+pub fn diff_context_expanded_fixture_scene(state: &mut State) {
+    let diff = diff_fixture(state, diff_fixture_doc());
+    for start in [0usize, 16, 29] {
+        diff.reveal_gap(0, 0, start, crate::diff::CONTEXT_STEP);
+    }
+}
+
+/// FIXTURE DATA: the whitespace toggle on, so the edge-whitespace pair is ignored.
+pub fn diff_whitespace_fixture_scene(state: &mut State) {
+    diff_fixture(state, diff_fixture_doc()).set_ignore_whitespace(true);
+}
+
+/// FIXTURE DATA: an empty diff, the honest clean state.
+pub fn diff_empty_fixture_scene(state: &mut State) {
+    diff_fixture(state, crate::diff::DiffDoc::parse(""));
+}
+
+/// FIXTURE DATA: a truncated large diff carrying a binary file and a mode-only change.
+pub fn diff_states_fixture_scene(state: &mut State) {
+    let text = format!("{DIFF_FIXTURE_PATCH}{DIFF_FIXTURE_EXTRA}");
+    diff_fixture(state, crate::diff::DiffDoc::parse_read(&text, true));
+}
+
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.
 #[derive(Default)]
 pub struct DemoBackend {

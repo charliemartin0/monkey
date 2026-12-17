@@ -36,6 +36,34 @@ opencode — virtualized session timeline (design donor, anomalyco/opencode)
     CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
     OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+opencode — diff viewer (design donor, anomalyco/opencode)
+  MIT, © 2025 opencode
+  https://github.com/anomalyco/opencode
+  Pinned to commit 0b1f2b72e533e65087244c271fa2ddc9c85b8d07
+  ("chore(desktop): bump rune pin to 50d98e7cd5 (#72387)").
+  The viewer's approach — a flattened list of keyed diff rows virtualized with Rune's own
+  `El::virtual_rows`, unified and side-by-side modes, per-file headers with add/delete counts,
+  folded context rows that open a step at a time, and explicit binary/empty notes — was read
+  from packages/desktop/crates/opencode-code-view/src/diff/ (mod.rs, state.rs, view.rs,
+  overview/) and packages/tui/src/feature-plugins/system/diff-viewer.tsx, then reimplemented
+  for Monkey in crates/monkey/src/diff.rs. No opencode source code is vendored or copied; the
+  parser, view state and Rune layout are Monkey's own.
+  MIT license:
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify,
+    merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to the following
+    conditions:
+    The above copyright notice and this permission notice shall be included in all copies
+    or substantial portions of the Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+    HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+    CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+    OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 Apache-2.0 NOTICE obligations
   None: no Apache-2.0 code is vendored, and omp is invoked as a separate process
   through its documented protocol, not copied into this tree.

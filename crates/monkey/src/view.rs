@@ -768,6 +768,9 @@ fn mark_page() -> El {
 /// The page: what needs the person, a captain's conversation, or one of the issues that
 /// captain filed.
 fn page(s: &State) -> El {
+    if s.diff_fixture.is_some() {
+        return crate::diff::view_for(s);
+    }
     match &s.page {
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
