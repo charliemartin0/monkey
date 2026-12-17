@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use monkey_app::{Landing, LandingError, OpenedPull};
+use monkey_app::{ChangedPath, DIFF_LIMIT, DiffRead, Landing, LandingError, OpenedPull};
 use serde_json::Value;
 
 pub struct GitLanding;
@@ -90,7 +90,55 @@ impl Landing for GitLanding {
         }
         pull_from_url(&stdout(&output))
     }
+
+    fn changes(&self, roots: &[String], branch: &str) -> Result<Vec<ChangedPath>, LandingError> {
+        let root = git_root(roots)?;
+        check_branch(branch)?;
+        ensure_branch(&root, branch)?;
+        let base = merge_base(&root, branch)?;
+        let changes = diff_name_status(&root, &base, branch)?;
+        Ok(changes
+            .into_iter()
+            .map(|change| ChangedPath {
+                status: change.word(),
+                from: change.from,
+                path: change.path,
+            })
+            .collect())
+    }
+
+    fn diff(&self, roots: &[String], branch: &str) -> Result<DiffRead, LandingError> {
+        let root = git_root(roots)?;
+        check_branch(branch)?;
+        ensure_branch(&root, branch)?;
+        let base = merge_base(&root, branch)?;
+        let output = git(
+            &root,
+            &["diff", "--no-color", "--no-ext-diff", &base, branch],
+        )?;
+        if !output.status.success() {
+            return Err(LandingError::Refused(format!(
+                "cannot read what {branch} changed: {}",
+                redact(&stderr(&output))
+            )));
+        }
+        let bytes = output.stdout;
+        let truncated = bytes.len() > DIFF_LIMIT;
+        let end = bytes.len().min(DIFF_LIMIT);
+        Ok(DiffRead {
+            text: String::from_utf8_lossy(&bytes[..end]).to_string(),
+            truncated,
+        })
+    }
+
+    fn base(&self, roots: &[String], branch: &str) -> Result<String, LandingError> {
+        let root = git_root(roots)?;
+        check_branch(branch)?;
+        ensure_branch(&root, branch)?;
+        merge_base(&root, branch)
+    }
 }
+
 
 fn git_root(roots: &[String]) -> Result<PathBuf, LandingError> {
     let mut tried = Vec::new();
@@ -152,12 +200,33 @@ fn merge_base(root: &Path, branch: &str) -> Result<String, LandingError> {
 
 #[derive(Debug)]
 struct Change {
+    /// The git status letter(s): M, A, D, R100, C075, T.
+    status: String,
+    /// The path the branch has: the new name of a rename or copy.
+    path: String,
+    /// The old name of a rename or copy.
+    from: Option<String>,
     /// Paths the branch touches: the new name, and the old name of a rename.
     paths: Vec<String>,
     /// The path to write from the branch. None when the branch deleted it.
     write: Option<String>,
     /// A path the branch no longer has, to remove from the project folder.
     remove: Option<String>,
+}
+
+impl Change {
+    /// The status as a word a reader understands.
+    fn word(&self) -> String {
+        match self.status.chars().next().unwrap_or_default() {
+            'A' => "added".to_string(),
+            'M' => "modified".to_string(),
+            'D' => "deleted".to_string(),
+            'R' => "renamed".to_string(),
+            'C' => "copied".to_string(),
+            'T' => "type-changed".to_string(),
+            _ => self.status.to_lowercase(),
+        }
+    }
 }
 
 fn diff_name_status(root: &Path, base: &str, branch: &str) -> Result<Vec<Change>, LandingError> {
@@ -190,18 +259,27 @@ fn parse_name_status(bytes: &[u8]) -> Result<Vec<Change>, String> {
             rest = after;
             let second = path_of(second)?;
             changes.push(Change {
+                status,
+                path: second.clone(),
+                from: Some(first.clone()),
                 paths: vec![first.clone(), second.clone()],
                 write: Some(second),
                 remove: Some(first),
             });
         } else if status.starts_with('D') {
             changes.push(Change {
+                status,
+                path: first.clone(),
+                from: None,
                 paths: vec![first.clone()],
                 write: None,
                 remove: Some(first),
             });
         } else {
             changes.push(Change {
+                status,
+                path: first.clone(),
+                from: None,
                 paths: vec![first.clone()],
                 write: Some(first),
                 remove: None,

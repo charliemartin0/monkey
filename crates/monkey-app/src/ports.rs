@@ -566,6 +566,25 @@ pub struct OpenedPull {
     pub number: u64,
 }
 
+/// One path a dispatch's branch changed, as git reports it against the base
+/// the branch diverged from. `from` is the old name of a rename or copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedPath {
+    pub status: String,
+    pub path: String,
+    pub from: Option<String>,
+}
+
+/// A branch's unified diff, cut at [`DIFF_LIMIT`] bytes when it is longer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRead {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// The most of a diff any reader is handed.
+pub const DIFF_LIMIT: usize = 512 * 1024;
+
 /// Copying a dispatch's branch into the project folder, or opening a draft
 /// from it. The use case decides whether that is allowed; this only does the
 /// git work, and it never marks a pull request ready or merges one.
@@ -585,6 +604,13 @@ pub trait Landing: Send + Sync {
         title: &str,
         body: &str,
     ) -> Result<OpenedPull, LandingError>;
+    /// The paths `branch` changed since it diverged from the project's HEAD.
+    /// Reads only: nothing is copied, pushed or committed.
+    fn changes(&self, roots: &[String], branch: &str) -> Result<Vec<ChangedPath>, LandingError>;
+    /// The unified diff of those changes, capped at [`DIFF_LIMIT`] bytes.
+    fn diff(&self, roots: &[String], branch: &str) -> Result<DiffRead, LandingError>;
+    /// Where `branch` diverged from the project's HEAD. Reads only.
+    fn base(&self, roots: &[String], branch: &str) -> Result<String, LandingError>;
 }
 
 /// Why a landing did not happen. The dispatch record is unchanged.

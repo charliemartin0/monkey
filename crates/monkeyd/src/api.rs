@@ -253,6 +253,33 @@ impl Api {
                 )?;
                 Ok(Response::ok(&self.dispatch_json(&landed)))
             }
+            // What a dispatch's branch changed, for a reader deciding whether
+            // to land it. Reads only: nothing is copied, pushed or committed.
+            ("GET", ["dispatches", dispatch, "files"]) => {
+                let read =
+                    use_cases::dispatch_changes(self.store(), &crate::landing::GitLanding, dispatch)?;
+                Ok(Response::ok(&json!({
+                    "dispatch": read.dispatch.id().as_str(),
+                    "branch": read.branch,
+                    "base": read.base,
+                    "changes": read.changes.iter().map(|change| json!({
+                        "status": change.status,
+                        "path": change.path,
+                        "from": change.from,
+                    })).collect::<Vec<_>>(),
+                })))
+            }
+            ("GET", ["dispatches", dispatch, "diff"]) => {
+                let read =
+                    use_cases::dispatch_diff(self.store(), &crate::landing::GitLanding, dispatch)?;
+                Ok(Response::ok(&json!({
+                    "dispatch": read.dispatch.id().as_str(),
+                    "branch": read.branch,
+                    "base": read.base,
+                    "diff": read.text,
+                    "truncated": read.truncated,
+                })))
+            }
 
             // --- bots -----------------------------------------------------
             ("GET", ["bots"]) => {
@@ -644,6 +671,11 @@ impl Api {
             ("POST", ["projects", id, "issues", issue, "pull"]) => {
                 let url = field(&request.body, "url")?;
                 let issue = use_cases::link_issue_pull_request(self.store(), id, issue, &url)?;
+                Ok(Response::ok(&one_issue_json(self.store(), &issue)?))
+            }
+            ("POST", ["projects", id, "issues", issue, "assign"]) => {
+                let bot = field(&request.body, "bot")?;
+                let issue = use_cases::assign_issue(self.store(), id, issue, &bot)?;
                 Ok(Response::ok(&one_issue_json(self.store(), &issue)?))
             }
 
