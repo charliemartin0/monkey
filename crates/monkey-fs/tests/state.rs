@@ -287,7 +287,7 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
 #[test]
 fn concurrent_idempotent_appends_write_one_entry() {
     let tmp = TempDir::new().unwrap();
-    let store = FsStore::open(&tmp.path().join("state")).unwrap();
+    let store = FsStore::open(tmp.path().join("state")).unwrap();
     let made = created(&store, &tmp, "once");
     let entry = Entry::new(id("same-report"), FixedClock.now(), Role::Routine, "report").unwrap();
     std::thread::scope(|scope| {
