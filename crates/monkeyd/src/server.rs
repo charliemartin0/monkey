@@ -103,6 +103,8 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     ));
     dispatches.bind_live(Arc::clone(&live));
     binding.set_dispatches(&dispatches);
+    let github: Arc<dyn monkey_app::GitHub> = Arc::new(crate::github::GhCli::new());
+    binding.set_github(Arc::clone(&github));
 
     // A turn the previous daemon left in flight is closed before anyone can read
     // the transcript, and the engine is asked what it was doing when it stopped.
@@ -148,6 +150,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         live,
         dispatches,
         image: Arc::new(crate::image::Images::new(state_root)),
+        github,
     });
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {

@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod dispatch;
 pub mod engine;
+pub mod github;
 pub mod http;
 pub mod image;
 pub mod landing;

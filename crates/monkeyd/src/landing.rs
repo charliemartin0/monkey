@@ -490,7 +490,7 @@ fn stderr(output: &Output) -> String {
 
 /// Strips credentials from a git or gh error before it is returned. A token in
 /// a remote url, or a `ghp_` / `github_pat_` value, must not leave this process.
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let mut text = redact_urls(text);
     for prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
         while let Some(start) = text.find(prefix) {

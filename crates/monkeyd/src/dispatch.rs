@@ -112,6 +112,10 @@ impl Dispatches {
         )
     }
 
+    pub fn store(&self) -> &Arc<FsStore> {
+        &self.store
+    }
+
     pub fn running(&self) -> usize {
         self.starting.load(Ordering::SeqCst)
             + self.runs.lock().expect("dispatch lock poisoned").len()

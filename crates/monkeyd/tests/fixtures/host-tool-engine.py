@@ -13,7 +13,12 @@ for line in sys.stdin:
     kind = command["type"]
     if kind == "set_host_tools":
         tools = command["tools"]
-        ok = {tool["name"] for tool in tools} == {"monkey.dispatch", "monkey.propose_bot", "monkey.file_issue", "monkey.comment_issue", "monkey.report_parent"} and all(tool["loadMode"] == "essential" for tool in tools)
+        expected = {
+            "monkey.dispatch", "monkey.propose_bot", "monkey.file_issue", "monkey.comment_issue",
+            "monkey.report_parent", "monkey.pr_get", "monkey.pr_checks", "monkey.pr_comments",
+            "monkey.pr_create", "monkey.pr_comment", "monkey.pr_edit",
+        }
+        ok = {tool["name"] for tool in tools} == expected and all(tool["loadMode"] == "essential" for tool in tools)
         send({"type": "response", "id": command["id"], "command": kind, "success": ok, "data": {}})
     elif kind == "prompt":
         message = command["message"]

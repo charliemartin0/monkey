@@ -45,6 +45,7 @@ pub struct Binding {
     version: RwLock<VersionStatus>,
     pub activity: RwLock<()>,
     dispatches: RwLock<Weak<crate::dispatch::Dispatches>>,
+    github: RwLock<Option<Arc<dyn monkey_app::GitHub>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +78,7 @@ impl Binding {
             version: RwLock::new(version),
             activity: RwLock::new(()),
             dispatches: RwLock::new(Weak::new()),
+            github: RwLock::new(None),
         }
     }
 
@@ -85,6 +87,10 @@ impl Binding {
             .dispatches
             .write()
             .expect("dispatch binding lock poisoned") = Arc::downgrade(dispatches);
+    }
+
+    pub fn set_github(&self, github: Arc<dyn monkey_app::GitHub>) {
+        *self.github.write().expect("github binding lock poisoned") = Some(github);
     }
 
     pub fn version(&self) -> VersionStatus {
@@ -194,8 +200,19 @@ impl Engine for Binding {
                 .read()
                 .expect("dispatch binding lock poisoned")
                 .clone();
+            let github = self
+                .github
+                .read()
+                .expect("github binding lock poisoned")
+                .clone();
             omp.set_host_dispatch(Arc::new(move |thread, tool, args| {
                 let dispatches = dispatches.upgrade().ok_or_else(|| "dispatch service unavailable".to_string())?;
+                if tool.starts_with("monkey.pr_") {
+                    let github = github
+                        .clone()
+                        .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
+                    return host_pr(github.as_ref(), &**dispatches.store(), tool, args);
+                }
                 let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str)
                     .filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string"));
                 match tool {
@@ -229,6 +246,139 @@ impl Engine for Binding {
         let engine = current.engine.clone();
         drop(current);
         engine.open(request)
+    }
+}
+
+/// The PR host tools. They read, open a draft, comment and edit title/body;
+/// nothing here merges, marks ready or approves.
+fn host_pr(
+    github: &dyn monkey_app::GitHub,
+    store: &dyn monkey_app::ProjectStore,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    let check = |required: &[&str], optional: &[&str]| -> Result<(), String> {
+        for key in required {
+            let value = object
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            if value.is_none() {
+                return Err(format!("{key} must be a nonempty string"));
+            }
+        }
+        for (key, value) in object {
+            if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+                return Err(format!("unknown argument {key:?}"));
+            }
+            if let Some(text) = value.as_str() {
+                if text.trim().is_empty() {
+                    return Err(format!("{key} must not be empty"));
+                }
+            } else if value.as_u64().is_none() {
+                return Err(format!("{key} has the wrong type"));
+            }
+        }
+        Ok(())
+    };
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let number = || -> Result<Option<u64>, String> {
+        match object.get("number") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Number(value)) => value
+                .as_u64()
+                .filter(|number| *number > 0)
+                .map(Some)
+                .ok_or_else(|| "number must be a positive integer".to_string()),
+            Some(serde_json::Value::String(value)) => value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0)
+                .map(Some)
+                .ok_or_else(|| "number must be a positive integer".to_string()),
+            Some(_) => Err("number must be a positive integer".to_string()),
+        }
+    };
+    let pull_ref = || -> Result<monkey_app::prs::PullRef, String> {
+        monkey_app::prs::pull_ref(text("repo"), number()?, text("url"))
+            .map_err(|error| error.to_string())
+    };
+    match tool {
+        "monkey.pr_get" => {
+            check(&[], &["repo", "number", "url"])?;
+            let pull =
+                monkey_app::prs::overview(github, &pull_ref()?).map_err(|e| e.to_string())?;
+            Ok(crate::api::pull_json(&pull).to_string())
+        }
+        "monkey.pr_checks" => {
+            check(&[], &["repo", "number", "url"])?;
+            let checks =
+                monkey_app::prs::checks(github, &pull_ref()?).map_err(|e| e.to_string())?;
+            Ok(crate::api::checks_json(&checks).to_string())
+        }
+        "monkey.pr_comments" => {
+            check(&[], &["repo", "number", "url"])?;
+            let comments =
+                monkey_app::prs::comments(github, &pull_ref()?).map_err(|e| e.to_string())?;
+            Ok(crate::api::comments_json(&comments).to_string())
+        }
+        "monkey.pr_comment" => {
+            check(&["body"], &["repo", "number", "url"])?;
+            let url =
+                monkey_app::prs::comment(github, &pull_ref()?, text("body").unwrap_or_default())
+                    .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({ "url": url }).to_string())
+        }
+        "monkey.pr_edit" => {
+            check(&[], &["repo", "number", "url", "title", "body"])?;
+            let pull = monkey_app::prs::edit(github, &pull_ref()?, text("title"), text("body"))
+                .map_err(|e| e.to_string())?;
+            Ok(crate::api::pull_json(&pull).to_string())
+        }
+        "monkey.pr_create" => {
+            check(
+                &["repo", "title", "base", "head"],
+                &["body", "project", "issue"],
+            )?;
+            let link = match (text("project"), text("issue")) {
+                (Some(project), Some(issue)) => Some(monkey_app::prs::IssueLink {
+                    store,
+                    project,
+                    issue,
+                }),
+                (None, None) => None,
+                _ => return Err("linking an issue needs both project and issue".to_string()),
+            };
+            let created = monkey_app::prs::create(
+                github,
+                text("repo").unwrap_or_default(),
+                text("title").unwrap_or_default(),
+                text("body").unwrap_or_default(),
+                text("base").unwrap_or_default(),
+                text("head").unwrap_or_default(),
+                link,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut value = crate::api::pull_json(&created.pull);
+            value["linked_issue"] = serde_json::json!(
+                created
+                    .linked_issue
+                    .as_ref()
+                    .map(|issue| issue.id().as_str())
+            );
+            Ok(value.to_string())
+        }
+        _ => Err("unknown host tool".into()),
     }
 }
 
