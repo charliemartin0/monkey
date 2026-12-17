@@ -45,7 +45,6 @@ pub struct Ask {
     title: String,
     detail: Option<String>,
     options: Vec<String>,
-    approval: bool,
     resolution: AskResolution,
 }
 
@@ -56,7 +55,6 @@ impl Ask {
         title: impl Into<String>,
         detail: Option<String>,
         options: Vec<String>,
-        approval: bool,
     ) -> Result<Ask, DomainError> {
         let title = title.into().trim().to_string();
         if title.is_empty() {
@@ -65,18 +63,12 @@ impl Ask {
         if options.iter().any(|option| option.trim().is_empty()) {
             return Err(DomainError::invalid("an ask's options cannot be empty"));
         }
-        if approval && options.is_empty() {
-            return Err(DomainError::invalid(
-                "a permission ask needs at least one option",
-            ));
-        }
         Ok(Ask {
             id,
             at,
             title,
             detail: detail.filter(|detail| !detail.trim().is_empty()),
             options,
-            approval,
             resolution: AskResolution::Open,
         })
     }
@@ -88,10 +80,9 @@ impl Ask {
         title: impl Into<String>,
         detail: Option<String>,
         options: Vec<String>,
-        approval: bool,
         resolution: AskResolution,
     ) -> Result<Ask, DomainError> {
-        let mut ask = Ask::new(id, at, title, detail, options, approval)?;
+        let mut ask = Ask::new(id, at, title, detail, options)?;
         ask.resolution = resolution;
         Ok(ask)
     }
@@ -114,11 +105,6 @@ impl Ask {
 
     pub fn options(&self) -> &[String] {
         &self.options
-    }
-
-    /// Whether this is a permission request rather than a question.
-    pub fn is_approval(&self) -> bool {
-        self.approval
     }
 
     pub fn resolution(&self) -> &AskResolution {
@@ -162,52 +148,44 @@ mod tests {
         Id::parse(value).unwrap()
     }
 
-    fn approval() -> Ask {
+    fn question() -> Ask {
         Ask::new(
             id("a1"),
             Timestamp::from_millis(1),
-            "Allow tool: bash",
-            Some("Command: echo hi".to_string()),
-            vec!["Approve".into(), "Deny".into()],
-            true,
+            "Which branch?",
+            Some("main or release".to_string()),
+            vec!["main".into(), "release".into()],
         )
         .unwrap()
     }
 
     #[test]
     fn an_ask_starts_open_and_takes_only_what_it_offered() {
-        let mut ask = approval();
+        let mut ask = question();
         assert!(ask.resolution().is_open());
         assert!(ask.answer("Maybe").is_err(), "not an offered answer");
-        ask.answer("Approve").unwrap();
-        assert_eq!(ask.resolution().answer(), Some("Approve"));
-        assert!(ask.answer("Deny").is_err(), "an answered ask is closed");
+        ask.answer("main").unwrap();
+        assert_eq!(ask.resolution().answer(), Some("main"));
+        assert!(ask.answer("release").is_err(), "an answered ask is closed");
     }
 
     #[test]
-    fn a_permission_ask_needs_options_and_a_question_needs_free_text() {
-        assert!(
-            Ask::new(
-                id("a2"),
-                Timestamp::from_millis(1),
-                "Allow?",
-                None,
-                vec![],
-                true
-            )
-            .is_err()
-        );
-        let mut ask = Ask::new(id("a3"), Timestamp::from_millis(1), "Name it", None, vec![], false)
+    fn a_question_with_no_options_takes_free_text() {
+        let mut ask = Ask::new(id("a3"), Timestamp::from_millis(1), "Name it", None, vec![])
             .unwrap();
         ask.answer("  anything  ").unwrap();
         assert_eq!(ask.resolution().answer(), Some("anything"));
         let mut closed = ask.clone();
         assert!(closed.answer(" ").is_err());
+        assert!(
+            Ask::new(id("a2"), Timestamp::from_millis(1), "  ", None, vec![]).is_err(),
+            "an ask needs a title"
+        );
     }
 
     #[test]
     fn an_ask_can_be_declined_once() {
-        let mut ask = approval();
+        let mut ask = question();
         ask.decline().unwrap();
         assert_eq!(ask.resolution(), &AskResolution::Declined);
         assert!(ask.decline().is_err());

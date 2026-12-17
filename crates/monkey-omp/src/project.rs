@@ -40,7 +40,8 @@ pub fn is_dismissed(method: &str) -> bool {
     )
 }
 
-/// One dialog as an ask, when it is one we can answer.
+/// One dialog as an ask, when it is one we can answer. A permission request is
+/// answered by the adapter and never becomes an ask.
 pub fn draft(id: Id, ui: &UiRequest) -> Option<AskDraft> {
     if ui.is_approval() {
         return None;
@@ -65,7 +66,6 @@ pub fn draft(id: Id, ui: &UiRequest) -> Option<AskDraft> {
         title,
         detail,
         options: ui.options(),
-        approval: ui.is_approval(),
     })
 }
 

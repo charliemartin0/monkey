@@ -42,10 +42,10 @@ has the full build, test and PR workflow.
   the window or CLI. Bots do not decide for the person. A proposal is an ask; a
   dispatch cannot ask mid-work — its `questions` become asks after settlement.
 - **No tool-approval prompts.** A tool call is never gated on the person; the
-  engine adapter cancels a permission dialog rather than surfacing an ask. Nothing
-  lands on the project tree or as a pull request until the person chooses
-  `apply`/`pull` for that dispatch. Never mark a PR ready or merge from background
-  work.
+  engine adapter auto-approves a permission dialog with the engine's allow
+  response rather than surfacing an ask. Nothing lands on the project tree or as
+  a pull request until the person chooses `apply`/`pull` for that dispatch. Never
+  mark a PR ready or merge from background work.
 - **Dispatches are isolated background work.** One `task` item in a worktree,
   typed result (`summary` required; `changed`, `findings`, `questions`, `report`),
   terminal state only. A late frame must not walk back a cancel. Do not infer a

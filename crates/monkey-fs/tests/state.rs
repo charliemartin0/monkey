@@ -793,22 +793,20 @@ fn an_ask_and_its_answer_read_back_after_reopening() {
     let mut ask = Ask::new(
         id("a1"),
         FixedClock.now(),
-        "Allow tool: bash",
-        Some("Command: echo hi".into()),
-        vec!["Approve".into(), "Deny".into()],
-        true,
+        "Which branch?",
+        Some("main or release".into()),
+        vec!["main".into(), "release".into()],
     )
     .unwrap();
-    ask.answer("Approve").unwrap();
+    ask.answer("main").unwrap();
     store.save_ask(&made.bot, &made.thread, &ask).unwrap();
     drop(store);
 
     let reopened = FsStore::open(&root).unwrap();
     let asks = reopened.asks(&made.bot, &made.thread).unwrap();
     assert_eq!(asks.len(), 1);
-    assert!(asks[0].is_approval());
-    assert_eq!(asks[0].title(), "Allow tool: bash");
-    assert_eq!(asks[0].resolution().answer(), Some("Approve"));
+    assert_eq!(asks[0].title(), "Which branch?");
+    assert_eq!(asks[0].resolution().answer(), Some("main"));
     assert_eq!(
         reopened.ask(&made.bot, &made.thread, &id("a1")).unwrap().id(),
         &id("a1")

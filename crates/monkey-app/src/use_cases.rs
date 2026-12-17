@@ -258,7 +258,6 @@ pub fn file_bot_proposal(
         format!("Create a bot: {}", proposal.name()),
         Some(detail),
         vec!["Accept".into()],
-        false,
     )?;
     store.save_proposal(root.id(), &proposal)?;
     store.save_ask(root.id(), &thread_id, &ask)?;
@@ -592,7 +591,6 @@ fn drive_turn(
                     draft.title,
                     draft.detail,
                     draft.options,
-                    draft.approval,
                 )?;
                 store.save_ask(&id, thread.id(), &ask)?;
                 asks.push(ask);
@@ -1805,7 +1803,6 @@ pub fn questions_become_asks(
             first_line(question),
             Some(question.clone()),
             Vec::new(),
-            false,
         )?;
         store.save_ask(dispatch.bot(), &thread, &ask)?;
     }
@@ -2486,7 +2483,6 @@ pub fn mission_home(
                         "Who should work on this issue?",
                         Some(issue.title().to_string()),
                         vec!["Assign a bot".into(), "Leave it".into()],
-                        false,
                     )?;
                     store.save_ask(&root_id, &thread.thread, &ask)?;
                     existing.push(ask.clone());

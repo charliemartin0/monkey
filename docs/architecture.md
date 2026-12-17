@@ -305,15 +305,19 @@ typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
   - `--model` pinned from `[engine]` (a `provider/model-id` never left to a default);
   - `--approval-mode yolo`, `--no-extensions`, and the daemon-written law overlay
     `engine/omp/monkey-law.yml` (telemetry and memory off, built-in providers
-    disabled; the law's bash allow-list is pinned by a test to `ls`, `ls *`, `pwd`);
+    disabled, task isolation on; it does not restrict bash commands by pattern);
   - `PI_CODING_AGENT_DIR` set to the state-root agent dir, telemetry export off, and
     only `HOME`, `TZ` and a minimal `PATH` kept from the environment;
   - the model credential read from a 0600 file and exported under the environment
     variable `models.yml` names for the provider(s). It is never in argv or a log.
 
-  An approval dialog (`approval: true`) from omp is answered as cancelled rather
-  than surfaced as an ask: Monkey has no tool-approval prompts. Other dialogs the
-  adapter can carry become `Ask`s; forms and unsupported dialogs are cancelled.
+  An approval dialog (`approval: true`) from omp is answered with the engine's
+  allow choice (`Approve Once`, or `Approve` when the prompt offers no grants)
+  rather than surfaced as an ask: Monkey has no tool-approval prompts and never
+  denies a tool call for approval. A dispatch reader answers approval dialogs
+  the same way and dismisses any other dialog. Other dialogs a session adapter
+  can carry become `Ask`s; forms and unsupported dialogs are cancelled. Asks
+  record questions only, not permissions, and the wire carries no approval flag.
 
   Sessions are parked after 15 minutes idle; their conversations remain on disk and
   the next open resumes with `--resume <session-id>`. The daemon projects each bot
