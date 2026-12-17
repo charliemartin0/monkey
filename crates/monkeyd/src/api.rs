@@ -158,6 +158,9 @@ impl Api {
             ("POST", ["bootstrap", "engine"]) | ("POST", ["config", "engine"]) => Ok(
                 crate::onboarding::save_endpoint(self, "engine", &request.body),
             ),
+            ("POST", ["bootstrap", "engine", "kind"]) | ("POST", ["config", "engine", "kind"]) => {
+                Ok(crate::onboarding::save_engine_kind(self, &request.body))
+            }
             ("POST", ["bootstrap", "image"]) | ("POST", ["config", "image"]) => Ok(
                 crate::onboarding::save_endpoint(self, "image", &request.body),
             ),
@@ -1004,7 +1007,7 @@ fn failure(error: UseCaseError) -> Response {
             _ => 502,
         },
         UseCaseError::Engine(engine) => match engine {
-            EngineError::Unconfigured(_) => 503,
+            EngineError::Unconfigured(_) | EngineError::Unavailable { .. } => 503,
             _ => 502,
         },
         // An install with no image endpoint is not a broken service: the route

@@ -208,6 +208,14 @@ impl OmpEngine {
 }
 
 impl Engine for OmpEngine {
+    fn kind(&self) -> Option<monkey_app::EngineKind> {
+        Some(monkey_app::EngineKind::Omp)
+    }
+
+    fn capabilities(&self) -> monkey_app::EngineCapabilities {
+        monkey_app::EngineCapabilities::for_kind(monkey_app::EngineKind::Omp)
+    }
+
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
         let key = request.thread.session_id().to_string();
         let mut sessions = self.sessions.lock().expect("engine lock poisoned");

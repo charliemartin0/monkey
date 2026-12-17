@@ -31,12 +31,19 @@ impl Daemon {
     }
 
     pub fn start_with_omp(state: &Path, omp: Option<&Path>) -> Daemon {
+        let vars: Vec<(&str, std::ffi::OsString)> = omp
+            .map(|path| vec![("MONKEY_OMP", path.as_os_str().to_os_string())])
+            .unwrap_or_default();
+        Self::start_with_env(state, &vars)
+    }
+
+    pub fn start_with_env(state: &Path, vars: &[(&str, std::ffi::OsString)]) -> Daemon {
         let state = state.to_path_buf();
         let log = state.with_extension("monkeyd.log");
         let file = File::create(&log).expect("log file");
         let mut command = Command::new(BIN);
-        if let Some(omp) = omp {
-            command.env("MONKEY_OMP", omp);
+        for (name, value) in vars {
+            command.env(name, value);
         }
         let child = command
             .arg("--state")

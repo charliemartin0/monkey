@@ -39,6 +39,7 @@ Usage:
   monkeyd [--state DIR] config key
   monkeyd [--state DIR] config engine set --model PROVIDER/MODEL [--overlay FILE]
                                       [--agent-dir DIR] [--key-file FILE]
+  monkeyd [--state DIR] config engine kind <omp|claude-code|codex|grok-build> [--model NAME]
   monkeyd [--state DIR] config engine off
   monkeyd [--state DIR] config image set --base-url URL --model NAME [--key-file FILE]
   monkeyd [--state DIR] config image show
@@ -814,6 +815,7 @@ fn engine_command(state: &Path, words: &[String]) -> Result<(), String> {
         [verb] if verb == "show" => {
             match EngineConfig::load(state) {
                 Ok(Some(config)) => {
+                    println!("kind {}", config.kind.as_str());
                     println!("model {}", config.model);
                     println!(
                         "agent_dir {}",
@@ -836,6 +838,35 @@ fn engine_command(state: &Path, words: &[String]) -> Result<(), String> {
         [verb] if verb == "off" => {
             config::clear_engine(state).map_err(|error| error.to_string())?;
             println!("removed [engine]: the model endpoint answers");
+            Ok(())
+        }
+        [verb, rest @ ..] if verb == "kind" => {
+            let Some(kind_raw) = rest.first() else {
+                return Err("config engine kind needs omp, claude-code, codex or grok-build".into());
+            };
+            let kind = monkey_app::EngineKind::parse(kind_raw)
+                .ok_or_else(|| format!("unknown engine kind {kind_raw:?}"))?;
+            let mut model = None;
+            let mut index = 1;
+            while index < rest.len() {
+                let word = rest[index].as_str();
+                let value = rest
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| format!("{word} needs a value"))?;
+                match word {
+                    "--model" => model = Some(value),
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+                index += 2;
+            }
+            config::set_engine_kind(state, kind, model.as_deref())
+                .map_err(|error| error.to_string())?;
+            println!(
+                "set engine kind {} in {}",
+                kind.as_str(),
+                ModelConfig::path(state).display()
+            );
             Ok(())
         }
         [verb, rest @ ..] if verb == "set" => {
@@ -872,7 +903,8 @@ fn engine_command(state: &Path, words: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err("usage: monkeyd config engine set --model PROVIDER/MODEL [--overlay FILE] \
-                 [--agent-dir DIR] [--key-file FILE] | config engine show | config engine off"
+                 [--agent-dir DIR] [--key-file FILE] | config engine kind omp|claude-code|codex|grok-build \
+                 [--model NAME] | config engine show | config engine off"
             .into()),
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
-use monkey_app::{use_cases, Clock, ProjectStore};
+use monkey_app::{Clock, ProjectStore, use_cases};
 use monkey_fs::FsStore;
 
 use crate::api::Api;
@@ -62,12 +62,19 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     let socket = store.socket_path();
     let listener = bind(&socket)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let version = if crate::onboarding::is_managed(state_root) {
+    let configured = crate::config::EngineConfig::load(state_root)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
+    let omp_managed = configured
+        .as_ref()
+        .is_some_and(|engine| engine.kind == monkey_app::EngineKind::Omp)
+        && crate::onboarding::is_managed(state_root);
+    let version = if omp_managed {
         crate::engine::check_version()
     } else {
         crate::engine::VersionStatus::Unchecked
     };
-    let started = if version != crate::engine::VersionStatus::Unchecked
+    let started = if omp_managed
+        && version != crate::engine::VersionStatus::Unchecked
         && version != crate::engine::VersionStatus::Ok
     {
         crate::engine::unavailable()
@@ -75,10 +82,10 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         match crate::engine::start(state_root, Arc::new(ChatCompletions::new(state_root))) {
             Ok(started) => started,
             Err(error) => {
-                let missing_key = crate::config::EngineConfig::load(state_root)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|engine| !crate::onboarding::legacy_key_usable(&engine.key_file));
+                let missing_key = configured.as_ref().is_some_and(|engine| {
+                    engine.kind == monkey_app::EngineKind::Omp
+                        && !crate::onboarding::legacy_key_usable(&engine.key_file)
+                });
                 if missing_key {
                     crate::engine::unavailable()
                 } else {
