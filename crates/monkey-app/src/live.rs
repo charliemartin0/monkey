@@ -191,7 +191,11 @@ impl LiveTurn {
             }
             EngineEvent::ThinkingDelta { id, text } => {
                 self.streaming = true;
+                let previous = self.message_id.clone();
                 self.name_message(id);
+                if !self.thinking.is_empty() && self.message_id != previous {
+                    self.thinking.push_str("\n\n");
+                }
                 self.thinking.push_str(text);
                 crate::tail::bound_stream(&mut self.thinking);
             }
@@ -542,6 +546,29 @@ mod tests {
         assert!(live.view(&bot, &thread).thinking.is_empty());
         live.end(&bot, &thread, at(1));
         assert!(live.view(&bot, &thread).thinking.is_empty());
+    }
+
+    #[test]
+    fn a_second_messages_thoughts_keep_a_break_from_the_first() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
+        turn.observe(
+            &EngineEvent::ThinkingDelta { id: "msg-2".into(), text: "First thought.".into() },
+            at(2),
+        );
+        turn.observe(
+            &EngineEvent::ThinkingDelta { id: "msg-2".into(), text: " More.".into() },
+            at(3),
+        );
+        assert_eq!(turn.thinking(), "First thought. More.");
+        turn.observe(
+            &EngineEvent::ToolStarted { call: "c1".into(), name: "bash".into(), summary: "ls".into() },
+            at(4),
+        );
+        turn.observe(
+            &EngineEvent::ThinkingDelta { id: "msg-4".into(), text: "Second thought.".into() },
+            at(5),
+        );
+        assert_eq!(turn.thinking(), "First thought. More.\n\nSecond thought.");
     }
 
     #[test]
