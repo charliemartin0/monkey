@@ -32,9 +32,11 @@ Usage:
   monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png
 
 Scenes: captains, captains-open, thread, home, issue, palette — the live
-ones: live, live-out, settled, ask, answered — and the proposal ones: proposal,
+ones: live, live-out, settled, ask, answered — the proposal ones: proposal,
 proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
-proposal-failed.
+proposal-failed — and the diff fixture scenes: diff-unified-fixture,
+diff-side-by-side-fixture, diff-context-expanded-fixture,
+diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -129,6 +131,12 @@ const SCENES: &[Scene] = &[
     ("timeline-long-bottom", monkey::demo::timeline_long_bottom_scene),
     ("reply-mid-stream", monkey::demo::reply_mid_stream_scene),
     ("reply-settled", monkey::demo::reply_settled_scene),
+    ("diff-unified-fixture", monkey::demo::diff_unified_fixture_scene),
+    ("diff-side-by-side-fixture", monkey::demo::diff_side_by_side_fixture_scene),
+    ("diff-context-expanded-fixture", monkey::demo::diff_context_expanded_fixture_scene),
+    ("diff-whitespace-fixture", monkey::demo::diff_whitespace_fixture_scene),
+    ("diff-empty-fixture", monkey::demo::diff_empty_fixture_scene),
+    ("diff-states-fixture", monkey::demo::diff_states_fixture_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {

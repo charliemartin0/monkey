@@ -2027,6 +2027,9 @@ pub struct State {
     /// A landing already in flight, so a second press does not post twice. The action
     /// stays; it is the retry once the answer is back.
     landing_busy: std::collections::BTreeSet<String>,
+    /// The diff viewer on its fixture route, for named scene renders only. Later slices wire
+    /// dispatch results and the PR pane to the component; the ordinary window never sets it.
+    pub diff_fixture: Option<crate::diff::DiffState>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -2165,6 +2168,7 @@ impl State {
             releases: Arc::new(crate::github::GithubRelease::new()),
             landing_notices: std::collections::BTreeMap::new(),
             landing_busy: std::collections::BTreeSet::new(),
+            diff_fixture: None,
         }
     }
 
