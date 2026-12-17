@@ -2925,6 +2925,36 @@ impl State {
         self.snapshot.bots.iter().find(|bot| bot.id == id)
     }
 
+    /// Whether this id names the root conversation's bot: as `/bots` gives its kind, or as
+    /// `/home` names it when the daemon has no `/bots` route.
+    pub fn is_root(&self, id: &str) -> bool {
+        self.bot(id).is_some_and(|bot| bot.kind == BotKind::Root)
+            || (!self.snapshot.home.root_bot.is_empty() && self.snapshot.home.root_bot == id)
+    }
+
+    /// The root conversation: the root bot's own thread, else its captain's first.
+    pub fn root_conversation(&self) -> Option<String> {
+        let root = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root);
+        let root_id = root
+            .map(|bot| bot.id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                (!self.snapshot.home.root_bot.is_empty())
+                    .then_some(self.snapshot.home.root_bot.as_str())
+            })?;
+        if let Some(thread) = root.and_then(|bot| bot.thread.as_ref())
+            && self.captain_of(thread).is_some()
+        {
+            return Some(thread.clone());
+        }
+        self.snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.id == root_id)
+            .and_then(|captain| captain.threads.first())
+            .map(|thread| thread.id.clone())
+    }
+
     /// The bots the rail draws, each with the turn state `/live` rolls up for it. The order is
     /// the route's — root, then a bot per project, then the specialists — never a sort here.
     pub fn rail(&self) -> Vec<(&BotView, TurnState)> {

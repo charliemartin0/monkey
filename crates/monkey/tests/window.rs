@@ -2345,6 +2345,36 @@ fn home_control_and_palette_keep_the_root_conversation_reachable() {
 }
 
 #[test]
+fn a_daemon_without_the_bots_route_keeps_the_root_conversation_reachable() {
+    let fake = Fake::railed();
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().unwrap();
+        snapshot.bots.clear();
+        snapshot.home.threads.iter_mut()
+            .find(|brief| brief.id == "t1").unwrap()
+            .bot_kind = BotKind::Specialist;
+    }
+    let mut runtime = runtime_with(Arc::new(fake));
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("captain-c1")),
+        "the root named by /home is not a rail row");
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("captain-c2")),
+        "the other captains stay in the rail");
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")),
+        "the root conversation is not an ordinary session");
+    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")),
+        "and the other sessions remain");
+    let root = runtime.elements().into_iter()
+        .find(|element| element.key.as_deref() == Some("home-root-conversation"))
+        .expect("Home names the root conversation without a bots route");
+    assert_eq!(root.label.as_deref(), Some("Open root conversation"));
+    assert!(root.focusable);
+    click(&mut runtime, "home-root-conversation");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t1");
+}
+
+#[test]
 fn an_avatar_lands_without_moving_its_bot_row() {
     let fake = Fake::railed();
     fake.snapshot.lock().unwrap().as_mut().unwrap().issues[0].captain = "c2".into();
