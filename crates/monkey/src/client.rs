@@ -326,8 +326,11 @@ impl UnixBackend {
 impl Backend for UnixBackend {
     fn setup_bootstrap(&self) -> Result<(Value, Value), crate::onboarding::Failure> {
         let client = crate::onboarding::Client::new(&self.socket);
+        // `/bootstrap` carries only `{state, step}`; `/config` is where the engine choices and
+        // capabilities live. Read both, even on a configured launch, so the window can gate
+        // controls on the selected engine's declared capabilities.
         let bootstrap = client.bootstrap()?;
-        let config = if bootstrap["state"] == "unconfigured" { client.config()? } else { Value::Null };
+        let config = client.config()?;
         Ok((bootstrap, config))
     }
 

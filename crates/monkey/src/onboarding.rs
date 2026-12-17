@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use rune::{Cx, El, ScrollSpec, TextEdit, col, row, text, text_input};
+use rune::{Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
+use crate::engine::{EngineConfig, EngineOption, EngineStatus};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,16 +60,22 @@ pub struct Failure {
 impl Failure {
     fn response(value: &Value) -> Self {
         let field = match value["field"].as_str() {
-            Some("base_url" | "model" | "key_file" | "folder" | "context_window" | "max_output_tokens") => {
+            Some("base_url" | "model" | "key_file" | "folder" | "context_window" | "max_output_tokens" | "kind") => {
                 value["field"].as_str().map(str::to_owned)
             }
             _ => None,
         };
         let reason = value["reason"].as_str().filter(|reason| matches!(*reason,
-            "invalid_url" | "invalid_model" | "absolute_path_required" | "missing"
+            "invalid_url" | "invalid_model" | "invalid_kind" | "absolute_path_required" | "missing"
             | "insecure" | "empty" | "not_file" | "unreadable" | "invalid_fields"
             | "active_turn" | "overlap" | "required" | "must_be_positive"
-            | "exceeds_context_window")).unwrap_or("unknown");
+            | "exceeds_context_window")).unwrap_or_else(|| {
+            if value["error"].as_str() == Some("configuration unavailable") {
+                "configuration_unavailable"
+            } else {
+                "unknown"
+            }
+        });
         Self {
             field,
             reason: reason.to_owned(),
@@ -83,6 +90,9 @@ impl Failure {
             "exceeds_context_window" => "Output must not exceed the context window.",
             "invalid_url" => "Enter a valid endpoint URL.",
             "invalid_model" => "Enter a model name.",
+            "invalid_kind" => "That engine isn't supported by this daemon.",
+            "required" if self.field.as_deref() == Some("model") => "omp needs a model endpoint. Run setup again to enter it.",
+            "configuration_unavailable" => "Engine configuration is unavailable. Check that monkeyd is running and try again.",
             "absolute_path_required" => "Enter an absolute path.",
             "missing" => "The key file does not exist.",
             "insecure" => "The key file must have permissions 0600.",
@@ -90,7 +100,7 @@ impl Failure {
             "not_file" => "The key path must point to a regular file.",
             "unreadable" => "The key file cannot be read by the daemon.",
             "invalid_fields" => "Check the fields and try again.",
-            "active_turn" => "Wait for the active turn to finish before changing the text model.",
+            "active_turn" => "Wait for the active turn to finish before changing the engine.",
             "overlap" => "This folder overlaps an existing project.",
             "connection" => "Could not reach the local daemon. Check that it is running and try again.",
             _ => "Setup could not be saved. Please try again.",
@@ -139,6 +149,27 @@ impl Client {
         self.call("POST", &format!("/bootstrap/{}/probe", section.route()), Some(endpoint.body()))
     }
 
+    /// Selects the engine kind from Settings. The daemon saves the choice even when the CLI
+    /// is missing or logged out, and answers with the full `/config` body carrying the typed
+    /// state.
+    pub fn select_engine(&self, kind: &str, model: Option<&str>) -> Result<Value, Failure> {
+        self.select_engine_at("/config/engine/kind", kind, model)
+    }
+
+    /// Selects the engine kind during onboarding, on the bootstrap route the setup flow
+    /// posts to.
+    pub fn select_bootstrap_engine(&self, kind: &str, model: Option<&str>) -> Result<Value, Failure> {
+        self.select_engine_at("/bootstrap/engine/kind", kind, model)
+    }
+
+    fn select_engine_at(&self, path: &str, kind: &str, model: Option<&str>) -> Result<Value, Failure> {
+        let mut body = json!({ "kind": kind });
+        if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+            body["model"] = json!(model);
+        }
+        self.call("POST", path, Some(body))
+    }
+
     pub fn skip_image(&self) -> Result<Value, Failure> {
         self.call("POST", "/bootstrap/image/skip", Some(json!({})))
     }
@@ -153,6 +184,10 @@ impl Client {
             Action::Probe(section, endpoint) => self.probe(*section, endpoint),
             Action::SkipImage => self.skip_image(),
             Action::Project(folder) => self.project(Path::new(folder)),
+            Action::SelectEngine { kind, model } => self.select_engine(kind, model.as_deref()),
+            Action::SelectBootstrapEngine { kind, model } => {
+                self.select_bootstrap_engine(kind, model.as_deref())
+            }
             Action::Cancel | Action::Complete => Ok(Value::Null),
         }
     }
@@ -223,6 +258,8 @@ impl Step {
 pub enum Action {
     Save(Section, Endpoint),
     Probe(Section, Endpoint),
+    SelectEngine { kind: String, model: Option<String> },
+    SelectBootstrapEngine { kind: String, model: Option<String> },
     SkipImage,
     Project(String),
     Cancel,
@@ -286,6 +323,8 @@ pub struct Flow {
     pub rerun: bool,
     pub engine: Fields,
     pub image: Fields,
+    pub engine_config: EngineConfig,
+    pub selected_kind: Option<String>,
     pub folder: TextEdit,
     pub error: Option<Failure>,
     pub probe: Option<String>,
@@ -297,11 +336,15 @@ pub struct Flow {
 
 impl Flow {
     pub fn new(bootstrap: &Value, config: &Value, rerun: bool) -> Result<Self, &'static str> {
+        let engine_config = EngineConfig::from_config(&config["engine"]);
+        let selected_kind = engine_config.kind.clone();
         let mut flow = Self {
             step: Step::from_bootstrap(bootstrap)?,
             rerun,
             engine: Fields::from_config(&config["engine"], true),
             image: Fields::from_config(&config["image"], false),
+            engine_config,
+            selected_kind,
             folder: TextEdit::default(),
             error: None,
             probe: None,
@@ -314,6 +357,27 @@ impl Flow {
         Ok(flow)
     }
 
+    pub fn selected_engine(&self) -> Option<&EngineOption> {
+        let kind = self.selected_kind.as_deref()?;
+        self.engine_config.engines.iter().find(|option| option.kind == kind)
+    }
+
+    /// Whether the managed omp endpoint form belongs under the picker: true for a legacy
+    /// install with no engine list and for the engine that requires a model endpoint.
+    pub fn engine_form_visible(&self) -> bool {
+        self.selected_engine().is_none_or(|option| option.model_required)
+    }
+
+    /// Highlights one engine option. Nothing is written until the person saves the step.
+    pub fn choose_kind(&mut self, kind: &str) {
+        if self.busy || !self.engine_config.engines.iter().any(|option| option.kind == kind) {
+            return;
+        }
+        self.selected_kind = Some(kind.to_string());
+        self.error = None;
+        self.probe = None;
+    }
+
     /// The field a step puts the keyboard in when it opens: the first one with nothing in it,
     /// so focus marks where typing goes. A prefilled step keeps focus on its first field.
     fn first_focus(&self) -> Option<&'static str> {
@@ -324,6 +388,7 @@ impl Flow {
                 .map(|(key, _)| *key)
         }
         match self.step {
+            Step::Engine if !self.engine_form_visible() => None,
             Step::Engine => Some(
                 empty(&[
                     ("setup-url", &self.engine.base_url),
@@ -376,6 +441,22 @@ impl Flow {
         self.error = Some(failure);
     }
 
+    fn absorb_engine(&mut self, response: &Value) {
+        if response.get("engine").is_none_or(Value::is_null) {
+            return;
+        }
+        self.engine_config = EngineConfig::from_config(&response["engine"]);
+        if let Some(kind) = &self.engine_config.kind {
+            self.selected_kind = Some(kind.clone());
+        } else if self.engine_config.engines.is_empty() {
+            self.selected_kind = None;
+        } else if let Some(kind) = &self.selected_kind
+            && !self.engine_config.engines.iter().any(|option| &option.kind == kind)
+        {
+            self.selected_kind = None;
+        }
+    }
+
     pub fn saved(&mut self, action: &Action, response: &Value) -> Result<(), &'static str> {
         self.busy = false;
         self.error = None;
@@ -386,6 +467,7 @@ impl Flow {
             Action::Save(Section::Engine, _) | Action::Save(Section::Image, _) | Action::SkipImage => {
                 self.engine = Fields::from_config(&response["engine"], true);
                 self.image = Fields::from_config(&response["image"], false);
+                self.absorb_engine(response);
                 if matches!(action, Action::Save(Section::Engine, _)) {
                     self.omp_notice = omp_notice(&response["engine"]["omp"]);
                 }
@@ -406,6 +488,31 @@ impl Flow {
                     self.focus = self.first_focus();
                 }
             }
+            Action::SelectEngine { .. } | Action::SelectBootstrapEngine { .. } => {
+                self.engine = Fields::from_config(&response["engine"], true);
+                self.image = Fields::from_config(&response["image"], false);
+                self.absorb_engine(response);
+                let model_required = self.selected_engine().is_some_and(|option| option.model_required);
+                self.omp_notice = if model_required {
+                    omp_notice(&response["engine"]["omp"])
+                } else {
+                    None
+                };
+                let unavailable_cli = self.selected_engine()
+                    .is_some_and(|option| !option.model_required)
+                    && self.engine_config.status != EngineStatus::Ok;
+                let before = self.step;
+                self.step = if unavailable_cli {
+                    Step::Engine
+                } else if self.rerun {
+                    Step::Image
+                } else {
+                    Step::from_bootstrap(&response["bootstrap"])?
+                };
+                if self.step != before {
+                    self.focus = self.first_focus();
+                }
+            }
             Action::Project(_) => {
                 self.step = Step::Configured;
                 self.focus = self.first_focus();
@@ -418,6 +525,13 @@ impl Flow {
     fn save(&mut self) {
         match self.step {
             Step::Engine => {
+                if let Some(option) = self.selected_engine()
+                    && !option.model_required
+                {
+                    let kind = option.kind.clone();
+                    self.emit(Action::SelectBootstrapEngine { kind, model: None });
+                    return;
+                }
                 for (name, text) in [("context_window", &self.engine.context_window.text), ("max_output_tokens", &self.engine.max_output_tokens.text)] {
                     let reason = if text.trim().is_empty() { Some("required") }
                         else if !matches!(text.parse::<u32>(), Ok(1..=u32::MAX)) { Some("must_be_positive") }
@@ -442,7 +556,7 @@ impl Flow {
 
     fn probe(&mut self) {
         match self.step {
-            Step::Engine => self.emit(Action::Probe(Section::Engine, self.engine.endpoint())),
+            Step::Engine if self.engine_form_visible() => self.emit(Action::Probe(Section::Engine, self.engine.endpoint())),
             Step::Image => self.emit(Action::Probe(Section::Image, self.image.endpoint())),
             _ => {}
         }
@@ -510,19 +624,126 @@ fn field<S: FlowHost>(key: &'static str, title: &'static str, edit: &TextEdit, b
             .on_edit(move |s: &mut S| bind(s.flow())))
 }
 
+fn choose_from_flow<S: FlowHost>(state: &mut S, kind: &str) {
+    state.flow().choose_kind(kind);
+}
+
+/// The engine picker rows shared by onboarding and Settings: every engine the daemon listed,
+/// with its typed state and the hints that fit it. Selected carries the one accent mark; the
+/// status is the daemon's typed word, never a generic failure.
+pub fn engine_options<S: 'static>(
+    prefix: &'static str,
+    engines: &[EngineOption],
+    selected: Option<&str>,
+    busy: Option<&str>,
+    choose: fn(&mut S, &str),
+) -> El {
+    let mut list = col().key(format!("{prefix}-options")).w_full().gap(2.0);
+    for option in engines {
+        let is_selected = selected == Some(option.kind.as_str());
+        let saving = busy == Some(option.kind.as_str());
+        let kind = option.kind.clone();
+        let key_kind = kind.clone();
+        let key = format!("{prefix}-{}", option.kind);
+        let mut option_row = row()
+            .key(key.clone())
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(10.0)
+            .items_start()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(if is_selected { theme::selected() } else { theme::clear() })
+            .hover_fill(theme::hover())
+            .role("button")
+            .label(option.label.clone())
+            .focusable(true)
+            .tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut S| choose(s, &kind))
+            .on_key(move |s: &mut S, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    choose(s, &key_kind);
+                    true
+                } else {
+                    false
+                }
+            });
+        if is_selected {
+            option_row = option_row.child(
+                el()
+                    .key(format!("{key}-mark"))
+                    .absolute(0.0, 9.0)
+                    .size(2.0, 12.0)
+                    .fill(theme::accent()),
+            );
+        }
+        let mut words = col()
+            .key(format!("{key}-words"))
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                row()
+                    .key(format!("{key}-head"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(option.label.clone())
+                            .key(format!("{key}-label"))
+                            .font(theme::BODY)
+                            .color(theme::text())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        text(option.status.label())
+                            .key(format!("{key}-status"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink(),
+                    ),
+            );
+        for (role, line) in option.guidance() {
+            words = words.child(
+                text(line)
+                    .key(format!("{key}-{role}"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        if saving {
+            words = words.child(
+                text("Saving…")
+                    .key(format!("{key}-saving"))
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
+            );
+        }
+        list = list.child(option_row.child(words));
+    }
+    list
+}
+
 pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
     view_for::<Flow>(flow)
 }
 
 pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
     let title = match flow.step {
-        Step::Engine => "Set up your text model",
+        Step::Engine => "Choose your engine",
         Step::Image => "Set up images",
         Step::Project => "Choose your first project",
         Step::Configured => "Setup complete",
     };
     let position = match flow.step {
-        Step::Engine => "1 of 3 · Text model",
+        Step::Engine => "1 of 3 · Engine",
         Step::Image => "2 of 3 · Images",
         Step::Project => "3 of 3 · Project",
         Step::Configured => "Setup complete",
@@ -533,26 +754,38 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
             .child(text(position).key("setup-position").font(theme::SMALL).color(theme::muted())))
         .child(text(title).key("setup-title").font(theme::TITLE).color(theme::text()).wrap());
     match flow.step {
-        Step::Engine | Step::Image => {
-            let fields = if flow.step == Step::Engine { &flow.engine } else { &flow.image };
-            type Binding = fn(&mut Flow) -> &mut TextEdit;
-            let (base, model, key): (Binding, Binding, Binding) = if flow.step == Step::Engine {
-                (|s| &mut s.engine.base_url, |s| &mut s.engine.model, |s| &mut s.engine.key_file)
+        Step::Engine => {
+            if flow.engine_config.engines.is_empty() {
+                body = body.child(label("setup-description", "Connect a text model. Enter the path to a local key file, not the key itself."));
             } else {
-                (|s| &mut s.image.base_url, |s| &mut s.image.model, |s| &mut s.image.key_file)
-            };
-            body = body.child(label("setup-description", if flow.step == Step::Image {
-                "Optional. Images use their own key file, separate from the text model's; enter its path, or skip to keep any existing image endpoint."
-            } else {
-                "Connect a text model. Enter the path to a local key file, not the key itself."
-            }));
-            if fields.needs_reentry {
-                body = body.child(text("The existing endpoint was configured outside Monkey and must be entered here to continue.")
-                    .key("setup-reentry").font(theme::SMALL).color(theme::muted()).wrap());
+                body = body.child(label("setup-engine-description", "Choose the engine Monkey runs on. Each engine keeps its own sign-in and requirements."));
+                body = body.child(engine_options::<S>(
+                    "setup-engine",
+                    &flow.engine_config.engines,
+                    flow.selected_kind.as_deref(),
+                    flow.busy.then_some(flow.selected_kind.as_deref()).flatten(),
+                    choose_from_flow::<S>,
+                ));
             }
-            body = body.child(field::<S>("setup-url", "Endpoint URL", &fields.base_url, base))
-                .child(field::<S>("setup-model", "Model", &fields.model, model));
-            if flow.step == Step::Engine {
+            if flow.engine_form_visible() {
+                let fields = &flow.engine;
+                if !flow.engine_config.engines.is_empty() {
+                    let description = match flow.selected_engine() {
+                        Some(option) => format!(
+                            "Connect the text model {} uses. Enter the path to a local key file, not the key itself.",
+                            option.label
+                        ),
+                        None => "Connect a text model. Enter the path to a local key file, not the key itself.".to_string(),
+                    };
+                    body = body.child(label("setup-endpoint-description", description));
+                }
+                if fields.needs_reentry {
+                    body = body.child(text("The existing endpoint was configured outside Monkey and must be entered here to continue.")
+                        .key("setup-reentry").font(theme::SMALL).color(theme::muted()).wrap());
+                }
+                body = body
+                    .child(field::<S>("setup-url", "Endpoint URL", &fields.base_url, |s| &mut s.engine.base_url))
+                    .child(field::<S>("setup-model", "Model", &fields.model, |s| &mut s.engine.model));
                 let limit_field = |key, title, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit, name: &str| {
                     let mut group = col().key(format!("{key}-column")).grow(1.0).shrink().min_w(0.0)
                         .child(field::<S>(key, title, edit, bind));
@@ -569,8 +802,30 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
                 if matches!((context, output), (Ok(c), Ok(o)) if o > c) || flow.error.as_ref().is_some_and(|e| e.reason == "exceeds_context_window") {
                     body = body.child(text("Output must not exceed the context window.").key("setup-limit-relation").font(theme::SMALL).color(theme::danger()).wrap());
                 }
+                body = body.child(field::<S>("setup-key", "Key file path", &fields.key_file, |s| &mut s.engine.key_file));
+                body = if fields.key_file.text == fields.status_path && fields.key_status == "Key set but not usable" {
+                    body.child(row().key("setup-key-status").child(text("Key set but ").key("setup-key-prefix")
+                        .font(theme::SMALL).color(theme::muted()))
+                        .child(text("not usable").key("setup-key-unusable").font(theme::SMALL).color(theme::danger())))
+                } else {
+                    body.child(text(if fields.key_file.text == fields.status_path { &fields.key_status } else {
+                        "Key status is for the saved path; save to check this path."
+                    }).key("setup-key-status").font(theme::SMALL).color(theme::muted()).wrap())
+                };
+            } else if let Some(option) = flow.selected_engine() {
+                body = body.child(label(
+                    "setup-engine-note",
+                    format!("{} uses its own CLI sign-in. No model endpoint is needed here.", option.label),
+                ));
             }
-            body = body.child(field::<S>("setup-key", "Key file path", &fields.key_file, key));
+        }
+        Step::Image => {
+            let fields = &flow.image;
+            body = body.child(label("setup-description", "Optional. Images use their own key file, separate from the text model's; enter its path, or skip to keep any existing image endpoint."));
+            body = body
+                .child(field::<S>("setup-url", "Endpoint URL", &fields.base_url, |s| &mut s.image.base_url))
+                .child(field::<S>("setup-model", "Model", &fields.model, |s| &mut s.image.model))
+                .child(field::<S>("setup-key", "Key file path", &fields.key_file, |s| &mut s.image.key_file));
             body = if fields.key_file.text == fields.status_path && fields.key_status == "Key set but not usable" {
                 body.child(row().key("setup-key-status").child(text("Key set but ").key("setup-key-prefix")
                     .font(theme::SMALL).color(theme::muted()))
@@ -613,13 +868,22 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
         if matches!(flow.step, Step::Image | Step::Project) {
             actions = actions.child(control::<S>("setup-back", "Back", Flow::back));
         }
-        if matches!(flow.step, Step::Engine | Step::Image) {
+        if flow.step == Step::Image || (flow.step == Step::Engine && flow.engine_form_visible()) {
             actions = actions.child(control::<S>("setup-test", "Test connection", Flow::probe));
         }
         if flow.step == Step::Image {
             actions = actions.child(control::<S>("setup-skip", "Skip images", |s| s.emit(Action::SkipImage)));
         }
-        actions = actions.child(control::<S>("setup-save", if flow.step == Step::Configured { "Continue" } else { "Save and continue" }, Flow::save));
+        let save_label = if flow.step == Step::Configured {
+            "Continue"
+        } else if flow.step == Step::Engine
+            && flow.selected_engine().is_some_and(|option| !option.model_required && option.status != EngineStatus::Ok)
+        {
+            "Check again"
+        } else {
+            "Save and continue"
+        };
+        actions = actions.child(control::<S>("setup-save", save_label, Flow::save));
         if flow.rerun {
             actions = actions.child(control::<S>("setup-cancel", "Cancel", |s| s.emit(Action::Cancel)));
         }
@@ -800,5 +1064,150 @@ mod tests {
         let states = ["ok", "unreachable", "tls", "refused_key", "model_missing", "rate_limited", "probe_failed"];
         let messages: std::collections::HashSet<_> = states.iter().map(|state| probe_message(state)).collect();
         assert_eq!(messages.len(), states.len());
+    }
+
+    fn picker_engines(claude_status: &str) -> Value {
+        json!([
+            {
+                "kind": "omp", "label": "omp", "bin": "/opt/omp", "status": "ok",
+                "detail": null, "version": "omp/19.6.1",
+                "install_hint": "Install omp 19.6.1", "sign_in_hint": "Configure a model key",
+                "model_required": true,
+                "capabilities": {
+                    "persistent_session": true, "resume_by_id": true,
+                    "mid_turn_steering": true, "thinking_stream": true,
+                    "tool_events": true, "ask_person": true,
+                    "subagents": true, "worktree_fan_out": true, "host_tools": true
+                }
+            },
+            {
+                "kind": "claude-code", "label": "Claude Code", "bin": "/usr/bin/claude",
+                "status": claude_status,
+                "detail": if claude_status == "logged_out" { Some("run `claude auth login`") } else if claude_status == "missing_binary" { Some("claude was not found on PATH") } else { None },
+                "version": null,
+                "install_hint": "Install Claude Code so `claude` is on PATH",
+                "sign_in_hint": "Run `claude auth login`",
+                "model_required": false,
+                "capabilities": {
+                    "persistent_session": true, "resume_by_id": true,
+                    "mid_turn_steering": true, "thinking_stream": true,
+                    "tool_events": true, "ask_person": false,
+                    "subagents": false, "worktree_fan_out": false, "host_tools": false
+                }
+            }
+        ])
+    }
+
+    fn picker_config(step: &str, kind: &str, status: &str, claude_status: &str) -> Value {
+        let mut value = config(step);
+        value["engine"]["kind"] = json!(kind);
+        value["engine"]["label"] = json!("omp");
+        value["engine"]["status"] = json!(status);
+        value["engine"]["detail"] = json!(null);
+        value["engine"]["version"] = json!(null);
+        value["engine"]["capabilities"] = json!(null);
+        value["engine"]["engines"] = picker_engines(claude_status);
+        value["engine"]["omp"] = json!({"status":"ok","bin":"/opt/omp","expected_version":"19.6.1"});
+        value
+    }
+
+    #[test]
+    fn engine_picker_selects_locally_and_saves_the_cli_kind_only_on_save() {
+        let initial = picker_config("engine", "omp", "ok", "missing_binary");
+        let mut flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &initial, false).unwrap();
+        assert_eq!(flow.selected_kind.as_deref(), Some("omp"));
+        assert!(flow.engine_form_visible(), "omp keeps its endpoint form");
+        assert_eq!(flow.engine_config.engines.len(), 2);
+        assert_eq!(flow.take_focus(), Some("setup-url"));
+
+        flow.choose_kind("claude-code");
+        assert_eq!(flow.selected_kind.as_deref(), Some("claude-code"));
+        assert!(!flow.engine_form_visible(), "the CLI has its own sign-in, not an endpoint form");
+        assert!(flow.take_action().is_none(), "choosing a row writes nothing by itself");
+
+        flow.save();
+        let action = flow.take_action().expect("the save action");
+        assert_eq!(action, Action::SelectBootstrapEngine { kind: "claude-code".into(), model: None });
+
+        let unavailable = picker_config("engine", "claude-code", "missing_binary", "missing_binary");
+        flow.saved(&action, &unavailable).unwrap();
+        assert_eq!(flow.step, Step::Engine, "an unavailable engine never advances or falls back to omp");
+        assert_eq!(flow.selected_kind.as_deref(), Some("claude-code"));
+        assert_eq!(flow.engine_config.status, EngineStatus::MissingBinary);
+        assert!(flow.omp_notice.is_none(), "omp's own status is not read for a CLI engine");
+
+        flow.save();
+        let action = flow.take_action().expect("recheck action");
+        let ready = picker_config("image", "claude-code", "ok", "ok");
+        flow.saved(&action, &ready).unwrap();
+        assert_eq!(flow.step, Step::Image, "an available engine proceeds to the next step");
+
+        let cli_flow = Flow::new(
+            &json!({"state":"unconfigured","step":"engine"}),
+            &picker_config("engine", "claude-code", "logged_out", "logged_out"),
+            false,
+        ).unwrap();
+        assert!(!cli_flow.engine_form_visible());
+        assert_eq!(cli_flow.first_focus(), None, "a CLI holds no endpoint field to focus");
+        assert_eq!(cli_flow.engine_config.status, EngineStatus::LoggedOut);
+    }
+
+    #[test]
+    fn null_kind_never_highlights_an_invented_engine() {
+        let mut legacy = picker_config("engine", "omp", "unconfigured", "missing_binary");
+        legacy["engine"]["kind"] = json!(null);
+        legacy["engine"]["label"] = json!(null);
+        legacy["engine"]["base_url_status"] = json!("set");
+        let flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &legacy, false).unwrap();
+        assert_eq!(flow.selected_kind, None, "a legacy endpoint is not an omp choice");
+        assert!(flow.selected_engine().is_none());
+        assert!(flow.engine_form_visible(), "the legacy endpoint form still opens");
+
+        let mut root_legacy = picker_config("engine", "omp", "unconfigured", "missing_binary");
+        root_legacy["engine"]["kind"] = json!(null);
+        root_legacy["engine"]["label"] = json!(null);
+        root_legacy["engine"]["base_url"] = json!(null);
+        root_legacy["engine"]["model"] = json!(null);
+        root_legacy["engine"]["key"] = json!({"path":"/state/model.key","set":false,"usable":false});
+        root_legacy["engine"]["base_url_status"] = json!("unset");
+        root_legacy["model"] = json!("legacy/model");
+        root_legacy["base_url"] = json!("http://localhost/v1");
+        root_legacy["key"] = json!("present");
+        let flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &root_legacy, false).unwrap();
+        assert_eq!(flow.selected_kind, None, "a legacy [model] endpoint is not an omp choice");
+
+        let mut fresh = picker_config("engine", "omp", "unconfigured", "missing_binary");
+        fresh["engine"]["kind"] = json!(null);
+        fresh["engine"]["label"] = json!(null);
+        fresh["engine"]["base_url"] = json!(null);
+        fresh["engine"]["base_url_status"] = json!("unset");
+        fresh["engine"]["model"] = json!(null);
+        fresh["engine"]["key"] = json!({"path":"/state/model.key","set":false,"usable":false});
+        fresh["model"] = json!(null);
+        fresh["base_url"] = json!(null);
+        fresh["key"] = json!("missing");
+        let flow = Flow::new(&json!({"state":"unconfigured","step":"engine"}), &fresh, false).unwrap();
+        assert_eq!(flow.selected_kind, None, "a null kind is never highlighted as omp");
+        assert!(flow.selected_engine().is_none());
+        assert!(flow.engine_form_visible(), "the default omp endpoint form still opens");
+    }
+
+    #[test]
+    fn engine_kind_and_unavailable_failures_are_typed() {
+        assert_eq!(
+            Failure::response(&json!({"section":"engine","field":"kind","reason":"invalid_kind"})).message(),
+            "That engine isn't supported by this daemon."
+        );
+        let required = Failure::response(&json!({"section":"engine","field":"model","reason":"required"}));
+        assert_eq!(required.field.as_deref(), Some("model"));
+        assert_eq!(required.message(), "omp needs a model endpoint. Run setup again to enter it.");
+        assert_eq!(
+            Failure::response(&json!({"reason":"active_turn"})).message(),
+            "Wait for the active turn to finish before changing the engine."
+        );
+        assert_eq!(
+            Failure::response(&json!({"error":"configuration unavailable"})).message(),
+            "Engine configuration is unavailable. Check that monkeyd is running and try again."
+        );
     }
 }
