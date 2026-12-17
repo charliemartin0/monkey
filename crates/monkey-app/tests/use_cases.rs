@@ -597,6 +597,84 @@ fn creating_a_project_makes_its_captain_with_it() {
 }
 
 #[test]
+fn the_visible_roster_is_leveled_and_carries_scope() {
+    let root = Bot::start(
+        Id::parse("b0").unwrap(),
+        "Monkey",
+        BotKind::Root,
+        "Routes work.",
+    )
+    .unwrap();
+    let demo = Bot::start(
+        Id::parse("b1").unwrap(),
+        "demo",
+        BotKind::Project,
+        "Keeps the demo folder.",
+    )
+    .unwrap();
+    let other = Bot::start(
+        Id::parse("b2").unwrap(),
+        "other",
+        BotKind::Project,
+        "Keeps the other folder.",
+    )
+    .unwrap();
+    let reviewer = Bot::start(
+        Id::parse("b3").unwrap(),
+        "reviewer",
+        BotKind::Specialist,
+        "Reviews diffs.",
+    )
+    .unwrap();
+    let projects = vec![
+        Project::start(
+            Id::parse("p1").unwrap(),
+            "demo",
+            vec!["/home/otter/demo".into()],
+            FixedClock.now(),
+            vec![demo.id().clone(), reviewer.id().clone()],
+        )
+        .unwrap(),
+        Project::start(
+            Id::parse("p2").unwrap(),
+            "other",
+            vec!["/home/otter/other".into()],
+            FixedClock.now(),
+            vec![other.id().clone()],
+        )
+        .unwrap(),
+    ];
+    let bots = vec![root.clone(), demo.clone(), other.clone(), reviewer.clone()];
+
+    let root_roster = use_cases::visible_roster(&root, &bots, &projects);
+    assert_eq!(root_roster.len(), 2, "root sees project bots only");
+    assert!(root_roster.iter().all(|entry| entry.kind == "project"));
+    assert!(root_roster.iter().any(|entry| entry.id == "b1"), "{root_roster:?}");
+    let demo_entry = root_roster.iter().find(|entry| entry.name == "demo").unwrap();
+    assert_eq!(demo_entry.charter, "Keeps the demo folder.");
+    assert_eq!(
+        demo_entry.allowed_scope,
+        vec!["demo [p1] (/home/otter/demo)"]
+    );
+
+    let project_roster = use_cases::visible_roster(&demo, &bots, &projects);
+    assert_eq!(project_roster.len(), 1, "project bot sees every specialist");
+    assert_eq!(project_roster[0].id, "b3");
+    assert_eq!(project_roster[0].name, "reviewer");
+    assert_eq!(project_roster[0].kind, "specialist");
+    assert_eq!(project_roster[0].charter, "Reviews diffs.");
+    assert_eq!(
+        project_roster[0].allowed_scope,
+        vec!["demo [p1] (/home/otter/demo)"]
+    );
+
+    assert!(
+        use_cases::visible_roster(&reviewer, &bots, &projects).is_empty(),
+        "a specialist has no upward roster"
+    );
+}
+
+#[test]
 fn a_second_project_for_the_same_folder_is_refused() {
     let store = MemoryStore::default();
     let first = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();

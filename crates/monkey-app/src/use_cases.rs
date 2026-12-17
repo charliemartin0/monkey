@@ -16,8 +16,8 @@ use monkey_domain::{
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineEvent, Landing, LandingError, ProjectStore, SessionRequest, StoreError, ThreadRef,
-    UseCaseError,
+    EngineEvent, Landing, LandingError, ProjectStore, RosterEntry, SessionRequest, StoreError,
+    ThreadRef, UseCaseError,
 };
 use crate::prompt;
 use crate::tail;
@@ -144,6 +144,52 @@ pub fn bots(store: &dyn ProjectStore) -> Result<Vec<Bot>, UseCaseError> {
 
 pub fn bot(store: &dyn ProjectStore, bot: &str) -> Result<Bot, UseCaseError> {
     Ok(store.bot(&Id::parse(bot)?)?)
+}
+
+/// The bots `viewer` may see in its roster: one level down only. Each entry
+/// carries its id, name, kind, charter and the projects where it may act.
+pub fn visible_roster(viewer: &Bot, bots: &[Bot], projects: &[Project]) -> Vec<RosterEntry> {
+    let mut roster: Vec<RosterEntry> = bots
+        .iter()
+        .filter(|other| viewer.sees_in_roster(other))
+        .map(|other| RosterEntry {
+            id: other.id().to_string(),
+            name: other.name().to_string(),
+            kind: other.kind().as_str().to_string(),
+            charter: other.charter().to_string(),
+            allowed_scope: projects
+                .iter()
+                .filter(|project| other.may_act_in(project))
+                .map(|project| {
+                    format!(
+                        "{} [{}] ({})",
+                        project.name(),
+                        project.id(),
+                        project.roots().join(", ")
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    roster.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    roster
+}
+
+/// The rules one turn reads: the store's files plus the bot's roster, read
+/// fresh from the store when the turn is assembled. A specialist never reads a
+/// roster, so it does not scan every bot and project for one.
+fn turn_rules(
+    store: &dyn ProjectStore,
+    bot: &Bot,
+    project: Option<&Project>,
+) -> Result<BotRules, UseCaseError> {
+    let mut rules = store.rules(bot, project)?;
+    if bot.kind() != BotKind::Specialist {
+        let bots = store.bots()?;
+        let projects = store.projects()?;
+        rules.roster = visible_roster(bot, &bots, &projects);
+    }
+    Ok(rules)
 }
 
 /// Creates a bot. A specialist carries a capability; nothing about it is scoped
@@ -490,7 +536,7 @@ fn drive_turn(
         Some(project) => Some(store.project(project)?),
         None => None,
     };
-    let rules = store.rules(&bot, project.as_ref())?;
+    let rules = turn_rules(store, &bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
     let session = engine.open(&SessionRequest {
         bot: &bot,
@@ -824,7 +870,7 @@ fn session_for(
         Some(project) => Some(store.project(project)?),
         None => None,
     };
-    let rules = store.rules(bot, project.as_ref())?;
+    let rules = turn_rules(store, bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
     Ok(engine.open(&SessionRequest {
         bot,
@@ -2687,7 +2733,7 @@ pub fn rules(
         Some(id) => Some(store.project(&Id::parse(id)?)?),
         None => None,
     };
-    Ok(store.rules(&bot, project.as_ref())?)
+    turn_rules(store, &bot, project.as_ref())
 }
 
 /// Sets the bot's own `AGENTS.md`. The person asked for this write, so text
