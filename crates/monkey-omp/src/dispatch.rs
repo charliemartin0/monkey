@@ -141,7 +141,15 @@ impl OmpDispatcher {
 
 impl Dispatcher for OmpDispatcher {
     fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
-        let run = Run::start(self, request)?;
+        self.start_with_issue(request, None)
+    }
+
+    fn start_with_issue(
+        &self,
+        request: &DispatchRequest<'_>,
+        issue: Option<&monkey_domain::Issue>,
+    ) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        let run = Run::start(self, request, issue)?;
         Ok(Arc::new(run))
     }
 }
@@ -168,7 +176,7 @@ fn worktree_root(request: &DispatchRequest<'_>) -> Result<PathBuf, EngineError> 
 }
 
 /// What one dispatch asks the engine to do, as the item the harness copies.
-fn task_item(request: &DispatchRequest<'_>) -> Value {
+fn task_item(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>) -> Value {
     let mut context = String::new();
     context.push_str(&format!(
         "You are {}, acting for the person on one piece of background work.\n",
@@ -186,6 +194,12 @@ fn task_item(request: &DispatchRequest<'_>) -> Value {
         context.push_str("\n## The rules you answer by\n\n");
         context.push_str(request.rules.rules.trim());
         context.push('\n');
+    }
+    if let Some(issue) = issue {
+        context.push_str(&format!(
+            "\n## Linked issue goal (context, not permission)\n\nProject ID: {}\nIssue ID: {}\nTitle: {}\nDescription:\n{}\n",
+            request.project.id(), issue.id(), issue.title(), issue.body()
+        ));
     }
     let assignment = format!(
         "{}\n\n# What you must yield\n\
@@ -210,11 +224,11 @@ fn task_item(request: &DispatchRequest<'_>) -> Value {
 }
 
 /// The harness's one turn: the batch to copy, and nothing else.
-fn harness_prompt(request: &DispatchRequest<'_>) -> String {
+fn harness_prompt(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>) -> String {
     format!(
         "Call the `task` tool exactly once with this JSON as its argument. Copy it unchanged; the \
          assignment inside it is the person's.\n\n{}\n\nWhen it returns, reply with only: done",
-        serde_json::to_string_pretty(&task_item(request)).unwrap_or_default()
+        serde_json::to_string_pretty(&task_item(request, issue)).unwrap_or_default()
     )
 }
 
@@ -255,6 +269,7 @@ impl Run {
     fn start(
         dispatcher: &OmpDispatcher,
         request: &DispatchRequest<'_>,
+        issue: Option<&monkey_domain::Issue>,
     ) -> Result<Run, EngineError> {
         let root = worktree_root(request)?;
         let session = uuid::Uuid::new_v4().to_string();
@@ -344,7 +359,7 @@ impl Run {
         // Subscribe to the child's whole event stream: the typed result is a
         // `yield` frame inside it, and the lifecycle frames name the agent.
         run.request("set_subagent_subscription", json!({ "level": "events" }))?;
-        run.request("prompt", json!({ "message": harness_prompt(request) }))?;
+        run.request("prompt", json!({ "message": harness_prompt(request, issue) }))?;
         Ok(run)
     }
 
@@ -1058,7 +1073,7 @@ mod tests {
             rules: "Never merge.".to_string(),
             ..BotRules::default()
         };
-        let item = task_item(&request(&dispatch, &bot, &project, &rules));
+        let item = task_item(&request(&dispatch, &bot, &project, &rules), None);
         let task = &item["tasks"][0];
         assert_eq!(task["agent"], json!("bot1"));
         assert_eq!(task["name"], json!("d1"));
@@ -1075,9 +1090,24 @@ mod tests {
         assert!(context.contains("No one is present"));
         assert!(context.contains("Never merge."), "the rules ride along");
 
-        let prompt = harness_prompt(&request(&dispatch, &bot, &project, &rules));
+        let prompt = harness_prompt(&request(&dispatch, &bot, &project, &rules), None);
         assert!(prompt.contains("\"agent\": \"bot1\""));
         assert!(prompt.contains("reply with only: done"));
+    }
+
+    #[test]
+    fn linked_goal_is_context_and_unlinked_work_has_no_goal() {
+        let (dispatch, bot, project, rules) = (filed(), bot(), project(), BotRules::default());
+        let issue = monkey_domain::Issue::new(id("i1"), id("bot1"), "Persisted title", "Persisted description").unwrap();
+        let linked = request(&dispatch, &bot, &project, &rules);
+        let item = task_item(&linked, Some(&issue));
+        let context = item["context"].as_str().unwrap();
+        for expected in ["Project ID: p1", "Issue ID: i1", "Persisted title", "Persisted description", "context, not permission"] {
+            assert!(context.contains(expected), "{context}");
+        }
+        assert!(item["tasks"][0]["task"].as_str().unwrap().starts_with(dispatch.assignment()));
+        let unlinked = task_item(&request(&dispatch, &bot, &project, &rules), None);
+        assert!(!unlinked["context"].as_str().unwrap().contains("Persisted title"));
     }
 
     #[test]

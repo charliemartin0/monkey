@@ -1297,7 +1297,7 @@ fn rules_template(bot: &Bot) -> String {
          {charter}\n\n\
          ## Rules\n\n\
          - Say what you did and what you could not do.\n\
-         - A plan is not implemented until the person approves it in the window.\n\
+         - A plan is not implemented until the person approves it.\n\
          - Nothing here is a cloud service: if the model endpoint is missing, say so.\n",
         name = bot.name(),
         charter = bot.charter(),

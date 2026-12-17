@@ -1933,6 +1933,8 @@ fn an_unconfigured_image_endpoint_is_a_plain_error_not_a_prompt_for_one() {
 
 /// A dispatcher whose one run is fed by the test: what the engine would report,
 /// without an engine.
+type CapturedGoal = Option<(String, String, String, String)>;
+
 struct FakeDispatcher {
     sender: std::sync::mpsc::Sender<DispatchEvent>,
     receiver: Arc<Mutex<std::sync::mpsc::Receiver<DispatchEvent>>>,
@@ -1940,6 +1942,7 @@ struct FakeDispatcher {
     steered: Arc<Mutex<Vec<String>>>,
     cancelled: Arc<Mutex<Vec<String>>>,
     parked: Arc<AtomicBool>,
+    goals: Mutex<Vec<CapturedGoal>>,
 }
 
 impl FakeDispatcher {
@@ -1952,6 +1955,7 @@ impl FakeDispatcher {
             steered: Arc::new(Mutex::new(Vec::new())),
             cancelled: Arc::new(Mutex::new(Vec::new())),
             parked: Arc::new(AtomicBool::new(false)),
+            goals: Mutex::new(Vec::new()),
         }
     }
 
@@ -1961,7 +1965,15 @@ impl FakeDispatcher {
 }
 
 impl Dispatcher for FakeDispatcher {
-    fn start(&self, _request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+    fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        self.start_with_issue(request, None)
+    }
+
+    fn start_with_issue(&self, request: &DispatchRequest<'_>, issue: Option<&Issue>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        self.goals.lock().unwrap().push(issue.map(|issue| (
+            request.project.id().to_string(), issue.id().to_string(),
+            issue.title().to_string(), issue.body().to_string()
+        )));
         if let Some(reason) = self.start_error.lock().unwrap().take() {
             return Err(EngineError::Unconfigured(reason));
         }
@@ -2019,6 +2031,24 @@ fn a_settled_result() -> monkey_domain::DispatchResult {
         Some("reports/crates.md".to_string()),
     )
     .unwrap()
+}
+
+#[test]
+fn dispatch_launch_reads_only_its_current_explicit_issue() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let issue = use_cases::create_issue(&store, &FixedClock, project.id().as_str(), bot.as_str(), "Old title", "Old goal").unwrap();
+    let filed = use_cases::file_dispatch_linked(&store, &FixedClock, bot.as_str(), project.id().as_str(), "Specific brief", None, Some(issue.id().as_str())).unwrap();
+    let updated = Issue::new(issue.id().clone(), bot.clone(), "Current title", "Current goal").unwrap();
+    store.save_issue(project.id(), &updated).unwrap();
+    let launched = use_cases::launch_dispatch(&store, &dispatcher, filed).unwrap();
+    assert_eq!(launched.dispatch.assignment(), "Specific brief");
+    use_cases::create_dispatch(&store, &FixedClock, &dispatcher, bot.as_str(), project.id().as_str(), "Unlinked", None).unwrap();
+    let goals = dispatcher.goals.lock().unwrap();
+    assert_eq!(goals[0], Some((project.id().to_string(), issue.id().to_string(), "Current title".into(), "Current goal".into())));
+    assert_eq!(goals[1], None);
 }
 
 #[test]
