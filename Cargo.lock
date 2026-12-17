@@ -1833,6 +1833,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "monkey-grok"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "monkey-app",
+ "monkey-domain",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "monkey-omp"
 version = "0.1.0"
 dependencies = [
@@ -1857,6 +1869,7 @@ dependencies = [
  "monkey-codex",
  "monkey-domain",
  "monkey-fs",
+ "monkey-grok",
  "monkey-omp",
  "rpassword",
  "serde",
