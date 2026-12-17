@@ -189,10 +189,9 @@ impl Session for FakeTurn {
                 EngineEvent::Ask(AskDraft {
                     id: Id::parse("a1").unwrap(),
                     kind: AskKind::Select,
-                    title: "Allow tool: bash".to_string(),
-                    detail: Some("Command: echo hi".to_string()),
-                    options: vec!["Approve".to_string(), "Deny".to_string()],
-                    approval: true,
+                    title: "Which branch?".to_string(),
+                    detail: Some("main or release".to_string()),
+                    options: vec!["main".to_string(), "release".to_string()],
                 })
             }
             (Mode::Ask, 1) if self.engine.answered.lock().unwrap().is_none() => {
@@ -395,7 +394,7 @@ fn a_projectless_thread_live_row_reports_open_asks_as_waiting() {
     let row = until(&fixture.api, &path, |row| row["open_asks"] == 1);
     assert_eq!(row["status"], "waiting");
     assert_eq!(row["live"]["settled"], false);
-    fixture.answered.lock().unwrap().replace("Approve".to_string());
+    fixture.answered.lock().unwrap().replace("main".to_string());
     assert_eq!(turn.join().unwrap().0, 201);
 }
 
@@ -471,10 +470,10 @@ fn asks_are_listed_open_first_and_answered_by_the_ask_alone() {
         let ask = &listed["asks"][0];
         assert_eq!(ask["thread"], fixture.thread.as_str());
         assert_eq!(ask["captain"], fixture.captain.as_str());
-        assert_eq!(ask["title"], "Allow tool: bash");
-        assert_eq!(ask["detail"], "Command: echo hi");
-        assert_eq!(ask["options"], serde_json::json!(["Approve", "Deny"]));
-        assert_eq!(ask["approval"], true);
+        assert_eq!(ask["title"], "Which branch?");
+        assert_eq!(ask["detail"], "main or release");
+        assert_eq!(ask["options"], serde_json::json!(["main", "release"]));
+        assert!(ask.get("approval").is_none(), "asks carry no permission flag: {ask}");
         assert_eq!(ask["resolution"], "open");
 
         let live = until(&fixture.api, &format!("/projects/{}/live", fixture.project), |live| {
@@ -490,14 +489,14 @@ fn asks_are_listed_open_first_and_answered_by_the_ask_alone() {
             &fixture.api,
             "POST",
             &format!("/projects/{}/asks/{ask_id}/answer", fixture.project),
-            r#"{"answer":"Approve"}"#,
+            r#"{"answer":"main"}"#,
         );
         assert_eq!(status, 200, "{answered}");
         assert_eq!(answered["resolution"], "answered");
-        assert_eq!(answered["answer"], "Approve");
+        assert_eq!(answered["answer"], "main");
         assert_eq!(
             fixture.answered.lock().unwrap().as_deref(),
-            Some("Approve"),
+            Some("main"),
             "the answer goes back through the engine port"
         );
 
@@ -506,14 +505,14 @@ fn asks_are_listed_open_first_and_answered_by_the_ask_alone() {
             &fixture.api,
             "POST",
             &format!("/projects/{}/asks/{ask_id}/answer", fixture.project),
-            r#"{"answer":"Deny"}"#,
+            r#"{"answer":"release"}"#,
         );
         assert_eq!(again, 400);
         let (missing, _) = call(
             &fixture.api,
             "POST",
             &format!("/projects/{}/asks/nobody/answer", fixture.project),
-            r#"{"answer":"Approve"}"#,
+            r#"{"answer":"main"}"#,
         );
         assert_eq!(missing, 404);
         // A body with neither field is refused before anything is answered.
@@ -529,13 +528,13 @@ fn asks_are_listed_open_first_and_answered_by_the_ask_alone() {
     });
 
     assert_eq!(status, 201, "{answer}");
-    assert_eq!(answer["entries"][1]["parts"][0]["text"], "you said Approve");
+    assert_eq!(answer["entries"][1]["parts"][0]["text"], "you said main");
 
     let (_, listed) = get(&fixture.api, &asks_path);
     assert_eq!(listed["open"], 0);
     let ask = &listed["asks"][0];
     assert_eq!(ask["resolution"], "answered");
-    assert_eq!(ask["answer"], "Approve");
+    assert_eq!(ask["answer"], "main");
     assert_eq!(ask["thread"], fixture.thread.as_str());
 }
 

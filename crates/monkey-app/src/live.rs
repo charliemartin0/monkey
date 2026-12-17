@@ -756,10 +756,9 @@ mod tests {
             &EngineEvent::Ask(crate::AskDraft {
                 id: Id::parse("a1").unwrap(),
                 kind: crate::AskKind::Select,
-                title: "Allow tool: bash".to_string(),
+                title: "Which branch?".to_string(),
                 detail: None,
-                options: vec!["Approve".to_string()],
-                approval: true,
+                options: vec!["main".to_string()],
             }),
             at(4),
         );

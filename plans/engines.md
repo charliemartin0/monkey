@@ -331,9 +331,11 @@ Charlie's standing rule holds: tool calls are never gated on the person. Each en
 runs in its non-interactive auto mode; the adapter never surfaces an approval prompt and
 a dispatch can never pause for one.
 
-- **omp**: `--approval-mode yolo` (already the default); the law overlay still allows
-  only `ls`/`pwd` by pattern and disables telemetry/memory/providers; it is not a
-  question to the person.
+- **omp**: `--approval-mode yolo` (already the default); the law overlay disables
+  telemetry/memory/providers and does not restrict bash commands by pattern. An
+  approval dialog that still arrives is auto-approved with the protocol's allow
+  choice (`Approve Once`, or `Approve` when no grants are offered); it never asks
+  the person and never denies a tool call for approval.
 - **Claude Code**: `--permission-mode bypassPermissions` (equivalent to
   `--dangerously-skip-permissions`) plus `--permission-prompts none` so a prompt that
   still reaches the permission layer is denied rather than blocking or asking. It does

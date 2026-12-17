@@ -978,10 +978,9 @@ impl Session for FakeTurn {
                 EngineEvent::Ask(monkey_app::AskDraft {
                     id: Id::parse("a1").unwrap(),
                     kind: monkey_app::AskKind::Select,
-                    title: "Allow tool: bash".into(),
-                    detail: Some("Command: echo hi".into()),
-                    options: vec!["Approve".into(), "Deny".into()],
-                    approval: true,
+                    title: "Which branch?".into(),
+                    detail: Some("main or release".into()),
+                    options: vec!["main".into(), "release".into()],
                 })
             }
             1 => match self.script.answered.lock().unwrap().clone() {
@@ -1046,7 +1045,7 @@ fn ask_store() -> (Arc<MemoryStore>, Project) {
 }
 
 #[test]
-fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
+fn a_question_ask_is_stored_answered_and_the_turn_goes_on() {
     let (store, project) = ask_store();
     let engine = Arc::new(FakeEngine::new(FakeScript::default()));
     let bot_id = bot_of(&project).as_str().to_string();
@@ -1064,7 +1063,7 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
                 &FixedClock,
                 &bot_id,
                 &thread_id,
-                "run echo hi",
+                "which branch?",
                 Duration::from_secs(10),
             )
         })
@@ -1092,16 +1091,15 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
         &bot_id,
         &thread_id,
         ask.id().as_str(),
-        "Approve",
+        "main",
     )
     .unwrap();
-    assert_eq!(answered.resolution().answer(), Some("Approve"));
+    assert_eq!(answered.resolution().answer(), Some("main"));
 
     let turn = turn.join().unwrap().unwrap();
     assert_eq!(turn.asks.len(), 1);
-    assert!(turn.asks[0].is_approval());
-    assert_eq!(turn.asks[0].options(), ["Approve", "Deny"]);
-    assert_eq!(turn.answer.text(), "you said Approve");
+    assert_eq!(turn.asks[0].options(), ["main", "release"]);
+    assert_eq!(turn.answer.text(), "you said main");
 
     assert_eq!(
         thread_record(&store, &project).entries().len(),
@@ -1110,7 +1108,7 @@ fn a_permission_ask_is_stored_answered_and_the_turn_goes_on() {
     );
     assert_eq!(
         engine.script.answered.lock().unwrap().as_deref(),
-        Some("Approve"),
+        Some("main"),
         "the answer went back to the engine"
     );
 }
@@ -1125,10 +1123,9 @@ fn an_ask_can_be_declined() {
     let ask = monkey_domain::Ask::new(
         Id::parse("a1").unwrap(),
         FixedClock.now(),
-        "Allow tool: bash",
+        "Which branch?",
         None,
-        vec!["Approve".into(), "Deny".into()],
-        true,
+        vec!["main".into(), "release".into()],
     )
     .unwrap();
     store
@@ -1485,21 +1482,19 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
     let mut answered = monkey_domain::Ask::new(
         Id::parse("a1").unwrap(),
         Timestamp::from_millis(1_000),
-        "Allow tool: bash",
+        "Which branch?",
         None,
-        vec!["Approve".to_string(), "Deny".to_string()],
-        true,
+        vec!["main".to_string(), "release".to_string()],
     )
     .unwrap();
-    answered.answer("Approve").unwrap();
+    answered.answer("main").unwrap();
     store.save_ask(&bot_of(&project), thread_id, &answered).unwrap();
     let open = monkey_domain::Ask::new(
         Id::parse("a2").unwrap(),
         Timestamp::from_millis(2_000),
-        "Allow tool: read",
+        "Which folder?",
         None,
-        vec!["Approve".to_string(), "Deny".to_string()],
-        true,
+        vec!["tmp".to_string(), "home".to_string()],
     )
     .unwrap();
     store.save_ask(&bot_of(&project), thread_id, &open).unwrap();
@@ -1511,7 +1506,7 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
     assert_eq!(&asks.open[0].bot, project.default_bot());
     assert_eq!(asks.resolved.len(), 1);
     assert_eq!(asks.resolved[0].ask.id().as_str(), "a1");
-    assert_eq!(asks.resolved[0].ask.resolution().answer(), Some("Approve"));
+    assert_eq!(asks.resolved[0].ask.resolution().answer(), Some("main"));
 
     // The answer route is given the ask alone; it must find the thread itself.
     let found = use_cases::ask_thread(&*store, project.id().as_str(), "a2").unwrap();
@@ -1537,13 +1532,12 @@ fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
         let mut ask = monkey_domain::Ask::new(
             Id::parse(format!("s{index:02}")).unwrap(),
             Timestamp::from_millis(1_000 + index),
-            "Allow tool: bash",
+            format!("Question {index}"),
             None,
-            vec!["Approve".to_string()],
-            true,
+            vec!["ok".to_string()],
         )
         .unwrap();
-        ask.answer("Approve").unwrap();
+        ask.answer("ok").unwrap();
         store.save_ask(&bot_of(&project), thread_id, &ask).unwrap();
     }
 

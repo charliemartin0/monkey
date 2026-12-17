@@ -55,10 +55,9 @@ impl Session for AskingTurn {
                 Ok(Some(EngineEvent::Ask(AskDraft {
                     id: Id::parse("ask-1").unwrap(),
                     kind: AskKind::Select,
-                    title: "Allow tool: bash".into(),
-                    detail: Some("Command: echo hi".into()),
-                    options: vec!["Approve".into(), "Deny".into()],
-                    approval: true,
+                    title: "Which branch?".into(),
+                    detail: Some("main or release".into()),
+                    options: vec!["main".into(), "release".into()],
                 })))
             }
             1 => match self.script.answered.lock().unwrap().clone() {
@@ -205,7 +204,6 @@ fn mission_home_reuses_asks_and_suppresses_work_in_flight() {
         "CI failed",
         Some("watch:check:example/repo:1:build".into()),
         vec!["Action it".into(), "Leave it".into()],
-        false,
     )
     .unwrap();
     store.save_ask(&root, &root_thread, &ask).unwrap();
@@ -378,7 +376,7 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
         !home["needs"]["asks"].as_array().unwrap().is_empty()
     });
     let ask = &home["needs"]["asks"][0];
-    assert_eq!(ask["title"], "Allow tool: bash");
+    assert_eq!(ask["title"], "Which branch?");
     assert_eq!(ask["bot"], fixture.root.as_str());
     assert_eq!(
         ask["project"],
@@ -398,10 +396,10 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
         &fixture.api,
         "POST",
         &format!("/asks/{ask_id}/answer"),
-        &json!({ "answer": "Approve" }).to_string(),
+        &json!({ "answer": "main" }).to_string(),
     );
     assert_eq!(status, 200, "{answered}");
-    assert_eq!(answered["answer"], "Approve");
+    assert_eq!(answered["answer"], "main");
     let response = turn.join().unwrap();
     assert_eq!(response.status, 201, "{}", response.text_of());
 
@@ -417,7 +415,7 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
         !home["root"]["catch_up"]
             .as_str()
             .unwrap()
-            .contains("you said Approve")
+            .contains("you said main")
     );
 
     // The turn's cost and entries are the thread's, and the store is the truth.
@@ -454,7 +452,7 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
         &fixture.api,
         "POST",
         &format!("/asks/{ask}/answer"),
-        &json!({ "answer": "Approve" }).to_string(),
+        &json!({ "answer": "main" }).to_string(),
     );
     assert_eq!(status, 200);
     let response = turn.join().unwrap();
@@ -465,7 +463,7 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
     let line = bots[0]["catch_up"].as_str().unwrap_or_default();
     assert!(line.contains("2 new entries"), "{line}");
     assert!(
-        line.contains("you said Approve"),
+        line.contains("you said main"),
         "the catch-up names the newest entry, not the person's first one: {line}"
     );
 

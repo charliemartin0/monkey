@@ -72,9 +72,10 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   in all three. A missing model endpoint is an error the window shows, not a sales
   pitch.
 - **No tool-approval prompts.** A tool call is never gated on the person. The
-  engine adapter refuses a permission dialog rather than turning it into an ask.
-  What still holds: a dispatch cannot ask mid-work, and nothing lands on the
-  project tree or as a pull request until the person chooses it for that dispatch.
+  engine adapter auto-approves a permission dialog with the engine's allow
+  response rather than turning it into an ask. What still holds: a dispatch cannot
+  ask mid-work, and nothing lands on the project tree or as a pull request until
+  the person chooses it for that dispatch.
 - **No fork of omp and no second agent runtime.** Monkey spawns the engine and
   speaks its protocol; it does not vendor a copy. Other vendor CLIs are wrapped, not
   reimplemented.
@@ -179,8 +180,9 @@ The omp adapter refuses to start without the daemon's laws: the model is pinned,
 credential is read from a 0600 file and exported under that name, `--no-extensions`
 is set, telemetry and memory are off, and every built-in provider is disabled so a
 stray environment key cannot move the session. The engine runs with approval mode
-`yolo`: no tool-approval prompts; a permission dialog is cancelled. The daemon
-writes `engine/omp/monkey-law.yml` and `engine/omp/monkey-dispatch.yml` fresh; edit
+`yolo`: no tool-approval prompts; any permission dialog that still arrives is
+auto-approved with the engine's allow response. The daemon writes
+`engine/omp/monkey-law.yml` and `engine/omp/monkey-dispatch.yml` fresh; edit
 `config.toml` or pass an overlay rather than editing those files.
 
 The plain endpoint is configured with:

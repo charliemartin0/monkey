@@ -405,8 +405,6 @@ pub struct AskDto {
     pub detail: Option<String>,
     #[serde(default)]
     pub options: Vec<String>,
-    #[serde(default)]
-    pub approval: bool,
     /// `open`, `answered` or `declined`.
     pub resolution: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,7 +420,6 @@ impl AskDto {
             title: ask.title().to_string(),
             detail: ask.detail().map(str::to_string),
             options: ask.options().to_vec(),
-            approval: ask.is_approval(),
             resolution: ask.resolution().as_str().to_string(),
             answer: ask.resolution().answer().map(str::to_string),
         }
@@ -455,7 +452,6 @@ impl AskDto {
             self.title.clone(),
             self.detail.clone(),
             self.options.clone(),
-            self.approval,
             resolution,
         )
         .map_err(invalid)
