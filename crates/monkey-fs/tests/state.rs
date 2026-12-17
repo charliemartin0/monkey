@@ -285,6 +285,23 @@ fn a_project_and_its_conversation_read_back_after_reopening() {
 }
 
 #[test]
+fn concurrent_idempotent_appends_write_one_entry() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(&tmp.path().join("state")).unwrap();
+    let made = created(&store, &tmp, "once");
+    let entry = Entry::new(id("same-report"), FixedClock.now(), Role::Routine, "report").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                store.append_entry_once(&made.bot, &made.thread, &entry).unwrap();
+            });
+        }
+    });
+    let stored = store.thread(&made.bot, &made.thread).unwrap();
+    assert_eq!(stored.entries().iter().filter(|item| item.id() == entry.id()).count(), 1);
+}
+
+#[test]
 fn a_multi_part_entry_round_trips_through_the_store() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("state");

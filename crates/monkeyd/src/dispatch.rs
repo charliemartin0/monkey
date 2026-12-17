@@ -53,6 +53,17 @@ impl DispatchRun for ObservedRun<'_> {
 }
 
 impl Dispatches {
+    pub fn report_to_parent(
+        &self,
+        thread: &str,
+        dispatch: &str,
+        status: &str,
+        body: &str,
+    ) -> Result<(), UseCaseError> {
+        use_cases::report_from_thread(&*self.store, &*self.clock, thread, dispatch, status, body)
+            .map(|_| ())
+    }
+
     pub fn file_issue(
         &self,
         thread: &str,

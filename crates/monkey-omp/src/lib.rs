@@ -245,15 +245,11 @@ impl Engine for OmpEngine {
             root,
             key.clone(),
             request.prompt.system.clone(),
-            if request.bot.kind() == monkey_domain::BotKind::Root {
-                self.host_dispatch
-                    .lock()
-                    .expect("host dispatch lock poisoned")
-                    .clone()
-                    .map(|handler| (request.thread.id().to_string(), handler))
-            } else {
-                None
-            },
+            self.host_dispatch
+                .lock()
+                .expect("host dispatch lock poisoned")
+                .clone()
+                .map(|handler| (request.thread.id().to_string(), handler)),
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -735,6 +731,20 @@ impl OmpSession {
                 .expect("pending lock poisoned")
                 .insert(id.to_string(), sender);
             let definition = json!({ "tools": [{
+                "name": "monkey.report_parent",
+                "description": "Report stuck or finished work to the bot that dispatched it. Use the dispatch ID and a concise report; this does not pause the work.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dispatch": { "type": "string" },
+                        "status": { "type": "string", "enum": ["stuck", "finished"] },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["dispatch", "status", "body"],
+                    "additionalProperties": false
+                }
+            }, {
                 "name": "monkey.dispatch",
                 "description": "Dispatch work to a bot allowed in the target project. Returns the dispatch ID immediately.",
                 "loadMode": "essential",
