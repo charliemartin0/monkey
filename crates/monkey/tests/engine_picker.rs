@@ -544,6 +544,8 @@ fn gating_snapshot() -> Snapshot {
                             done: true,
                         },
                     ],
+
+                    route: None,
                 }],
                 live: Default::default(),
             }],
@@ -655,6 +657,8 @@ fn switching_engines_keeps_historical_crew_and_dispatch_parts() {
             name: "Atlas".into(),
             line: "reading diff".into(),
         }],
+
+        route: None,
     });
     let capable = config(
         "",

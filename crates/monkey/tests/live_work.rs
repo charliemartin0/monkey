@@ -123,6 +123,7 @@ fn thinking_is_gone_once_the_turn_settles() {
             id: "live-answer".into(),
             role: "captain".into(),
             parts: vec![monkey::state::PartView::Text("The answer, settled.".into())],
+            route: None,
         });
         thread.live = monkey::state::LiveView::default();
         tx.instant();

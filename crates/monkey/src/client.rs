@@ -414,6 +414,9 @@ impl Backend for UnixBackend {
     fn doctor(&self) -> Result<Value, String> {
         self.get("/doctor")
     }
+    fn route_view(&self) -> Result<Value, String> {
+        self.get("/config/route")
+    }
 
     fn generate_avatar(&self, bot: &str) -> Result<(), String> {
         self.post(&format!("/bots/{bot}/avatar"), &json!({})).map(|_| ())
@@ -983,6 +986,7 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
                         id: entry["id"].as_str().unwrap_or_default().to_string(),
                         role: entry["role"].as_str().unwrap_or("system").to_string(),
                         parts,
+                        route: crate::route::WorkRoute::from_json(&entry["route"]),
                     }
                 })
                 .collect()
@@ -1032,6 +1036,7 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
                 })
                 .unwrap_or_default(),
         }),
+        route: crate::route::WorkRoute::from_json(&value["route"]),
     }
 }
 
@@ -1690,6 +1695,52 @@ mod avatar_tests {
                 if result.summary == "Done" && result.changed == ["a.rs"]
                     && result.findings == ["Finding"] && result.questions == ["Question"]
                     && result.report.as_deref() == Some("Report")));
+    }
+
+    #[test]
+    fn route_on_dispatch_and_entry_is_typed_and_absent_routes_read_none() {
+        let route = json!({
+            "model": "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "reason": "prefer_subscription: chose the strongest subscription-eligible model",
+            "backend": "rules",
+            "degraded": null,
+            "abilities_version": "aa-coding-agents-2026-12-18",
+            "prices_version": "prices-2026-12-18"
+        });
+        let dispatch = conversation_dispatch(&json!({"id":"d1","state":"settled","route":route}));
+        let parsed = dispatch.route.expect("the dispatch route is parsed");
+        assert_eq!(parsed.model.as_deref(), Some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(parsed.reason, "prefer_subscription: chose the strongest subscription-eligible model");
+        assert_eq!(parsed.backend, "rules");
+        assert_eq!(parsed.degraded, None);
+        assert_eq!(parsed.abilities_version.as_deref(), Some("aa-coding-agents-2026-12-18"));
+        assert_eq!(parsed.prices_version.as_deref(), Some("prices-2026-12-18"));
+
+        let degraded = conversation_dispatch(&json!({"id":"d2","state":"settled","route":{
+            "model": null,
+            "reason": "quota_unknown: no budget snapshot; left to the engine default",
+            "backend": "rules",
+            "degraded": "quota_unknown"
+        }}));
+        let parsed = degraded.route.expect("the degraded route is parsed");
+        assert_eq!(parsed.model, None);
+        assert_eq!(parsed.degraded.as_deref(), Some("quota_unknown"));
+
+        let old = conversation_dispatch(&json!({"id":"d3","state":"settled"}));
+        assert_eq!(old.route, None, "a record from before routing loads with no route");
+        let null = conversation_dispatch(&json!({"id":"d4","state":"settled","route":null}));
+        assert_eq!(null.route, None);
+        let malformed = conversation_dispatch(&json!({"id":"d5","state":"settled","route":{"model":"m"}}));
+        assert_eq!(malformed.route, None, "a route without a reason draws nothing");
+
+        let thread = thread_view(&json!({"id":"t1","entries":[
+            {"id":"e1","role":"captain","route":route,"parts":[{"kind":"text","text":"done"}]},
+            {"id":"e2","role":"person","parts":[{"kind":"text","text":"hello"}]}
+        ]}));
+        let entry = thread.entries[0].route.as_ref().expect("the entry route is parsed");
+        assert_eq!(entry.model.as_deref(), Some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(entry.reason, "prefer_subscription: chose the strongest subscription-eligible model");
+        assert_eq!(thread.entries[1].route, None, "no route on the record reads as none");
     }
 
     #[test]

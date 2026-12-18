@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod mermaid;
 pub mod onboarding;
 pub mod parts;
+pub mod route;
 pub mod shortcuts;
 pub mod sigil;
 pub mod avatars;

@@ -58,6 +58,8 @@ fn entry(id: &str, role: &str, text: &str) -> EntryView {
         id: id.to_string(),
         role: role.to_string(),
         parts: vec![PartView::Text(text.to_string())],
+
+        route: None,
     }
 }
 
