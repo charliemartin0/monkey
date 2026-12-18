@@ -71,10 +71,12 @@ pass it explicitly whenever the daemon runs on a non-default root.
 ## Tools
 
 Grouped by noun. Every tool's `inputSchema` is on the wire from `tools/list`;
-this is the same table. Arguments marked `*` are required. No tool deletes
-state, changes credentials or endpoints, exposes key bytes or paths, or touches
-daemon lifecycle. Plans are read-only: no tool writes, approves or gates a
-plan.
+this is the same table. There are 43 typed tools: the composer slice widened
+`bots_say` (optional `attachments` and `reply_to`) and `bots_thread_get`
+(entries carry `reply_to` and file parts) without adding a tool. Arguments
+marked `*` are required. No tool deletes state, changes credentials or
+endpoints, exposes key bytes or paths, or touches daemon lifecycle. Plans are
+read-only: no tool writes, approves or gates a plan.
 
 ### projects
 
@@ -106,9 +108,9 @@ plan.
 | `bots_rules` | `bot*`, `project` | Read the rules a turn is built from: scene, AGENTS.md, charter, rules, crew notes, project AGENTS.md files. |
 | `bots_threads` | `bot*` | List a bot's threads with the project each runs in, their session ids and unread state (`unread`, `unread_count`). |
 | `bots_threads_start` | `bot*`, `project` | Start a new thread for a bot, optionally in a project; returns its id and session id. |
-| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), unread state, asks (with `answered_at`/`declined_at`), cost, dispatches. |
+| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), unread state, asks (with `answered_at`/`declined_at`), cost, dispatches. Every entry carries `reply_to` (an entry id in the same thread, or `null`), and a person's attached file is a part `{ "kind": "file", "name", "size", "path" }` alongside the text part. |
 | `bots_thread_live` | `bot*`, `thread*` | Read what is happening right now: the live view and the `works` in flight with their progress. |
-| `bots_say` | `bot*`, `thread*`, `text*` | Say something to a bot in its thread; returns when the turn settles, with entries, asks and cost. Drives the engine directly and can take minutes. |
+| `bots_say` | `bot*`, `thread*`, `text*` (optional when `attachments` is non-empty), `attachments` (array of `{ "path", "name"? }`), `reply_to` (entry id in the same thread) | Say something to a bot in its thread; returns when the turn settles, with entries, asks and cost. Attachments are copied into the thread's durable storage (`attachments/<entry-id>/<n>-<slug>`) before the entry is stored; a missing or unresolvable file is a typed `400 invalid_request` naming the path, and a file over the 10 MiB per-file or 50 MiB per-message cap is a typed `400` naming the file and cap, with nothing stored. `reply_to` must name an entry already in this thread (`404 not_found` otherwise). The engine prompt names each stored absolute path as a file the person attached and quotes a bounded (400-character) excerpt of the replied-to entry. Drives the engine directly and can take minutes. |
 
 ### dispatches
 
@@ -280,7 +282,7 @@ route the API lacked (`issues_assign`). Routes with no tool, and why:
 | `/bootstrap*`, `/config*` | Config reads and writes can carry credentials, key paths and endpoints. That includes the per-engine settings routes: the settings carry no key bytes, but the write is still a config write. |
 | `GET|POST|DELETE /bots/:id/avatar`, `POST /bots` | Avatar bytes and generation are a window concern; a bot is created through its proposal ask, accepted with `asks_answer` (`Accept`). |
 | `POST /bots/:id/agents` | Writes a bot's AGENTS.md. |
-| `GET /projects/:id/threads/:t`, `POST .../messages`, `GET /projects/:id/live`, `GET /projects/:id/asks` | Project-scoped aliases of `bots_thread_get`, `bots_say`, `bots_thread_live` and `asks_list`. |
+| `GET /projects/:id/threads/:t`, `POST .../messages`, `GET /projects/:id/live`, `GET /projects/:id/asks` | Project-scoped aliases of `bots_thread_get`, `bots_say`, `bots_thread_live` and `asks_list`. Both `POST .../messages` forms take the same optional `attachments` and `reply_to` fields as `bots_say`. |
 | `POST /bots/:id/threads/:t/seen`, `POST /projects/:id/threads/:t/seen` | Marks a thread seen from the window; an external agent only reads `unread`/`unread_count`. |
 | `GET .../tools/:call` | A live tool call's output is carried by `bots_thread_live`; settled output is an entry in `bots_thread_get`. |
 | `POST /projects/:id/plans*` | Plans are retired as a user surface; reads only. |

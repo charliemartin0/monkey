@@ -419,7 +419,8 @@ Register it with any MCP client that spawns stdio servers:
 
 There are 43 tools grouped by noun: projects, issues (file, update, list, get,
 status, assign, link a pull, comment), bots (threads, rules, live,
-say), dispatches (file, get, list, steer, cancel, land, files, diff), pull
+say with attachments and reply_to), dispatches (file, get, list, steer, cancel,
+land, files, diff), pull
 requests (get, checks, comments, create a draft, comment, edit), asks, routines,
 read-only plans, and `home_get`. External agents use them to exercise
 real workflows end to end — file an issue, dispatch it, read progress, the typed
@@ -450,7 +451,7 @@ the daemon creates 0700; there is no network listener and no authentication laye
 | `POST /bots/:id/rules`, `POST /bots/:id/agents` | the rules a turn is built from; explicit set of a bot's `AGENTS.md` |
 | `GET /bots/:id/avatar`, `POST /bots/:id/avatar`, `DELETE /bots/:id/avatar` | a bot's avatar bytes, generate one, clear it |
 | `GET /bots/:id/threads`, `POST /bots/:id/threads` | a bot's threads; start one |
-| `GET /bots/:id/threads/:thread`, `GET …/live`, `POST …/messages` | the transcript; what is happening now; one turn (answers when it settles) |
+| `GET /bots/:id/threads/:thread`, `GET …/live`, `POST …/messages` | the transcript; what is happening now; one turn (answers when it settles). A message body takes optional `attachments` (`[{ "path", "name"? }]`, copied into thread storage, 10 MiB per file and 50 MiB per message) and `reply_to` (an entry id in the same thread) |
 | `GET /bots/:id/threads/:thread/tools/:call_id` | one tool call's whole output while live; 410 with the stored row after it settles |
 | `GET /projects`, `POST /projects` | projects; create from an absolute folder or a GitHub `repo` |
 | `GET /projects/:id`, `GET /projects/:id/threads/:thread`, `POST …/messages` | one project; a thread's transcript; a turn (legacy aliases over bots) |

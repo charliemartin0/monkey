@@ -12,7 +12,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{BIN, Daemon, folder};
+use common::{BIN, Daemon, MockModel, folder};
 use monkeyd::config;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -655,4 +655,220 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         message.contains("monkeyd --state"),
         "it names how to start it: {message}"
     );
+}
+
+#[test]
+fn bots_say_and_thread_get_carry_attachments_and_reply_to_over_mcp() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockModel::start("mcp noted");
+    let state = tmp.path().join("state");
+    config::save_config(&state, &mock.base_url, "mock-model", None).unwrap();
+    config::save_key(&state, KEY).unwrap();
+    let project_folder = folder(tmp.path(), "composer-mcp");
+    let attached = tmp.path().join("attached.txt");
+    fs::write(&attached, b"mcp attached bytes").unwrap();
+    let big = tmp.path().join("big.bin");
+    let big_file = fs::File::create(&big).unwrap();
+    big_file
+        .set_len(monkey_app::ports::MAX_ATTACHMENT_FILE_BYTES + 1)
+        .unwrap();
+
+    let daemon = Daemon::start(&state);
+    let mut mcp = Mcp::start(&state);
+    let opened = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "composer-conformance", "version": "1.0" },
+        }),
+    );
+    assert_eq!(opened["result"]["serverInfo"]["name"], "monkeyd");
+    mcp.send_line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let tools = mcp.request("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tools.len(), 43, "no new tool: bots_say was widened in place");
+    let say = tools
+        .iter()
+        .find(|tool| tool["name"] == "bots_say")
+        .unwrap();
+    assert_eq!(say["inputSchema"]["properties"]["attachments"]["type"], "array");
+    assert_eq!(say["inputSchema"]["properties"]["reply_to"]["type"], "string");
+    assert_eq!(
+        say["inputSchema"]["properties"]["attachments"]["items"]["required"][0],
+        "path"
+    );
+
+    let project = mcp.call("projects_create", json!({ "folder": project_folder }));
+    let project_bot = project["bots"][0].as_str().unwrap().to_string();
+    let thread = project["thread"].as_str().unwrap().to_string();
+
+    let first = mcp.call(
+        "bots_say",
+        json!({ "bot": project_bot, "thread": thread, "text": "first" }),
+    );
+    assert!(first["entries"][0]["reply_to"].is_null());
+    let first_id = first["entries"][0]["id"].as_str().unwrap().to_string();
+
+    let second = mcp.call(
+        "bots_say",
+        json!({
+            "bot": project_bot,
+            "thread": thread,
+            "text": "with file",
+            "attachments": [{ "path": attached.to_string_lossy(), "name": "Attached.txt" }],
+            "reply_to": first_id,
+        }),
+    );
+    let person = &second["entries"][0];
+    assert_eq!(person["reply_to"], json!(first_id));
+    let parts = person["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{person}");
+    assert_eq!(parts[1]["kind"], "file");
+    assert_eq!(parts[1]["name"], "Attached.txt");
+    assert_eq!(parts[1]["size"], 18);
+    let stored = parts[1]["path"].as_str().unwrap().to_string();
+    assert_eq!(fs::read(&stored).unwrap(), b"mcp attached bytes");
+
+    let transcript = mcp.call(
+        "bots_thread_get",
+        json!({ "bot": project_bot, "thread": thread }),
+    );
+    let served = transcript["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == person["id"])
+        .expect("bots_thread_get serves the attached entry");
+    assert_eq!(served["reply_to"], json!(first_id));
+    assert_eq!(served["parts"], person["parts"]);
+
+    // Attachment-only messages work through the tool too.
+    let only_file = mcp.call(
+        "bots_say",
+        json!({
+            "bot": project_bot,
+            "thread": thread,
+            "attachments": [{ "path": stored }],
+        }),
+    );
+    assert_eq!(only_file["entries"][0]["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(only_file["entries"][0]["parts"][0]["kind"], "file");
+
+    let entries_now = |mcp: &mut Mcp, bot: &str, thread: &str| {
+        mcp.call(
+            "bots_thread_get",
+            json!({ "bot": bot, "thread": thread }),
+        )["entries"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = entries_now(&mut mcp, &project_bot, &thread);
+
+    // Missing file: the daemon's typed 400 comes through as invalid_request.
+    let missing_path = tmp.path().join("missing.txt");
+    let missing = mcp.call_error(
+        "bots_say",
+        json!({
+            "bot": project_bot,
+            "thread": thread,
+            "text": "draft missing",
+            "attachments": [{ "path": missing_path.to_string_lossy() }],
+        }),
+    );
+    assert_eq!(missing["type"], "invalid_request", "{missing}");
+    assert_eq!(missing["status"], 400);
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains(&missing_path.to_string_lossy().to_string()),
+        "{missing}"
+    );
+
+    // Over the per-file cap: typed 400 naming the file and the cap.
+    let too_large = mcp.call_error(
+        "bots_say",
+        json!({
+            "bot": project_bot,
+            "thread": thread,
+            "text": "draft big",
+            "attachments": [{ "path": big.to_string_lossy() }],
+        }),
+    );
+    assert_eq!(too_large["type"], "invalid_request", "{too_large}");
+    assert_eq!(too_large["status"], 400);
+    assert!(
+        too_large["message"]
+            .as_str()
+            .unwrap()
+            .contains(&monkey_app::ports::MAX_ATTACHMENT_FILE_BYTES.to_string()),
+        "{too_large}"
+    );
+    assert_eq!(
+        entries_now(&mut mcp, &project_bot, &thread),
+        before,
+        "refused drafts are not stored"
+    );
+
+    // Malformed attachment shape is refused at the schema, before the daemon.
+    let bad_shape = mcp.request(
+        "tools/call",
+        json!({
+            "name": "bots_say",
+            "arguments": {
+                "bot": project_bot,
+                "thread": thread,
+                "text": "draft shape",
+                "attachments": [{ "name": "no path" }],
+            },
+        }),
+    );
+    assert_eq!(bad_shape["error"]["code"], -32602, "{bad_shape}");
+
+    // A reply naming an entry in another thread is a typed 404.
+    let bots = mcp.call("bots_list", json!({}));
+    let root_id = bots["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bot| bot["kind"] == "root")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root_thread = mcp.call("bots_threads", json!({ "bot": root_id }))["threads"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root_message = mcp.call(
+        "bots_say",
+        json!({ "bot": root_id, "thread": root_thread, "text": "root first" }),
+    );
+    let root_entry = root_message["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let foreign = mcp.call_error(
+        "bots_say",
+        json!({
+            "bot": project_bot,
+            "thread": thread,
+            "text": "draft foreign reply",
+            "reply_to": root_entry,
+        }),
+    );
+    assert_eq!(foreign["type"], "not_found", "{foreign}");
+    assert_eq!(foreign["status"], 404);
+    assert!(
+        foreign["message"].as_str().unwrap().contains(&root_entry),
+        "{foreign}"
+    );
+    assert_eq!(entries_now(&mut mcp, &project_bot, &thread), before);
+
+    daemon.stop();
 }

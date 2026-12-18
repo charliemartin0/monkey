@@ -609,6 +609,49 @@ impl ThreadUnread {
     }
 }
 
+/// The largest single file a message may attach: 10 MiB.
+pub const MAX_ATTACHMENT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The largest total a single message may attach: 50 MiB.
+pub const MAX_ATTACHMENT_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// One file the person attached to a message: the path they named and an
+/// optional display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRequest {
+    pub path: String,
+    pub name: Option<String>,
+}
+
+/// One file after the store copied it into durable thread storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub name: String,
+    pub size: u64,
+    /// Absolute path inside durable state, never the sender's original path.
+    pub path: String,
+}
+
+/// Why a message attachment was refused before anything was stored.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AttachmentError {
+    #[error("attachment {path:?} was not found")]
+    Missing { path: String },
+    #[error("attachment {path:?} cannot be resolved: {why}")]
+    Unresolvable { path: String, why: String },
+    #[error("attachment {path:?} is not a regular file")]
+    NotAFile { path: String },
+    #[error("attachment {path:?} cannot be read: {why}")]
+    Unreadable { path: String, why: String },
+    #[error(
+        "attachment {path:?} is {size} bytes, over the {limit}-byte per-file attachment cap"
+    )]
+    FileTooLarge { path: String, size: u64, limit: u64 },
+    #[error("attachment {path:?} would exceed the {limit}-byte per-message attachment cap")]
+    TotalTooLarge { path: String, limit: u64 },
+    #[error("attachment {path:?} could not be stored: {why}")]
+    Store { path: String, why: String },
+}
+
 /// Persistence: bots with their threads and catch-ups, projects with the bots
 /// that may act in them, plans with their markup.
 pub trait ProjectStore: Send + Sync {
@@ -675,6 +718,27 @@ pub trait ProjectStore: Send + Sync {
     /// wake-up that lands while a turn is in flight is never overwritten by the
     /// turn's write.
     fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError>;
+    /// Copies one file the person attached into durable thread storage for the
+    /// entry being written, and returns its display name, size and stored
+    /// absolute path. A relative source resolves against `roots`, the thread
+    /// project's folders. Refuses missing files and files past the caps.
+    #[allow(clippy::too_many_arguments)]
+    fn store_attachment(
+        &self,
+        bot: &Id,
+        thread: &Id,
+        entry: &Id,
+        index: usize,
+        request: &AttachmentRequest,
+        roots: &[String],
+        total_before: u64,
+    ) -> Result<StoredAttachment, AttachmentError>;
+    /// Removes every attachment copied for an entry whose message was refused
+    /// before it was recorded. A missing directory is not an error.
+    fn discard_attachments(&self, bot: &Id, thread: &Id, entry: &Id) -> Result<(), StoreError> {
+        let _ = (bot, thread, entry);
+        Ok(())
+    }
     /// Appends an entry only if its id is absent, atomically in persistent stores.
     fn append_entry_once(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<bool, StoreError> {
         if self.thread(bot, thread)?.entries().iter().any(|known| known.id() == entry.id()) {
@@ -1025,4 +1089,6 @@ pub enum UseCaseError {
     Landing(#[from] LandingError),
     #[error(transparent)]
     GitHub(#[from] GitHubError),
+    #[error(transparent)]
+    Attachment(#[from] AttachmentError),
 }

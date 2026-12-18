@@ -1717,3 +1717,222 @@ fn a_proposal_keeps_its_bot_and_time_and_old_files_backfill_the_bot() {
     assert_eq!(stored[0].proposer(), Some(&made.bot), "backfilled from its folder");
     assert_eq!(stored[0].created(), None);
 }
+
+#[test]
+fn attachment_parts_and_reply_refs_round_trip_and_legacy_rows_read_none() {
+    use monkey_app::ports::AttachmentRequest;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "composer");
+    let transcript = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("transcript.jsonl");
+
+    fs::write(
+        &transcript,
+        "{\"id\":\"e0\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"person\",\
+         \"parts\":[{\"kind\":\"text\",\"text\":\"legacy line\"}]}\n",
+    )
+    .unwrap();
+
+    let source = tmp.path().join("source.txt");
+    fs::write(&source, "attached bytes").unwrap();
+    let roots = store.project(&made.project).unwrap().roots().to_vec();
+    let stored = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e1"),
+            0,
+            &AttachmentRequest {
+                path: source.to_string_lossy().to_string(),
+                name: Some("Notes.txt".into()),
+            },
+            &roots,
+            0,
+        )
+        .unwrap();
+    assert_eq!(stored.name, "Notes.txt");
+    assert_eq!(stored.size, 14);
+    assert!(Path::new(&stored.path).is_absolute(), "{}", stored.path);
+    assert_ne!(stored.path, source.to_string_lossy());
+    assert_eq!(fs::read(&stored.path).unwrap(), b"attached bytes");
+
+    let file_part = Part::file(stored.name.clone(), stored.size, stored.path.clone()).unwrap();
+    let entry = Entry::from_parts(
+        id("e1"),
+        FixedClock.now(),
+        Role::Person,
+        vec![Part::text("see attached"), file_part.clone()],
+    )
+    .unwrap()
+    .with_reply_to(Some(id("e0")));
+    store.append_entry(&made.bot, &made.thread, &entry).unwrap();
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored_thread = reopened.thread(&made.bot, &made.thread).unwrap();
+    let entries = stored_thread.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].text(), "legacy line");
+    assert_eq!(entries[0].reply_to(), None, "a legacy row replies to nothing");
+    assert!(
+        !entries[0]
+            .parts()
+            .iter()
+            .any(|part| matches!(part, Part::File { .. })),
+        "a legacy row has no file part"
+    );
+    assert_eq!(entries[1].parts(), &[Part::text("see attached"), file_part]);
+    assert_eq!(entries[1].reply_to(), Some(&id("e0")));
+    let written = fs::read_to_string(&transcript).unwrap();
+    assert!(written.contains("\"reply_to\":\"e0\""), "{written}");
+    assert!(written.contains("\"kind\":\"file\""), "{written}");
+}
+
+#[test]
+fn attachments_resolve_copy_cap_and_clean_up() {
+    use monkey_app::ports::{
+        AttachmentError, AttachmentRequest, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_BYTES,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "files");
+    let project = store.project(&made.project).unwrap();
+    let roots = project.roots().to_vec();
+    let project_root = Path::new(&roots[0]);
+    fs::create_dir_all(project_root.join("docs")).unwrap();
+    fs::write(project_root.join("docs/report.csv"), "a,b\n1,2\n").unwrap();
+
+    let relative = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e1"),
+            0,
+            &AttachmentRequest {
+                path: "docs/report.csv".into(),
+                name: Some("Q4 report.csv".into()),
+            },
+            &roots,
+            0,
+        )
+        .unwrap();
+    assert_eq!(relative.name, "Q4 report.csv");
+    assert_eq!(relative.size, 8);
+    assert!(
+        relative.path.ends_with("attachments/e1/0-Q4-report.csv"),
+        "{}",
+        relative.path
+    );
+    assert_eq!(fs::read(&relative.path).unwrap(), b"a,b\n1,2\n");
+
+    let missing = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e1"),
+            1,
+            &AttachmentRequest {
+                path: "docs/nope.txt".into(),
+                name: None,
+            },
+            &roots,
+            0,
+        )
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        AttachmentError::Missing {
+            path: "docs/nope.txt".into()
+        }
+    );
+    let no_project = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e1"),
+            1,
+            &AttachmentRequest {
+                path: "notes.txt".into(),
+                name: None,
+            },
+            &[],
+            0,
+        )
+        .unwrap_err();
+    assert!(matches!(no_project, AttachmentError::Unresolvable { .. }));
+
+    let dir = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e1"),
+            1,
+            &AttachmentRequest {
+                path: project_root.join("docs").to_string_lossy().to_string(),
+                name: None,
+            },
+            &roots,
+            0,
+        )
+        .unwrap_err();
+    assert!(matches!(dir, AttachmentError::NotAFile { .. }));
+
+    let big = tmp.path().join("big.bin");
+    let file = fs::File::create(&big).unwrap();
+    file.set_len(MAX_ATTACHMENT_FILE_BYTES + 1).unwrap();
+    let too_large = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e2"),
+            0,
+            &AttachmentRequest {
+                path: big.to_string_lossy().to_string(),
+                name: None,
+            },
+            &roots,
+            0,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(too_large, AttachmentError::FileTooLarge { size, limit, .. } if size == MAX_ATTACHMENT_FILE_BYTES + 1 && limit == MAX_ATTACHMENT_FILE_BYTES),
+        "{too_large:?}"
+    );
+
+    let small = tmp.path().join("small.txt");
+    fs::write(&small, "1234567890").unwrap();
+    let over_total = store
+        .store_attachment(
+            &made.bot,
+            &made.thread,
+            &id("e2"),
+            0,
+            &AttachmentRequest {
+                path: small.to_string_lossy().to_string(),
+                name: None,
+            },
+            &roots,
+            MAX_ATTACHMENT_TOTAL_BYTES - 5,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(over_total, AttachmentError::TotalTooLarge { limit, .. } if limit == MAX_ATTACHMENT_TOTAL_BYTES),
+        "{over_total:?}"
+    );
+
+    store
+        .discard_attachments(&made.bot, &made.thread, &id("e1"))
+        .unwrap();
+    assert!(!Path::new(&relative.path).exists());
+    store
+        .discard_attachments(&made.bot, &made.thread, &id("e1"))
+        .unwrap();
+}

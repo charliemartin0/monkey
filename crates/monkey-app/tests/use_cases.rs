@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
-    AskDraft, AskKind, BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
-    Dispatcher, Engine, EngineError, EngineEvent, GeneratedImage, Image, ImageError, Model,
-    ModelError, ProjectStore, Prompt, Root, RosterThread, Session, SessionRequest, ThreadRef,
-    Tunables,
+    AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, Clock, Cost,
+    DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, EngineEvent,
+    GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore, Prompt, Root, RosterThread,
+    Session, SessionRequest, StoredAttachment, ThreadRef, Tunables,
 };
 use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
 use monkey_domain::Ask;
@@ -242,6 +242,22 @@ impl ProjectStore for MemoryStore {
 
     fn append_entry(&self, bot: &Id, thread: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
         self.record_entry(bot, thread, entry)
+    }
+
+    fn store_attachment(
+        &self,
+        _bot: &Id,
+        _thread: &Id,
+        _entry: &Id,
+        _index: usize,
+        request: &AttachmentRequest,
+        _roots: &[String],
+        _total_before: u64,
+    ) -> Result<StoredAttachment, AttachmentError> {
+        Err(AttachmentError::Unreadable {
+            path: request.path.clone(),
+            why: "the in-memory store holds no files".to_string(),
+        })
     }
 
     fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
