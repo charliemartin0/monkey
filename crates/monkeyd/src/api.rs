@@ -681,7 +681,13 @@ impl Api {
             ("POST", ["projects", id, "issues", issue, "status"]) => {
                 let status = field(&request.body, "status")?;
                 let status = IssueStatus::parse(&status)?;
-                let issue = use_cases::set_issue_status(self.store(), id, issue, status)?;
+                let issue = use_cases::set_issue_status(
+                    self.store(),
+                    &*self.clock,
+                    id,
+                    issue,
+                    status,
+                )?;
                 Ok(Response::ok(&one_issue_json(self.store(), &issue)?))
             }
             ("POST", ["projects", id, "issues", issue, "comments"]) => {
@@ -1407,6 +1413,22 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
     })
 }
 
+/// One recently completed issue on home. `completed_at` is omitted for legacy
+/// Done issues that never had a completion time.
+fn recently_completed_json(issue: &Issue) -> Value {
+    let mut value = json!({
+        "id": issue.id().as_str(),
+        "title": issue.title(),
+        "status": issue.status().as_str(),
+        "assignee": issue.assignee().map(|id| id.as_str()),
+        "pull_request": issue.pull_request(),
+    });
+    if let Some(at) = issue.completed_at() {
+        value["completed_at"] = json!(stamp_to_string(at));
+    }
+    value
+}
+
 /// Home: the three bands, as the window draws them.
 fn home_json(home: &use_cases::Home) -> Value {
     json!({
@@ -1422,6 +1444,11 @@ fn home_json(home: &use_cases::Home) -> Value {
                 "dispatch_running": row.dispatch_running,
                 "pull_request": row.issue.pull_request(),
             })).collect::<Vec<_>>(),
+            "recently_completed": project
+                .recently_completed
+                .iter()
+                .map(recently_completed_json)
+                .collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "suggestions": home.suggestions.iter().map(|suggestion| json!({
             "kind": suggestion.kind,

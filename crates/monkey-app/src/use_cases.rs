@@ -1424,7 +1424,7 @@ pub fn file_issue(
         .into());
     }
     let mut issue = Issue::new(new_id(clock)?, bot_id, title, description)?;
-    issue.set_status(status);
+    issue.set_status(status, clock.now());
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }
@@ -1535,16 +1535,18 @@ pub fn link_issue_pull_request(
     Ok(issue)
 }
 
-/// Moves an issue between Todo, In progress and Done.
+/// Moves an issue between Todo, In progress and Done. Entering Done stamps the
+/// completion time from the injected clock; leaving Done clears it.
 pub fn set_issue_status(
     store: &dyn ProjectStore,
+    clock: &dyn Clock,
     project: &str,
     issue: &str,
     status: IssueStatus,
 ) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
     let mut issue = store.issue(&project_id, &Id::parse(issue)?)?;
-    issue.set_status(status);
+    issue.set_status(status, clock.now());
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
 }
@@ -1950,7 +1952,7 @@ pub fn file_dispatch_linked(
         let issue_id = Id::parse(issue)?;
         let mut record = store.issue(project.id(), &issue_id)?;
         record.assign(bot.id().clone());
-        record.set_status(IssueStatus::InProgress);
+        record.set_status(IssueStatus::InProgress, clock.now());
         store.save_issue(project.id(), &record)?;
         dispatch.tie(issue_id)?;
     }
@@ -3075,6 +3077,8 @@ pub struct Home {
 pub struct HomeProject {
     pub project: Project,
     pub issues: Vec<HomeIssue>,
+    /// The project's Done issues, newest completion first, capped per project.
+    pub recently_completed: Vec<Issue>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3215,6 +3219,28 @@ pub fn mission_home(
     Ok(home)
 }
 
+/// How many recently completed issues each project shows on home.
+const RECENTLY_COMPLETED_LIMIT: usize = 10;
+
+/// A project's Done issues, newest completion first, ties by id; legacy Done
+/// issues with no completion time sort last by id. Canceled issues are not
+/// completions.
+fn recently_completed_issues(issues: &[Issue]) -> Vec<Issue> {
+    let mut done: Vec<Issue> = issues
+        .iter()
+        .filter(|issue| issue.status() == IssueStatus::Done)
+        .cloned()
+        .collect();
+    done.sort_by(|a, b| match (a.completed_at(), b.completed_at()) {
+        (Some(left), Some(right)) => right.cmp(&left).then_with(|| a.id().cmp(b.id())),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.id().cmp(b.id()),
+    });
+    done.truncate(RECENTLY_COMPLETED_LIMIT);
+    done
+}
+
 /// Composes home.
 pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError> {
     let bots = bots(store)?;
@@ -3270,8 +3296,9 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
                 });
             }
         }
-        let issues = store
-            .issues(project.id())?
+        let all_issues = store.issues(project.id())?;
+        let recently_completed = recently_completed_issues(&all_issues);
+        let issues = all_issues
             .into_iter()
             .filter(|issue| issue.status().is_open())
             .map(|issue| {
@@ -3286,7 +3313,11 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
                 }
             })
             .collect();
-        projects.push(HomeProject { project, issues });
+        projects.push(HomeProject {
+            project,
+            issues,
+            recently_completed,
+        });
     }
 
     let mut rows: Vec<HomeThread> = Vec::new();

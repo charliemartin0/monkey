@@ -960,6 +960,7 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
 
     let moved = use_cases::set_issue_status(
         &store,
+        &FixedClock,
         &id,
         issue.id().as_str(),
         IssueStatus::Done,
@@ -967,8 +968,90 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
     .unwrap();
     assert_eq!(moved.status(), IssueStatus::Done);
     assert_eq!(
+        moved.completed_at(),
+        Some(FixedClock.now()),
+        "Done stamps the completion time from the injected clock"
+    );
+    assert_eq!(
         use_cases::issue(&store, &id, issue.id().as_str()).unwrap().status(),
         IssueStatus::Done
+    );
+    let reopened = use_cases::issue(&store, &id, issue.id().as_str()).unwrap();
+    assert_eq!(reopened.completed_at(), Some(FixedClock.now()));
+}
+
+#[test]
+fn home_lists_recently_completed_issues_newest_first_ties_by_id_legacy_last() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let project_id = project.id().clone();
+    let bot = project.default_bot().clone();
+
+    let save = |id: &str, title: &str, status: IssueStatus, completed: Option<Timestamp>| {
+        let id = Id::parse(id).unwrap();
+        let issue = Issue::restore(id, bot.clone(), title, status, "")
+            .unwrap()
+            .with_completed_at(completed);
+        store.save_issue(&project_id, &issue).unwrap();
+    };
+    save("done-newest", "Newest", IssueStatus::Done, Some(Timestamp::from_millis(500)));
+    save("done-tie-b", "Tie B", IssueStatus::Done, Some(Timestamp::from_millis(300)));
+    save("done-tie-a", "Tie A", IssueStatus::Done, Some(Timestamp::from_millis(300)));
+    save("legacy-z", "Legacy Z", IssueStatus::Done, None);
+    save("legacy-m", "Legacy M", IssueStatus::Done, None);
+    save("canceled", "Dropped", IssueStatus::Canceled, Some(Timestamp::from_millis(900)));
+    save("open", "Still open", IssueStatus::InProgress, None);
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    let listed = &home.projects[0];
+    let completed: Vec<&str> = listed
+        .recently_completed
+        .iter()
+        .map(|issue| issue.id().as_str())
+        .collect();
+    assert_eq!(
+        completed,
+        ["done-newest", "done-tie-a", "done-tie-b", "legacy-m", "legacy-z"],
+        "newest completion first, ties and legacy by id, legacy after stamped, Canceled excluded"
+    );
+    assert_eq!(listed.recently_completed[3].completed_at(), None);
+    let open: Vec<&str> = listed
+        .issues
+        .iter()
+        .map(|row| row.issue.id().as_str())
+        .collect();
+    assert_eq!(open, ["open"], "projects[].issues stays open-only");
+}
+
+#[test]
+fn home_caps_recently_completed_at_ten_per_project() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let project_id = project.id().clone();
+    let bot = project.default_bot().clone();
+    for step in 1..=12_u64 {
+        let issue = Issue::restore(
+            Id::parse(format!("done-{step:02}")).unwrap(),
+            bot.clone(),
+            format!("Done {step}"),
+            IssueStatus::Done,
+            "",
+        )
+        .unwrap()
+        .with_completed_at(Some(Timestamp::from_millis(1_000 + step)));
+        store.save_issue(&project_id, &issue).unwrap();
+    }
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    let completed = &home.projects[0].recently_completed;
+    assert_eq!(completed.len(), 10, "capped at ten per project");
+    let ids: Vec<&str> = completed.iter().map(|issue| issue.id().as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "done-12", "done-11", "done-10", "done-09", "done-08", "done-07", "done-06",
+            "done-05", "done-04", "done-03"
+        ]
     );
 }
 

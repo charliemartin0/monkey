@@ -243,6 +243,9 @@ pub struct Issue {
     /// `external_ticket`. Nothing here calls Jira.
     external: Option<String>,
     pull_request: Option<String>,
+    /// When the issue moved to Done. Absent on legacy files and never set for
+    /// an issue that did not complete.
+    completed_at: Option<Timestamp>,
     comments: Vec<IssueComment>,
     notices: Vec<PollNotice>,
 }
@@ -265,6 +268,7 @@ impl Issue {
             assignee: None,
             external: None,
             pull_request: None,
+            completed_at: None,
             comments: Vec::new(),
             notices: Vec::new(),
         })
@@ -288,6 +292,7 @@ impl Issue {
             assignee: None,
             external: None,
             pull_request: None,
+            completed_at: None,
             comments: Vec::new(),
             notices: Vec::new(),
         })
@@ -340,6 +345,12 @@ impl Issue {
         self.pull_request.as_deref()
     }
 
+    /// When the issue moved to Done. A legacy Done issue, loaded without the
+    /// field, has none.
+    pub fn completed_at(&self) -> Option<Timestamp> {
+        self.completed_at
+    }
+
     pub fn comments(&self) -> &[IssueComment] {
         &self.comments
     }
@@ -362,8 +373,27 @@ impl Issue {
         self
     }
 
-    /// Moving an issue between the states is always allowed; there is no gate on it.
-    pub fn set_status(&mut self, status: IssueStatus) {
+    /// Rebuilds the completion time a file stored. Only a Done issue keeps one.
+    pub fn with_completed_at(mut self, completed_at: Option<Timestamp>) -> Issue {
+        self.completed_at = if self.status == IssueStatus::Done {
+            completed_at
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Moving an issue between the states is always allowed; there is no gate on
+    /// it. Entering Done stamps the completion time; leaving Done clears it, and
+    /// Canceled never carries one.
+    pub fn set_status(&mut self, status: IssueStatus, at: Timestamp) {
+        match status {
+            IssueStatus::Done if self.status != IssueStatus::Done => {
+                self.completed_at = Some(at);
+            }
+            IssueStatus::Done => {}
+            _ => self.completed_at = None,
+        }
         self.status = status;
     }
 
@@ -423,6 +453,10 @@ mod tests {
         Id::parse(value).unwrap()
     }
 
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_millis(millis)
+    }
+
     #[test]
     fn an_issue_starts_in_todo_and_moves_across_the_set() {
         let mut issue = Issue::new(id("i1"), id("c1"), "  Draw the parts  ", "the table").unwrap();
@@ -434,15 +468,50 @@ mod tests {
         assert!(issue.external_ticket().is_none());
         assert!(issue.pull_request().is_none());
         assert_eq!(issue.external(), None, "an external ticket is not this slice");
-        issue.set_status(IssueStatus::InProgress);
+        issue.set_status(IssueStatus::InProgress, at(10));
         assert_eq!(issue.status().label(), "In progress");
-        issue.set_status(IssueStatus::InReview);
+        issue.set_status(IssueStatus::InReview, at(20));
         assert_eq!(issue.status(), IssueStatus::InReview);
-        issue.set_status(IssueStatus::Done);
+        issue.set_status(IssueStatus::Done, at(30));
         assert!(!issue.status().is_open());
-        issue.set_status(IssueStatus::Canceled);
+        issue.set_status(IssueStatus::Canceled, at(40));
         assert_eq!(issue.status().as_str(), "canceled");
         assert!(!issue.status().is_open());
+    }
+
+    #[test]
+    fn done_stamps_completion_and_leaving_done_clears_it() {
+        let mut issue = Issue::new(id("i1"), id("c1"), "Ship it", "").unwrap();
+        assert_eq!(issue.completed_at(), None);
+        issue.set_status(IssueStatus::InProgress, at(10));
+        assert_eq!(issue.completed_at(), None, "open states hold no completion time");
+        issue.set_status(IssueStatus::Done, at(20));
+        assert_eq!(issue.completed_at(), Some(at(20)));
+        issue.set_status(IssueStatus::Done, at(30));
+        assert_eq!(
+            issue.completed_at(),
+            Some(at(20)),
+            "re-setting Done keeps the original completion time"
+        );
+        issue.set_status(IssueStatus::InReview, at(40));
+        assert_eq!(issue.completed_at(), None, "moving away from Done clears it");
+        issue.set_status(IssueStatus::Done, at(50));
+        issue.set_status(IssueStatus::Canceled, at(60));
+        assert_eq!(issue.completed_at(), None, "Canceled never carries one");
+        assert_eq!(issue.status(), IssueStatus::Canceled);
+
+        let canceled = Issue::restore(id("i2"), id("c1"), "Dropped", IssueStatus::Canceled, "")
+            .unwrap()
+            .with_completed_at(Some(at(70)));
+        assert_eq!(canceled.completed_at(), None);
+        let legacy = Issue::restore(id("i3"), id("c1"), "Old done", IssueStatus::Done, "").unwrap();
+        assert_eq!(
+            legacy.completed_at(),
+            None,
+            "a loaded Done issue without a time stays without one"
+        );
+        let restored = legacy.with_completed_at(Some(at(80)));
+        assert_eq!(restored.completed_at(), Some(at(80)));
     }
 
     #[test]
