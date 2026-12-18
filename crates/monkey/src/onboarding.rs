@@ -747,10 +747,10 @@ pub fn engine_options<S: 'static>(
 }
 
 pub fn view(flow: &Flow, _: &mut Cx<Flow>) -> El {
-    view_for::<Flow>(flow)
+    view_for::<Flow>(flow, None)
 }
 
-pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
+pub fn view_for<S: FlowHost>(flow: &Flow, health: Option<El>) -> El {
     let title = match flow.step {
         Step::Engine => "Choose your engine",
         Step::Image => "Set up images",
@@ -768,6 +768,9 @@ pub fn view_for<S: FlowHost>(flow: &Flow) -> El {
             .child(crate::mark::wordmark(13.0, theme::muted()).key("setup-wordmark"))
             .child(text(position).key("setup-position").font(theme::SMALL).color(theme::muted())))
         .child(text(title).key("setup-title").font(theme::TITLE).color(theme::text()).wrap());
+    if let Some(health) = health {
+        body = body.child(health);
+    }
     match flow.step {
         Step::Engine => {
             if flow.engine_config.engines.is_empty() {

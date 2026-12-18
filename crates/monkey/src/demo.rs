@@ -1979,6 +1979,76 @@ pub fn settings_engine_agent_dir_error_scene(state: &mut State) {
     });
 }
 
+fn doctor_healthy_value() -> serde_json::Value {
+    serde_json::json!({
+        "checks": [
+            { "name": "config.toml", "status": "ok", "kind": "config", "detail": "valid; engine `omp` with its managed model endpoint in [engine]" },
+            { "name": "engine omp", "status": "ok", "kind": "engine", "detail": "binary found at /home/otter/.bun/bin/omp; version omp/19.6.1; the selected engine" },
+            { "name": "engine claude-code", "status": "warn", "kind": "engine", "detail": "claude was not found at claude or on PATH; not the selected engine" },
+            { "name": "engine codex", "status": "warn", "kind": "engine", "detail": "codex was not found at codex or on PATH; not the selected engine" },
+            { "name": "engine grok-build", "status": "warn", "kind": "engine", "detail": "grok was not found at grok or on PATH; not the selected engine" },
+            { "name": "omp key", "status": "ok", "kind": "engine", "detail": "/home/otter/.local/share/monkey/model.key is present with mode 0600" },
+            { "name": "omp agent dir", "status": "ok", "kind": "engine", "detail": "/home/otter/.local/share/monkey/engine/omp exists" },
+            { "name": "bun", "status": "ok", "kind": "tool", "detail": "found at /home/otter/.bun/bin/bun on PATH" },
+            { "name": "gh", "status": "ok", "kind": "tool", "detail": "signed in, so PR tools, dispatch landing and repository cloning can act" },
+            { "name": "state root", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey is a readable, writable folder" },
+            { "name": "bots dir", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey/bots exists" },
+            { "name": "projects dir", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey/projects exists" },
+            { "name": "daemon", "status": "ok", "kind": "daemon", "detail": "listening; monkeyd 0.1.0" }
+        ],
+        "summary": { "ok": true, "failed": 0 }
+    })
+}
+
+fn doctor_failed_value() -> serde_json::Value {
+    serde_json::json!({
+        "checks": [
+            { "name": "config.toml", "status": "ok", "kind": "config", "detail": "valid; engine `omp` with its managed model endpoint in [engine]" },
+            { "name": "engine omp", "status": "ok", "kind": "engine", "detail": "binary found at /home/otter/.bun/bin/omp; version omp/19.6.1; the selected engine" },
+            { "name": "engine claude-code", "status": "warn", "kind": "engine", "detail": "claude was not found at claude or on PATH; not the selected engine" },
+            { "name": "engine codex", "status": "warn", "kind": "engine", "detail": "codex was not found at codex or on PATH; not the selected engine" },
+            { "name": "engine grok-build", "status": "warn", "kind": "engine", "detail": "grok was not found at grok or on PATH; not the selected engine" },
+            { "name": "omp key", "status": "fail", "kind": "engine", "detail": "/home/otter/.local/share/monkey/model.key is present with mode 0644, expected 0600; chmod 600 it" },
+            { "name": "omp agent dir", "status": "ok", "kind": "engine", "detail": "/home/otter/.local/share/monkey/engine/omp exists" },
+            { "name": "bun", "status": "ok", "kind": "tool", "detail": "found at /home/otter/.bun/bin/bun on PATH" },
+            { "name": "gh", "status": "warn", "kind": "tool", "detail": "not usable yet, so PR tools, dispatch landing and repository cloning stay unavailable: gh is not signed in; run `gh auth login`" },
+            { "name": "state root", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey is a readable, writable folder" },
+            { "name": "bots dir", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey/bots exists" },
+            { "name": "projects dir", "status": "ok", "kind": "state", "detail": "/home/otter/.local/share/monkey/projects exists" },
+            { "name": "daemon", "status": "ok", "kind": "daemon", "detail": "listening; monkeyd 0.1.0" }
+        ],
+        "summary": { "ok": false, "failed": 1 }
+    })
+}
+
+fn doctor_scene(state: &mut State, report: Option<serde_json::Value>, error: Option<&str>) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+    state.doctor.loading = false;
+    state.doctor.report = report.map(|value| crate::doctor::Report::from_json(&value).expect("doctor fixture"));
+    state.doctor.error = error.map(str::to_string);
+}
+
+/// The Settings health surface on a healthy install: every check ok or a noted warning.
+pub fn doctor_healthy_fixture_scene(state: &mut State) {
+    doctor_scene(state, Some(doctor_healthy_value()), None);
+}
+
+/// The Settings health surface with a failing omp key (fix hint at the end of its detail) and
+/// a gh warning that stays only a note.
+pub fn doctor_failed_fixture_scene(state: &mut State) {
+    doctor_scene(state, Some(doctor_failed_value()), None);
+}
+
+/// The Settings health surface when the doctor read itself could not reach the daemon.
+pub fn doctor_socket_down_fixture_scene(state: &mut State) {
+    doctor_scene(
+        state,
+        None,
+        Some("monkeyd is not running at /home/otter/.local/share/monkey/monkey.sock: start it with `monkeyd serve`"),
+    );
+}
+
 pub fn setup_settings_rerun_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
         &serde_json::json!({"state":"rerun","step":"engine"}),
