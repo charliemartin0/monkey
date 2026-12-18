@@ -1231,6 +1231,52 @@ pub fn home_mission_open_scene(state: &mut State) {
     state.rail_open = true;
 }
 
+/// FIXTURE DATA: Home holding its last reading while monkeyd cannot be read. The window-level
+/// banner says so; live work on the page reads unconfirmed instead of working.
+pub fn daemon_disconnected_home_scene(state: &mut State) {
+    home_mission_fixture_scene(state);
+    state.daemon_offline = true;
+    state.error = None;
+    state.error_of_command = false;
+}
+
+/// FIXTURE DATA: a worker's live row held across a disconnect, marked unconfirmed, with the
+/// failed send's words restored to the composer draft and its error still readable.
+pub fn daemon_disconnected_worker_scene(state: &mut State) {
+    thinking_fixture_scene(state);
+    state.daemon_offline = true;
+    state.error = Some("could not talk to monkeyd: Connection refused (os error 111)".into());
+    state.error_of_command = true;
+    state.draft = rune::TextEdit::new("Keep the soak running; tell me when the pool clears.");
+}
+
+/// FIXTURE DATA: the same conversation after monkeyd restarts and answers a settled, empty
+/// live route. The banner is gone, the stale live row is cleared, and the draft is still there.
+pub fn daemon_reconnected_scene(state: &mut State) {
+    thinking_fixture_scene(state);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "thinking-thread")
+    {
+        thread.live = LiveView::default();
+    }
+    if let Some(captain) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .find(|captain| captain.id == "quality-lead")
+    {
+        captain.turn = TurnState::Idle;
+    }
+    state.daemon_offline = false;
+    state.error = None;
+    state.error_of_command = false;
+    state.draft = rune::TextEdit::new("Keep the soak running; tell me when the pool clears.");
+}
+
 /// Home with nothing waiting, nothing running, nothing settled and the engine ready.
 pub fn home_mission_empty_fixture_scene(state: &mut State) {
     root_conversation(state);
