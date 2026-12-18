@@ -1451,12 +1451,6 @@ fn config_route_settings_validates_persists_and_names_each_refusal() {
         (json!({"mode": "turbo"}), "mode", "unknown_mode"),
         (json!({"mode": 7}), "mode", "unknown_mode"),
         (json!({"backend": "nope"}), "backend", "unknown_backend"),
-        (json!({"backend": "jev"}), "backend", "jev_backend_not_available"),
-        (
-            json!({"enabled": true, "backend": "jev"}),
-            "backend",
-            "backend_not_implemented",
-        ),
         (json!({"reserve_pct": 101}), "reserve_pct", "invalid_reserve_pct"),
         (json!({"reserve_pct": -1}), "reserve_pct", "invalid_reserve_pct"),
         (json!({"reserve_pct": "ten"}), "reserve_pct", "invalid_reserve_pct"),
@@ -1506,7 +1500,8 @@ fn config_route_settings_validates_persists_and_names_each_refusal() {
     assert_eq!(unchanged["route"]["backend"], "rules");
     assert_eq!(unchanged["route"]["models"].as_array().unwrap().len(), 0);
 
-    // A manually edited backend=jev still refuses enabling with a typed error.
+    // A manually edited backend=jev is selectable now: enabling succeeds and
+    // a preview without [route.jev] degrades with jev_not_configured.
     let config_path = state.join("config.toml");
     let mut text = fs::read_to_string(&config_path).unwrap();
     if text.contains("backend = \"rules\"") {
@@ -1522,14 +1517,44 @@ fn config_route_settings_validates_persists_and_names_each_refusal() {
     let (status, still_disabled) = post_raw(&state, "/config/route/settings", &json!({}));
     assert_eq!(status, 200, "{still_disabled}");
     assert_eq!(still_disabled["route"]["backend"], "jev");
-    let (status, refused) = post_raw(
+    let (status, enabled) = post_raw(
         &state,
         "/config/route/settings",
-        &json!({"enabled": true}),
+        &json!({
+            "enabled": true,
+            "models": [
+                {
+                    "model": "synthetic/strong-model",
+                    "strength": 10.0,
+                    "burn": 2.0,
+                    "subscription_eligible": true,
+                    "context_tokens": 512000
+                },
+                {
+                    "model": "synthetic/cheap-model",
+                    "strength": 1.0,
+                    "burn": 0.5,
+                    "subscription_eligible": true,
+                    "context_tokens": 512000
+                }
+            ]
+        }),
     );
-    assert_eq!(status, 400, "{refused}");
-    assert_eq!(refused["field"], "backend");
-    assert_eq!(refused["reason"], "backend_not_implemented");
+    assert_eq!(status, 200, "{enabled}");
+    assert_eq!(enabled["route"]["enabled"], true);
+    assert_eq!(enabled["route"]["backend"], "jev");
+    assert_eq!(enabled["route"]["jev"]["configured"], false);
+    server.set_response(200, &documented(20));
+    let (status, preview) = post_raw(
+        &state,
+        "/route/preview",
+        &json!({"work": "dispatch", "instruction": "fix the test", "context_tokens": 12000}),
+    );
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["backend"], "rules", "{preview}");
+    assert_eq!(preview["degraded"], "no_eligible_candidate", "{preview}");
+    assert_eq!(preview["jev"]["called"], false, "{preview}");
+    assert_eq!(preview["rules"]["backend"], "rules", "{preview}");
     daemon.stop();
 }
 

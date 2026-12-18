@@ -23,6 +23,7 @@ use crate::ports::{
     SessionRequest, StoreError, ThreadRef, UseCaseError,
 };
 use crate::data::snapshots;
+use crate::jev::{JevTrace, SystemOne, evaluate_with_jev};
 use crate::route::{
     Budget, BudgetError, CandidateAssessment, EngineAssessment, EngineCandidate, QuotaProvider,
     RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, WorkClass, WorkNeeds,
@@ -1710,6 +1711,7 @@ pub struct DispatchRouting<'a> {
     pub router: &'a dyn Router,
     pub policy: &'a RoutePolicy,
     pub quota: &'a dyn QuotaProvider,
+    pub jev: &'a dyn SystemOne,
     pub engines: &'a [EngineCandidate],
 }
 
@@ -1719,6 +1721,7 @@ pub struct SessionRouting {
     pub policy: RoutePolicy,
     pub router: Arc<dyn Router>,
     pub quota: Arc<dyn QuotaProvider>,
+    pub jev: Arc<dyn SystemOne>,
     pub engines: Vec<EngineCandidate>,
 }
 
@@ -1729,7 +1732,12 @@ pub struct RoutePreview {
     pub enabled: bool,
     pub work: WorkClass,
     pub engine_kind: EngineKind,
+    /// The final decision (rules, or Jev when it refined the rules shortlist).
     pub decision: RouteDecision,
+    /// What the deterministic rules decided before any Jev refinement.
+    pub rules: RouteDecision,
+    /// What the Jev backend did, when `backend = "jev"`.
+    pub jev: Option<JevTrace>,
     pub candidates: Vec<CandidateAssessment>,
     pub engines: Vec<EngineAssessment>,
     pub budget: Option<Budget>,
@@ -1743,6 +1751,7 @@ fn decide_request(
     policy: &RoutePolicy,
     router: &dyn Router,
     quota: &dyn QuotaProvider,
+    jev: &dyn SystemOne,
     engines: &[EngineCandidate],
     locked_engine: Option<EngineKind>,
     work: WorkClass,
@@ -1751,12 +1760,9 @@ fn decide_request(
     previous: Option<&RouteRecord>,
     now: monkey_domain::Timestamp,
 ) -> RouteDecision {
-    if policy.backend != RouteBackend::Rules {
+    if !policy.backend_valid {
         return RouteDecision::leave_default(
-            format!(
-                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
-                policy.backend.as_str()
-            ),
+            "backend_unavailable: [route] backend is not implemented in this build; left to the engine default",
             "backend_unavailable",
         );
     }
@@ -1770,10 +1776,9 @@ fn decide_request(
     } else {
         (None, None)
     };
-    let excerpt: String = instruction.chars().take(2000).collect();
     let request = RouteRequest {
         work,
-        instruction: &excerpt,
+        instruction,
         context_tokens,
         needs: WorkNeeds::default(),
         engines: engines.to_vec(),
@@ -1789,7 +1794,11 @@ fn decide_request(
         ability_floor: policy.ability_floor,
         locked_engine,
     };
-    router.route(&request)
+    if policy.backend == RouteBackend::Rules {
+        router.route(&request)
+    } else {
+        evaluate_with_jev(&request, &policy.jev, jev).decision
+    }
 }
 
 fn decision_record(decision: RouteDecision) -> RouteRecord {
@@ -1823,6 +1832,7 @@ pub fn route_dispatch(
         policy,
         routing.router,
         routing.quota,
+        routing.jev,
         routing.engines,
         None,
         WorkClass::Dispatch,
@@ -1874,6 +1884,7 @@ pub fn route_thread_session(
         &routing.policy,
         &*routing.router,
         &*routing.quota,
+        &*routing.jev,
         &routing.engines,
         locked_engine,
         WorkClass::ConversationTurn,
@@ -1913,13 +1924,12 @@ pub fn preview_route(
             .map(|(_, status)| *status)
             .unwrap_or(EngineStatus::Unchecked)
     });
-    let excerpt: String = instruction.chars().take(2000).collect();
     let data = snapshots();
     let prices = data.prices.with_overrides(&policy.price_overrides);
-    if policy.backend != RouteBackend::Rules {
+    if !policy.backend_valid {
         let request = RouteRequest {
             work,
-            instruction: &excerpt,
+            instruction,
             context_tokens,
             needs,
             engines: engines.clone(),
@@ -1939,17 +1949,16 @@ pub fn preview_route(
         let mut engine_assessments = assess_engines(&request);
         fit_engine_assessments(&mut engine_assessments, &candidates);
         let decision = RouteDecision::leave_default(
-            format!(
-                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
-                policy.backend.as_str()
-            ),
+            "backend_unavailable: [route] backend is not implemented in this build; left to the engine default",
             "backend_unavailable",
         );
         return RoutePreview {
             enabled: policy.enabled,
             work,
             engine_kind,
+            rules: decision.clone(),
             decision,
+            jev: None,
             candidates,
             engines: engine_assessments,
             budget: None,
@@ -1966,7 +1975,7 @@ pub fn preview_route(
     };
     let request = RouteRequest {
         work,
-        instruction: &excerpt,
+        instruction,
         context_tokens,
         needs,
         engines,
@@ -1982,12 +1991,29 @@ pub fn preview_route(
         ability_floor: policy.ability_floor,
         locked_engine: None,
     };
+    if policy.backend == RouteBackend::Jev {
+        let evaluation = evaluate_with_jev(&request, &policy.jev, &*routing.jev);
+        return RoutePreview {
+            enabled: policy.enabled,
+            work,
+            engine_kind,
+            decision: evaluation.decision,
+            rules: evaluation.rules.decision.clone(),
+            jev: Some(evaluation.trace),
+            candidates: evaluation.rules.candidates,
+            engines: evaluation.rules.engines,
+            budget,
+            budget_error,
+        };
+    }
     let evaluation = evaluate_rules(&request);
     RoutePreview {
         enabled: policy.enabled,
         work,
         engine_kind,
+        rules: evaluation.decision.clone(),
         decision: evaluation.decision,
+        jev: None,
         candidates: evaluation.candidates,
         engines: evaluation.engines,
         budget,

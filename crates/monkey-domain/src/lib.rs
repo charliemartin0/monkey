@@ -36,7 +36,7 @@ pub use plan::{Annotation, AnnotationKind, Gate, Plan, PlanVersion};
 pub use project::Project;
 pub use proposal::{EVIDENCE_FLOOR, Evidence, EvidenceSource, Proposal, ProposalState};
 pub use release::ReleaseVersion;
-pub use route::{RouteBackend, RouteRecord};
+pub use route::{JevRecord, RouteBackend, RouteRecord};
 pub use routine::Routine;
 pub use session::SessionId;
 pub use thread::{Entry, Part, Point, Role, Series, Thread};

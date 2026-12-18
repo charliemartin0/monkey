@@ -409,6 +409,21 @@ fn route_json(root: &Path, config: &toml::Value) -> Value {
             "source": snapshots.prices_meta.source_url,
             "fetched_at": snapshots.prices_meta.fetched_at,
         },
+        "jev": {
+            "base_url": route.jev.base_url,
+            "model": route.jev.model,
+            "key_file": route.jev.key_file,
+            "key": match key(&route.jev.key_file) {
+                Ok(_) => "present",
+                Err(reason) => reason,
+            },
+            "configured": route.jev_section_present
+                && !route.jev.base_url.trim().is_empty()
+                && key(&route.jev.key_file).is_ok(),
+            "min_probability": route.jev.min_probability,
+            "timeout_ms": route.jev.timeout_ms,
+            "max_instruction_chars": route.jev.max_instruction_chars,
+        },
         "subscription": {
             "provider": route.subscription.provider,
             "quota_base_url": route.subscription.quota_base_url,
@@ -1217,6 +1232,105 @@ fn route_price_overrides(
     }
 }
 
+fn route_jev_setting(
+    root: &Path,
+    map: &serde_json::Map<String, Value>,
+    existing: &crate::config::JevConfig,
+) -> Result<crate::config::JevSettings, Response> {
+    let invalid_entry = || invalid("route", "jev", "invalid_jev_entry");
+    let allowed = [
+        "base_url",
+        "endpoint",
+        "model",
+        "key_file",
+        "min_probability",
+        "timeout_ms",
+        "max_instruction_chars",
+    ];
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid_entry());
+    }
+    let mut base_url = existing.base_url.clone();
+    let base_value = map.get("base_url").or_else(|| map.get("endpoint"));
+    if let Some(value) = base_value {
+        base_url = match value {
+            Value::Null => monkey_app::DEFAULT_JEV_BASE_URL.to_string(),
+            Value::String(text) => {
+                let parsed = Url::parse(text.trim()).map_err(|_| invalid_entry())?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(invalid_entry());
+                }
+                parsed.as_str().trim_end_matches('/').to_string()
+            }
+            _ => return Err(invalid_entry()),
+        };
+    }
+    let model = match map.get("model") {
+        None => existing.model.clone(),
+        Some(Value::Null) => monkey_app::DEFAULT_JEV_MODEL.to_string(),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() || text.chars().any(char::is_whitespace) {
+                return Err(invalid_entry());
+            }
+            text.to_string()
+        }
+        Some(_) => return Err(invalid_entry()),
+    };
+    let key_file = match map.get("key_file") {
+        None => existing.key_file.to_string_lossy().to_string(),
+        Some(Value::Null) => root.join("jev.key").to_string_lossy().to_string(),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(invalid_entry());
+            }
+            text.to_string()
+        }
+        Some(_) => return Err(invalid_entry()),
+    };
+    let min_probability = match map.get("min_probability") {
+        None => existing.min_probability,
+        Some(Value::Null) => monkey_app::DEFAULT_JEV_MIN_PROBABILITY,
+        Some(value) => match route_setting_number(value) {
+            Ok(Some(value)) if (0.0..=1.0).contains(&value) => value,
+            _ => return Err(invalid_entry()),
+        },
+    };
+    let timeout_ms = match map.get("timeout_ms") {
+        None => existing.timeout_ms,
+        Some(Value::Null) => monkey_app::DEFAULT_JEV_TIMEOUT_MS,
+        Some(value) => match value.as_u64() {
+            Some(value) if (1..=30_000).contains(&value) => value,
+            _ => return Err(invalid_entry()),
+        },
+    };
+    let max_instruction_chars = match map.get("max_instruction_chars") {
+        None => existing.max_instruction_chars,
+        Some(Value::Null) => monkey_app::DEFAULT_JEV_MAX_INSTRUCTION_CHARS,
+        Some(value) => match value.as_u64() {
+            Some(value) if (1..=monkey_app::DEFAULT_JEV_MAX_INSTRUCTION_CHARS as u64).contains(&value) => {
+                value as usize
+            }
+            _ => return Err(invalid_entry()),
+        },
+    };
+    Ok(crate::config::JevSettings {
+        base_url,
+        model,
+        key_file,
+        min_probability,
+        timeout_ms,
+        max_instruction_chars,
+    })
+}
+
 /// Saves routing settings with the #88 rules: absent keeps, null clears to the
 /// default, a value sets. Every invalid field is a typed 400 naming the field
 /// and the reason; a turn or dispatch in flight is a 409 active_turn. Returns
@@ -1239,6 +1353,7 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         "models",
         "ability_floor",
         "price_overrides",
+        "jev",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return invalid("route", "body", "invalid_fields");
@@ -1331,20 +1446,19 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         Ok(config) => config,
         Err(error) => return Response::error(500, error.to_string()),
     };
-    let effective_enabled = match &enabled {
-        Some(Some(value)) => *value,
-        Some(None) => false,
-        None => existing.enabled,
+    let jev = match object.get("jev") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Object(map)) => match route_jev_setting(root, map, &existing.jev) {
+            Ok(settings) => Some(Some(settings)),
+            Err(response) => return response,
+        },
+        Some(_) => return invalid("route", "jev", "invalid_jev_entry"),
     };
     let effective_mode = match &mode {
         Some(Some(value)) => value.as_str(),
         Some(None) => "subscription",
         None => existing.mode.as_str(),
-    };
-    let effective_backend = match &backend {
-        Some(Some(value)) => value.as_str(),
-        Some(None) => "rules",
-        None => existing.backend.as_str(),
     };
     let effective_models = match &models {
         Some(Some(value)) => value.len(),
@@ -1353,12 +1467,6 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
     };
     if effective_mode == "priced" && effective_models == 0 {
         return invalid("route", "models", "priced_without_models");
-    }
-    if effective_enabled && effective_backend == "jev" {
-        return invalid("route", "backend", "backend_not_implemented");
-    }
-    if matches!(&backend, Some(Some(value)) if value == "jev") {
-        return invalid("route", "backend", "jev_backend_not_available");
     }
 
     let Some(binding) = &api.binding else {
@@ -1380,6 +1488,7 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         models,
         ability_floor,
         price_overrides,
+        jev,
     };
     if let Err(error) = crate::config::save_route_settings(root, settings) {
         return Response::error(500, error.to_string());
@@ -1497,6 +1606,32 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
         })
         .collect();
     let (abilities_version, prices_version) = monkey_app::snapshot_versions();
+    let rules = json!({
+        "engine": preview.rules.engine.map(EngineKind::as_str),
+        "model": preview.rules.model,
+        "reason": preview.rules.reason,
+        "backend": preview.rules.backend.as_str(),
+        "degraded": preview.rules.degraded,
+        "confidence": preview.rules.confidence,
+    });
+    let jev = preview.jev.as_ref().map(|trace| json!({
+        "called": trace.called,
+        "status": trace.status.as_str(),
+        "model": trace.model,
+        "answered_model": trace.answered_model,
+        "choice": trace.choice,
+        "engine": trace.engine.map(EngineKind::as_str),
+        "chosen_model": trace.chosen_model,
+        "reported_confidence": trace.confidence,
+        "top_probability": trace.top_probability,
+        "margin": trace.margin,
+        "fits_noul": trace.fits_noul,
+        "probabilities": trace.probabilities,
+        "input_tokens": trace.input_tokens,
+        "output_tokens": trace.output_tokens,
+        "degraded": trace.degraded,
+        "notes": trace.notes,
+    }));
     Response::ok(&json!({
         "enabled": preview.enabled,
         "work": preview.work.as_str(),
@@ -1507,6 +1642,9 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
         "reason": preview.decision.reason,
         "backend": preview.decision.backend.as_str(),
         "degraded": preview.decision.degraded,
+        "confidence": preview.decision.confidence,
+        "rules": rules,
+        "jev": jev,
         "abilities_version": abilities_version,
         "prices_version": prices_version,
         "needs": {
