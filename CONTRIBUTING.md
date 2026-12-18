@@ -2,8 +2,18 @@
 
 Read [docs/direction.md](docs/direction.md) before changing product behavior.
 [AGENTS.md](AGENTS.md) has the short rules for coding agents, and
-[docs/architecture.md](docs/architecture.md) explains the layers, the wire and the
-engine adapter.
+docs/architecture.md explains the layers, the wire and the engine adapter.
+
+## Install in one command
+
+To run Monkey rather than work on it,
+[scripts/install.sh](scripts/install.sh) is the whole bootstrap: Cargo (with a
+rustup prompt when missing), clone, `--release` build, atomic install of
+`monkey` and `monkeyd` into `~/.local/bin`, and the default state root with the
+right permissions. It refuses to touch anything that is not one of those two
+binaries, uses no sudo, and prints typed failures at every step. Afterwards
+`monkeyd doctor` reports what the machine has; see the README's
+"Install in one command" for the full list of what the script does.
 
 ## Set up and build
 

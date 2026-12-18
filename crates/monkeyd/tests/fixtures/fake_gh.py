@@ -37,6 +37,11 @@ def opt(name, default=None):
     return default
 
 
+if args and args[0] == "auth":
+    # the logged-out scenario never reaches here: the early check answers it
+    print("Logged in to github.com account charlie (keyring)")
+    sys.exit(0)
+
 if args and args[0] == "pr":
     command = args[1] if len(args) > 1 else ""
     if command == "view":

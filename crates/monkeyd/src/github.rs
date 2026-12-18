@@ -95,6 +95,13 @@ fn classify(status: Option<i32>, text: &str) -> GitHubError {
     GitHubError::Refused(format!("gh refused: {}", clipped.trim()))
 }
 
+/// Whether the CLI's own login answers: the typed check the doctor reports.
+/// The CLI's output is never echoed — it is only classified.
+pub(crate) fn auth_status() -> Result<(), GitHubError> {
+    run(&["auth".to_string(), "status".to_string()])?;
+    Ok(())
+}
+
 fn view_json(repo: &str, number: u64, fields: &str) -> Result<String, GitHubError> {
     run(&[
         "pr".to_string(),
