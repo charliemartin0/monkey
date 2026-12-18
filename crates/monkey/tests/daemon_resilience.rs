@@ -102,6 +102,8 @@ impl Backend for Fake {
                 id: format!("stored-{next}"),
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
+
+                route: None,
             });
         }
         Ok(())
@@ -168,11 +170,15 @@ fn healthy() -> Snapshot {
                         id: "e1".into(),
                         role: "person".into(),
                         parts: vec![PartView::Text("hello captain".into())],
+
+                        route: None,
                     },
                     EntryView {
                         id: "e2".into(),
                         role: "captain".into(),
                         parts: vec![PartView::Text("the answer".into())],
+
+                        route: None,
                     },
                 ],
                 live: LiveView::default(),

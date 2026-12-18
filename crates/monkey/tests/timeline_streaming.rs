@@ -96,6 +96,8 @@ fn long_entries(count: usize) -> Vec<EntryView> {
                 id: format!("e{index}"),
                 role: role.into(),
                 parts: vec![PartView::Text(words)],
+
+                route: None,
             }
         })
         .collect()
@@ -169,6 +171,8 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
                 id: format!("e{index}"),
                 role: "captain".into(),
                 parts: vec![PartView::Text(format!("Appended entry {index}."))],
+
+                route: None,
             });
         }
     });
@@ -190,6 +194,8 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
             id: "e223".into(),
             role: "captain".into(),
             parts: vec![PartView::Text("The newest appended entry.".into())],
+
+            route: None,
         });
     });
     settle(&mut runtime);
@@ -234,11 +240,15 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
                 output: vec![format!("output {index}")],
                 done: true,
             }],
+
+            route: None,
         });
         entries.push(EntryView {
             id: format!("note-{index}"),
             role: "person".into(),
             parts: vec![PartView::Text(format!("Question {index}: what did step {index} find?"))],
+
+            route: None,
         });
     }
     let mut runtime = scene(entries, "focus-thread", (1080.0, 720.0));
@@ -294,6 +304,8 @@ fn stream_state(size: (f32, f32)) -> Runtime<State> {
         id: "p0".into(),
         role: "person".into(),
         parts: vec![PartView::Text("What gives way first?".into())],
+
+        route: None,
     }];
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
     state.snapshot = demo::snapshot();
@@ -409,6 +421,8 @@ fn reply_text_reveals_character_by_character_without_reflow_and_settles_identica
             id: "reply-1".into(),
             role: "captain".into(),
             parts: vec![PartView::Text(final_chunk.clone())],
+
+            route: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;
@@ -503,6 +517,8 @@ fn a_turn_has_no_duplicate_or_missing_entry_from_stream_to_settle() {
             id: "reply-1".into(),
             role: "captain".into(),
             parts: vec![PartView::Text(full.into())],
+
+            route: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;

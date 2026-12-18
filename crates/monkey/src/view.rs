@@ -1682,6 +1682,7 @@ fn settings(s: &State) -> El {
     if let Some(settings_page) = crate::engine_settings::section(s) {
         content = content.child(settings_page);
     }
+    content = content.child(crate::route::settings_section(s));
     content = content.child(crate::doctor::settings_section(s));
     content = content.child(row().key("settings-setup").role("button").label("Run setup again").focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
@@ -2448,6 +2449,13 @@ fn entry_block(
         };
         block = block.child(if upper > 0.0 { drawn.mt(upper) } else { drawn });
     }
+    if let Some(route) = &entry.route
+        && !entry_streaming(shown, entry)
+    {
+        block = block.child(
+            crate::route::line(&format!("entry-{}-route", entry.id), route).mt(theme::ATTR_GAP),
+        );
+    }
     block
 }
 
@@ -3062,10 +3070,35 @@ fn dispatch_state(state: &str) -> &str {
 }
 
 fn dispatch_meta(dispatch: &crate::state::ConversationDispatch, key: &str) -> Option<El> {
-    let values: Vec<&str> = [dispatch.at.as_str(), dispatch.cost.as_str()]
-        .into_iter().filter(|value| !value.is_empty()).collect();
-    (!values.is_empty()).then(|| text(values.join(" · "))
-        .key(format!("{key}-meta")).font(theme::SMALL).color(theme::muted()).w_full().wrap())
+    let settled = dispatch.terminal();
+    let mut values: Vec<String> = [dispatch.at.as_str(), dispatch.cost.as_str()]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    if settled && let Some(route) = &dispatch.route {
+        values.push(route.line());
+    }
+    if values.is_empty() && !settled {
+        return None;
+    }
+    // The settled metadata line keeps a two-line quiet slot: a route line joins it when the
+    // wire carries one, and the summary below never moves when it arrives.
+    let mut slot = col().key(format!("{key}-meta-slot")).w_full();
+    if settled {
+        slot = slot.min_h(34.0);
+    }
+    if !values.is_empty() {
+        slot = slot.child(
+            text(values.join(" · "))
+                .key(format!("{key}-meta"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    Some(slot)
 }
 
 /// One live row: the conversation turn, or one dispatch. The wire lists them in start order

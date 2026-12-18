@@ -155,6 +155,8 @@ pub struct EntryView {
     pub id: String,
     pub role: String,
     pub parts: Vec<PartView>,
+    /// The route decision the daemon recorded with this entry, when routing ran for the turn.
+    pub route: Option<crate::route::WorkRoute>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +281,8 @@ pub struct ConversationDispatch {
     /// A running dispatch's streamed text and the tools it is running, from the record
     /// itself. `None` once the run is no longer held; it never becomes the typed result.
     pub progress: Option<DispatchProgress>,
+    /// The route decision the daemon recorded for this dispatch, when routing ran.
+    pub route: Option<crate::route::WorkRoute>,
 }
 
 /// A running dispatch's progress, as a dispatch record carries it: the child's text and
@@ -1664,6 +1668,10 @@ pub trait Backend: Send + Sync {
     fn doctor(&self) -> Result<serde_json::Value, String> {
         Err("Could not reach the local daemon. Check that it is running and try again.".into())
     }
+    /// `GET /config/route`: the read-only route view and its one quota reading.
+    fn route_view(&self) -> Result<serde_json::Value, String> {
+        Err("Could not reach the local daemon. Check that it is running and try again.".into())
+    }
     fn snapshot(&self) -> Result<Snapshot, String>;
     /// The cheap half of a poll: `GET /live`, plus the asks when their count moved. One
     /// request while a turn streams, so the window can read quickly without a full project
@@ -2081,6 +2089,7 @@ pub struct Link {
     completed_sends: Arc<Mutex<Vec<(String, String)>>>,
     setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
     doctor_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
+    route_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
 }
 
 enum SetupResult {
@@ -2109,6 +2118,7 @@ impl Link {
             completed_sends: Arc::new(Mutex::new(Vec::new())),
             setup_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             doctor_result: Arc::new(Mutex::new(None)),
+            route_result: Arc::new(Mutex::new(None)),
         };
         link.start_worker(receiver);
         link
@@ -2150,6 +2160,21 @@ impl Link {
 
     pub fn take_doctor(&self) -> Option<Result<serde_json::Value, String>> {
         self.doctor_result.lock().expect("doctor result lock").take()
+    }
+
+    /// One `GET /config/route` read on its own thread; the result wakes the window once.
+    pub fn read_route(&self) {
+        let backend = Arc::clone(&self.backend);
+        let result = Arc::clone(&self.route_result);
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            *result.lock().expect("route result lock") = Some(backend.route_view());
+            if let Some(wake) = wake.lock().expect("wake lock").as_ref() { wake(); }
+        });
+    }
+
+    pub fn take_route(&self) -> Option<Result<serde_json::Value, String>> {
+        self.route_result.lock().expect("route result lock").take()
     }
 
     pub fn refresh(&self) {
@@ -3287,6 +3312,8 @@ pub struct State {
     /// The health surface's last `/doctor` report or read error, its in-flight flag, and
     /// its disclosures. Read only on open and on Refresh.
     pub doctor: crate::doctor::Model,
+    /// Settings' read-only route view: one `GET /config/route` read on opening Settings.
+    pub route: crate::route::Model,
     /// The page and conversation the person was reading when they opened Settings. A rerun
     /// leaves and returns there: setup was entered to change a binding, not to be moved.
     pub setup_from: Option<(Page, String)>,
@@ -3500,6 +3527,7 @@ impl State {
             engine_error: None,
             engine_settings: crate::engine_settings::Editor::default(),
             doctor: crate::doctor::Model::default(),
+            route: crate::route::Model::default(),
             setup_from: None,
             palette: None,
             issue_compose: None,
@@ -4204,6 +4232,7 @@ impl State {
         self.engine_error = None;
         self.goto(Page::Settings);
         self.refresh_doctor();
+        self.refresh_route();
     }
 
     /// Starts one `GET /doctor` read. Nothing is requested while a read is already in
@@ -4224,6 +4253,42 @@ impl State {
 
     pub fn toggle_doctor_onboarding(&mut self) {
         self.doctor.onboarding_open = !self.doctor.onboarding_open;
+    }
+
+    /// Starts one `GET /config/route` read. Nothing is requested while a read is already in
+    /// flight, and no timer or poll ever repeats it.
+    pub fn refresh_route(&mut self) -> bool {
+        if self.route.loading {
+            return false;
+        }
+        self.route.loading = true;
+        self.route.error = None;
+        self.link.read_route();
+        true
+    }
+
+    fn apply_route(&mut self) -> bool {
+        let Some(result) = self.link.take_route() else {
+            return false;
+        };
+        self.route.loading = false;
+        match result {
+            Ok(value) => match crate::route::RouteReading::from_json(&value) {
+                Ok(reading) => {
+                    self.route.reading = Some(reading);
+                    self.route.error = None;
+                }
+                Err(error) => {
+                    self.route.reading = None;
+                    self.route.error = Some(error);
+                }
+            },
+            Err(error) => {
+                self.route.reading = None;
+                self.route.error = Some(error);
+            }
+        }
+        true
     }
 
     fn apply_doctor(&mut self) -> bool {
@@ -4497,6 +4562,7 @@ impl State {
                     id: cues.entry.clone(),
                     role: "captain".to_string(),
                     parts: vec![PartView::Text(words.to_string())],
+                    route: None,
                 });
                 self.snapshot.captains[captain_at].turn = TurnState::Working;
             }
@@ -6046,6 +6112,7 @@ impl State {
     pub fn apply(&mut self) -> bool {
         let setup_changed = self.apply_setup();
         let doctor_changed = self.apply_doctor();
+        let route_changed = self.apply_route();
         let mut decoded = false;
         for (id, (_, image)) in &self.avatars {
             if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
@@ -6091,6 +6158,7 @@ impl State {
             || avatar_changed
             || setup_changed
             || doctor_changed
+            || route_changed
             || sends_settled
             || self.apply_update();
         if self.fixture {
@@ -6552,6 +6620,7 @@ impl State {
             id,
             role: "person".to_string(),
             parts: vec![PartView::Text(text.to_string())],
+            route: None,
         });
     }
 
@@ -6618,6 +6687,7 @@ impl State {
                 id: format!("p{}", shown.entries.len() + 1),
                 role: "person".to_string(),
                 parts: vec![PartView::Text(text.to_string())],
+                route: None,
             });
         }
     }
