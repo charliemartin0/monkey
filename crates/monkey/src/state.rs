@@ -249,8 +249,14 @@ pub struct WorkLive {
 pub struct ConversationDispatch {
     pub id: String,
     pub bot: String,
+    pub thread: Option<String>,
     pub project: String,
+    pub assignment: String,
     pub state: String,
+    /// The clock reading the route stamps: "14:26".
+    pub at: String,
+    /// The dispatch's spend as the route sends it.
+    pub cost: String,
     pub reason: Option<String>,
     pub result: Option<ConversationResult>,
     /// Whether the branch's changes were copied into the project folder. An old
@@ -287,6 +293,16 @@ impl ConversationDispatch {
     /// the daemon refuses, and that refusal is what the window shows.
     pub fn offers_landing(&self) -> bool {
         self.state == "settled" && self.result.is_some()
+    }
+
+    /// A dispatch with a terminal state: settled, failed or cancelled.
+    pub fn terminal(&self) -> bool {
+        matches!(self.state.as_str(), "settled" | "failed" | "cancelled")
+    }
+
+    /// A dispatch whose run failed.
+    pub fn failed(&self) -> bool {
+        self.state == "failed"
     }
 
     /// The issue id and the draft's number, never the url.
@@ -440,7 +456,10 @@ impl LiveReply {
     /// Whether any thread is writing: the daemon's answer decides the window's cadence,
     /// so a quiet conversation costs one read a second and nothing more.
     pub fn streaming(&self) -> bool {
-        self.threads.iter().any(|thread| thread.streaming)
+        self.threads.iter().any(|thread| {
+            thread.streaming
+                || thread.works.iter().any(|work| work.streaming && !work.settled)
+        })
     }
 
     /// How many asks the route says are open, across every thread.
@@ -635,6 +654,8 @@ pub struct BotCatchUp {
 pub struct ProposalView {
     /// The id the bot is created with when the person accepts.
     pub id: String,
+    /// The ask that decides this proposal, so a proposal listed on its own still answers.
+    pub ask: String,
     /// The name the draft proposes. It is the headline, never the ask's own title.
     pub name: String,
     /// The charter Monkey drafted, in full.
@@ -689,18 +710,6 @@ impl ProposalState {
     }
 }
 
-/// One dispatch in flight: what a bot was handed, how it is going, and when it started.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DispatchView {
-    pub id: String,
-    pub bot: String,
-    pub assignment: String,
-    pub state: String,
-    /// When it started, as the route stamps it: the row reads the clock time from it.
-    pub at: String,
-    pub cost: String,
-}
-
 /// One plan sitting at its gate, as the changed band names it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlanGateView {
@@ -729,14 +738,17 @@ pub struct ThreadBrief {
 /// Home's three bands in the order `GET /home` gives them. The window draws this sequence and
 /// invents none of it: needs longest-waiting first, changed newest first, threads grouped by
 /// bot with the root bot's first.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct HomeView {
     pub root_bot: String,
     pub root_catch_up: String,
     pub root_updated: String,
     pub needs_asks: Vec<String>,
+    /// The proposals the route lists beside the asks; an ask carrying a proposal is drawn once.
+    pub proposals: Vec<ProposalView>,
     pub changed_bots: Vec<BotCatchUp>,
-    pub changed_dispatches: Vec<DispatchView>,
+    /// The daemon's dispatch records in changed order, with their typed result and landing facts.
+    pub changed_dispatches: Vec<ConversationDispatch>,
     pub changed_plans: Vec<PlanGateView>,
     pub threads: Vec<ThreadBrief>,
     pub projects: Vec<HomeProject>,
@@ -767,12 +779,58 @@ pub struct HomeSuggestion {
     pub issue: String,
     pub ask: String,
 }
+
+/// One work item in flight on Home, mirrored from a live route's `works[]`: the conversation
+/// turn (`work` is `None`) or one dispatch (`work` is its id). The fields are the live
+/// route's own, copied without invention, plus the thread and bot that own the row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HomeWork {
+    pub thread: String,
+    pub bot: String,
+    pub project: Option<String>,
+    pub entry: String,
+    pub work: Option<String>,
+    pub thinking: String,
+    pub text: String,
+    pub tools: Vec<LiveToolView>,
+    pub streaming: bool,
+    pub settled: bool,
+    pub steps: Option<u64>,
+    pub last_tool: Option<String>,
+    pub last_activity: Option<String>,
+    pub dispatch: Option<ConversationDispatch>,
+}
+
+impl HomeWork {
+    /// The row's heartbeat: the work is moving and no terminal record has superseded it.
+    pub fn running(&self) -> bool {
+        self.streaming
+            && !self.settled
+            && !self.dispatch.as_ref().is_some_and(ConversationDispatch::terminal)
+    }
+
+    /// The live row in the shape the transcript's own row helpers read.
+    pub fn live_row(&self) -> LiveWorkRow {
+        LiveWorkRow {
+            entry: self.entry.clone(),
+            work: self.work.clone(),
+            thinking: self.thinking.clone(),
+            text: self.text.clone(),
+            tools: self.tools.clone(),
+            running: self.running(),
+            dispatch: self.dispatch.clone(),
+            steps: self.steps,
+            last_tool: self.last_tool.clone(),
+            last_activity: self.last_activity.clone(),
+        }
+    }
+}
 /// One row of home's changed band. Three shapes of news, one column, each carrying only what
 /// differs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ChangedRow {
     Bot(BotCatchUp),
-    Dispatch(DispatchView),
+    Dispatch(Box<ConversationDispatch>),
     Plan(PlanGateView),
 }
 
@@ -798,6 +856,8 @@ pub struct Snapshot {
     pub bots: Vec<BotView>,
     /// Home's bands as `GET /home` sequences them.
     pub home: HomeView,
+    /// What is running now, mirrored from the live routes' `works[]` for Home's threads.
+    pub home_works: Vec<HomeWork>,
     /// Project ids and the names the person reads, so a bot's page can name its project.
     pub project_names: Vec<(String, String)>,
     pub captains: Vec<CaptainView>,
@@ -1056,7 +1116,112 @@ impl Snapshot {
         if let Some(asks) = &live.asks {
             self.take_asks(asks.clone());
         }
+        for reading in &live.threads {
+            self.apply_home_works(reading);
+        }
         *self != before
+    }
+
+    /// Mirrors one thread's `works[]` onto Home. The thread's previous rows are replaced
+    /// wholesale so a settled or dropped work cannot linger; works the daemon marked settled,
+    /// and dispatch works whose record is already terminal, are not drawn as running.
+    fn apply_home_works(&mut self, reading: &ThreadLive) {
+        let owner = self
+            .home
+            .threads
+            .iter()
+            .find(|brief| brief.id == reading.thread)
+            .map(|brief| (brief.bot.clone(), brief.project.clone()))
+            .or_else(|| {
+                self.captains
+                    .iter()
+                    .find(|captain| captain.threads.iter().any(|thread| thread.id == reading.thread))
+                    .map(|captain| {
+                        (
+                            captain.id.clone(),
+                            self.bots
+                                .iter()
+                                .find(|bot| bot.id == captain.id)
+                                .and_then(|bot| bot.project.clone()),
+                        )
+                    })
+            })
+            .or_else(|| {
+                reading.works.iter().find_map(|work| {
+                    let id = work.work.as_ref()?;
+                    let dispatch = reading.dispatches.as_ref()?.iter().find(|dispatch| &dispatch.id == id)?;
+                    Some((
+                        dispatch.bot.clone(),
+                        (!dispatch.project.is_empty()).then(|| dispatch.project.clone()),
+                    ))
+                })
+            });
+        let Some((bot, project)) = owner else { return };
+        let mut rows: Vec<HomeWork> = Vec::new();
+        if !reading.works.is_empty() {
+            for work in &reading.works {
+                if work.settled {
+                    continue;
+                }
+                if let Some(id) = &work.work
+                    && self
+                        .home
+                        .changed_dispatches
+                        .iter()
+                        .any(|dispatch| &dispatch.id == id && dispatch.terminal())
+                {
+                    continue;
+                }
+                let dispatch = work.work.as_ref().and_then(|id| {
+                    reading
+                        .dispatches
+                        .as_ref()
+                        .and_then(|list| list.iter().find(|dispatch| &dispatch.id == id).cloned())
+                        .or_else(|| {
+                            self.home
+                                .changed_dispatches
+                                .iter()
+                                .find(|dispatch| &dispatch.id == id)
+                                .cloned()
+                        })
+                });
+                rows.push(HomeWork {
+                    thread: reading.thread.clone(),
+                    bot: bot.clone(),
+                    project: project.clone(),
+                    entry: work.entry.clone(),
+                    work: work.work.clone(),
+                    thinking: work.thinking.clone(),
+                    text: work.text.clone(),
+                    tools: work.tools.clone(),
+                    streaming: work.streaming,
+                    settled: work.settled,
+                    steps: work.steps,
+                    last_tool: work.last_tool.clone(),
+                    last_activity: work.last_activity.clone(),
+                    dispatch,
+                });
+            }
+        } else if reading.streaming
+            && (!reading.text.trim().is_empty()
+                || !reading.thinking.trim().is_empty()
+                || !reading.tools.is_empty())
+        {
+            rows.push(HomeWork {
+                thread: reading.thread.clone(),
+                bot,
+                project,
+                entry: reading.entry.clone(),
+                thinking: reading.thinking.clone(),
+                text: reading.text.clone(),
+                tools: reading.tools.clone(),
+                streaming: reading.streaming,
+                settled: reading.settled,
+                ..HomeWork::default()
+            });
+        }
+        self.home_works.retain(|work| work.thread != reading.thread);
+        self.home_works.extend(rows);
     }
 
     /// Takes one ask read as the list of what the routes carry. A decision the window has
@@ -1095,8 +1260,8 @@ pub enum Message {
     Snapshot(Box<Snapshot>),
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
-    /// works clears.
-    Failed { error: String, of_command: bool },
+    /// works clears. `ask` names the ask whose answer was refused, when one was.
+    Failed { error: String, of_command: bool, ask: Option<String> },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
     /// A landing the person asked for. The dispatch is the answer; nothing is polled.
@@ -1359,8 +1524,11 @@ fn tick(
     let Some(held) = last.as_mut() else {
         return read(backend);
     };
-    if live.threads.iter().any(|reading| !held.captains.iter().any(|owner|
-        owner.threads.iter().any(|thread| thread.id == reading.thread))) {
+    if live.threads.iter().any(|reading| {
+        !held.captains.iter().any(|owner| {
+            owner.threads.iter().any(|thread| thread.id == reading.thread)
+        }) && !held.home.threads.iter().any(|brief| brief.id == reading.thread)
+    }) {
         return read(backend);
     }
     let was_streaming = held
@@ -1454,12 +1622,17 @@ fn offload(
             let _ = commands.send(Command::Refresh);
             return;
         }
+        let mut failed_ask = None;
         let result = match command {
             Command::Send(text) => backend.send(&text).map(|()| None),
             Command::SendToBot(bot, thread, text) => backend.send_to_bot(&bot, thread.as_deref(), &text).map(|()| None),
-            Command::AnswerAsk(ask, answer, decline) => backend
-                .answer_ask(&ask, answer.as_deref(), decline)
-                .map(|()| None),
+            Command::AnswerAsk(ask, answer, decline) => {
+                let result = backend.answer_ask(&ask, answer.as_deref(), decline);
+                if result.is_err() {
+                    failed_ask = Some(ask);
+                }
+                result.map(|()| None)
+            }
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
                 .map(|output| Some(Message::ToolOutput(call.clone(), output))),
@@ -1473,6 +1646,7 @@ fn offload(
             Err(error) => Some(Message::Failed {
                 error,
                 of_command: true,
+                ask: failed_ask,
             }),
         };
         if let Some(message) = message {
@@ -1495,6 +1669,7 @@ fn branch(
         Err(error) => Some(Message::Failed {
             error,
             of_command: true,
+            ask: None,
         }),
     }
 }
@@ -1598,24 +1773,47 @@ fn landing_key(id: &str, kind: LandingKind) -> String {
 /// reorder the dispatch map; it only refuses to forget a fact the daemon already
 /// confirmed.
 fn retain_landing(previous: &Snapshot, next: &mut Snapshot) {
+    for dispatch in &mut next.home.changed_dispatches {
+        let Some(earlier) = previous.home.changed_dispatches.iter().find(|known| known.id == dispatch.id) else {
+            continue;
+        };
+        keep_landing(earlier, dispatch);
+    }
     for captain in &mut next.captains {
         for thread in &mut captain.threads {
             for dispatch in thread.live.dispatches.values_mut() {
-                let Some(earlier) = previous.captains.iter().flat_map(|captain| &captain.threads)
+                let earlier = previous.captains.iter().flat_map(|captain| &captain.threads)
                     .find_map(|thread| thread.live.dispatches.get(&dispatch.id))
-                else {
+                    .or_else(|| previous.home.changed_dispatches.iter().find(|known| known.id == dispatch.id));
+                let Some(earlier) = earlier else {
                     continue;
                 };
-                if earlier.applied {
-                    dispatch.applied = true;
-                }
-                if dispatch.issue.is_none() {
-                    dispatch.issue.clone_from(&earlier.issue);
-                }
-                if dispatch.pull.is_none() {
-                    dispatch.pull.clone_from(&earlier.pull);
-                }
+                keep_landing(earlier, dispatch);
             }
+        }
+    }
+}
+
+fn keep_landing(earlier: &ConversationDispatch, dispatch: &mut ConversationDispatch) {
+    if earlier.applied {
+        dispatch.applied = true;
+    }
+    if dispatch.issue.is_none() {
+        dispatch.issue.clone_from(&earlier.issue);
+    }
+    if dispatch.pull.is_none() {
+        dispatch.pull.clone_from(&earlier.pull);
+    }
+}
+
+/// Keeps an ask the window answered on the list when the route stops listing it. An ask the
+/// daemon still lists open is never held shut: the route's open row wins.
+fn retain_answered_asks(previous: &Snapshot, next: &mut Snapshot) {
+    for ask in &previous.asks {
+        if ask.resolution != AskResolution::Open
+            && !next.asks.iter().any(|known| known.id == ask.id)
+        {
+            next.asks.push(ask.clone());
         }
     }
 }
@@ -1630,6 +1828,7 @@ fn read(backend: &dyn Backend) -> Option<Message> {
         Err(error) => Message::Failed {
             error,
             of_command: false,
+            ask: None,
         },
     })
 }
@@ -2024,6 +2223,8 @@ pub struct State {
     /// A landing the daemon refused, by dispatch id. Not on the wire: a poll does not
     /// carry it, and a later read must not wipe it until the landing itself has moved.
     pub landing_notices: std::collections::BTreeMap<String, LandingNotice>,
+    /// An answer the daemon refused, by ask id, shown under that ask in Home's inbox.
+    pub ask_failures: std::collections::BTreeMap<String, String>,
     /// A landing already in flight, so a second press does not post twice. The action
     /// stays; it is the retry once the answer is back.
     landing_busy: std::collections::BTreeSet<String>,
@@ -2167,6 +2368,7 @@ impl State {
             update_inbox: Arc::new(Mutex::new(None)),
             releases: Arc::new(crate::github::GithubRelease::new()),
             landing_notices: std::collections::BTreeMap::new(),
+            ask_failures: std::collections::BTreeMap::new(),
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
         }
@@ -2246,22 +2448,55 @@ impl State {
     fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
         self.snapshot.captains.iter().flat_map(|captain| &captain.threads)
             .find_map(|thread| thread.live.dispatches.get(id).cloned())
+            .or_else(|| {
+                self.snapshot
+                    .home
+                    .changed_dispatches
+                    .iter()
+                    .find(|dispatch| dispatch.id == id)
+                    .cloned()
+            })
     }
 
     fn write_dispatch(&mut self, mut landed: ConversationDispatch) {
         let id = landed.id.clone();
+        let merge = |held: &ConversationDispatch, landed: &mut ConversationDispatch| {
+            if landed.result.is_none() {
+                landed.result.clone_from(&held.result);
+            }
+            if landed.state.is_empty() {
+                landed.state.clone_from(&held.state);
+            }
+            if landed.assignment.is_empty() {
+                landed.assignment.clone_from(&held.assignment);
+            }
+            if landed.at.is_empty() {
+                landed.at.clone_from(&held.at);
+            }
+            if landed.cost.is_empty() {
+                landed.cost.clone_from(&held.cost);
+            }
+            if landed.thread.is_none() {
+                landed.thread.clone_from(&held.thread);
+            }
+        };
         for captain in &mut self.snapshot.captains {
             for thread in &mut captain.threads {
                 if let Some(held) = thread.live.dispatches.get_mut(&id) {
-                    if landed.result.is_none() {
-                        landed.result.clone_from(&held.result);
-                    }
-                    if landed.state.is_empty() {
-                        landed.state.clone_from(&held.state);
-                    }
+                    merge(held, &mut landed);
                     *held = landed.clone();
                 }
             }
+        }
+        if let Some(held) = self.snapshot.home.changed_dispatches.iter_mut().find(|dispatch| dispatch.id == id) {
+            merge(held, &mut landed);
+            *held = landed.clone();
+        }
+        if let Some(work) = self.snapshot.home_works.iter_mut().find(|work| work.work.as_deref() == Some(id.as_str()))
+            && let Some(dispatch) = work.dispatch.as_mut()
+        {
+            merge(dispatch, &mut landed);
+            *dispatch = landed.clone();
         }
         self.settle_notice(&id);
     }
@@ -2273,6 +2508,14 @@ impl State {
                     held.applied = true;
                 }
             }
+        }
+        if let Some(held) = self.snapshot.home.changed_dispatches.iter_mut().find(|dispatch| dispatch.id == id) {
+            held.applied = true;
+        }
+        if let Some(work) = self.snapshot.home_works.iter_mut().find(|work| work.work.as_deref() == Some(id))
+            && let Some(held) = work.dispatch.as_mut()
+        {
+            held.applied = true;
         }
         self.drop_notice(id, LandingKind::Apply);
     }
@@ -2747,6 +2990,7 @@ impl State {
     /// through the answer route too; in a scene the fixture plays it.
     pub fn answer_ask(&mut self, id: &str, answer: &str) {
         self.dismiss_error();
+        self.ask_failures.remove(id);
         let at = self.their_now();
         let decline = answer.eq_ignore_ascii_case("Deny") || answer.eq_ignore_ascii_case("Decline");
         let Some(ask) = self
@@ -3548,13 +3792,68 @@ impl State {
             }
         }
         for dispatch in &self.snapshot.home.changed_dispatches {
-            rows.push(ChangedRow::Dispatch(dispatch.clone()));
+            rows.push(ChangedRow::Dispatch(Box::new(dispatch.clone())));
         }
         for plan in &self.snapshot.home.changed_plans {
             rows.push(ChangedRow::Plan(plan.clone()));
         }
         if rows.is_empty() {
             rows = quiet;
+        }
+        rows
+    }
+
+    /// What is running now on Home: every live work row the live routes' `works[]` carry for
+    /// Home's threads, then any non-terminal dispatch record the live route does not cover
+    /// yet, with its record's own progress. A work already superseded by a terminal record is
+    /// not repeated here.
+    pub fn home_active_work(&self) -> Vec<HomeWork> {
+        let mut rows: Vec<HomeWork> = Vec::new();
+        for work in &self.snapshot.home_works {
+            if work.settled {
+                continue;
+            }
+            if let Some(id) = &work.work
+                && self
+                    .snapshot
+                    .home
+                    .changed_dispatches
+                    .iter()
+                    .any(|dispatch| &dispatch.id == id && dispatch.terminal())
+            {
+                continue;
+            }
+            rows.push(work.clone());
+        }
+        for dispatch in &self.snapshot.home.changed_dispatches {
+            if dispatch.terminal() {
+                continue;
+            }
+            if rows.iter().any(|row| row.work.as_deref() == Some(dispatch.id.as_str())) {
+                continue;
+            }
+            let progress = dispatch.progress.as_ref();
+            rows.push(HomeWork {
+                thread: dispatch.thread.clone().unwrap_or_default(),
+                bot: dispatch.bot.clone(),
+                project: (!dispatch.project.is_empty()).then(|| dispatch.project.clone()),
+                work: Some(dispatch.id.clone()),
+                text: progress.map(|progress| progress.text.clone()).unwrap_or_default(),
+                streaming: !dispatch.state.is_empty(),
+                dispatch: Some(dispatch.clone()),
+                ..HomeWork::default()
+            });
+        }
+        rows
+    }
+
+    /// The terminal dispatch records Home lists, in the route's order, one per id.
+    pub fn home_settled_dispatches(&self) -> Vec<&ConversationDispatch> {
+        let mut rows: Vec<&ConversationDispatch> = Vec::new();
+        for dispatch in &self.snapshot.home.changed_dispatches {
+            if dispatch.terminal() && !rows.iter().any(|known| known.id == dispatch.id) {
+                rows.push(dispatch);
+            }
         }
         rows
     }
@@ -3797,6 +4096,10 @@ impl State {
                 // replacing the transcript wholesale would drop that row for a frame. Keep every
                 // person row the window has already shown until the store's own row replaces it.
                 merge_streaming_transcript(&previous, &mut self.snapshot);
+                // A decision the window already recorded stays on the page when the next
+                // route read no longer lists the resolved ask: the settled line is the
+                // person's memory of the answer, not a second route.
+                retain_answered_asks(&previous, &mut self.snapshot);
                 // A read that started before the post returned must not take a landing back.
                 // Applied only moves to true. An issue and a draft, once named, stay.
                 retain_landing(&previous, &mut self.snapshot);
@@ -3823,10 +4126,13 @@ impl State {
                 };
                 changed || had_error || expired
             }
-            Some(Message::Failed { error, of_command }) => {
+            Some(Message::Failed { error, of_command, ask }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
                 if of_command {
                     self.awaiting_root_thread = false;
+                }
+                if let Some(ask) = ask {
+                    self.ask_failures.insert(ask, error.clone());
                 }
                 self.error = Some(error);
                 self.error_of_command = of_command;
@@ -4048,6 +4354,17 @@ impl State {
     pub fn dismiss_error(&mut self) {
         self.error = None;
         self.error_of_command = false;
+        self.ask_failures.clear();
+    }
+
+    /// Whether the error on screen is already carried under a Home inbox ask, so the
+    /// composer's strip does not say the same refusal twice.
+    pub fn error_shown_inline(&self) -> bool {
+        self.page == Page::Home
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|error| self.ask_failures.values().any(|known| known == error))
     }
 
     /// What to do next about the error, when the daemon's own words give no instruction.
@@ -4197,13 +4514,14 @@ mod tests {
         let mut state = State::new(Link::new(std::sync::Arc::new(crate::demo::DemoBackend::new())));
         state.snapshot.home.changed_bots = vec![catch.clone()];
         state.snapshot.home.changed_plans.clear();
-        state.snapshot.home.changed_dispatches = vec![DispatchView {
+        state.snapshot.home.changed_dispatches = vec![ConversationDispatch {
             id: "d1".into(),
             bot: "monkey".into(),
             assignment: "Summarize this project in one line.".into(),
             state: "failed".into(),
             at: "11:25".into(),
             cost: String::new(),
+            ..ConversationDispatch::default()
         }];
         let rows = state.changed();
         assert!(

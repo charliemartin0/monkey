@@ -430,6 +430,7 @@ fn settings_snapshot() -> Snapshot {
         }),
         bots: Vec::new(),
         home: Default::default(),
+        home_works: Vec::new(),
         project_names: vec![("p1".into(), "demo".into())],
         captains: Vec::new(),
         plan: None,
@@ -517,6 +518,7 @@ fn gating_snapshot() -> Snapshot {
             ..Default::default()
         }],
         home: Default::default(),
+        home_works: Vec::new(),
         project_names: vec![("p1".into(), "demo".into())],
         captains: vec![CaptainView {
             id: "c1".into(),

@@ -1632,7 +1632,7 @@ fn transcript_row_el(s: &State, rows: &[TranscriptRowSpec], index: usize) -> El 
                 return col().key(spec.key.clone());
             };
             let bot = s.shown_bot();
-            let dispatch = crate::state::ConversationDispatch {
+            let mut dispatch = crate::state::ConversationDispatch {
                 id: work.clone(),
                 bot: bot.map(|bot| bot.id.clone())
                     .or_else(|| captain.map(|captain| captain.id.clone())).unwrap_or_default(),
@@ -1641,6 +1641,10 @@ fn transcript_row_el(s: &State, rows: &[TranscriptRowSpec], index: usize) -> El 
                 result: result.clone(),
                 ..Default::default()
             };
+            if let Some(record) = s.snapshot.home.changed_dispatches.iter().find(|known| &known.id == work) {
+                dispatch.at = record.at.clone();
+                dispatch.cost = record.cost.clone();
+            }
             dispatch_block(s, &format!("journal-work-{work}"), &dispatch)
         }
         TranscriptRowKind::AloneDispatch(id) => shown
@@ -1865,7 +1869,7 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
     let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0)
         .child(dispatch_eyebrow(s, key, &dispatch.bot, &dispatch.project,
             dispatch_state(&dispatch.state), danger, false));
-    if let Some(meta) = dispatch_meta(s, &dispatch.id, key) {
+    if let Some(meta) = dispatch_meta(dispatch, key) {
         lead = lead.child(meta);
     }
     if danger {
@@ -2169,8 +2173,7 @@ fn dispatch_state(state: &str) -> &str {
     }
 }
 
-fn dispatch_meta(s: &State, id: &str, key: &str) -> Option<El> {
-    let dispatch = s.snapshot.home.changed_dispatches.iter().find(|dispatch| dispatch.id == id)?;
+fn dispatch_meta(dispatch: &crate::state::ConversationDispatch, key: &str) -> Option<El> {
     let values: Vec<&str> = [dispatch.at.as_str(), dispatch.cost.as_str()]
         .into_iter().filter(|value| !value.is_empty()).collect();
     (!values.is_empty()).then(|| text(values.join(" · "))
@@ -2515,7 +2518,9 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
         .w_full()
         .gap(theme::ATTR_GAP)
         .child(dispatch_eyebrow(s, base, bot, project, dispatch_state(state), danger, true));
-    if let Some(meta) = dispatch_meta(s, id, base) {
+    if let Some(dispatch) = &row.dispatch
+        && let Some(meta) = dispatch_meta(dispatch, base)
+    {
         head = head.child(meta);
     }
     let mut rows: Vec<El> = Vec::new();
@@ -2773,11 +2778,12 @@ fn composer(s: &State) -> El {
         .child(field)
         .child(send);
     let field_row = if wide { field_row.w_full() } else { field_row.w_full().max_w(theme::MEASURE) };
+    let strips = if s.error_shown_inline() { None } else { error_strip(s) };
     let content = col()
         .key("composer-column")
         .shrink()
         .gap(8.0)
-        .children(error_strip(s))
+        .children(strips)
         .child(field_row)
         .children(live_meta(s));
     let mut content = content;
@@ -2906,7 +2912,7 @@ fn home(s: &State) -> El {
         .pt(32.0)
         .pb(16.0);
     body = body.child(col().key("home-dashboard").w_full()
-        .child(work_contents(s)));
+        .child(home_dashboard(s)));
     col()
         .key("mission-home")
         .w_full()
@@ -2916,6 +2922,791 @@ fn home(s: &State) -> El {
         .child(col().key("mission-home-scroll").w_full().grow(1.0).shrink().min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false }).child(body))
         .child(composer(s))
+}
+
+fn home_dashboard(s: &State) -> El {
+    let mut body = col().key("home-bands").w_full().gap(0.0);
+    body = body.child(home_lead(s));
+    body = body.child(home_section("attention", "Attention", home_attention(s)));
+    body = body.child(home_section("inbox", "Inbox", home_inbox(s)));
+    body = body.child(home_section("active", "Active work", home_active_section(s)));
+    body = body.child(home_section(
+        "dispatches",
+        "Recent dispatches",
+        home_dispatches_section(s),
+    ));
+    body = body.child(home_section("projects", "Projects", home_projects(s)));
+    body = body.child(home_section("conversations", "Conversations", home_conversations(s)));
+    body
+}
+
+fn home_section(key: &str, caption: &str, body: El) -> El {
+    col()
+        .key(format!("home-section-{key}"))
+        .w_full()
+        .pt(32.0)
+        .gap(12.0)
+        .child(
+            text(caption.to_string())
+                .key(format!("home-caption-{key}"))
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                .w_full(),
+        )
+        .child(body)
+}
+
+fn home_root_name(s: &State) -> String {
+    let root = s.snapshot.home.root_bot.as_str();
+    s.snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.id == root || (root.is_empty() && bot.kind == crate::state::BotKind::Root))
+        .map(|bot| bot.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            s.snapshot
+                .captains
+                .iter()
+                .find(|captain| s.is_root(&captain.id))
+                .map(|captain| captain.name.clone())
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| "monkey".to_string())
+}
+
+fn home_lead(s: &State) -> El {
+    let name = home_root_name(s);
+    let mut words = col().key("home-lead-words").grow(1.0).min_w(0.0).gap(2.0)
+        .child(text(name).key("home-title").font(theme::TITLE).color(theme::text()).w_full().wrap());
+    if !s.snapshot.home.root_catch_up.trim().is_empty() {
+        words = words.child(
+            text(s.snapshot.home.root_catch_up.clone())
+                .key("home-catch-up")
+                .font(theme::LEAD)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    let mut meta = Vec::new();
+    if !s.snapshot.home.root_updated.trim().is_empty() {
+        meta.push(format!("Updated {}", s.snapshot.home.root_updated));
+    }
+    if !meta.is_empty() {
+        words = words.child(
+            text(meta.join(" · "))
+                .key("home-updated")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full(),
+        );
+    }
+    let mut lead = row().key("home-lead").w_full().gap(24.0).items_start().child(words);
+    if let Some(id) = s.root_conversation() {
+        let keyboard_id = id.clone();
+        lead = lead.child(
+            row()
+                .key("home-root-conversation")
+                .w_fit()
+                .shrink()
+                .px(12.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .role("button")
+                .label("Open root conversation")
+                .help("Open root conversation")
+                .focusable(true)
+                .tab_always(true)
+                .radius(theme::RADIUS_CONTROL)
+                .hover_fill(theme::raised())
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| s.open_thread(&id))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.open_thread(&keyboard_id);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(house_icon(false))
+                .child(text("Open root conversation").font(theme::BODY).color(theme::text())),
+        );
+    }
+    lead
+}
+
+fn home_attention(s: &State) -> El {
+    let mut body = col().key("home-attention-list").w_full().gap(8.0);
+    let mut any = false;
+    for ask in s.asks_in_order() {
+        if ask.resolution != crate::state::AskResolution::Open {
+            continue;
+        }
+        any = true;
+        let label = ask
+            .proposal
+            .as_ref()
+            .map(|proposal| proposal.name.clone())
+            .unwrap_or_else(|| ask.question.clone());
+        body = body.child(
+            row()
+                .key(format!("home-attention-ask-{}", ask.id))
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    text(label)
+                        .key(format!("home-attention-ask-{}-label", ask.id))
+                        .font(theme::SMALL)
+                        .color(theme::text())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(text("open ask").font(theme::SMALL).color(theme::muted()).shrink()),
+        );
+    }
+    for dispatch in s.home_settled_dispatches() {
+        if !dispatch.failed() {
+            continue;
+        }
+        any = true;
+        let bot = s
+            .snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.id == dispatch.bot)
+            .map(|bot| bot.name.as_str())
+            .unwrap_or(dispatch.bot.as_str());
+        let line = if dispatch.assignment.trim().is_empty() {
+            bot.to_string()
+        } else {
+            format!("{bot} · {}", dispatch.assignment)
+        };
+        let mut item = col()
+            .key(format!("home-attention-failed-{}", dispatch.id))
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(line)
+                    .key(format!("home-attention-failed-{}-label", dispatch.id))
+                    .font(theme::SMALL)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            );
+        if let Some(reason) = &dispatch.reason {
+            item = item.child(
+                text(reason.clone())
+                    .key(format!("home-attention-failed-{}-reason", dispatch.id))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body.child(
+            row()
+                .key(format!("home-attention-failed-row-{}", dispatch.id))
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(item)
+                .child(text("failed").key(format!("home-attention-failed-{}-state", dispatch.id))
+                    .font(theme::SMALL).color(theme::danger()).shrink()),
+        );
+    }
+    if !s.engine.status.is_ok() {
+        any = true;
+        let label = s
+            .engine
+            .label
+            .clone()
+            .or_else(|| s.engine.kind.clone())
+            .unwrap_or_else(|| "Engine".to_string());
+        let mut item = col()
+            .key("home-attention-engine")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(format!("{label} · {}", s.engine.status.label()))
+                    .key("home-attention-engine-label")
+                    .font(theme::SMALL)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap(),
+            );
+        if let Some(detail) = &s.engine.detail {
+            item = item.child(
+                text(detail.clone())
+                    .key("home-attention-engine-detail")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body.child(
+            row()
+                .key("home-attention-engine-row")
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(item)
+                .child(
+                    text("engine")
+                        .key("home-attention-engine-state")
+                        .font(theme::SMALL)
+                        .color(theme::danger())
+                        .shrink(),
+                ),
+        );
+    }
+    if !any {
+        return text("Nothing needs attention.")
+            .key("home-attention-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    body
+}
+
+fn home_inbox(s: &State) -> El {
+    let mut rows = col().key("home-inbox-list").w_full().gap(16.0);
+    let mut any = false;
+    let mut seen = Vec::new();
+    for ask in s.asks_in_order() {
+        any = true;
+        seen.push(ask.id.clone());
+        let mut item = col()
+            .key(format!("home-inbox-item-{}", ask.id))
+            .w_full()
+            .gap(4.0)
+            .child(ask_row(s, ask));
+        if let Some(error) = s.ask_failures.get(&ask.id) {
+            item = item.child(home_ask_error(&format!("home-ask-{}", ask.id), error));
+        }
+        rows = rows.child(item);
+    }
+    for proposal in &s.snapshot.home.proposals {
+        if proposal.ask.is_empty() || seen.contains(&proposal.ask) {
+            continue;
+        }
+        any = true;
+        seen.push(proposal.ask.clone());
+        let mut item = col()
+            .key(format!("home-inbox-item-{}", proposal.ask))
+            .w_full()
+            .gap(4.0)
+            .child(proposal_only_row(s, proposal));
+        if let Some(error) = s.ask_failures.get(&proposal.ask) {
+            item = item.child(home_ask_error(&format!("home-ask-{}", proposal.ask), error));
+        }
+        rows = rows.child(item);
+    }
+    if !any {
+        return text("No asks waiting.")
+            .key("home-inbox-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    rows
+}
+
+fn home_ask_error(key: &str, error: &str) -> El {
+    row()
+        .key(format!("{key}-row"))
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            text(error.to_string())
+                .key(format!("{key}-error"))
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key(format!("{key}-dismiss"))
+                .shrink()
+                .role("button")
+                .label("Dismiss")
+                .focusable(true)
+                .tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(|s: &mut State| s.dismiss_error())
+                .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.dismiss_error();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(text("Dismiss").font(theme::SMALL).color(theme::muted()).py(2.0).px(4.0)),
+        )
+}
+
+fn proposal_only_row(s: &State, proposal: &crate::state::ProposalView) -> El {
+    let open = proposal.state == crate::state::ProposalState::Open;
+    let at = |suffix: &str| format!("proposal-{}-{suffix}", proposal.id);
+    let mut block = col()
+        .key(format!("proposal-{}", proposal.id))
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(proposal.name.clone())
+                .key(at("name"))
+                .font(theme::HEADING)
+                .color(if open { theme::text() } else { theme::muted() })
+                .w_full()
+                .wrap(),
+        );
+    if !proposal.charter.trim().is_empty() {
+        block = block.child(
+            text(proposal.charter.clone())
+                .key(at("charter"))
+                .font(theme::BODY)
+                .color(theme::muted())
+                .pt(2.0)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let more_key = at("more");
+    let expanded = s.tool_expanded(&more_key);
+    let folded = if expanded {
+        proposal.evidence.len()
+    } else {
+        proposal.evidence.len().min(theme::EVIDENCE_FOLD)
+    };
+    if folded > 0 {
+        let mut rows = col().key(at("evidence")).w_full().gap(3.0).pt(6.0);
+        for (index, citation) in proposal.evidence.iter().take(folded).enumerate() {
+            rows = rows.child(citation_row(s, proposal, index, citation));
+        }
+        if proposal.evidence.len() > theme::EVIDENCE_FOLD {
+            let label = if expanded {
+                "Show less".to_string()
+            } else {
+                format!("+{} more", proposal.evidence.len() - theme::EVIDENCE_FOLD)
+            };
+            rows = rows.child(quiet_action(&more_key, &label));
+        }
+        block = block.child(rows);
+    }
+    if open {
+        block.child(
+            row()
+                .key(at("verbs"))
+                .w_full()
+                .pt(8.0)
+                .gap(14.0)
+                .center_y()
+                .child(ask_verb(&at("accept"), "Accept", "Accept", &proposal.ask, true))
+                .child(ask_verb(&at("decline"), "Decline", "Decline", &proposal.ask, false)),
+        )
+    } else {
+        block.child(
+            text(proposal.state.label().to_string())
+                .key(at("record"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(4.0)
+                .w_full()
+                .wrap(),
+        )
+    }
+}
+
+fn home_active_section(s: &State) -> El {
+    let works = s.home_active_work();
+    if works.is_empty() {
+        return text("Nothing is running right now.")
+            .key("home-active-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    let mut rows = col().key("home-active-list").w_full().gap(24.0);
+    for (index, work) in works.iter().enumerate() {
+        rows = rows.child(home_work_block(s, work, index));
+    }
+    rows
+}
+
+fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El {
+    let base = match &work.work {
+        Some(id) => format!("home-work-{id}"),
+        None if !work.thread.is_empty() => format!("home-work-{}-turn", work.thread),
+        None => format!("home-work-{index}-turn"),
+    };
+    let bot_name = s
+        .snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.id == work.bot)
+        .map(|bot| bot.name.clone())
+        .or_else(|| {
+            s.snapshot
+                .captains
+                .iter()
+                .find(|captain| captain.id == work.bot)
+                .map(|captain| captain.name.clone())
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| work.bot.clone());
+    let thread_to_open = match &work.work {
+        Some(_) => {
+            if work.thread.is_empty() {
+                work.dispatch.as_ref().and_then(|dispatch| dispatch.thread.clone())
+            } else {
+                Some(work.thread.clone())
+            }
+        }
+        None => (!work.thread.is_empty()).then(|| work.thread.clone()),
+    };
+    let mut head = col().key(format!("{base}-head")).w_full().gap(theme::ATTR_GAP);
+    if work.work.is_some() {
+        let (bot, project, state, record) = match &work.dispatch {
+            Some(dispatch) => (
+                dispatch.bot.as_str(),
+                dispatch.project.as_str(),
+                dispatch.state.as_str(),
+                Some(dispatch),
+            ),
+            None => (
+                work.bot.as_str(),
+                work.project.as_deref().unwrap_or(""),
+                "",
+                None,
+            ),
+        };
+        head = head.child(dispatch_eyebrow(
+            s,
+            &base,
+            bot,
+            project,
+            dispatch_state(state),
+            false,
+            true,
+        ));
+        if let Some(record) = record
+            && let Some(meta) = dispatch_meta(record, &base)
+        {
+            head = head.child(meta);
+        }
+    } else {
+        head = head.child(activity_line(
+            s,
+            &base,
+            Some(&bot_name),
+            Some(&work.bot),
+            true,
+            work.running(),
+        ));
+    }
+    if let Some(thread) = thread_to_open {
+        let keyboard_thread = thread.clone();
+        head = head.child(
+            row()
+                .key(format!("{base}-open"))
+                .shrink()
+                .role("button")
+                .label("Open conversation")
+                .focusable(true)
+                .tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| s.open_thread(&thread))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.open_thread(&keyboard_thread);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(text("Open conversation").font(theme::SMALL).color(theme::muted()).py(2.0)),
+        );
+    }
+    let mut rows: Vec<El> = Vec::new();
+    if !work.thinking.trim().is_empty() {
+        rows.push(thinking_row(s, &format!("{base}-thinking"), &work.thinking));
+    }
+    let progress = work.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref());
+    let streamed = progress.map_or(work.text.as_str(), |progress| progress.text.as_str());
+    if !streamed.trim().is_empty() {
+        let thread = if work.thread.is_empty() { "" } else { work.thread.as_str() };
+        let paced = s.paced_live_text(thread, &base, streamed);
+        rows.push(
+            fold_row(&format!("{base}-text-row")).child(
+                text(paced)
+                    .key(format!("{base}-text"))
+                    .font(theme::BODY)
+                    .color(theme::text())
+                    .w_full()
+                    .wrap()
+                    .reveal(WORD_FADE),
+            ),
+        );
+    }
+    if let Some(progress) = progress {
+        let counts = crate::state::tool_counts(progress.tools.iter().map(String::as_str));
+        if !counts.is_empty() {
+            let tools_key = format!("{base}-progress-tools");
+            let rows_key = format!("{tools_key}-rows");
+            let tools = progress.tools.clone();
+            let progress_base = base.clone();
+            rows.push(tool_activity_row(s, &tools_key, &counts, || {
+                let mut detail = col().key(rows_key).w_full().gap(2.0);
+                for (index, tool) in tools.iter().enumerate() {
+                    detail = detail.child(
+                        text(tool.clone())
+                            .key(format!("{progress_base}-progress-tool-{index}"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .w_full()
+                            .wrap(),
+                    );
+                }
+                detail
+            }));
+        }
+    } else {
+        let counts = crate::state::tool_counts(work.tools.iter().map(|tool| tool.name.as_str()));
+        if !counts.is_empty() {
+            let tools_key = format!("{base}-tools");
+            let rows_key = format!("{tools_key}-rows");
+            let live_row = work.live_row();
+            rows.push(tool_activity_row(s, &tools_key, &counts, || {
+                live_tools_detail(s, &live_row, &work.tools, &rows_key)
+            }));
+        }
+    }
+    let live_row = work.live_row();
+    if let Some(details) = row_snapshot(&live_row) {
+        rows.push(
+            fold_row(&format!("{base}-snapshot-row")).child(
+                text(details)
+                    .key(format!("{base}-snapshot"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            ),
+        );
+    }
+    let mut block = col()
+        .key(base.clone())
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+        .child(head);
+    if !rows.is_empty() {
+        block = block.child(
+            growth_stack(&format!("{base}-stack"))
+                .pt(theme::ATTR_GAP)
+                .gap(theme::PART_GAP)
+                .children(rows),
+        );
+    }
+    block
+}
+
+fn home_dispatches_section(s: &State) -> El {
+    let dispatches = s.home_settled_dispatches();
+    if dispatches.is_empty() {
+        return text("No settled dispatches yet.")
+            .key("home-dispatches-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    let mut rows = col().key("home-dispatches-list").w_full().gap(24.0);
+    for dispatch in dispatches {
+        rows = rows.child(dispatch_block(s, &format!("home-dispatch-{}", dispatch.id), dispatch));
+    }
+    rows
+}
+
+fn home_projects(s: &State) -> El {
+    let mut body = col().key("home-projects-list").w_full().gap(0.0);
+    if s.snapshot.home.projects.is_empty() {
+        return text("No projects yet.")
+            .key("home-projects-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    for (project_index, project) in s.snapshot.home.projects.iter().enumerate() {
+        body = body
+            .child(
+                text(project.name.clone())
+                    .key(format!("work-project-{}", project.id))
+                    .font(theme::HEADING)
+                    .color(theme::text())
+                    .pt(if project_index == 0 { 0.0 } else { 24.0 })
+                    .w_full()
+                    .wrap(),
+            );
+        if project.issues.is_empty() {
+            body = body.child(text("No open issues.").font(theme::SMALL).color(theme::muted()).pt(12.0));
+        }
+        for issue in &project.issues {
+            body = body
+                .child(
+                    row()
+                        .key(format!("work-issue-{}", issue.id))
+                        .w_full()
+                        .pt(12.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            text(issue.title.clone())
+                                .font(theme::BODY)
+                                .color(theme::text())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(
+                                match issue.status.as_str() {
+                                    "todo" => "Todo",
+                                    "in_progress" => "In progress",
+                                    "in_review" => "In review",
+                                    "done" => "Done",
+                                    "canceled" => "Canceled",
+                                    other => other,
+                                }
+                                .to_string(),
+                            )
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .w(100.0),
+                        )
+                        .child(
+                            text(
+                                issue
+                                    .assignee
+                                    .as_deref()
+                                    .map(|id| {
+                                        s.bot(id)
+                                            .map(|bot| bot.name.as_str())
+                                            .unwrap_or(id)
+                                    })
+                                    .unwrap_or("Unassigned")
+                                    .to_string(),
+                            )
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .w(140.0)
+                            .truncate(),
+                        )
+                        .child(
+                            text(if issue.dispatch_running { "Working" } else { "Not running" })
+                                .font(theme::SMALL)
+                                .color(theme::muted())
+                                .w(85.0),
+                        ),
+                );
+        }
+    }
+    body
+}
+
+fn home_conversations(s: &State) -> El {
+    let sessions: Vec<_> = s
+        .snapshot
+        .home
+        .threads
+        .iter()
+        .filter(|brief| brief.bot_kind != crate::state::BotKind::Root && !s.is_root(&brief.bot))
+        .collect();
+    if sessions.is_empty() {
+        return text("No conversations yet.")
+            .key("home-conversations-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
+    }
+    let mut rows = col().key("home-conversations-list").w_full().gap(2.0);
+    for brief in sessions {
+        let id = brief.id.clone();
+        let keyboard_id = id.clone();
+        let name = s
+            .bot(&brief.bot)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_else(|| brief.bot.clone());
+        let avatar = bot_avatar(s, &brief.bot, 20.0);
+        let mut text_col = col().key(format!("work-thread-{}-words", brief.id)).grow(1.0).min_w(0.0).gap(0.0)
+            .child(text(name.clone()).font(theme::BODY).color(theme::text()).w_full().wrap());
+        if !brief.last_text.trim().is_empty() {
+            text_col = text_col.child(
+                text(brief.last_text.clone())
+                    .key(format!("work-thread-{}-last", brief.id))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        let mut line = row()
+            .key(format!("work-thread-{}", brief.id))
+            .w_full()
+            .px(4.0)
+            .py(8.0)
+            .gap(10.0)
+            .center_y()
+            .role("button")
+            .label(name)
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(theme::raised())
+            .focus_fill(theme::raised())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .radius(theme::RADIUS_CONTROL)
+            .on_press(move |s: &mut State| s.open_thread(&id))
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.open_thread(&keyboard_id);
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(avatar)
+            .child(text_col);
+        if !brief.last_at.trim().is_empty() {
+            line = line.child(
+                text(brief.last_at.clone())
+                    .key(format!("work-thread-{}-time", brief.id))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            );
+        }
+        rows = rows.child(line);
+    }
+    rows
 }
 
 fn project_control(s: &State) -> El {

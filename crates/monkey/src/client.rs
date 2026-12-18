@@ -20,6 +20,16 @@ fn filing(state: &str) -> bool {
     !matches!(state, "settled" | "failed" | "cancelled")
 }
 type AvatarCache = std::collections::BTreeMap<String, (String, Option<std::sync::Arc<[u8]>>)>;
+
+/// The live routes the last `GET /home` read named: one read per project, and one per
+/// conversation that belongs to no project. Each poll asks them all so Home's active work
+/// mirrors every thread's `works[]`.
+#[derive(Debug, Clone, Default)]
+struct HomeLiveTargets {
+    projects: Vec<String>,
+    threads: Vec<(String, String)>,
+}
+
 /// The window talks to a local `monkeyd` over its unix socket.
 pub struct UnixBackend {
     socket: PathBuf,
@@ -30,6 +40,7 @@ pub struct UnixBackend {
     avatars: Mutex<AvatarCache>,
     bot_send: Mutex<()>,
     root_target: Mutex<Option<(String, Option<String>)>>,
+    home_live: Mutex<HomeLiveTargets>,
     /// The dispatches the daemon holds outside any conversation. A thread read filters to
     /// the handing thread, and `monkeyd dispatch new` without `--thread` has none, so these
     /// are read from the daemon's own list and kept here for the root conversation.
@@ -52,6 +63,7 @@ impl UnixBackend {
             avatars: Mutex::new(std::collections::BTreeMap::new()),
             bot_send: Mutex::new(()),
             root_target: Mutex::new(None),
+            home_live: Mutex::new(HomeLiveTargets::default()),
             threadless: Mutex::new(Vec::new()),
             // The window opens watching: a dispatch filed from a terminal a second before it
             // started is exactly as easy to miss as one filed by a turn.
@@ -152,6 +164,63 @@ impl UnixBackend {
             .lock()
             .expect("rested lock")
             .is_some_and(|at| at.elapsed() < DISPATCH_WATCH)
+    }
+
+    /// Remembers the live routes that cover `GET /home`'s threads: one project read per
+    /// project, one thread read per conversation with no project.
+    fn note_home_targets(&self, threads: &[crate::state::ThreadBrief]) {
+        let mut targets = HomeLiveTargets::default();
+        for brief in threads {
+            match brief.project.as_deref().filter(|project| !project.is_empty()) {
+                Some(project) => {
+                    if !targets.projects.iter().any(|known| known == project) {
+                        targets.projects.push(project.to_string());
+                    }
+                }
+                None if !brief.bot.is_empty() && !brief.id.is_empty() => {
+                    let pair = (brief.bot.clone(), brief.id.clone());
+                    if !targets.threads.contains(&pair) {
+                        targets.threads.push(pair);
+                    }
+                }
+                None => {}
+            }
+        }
+        *self.home_live.lock().expect("home live lock") = targets;
+    }
+
+    /// The live readings Home's active work mirrors, excluding a project or conversation the
+    /// caller already read. Each route answers its own shape; a failed read is skipped rather
+    /// than failing the whole poll.
+    fn home_live_reply(
+        &self,
+        skip_project: Option<&str>,
+        skip_thread: Option<(&str, &str)>,
+    ) -> crate::state::LiveReply {
+        let targets = self.home_live.lock().expect("home live lock").clone();
+        let mut reply = crate::state::LiveReply::default();
+        for project in targets.projects {
+            if skip_project == Some(project.as_str()) {
+                continue;
+            }
+            if let Ok(value) = self.get(&format!("/projects/{project}/live")) {
+                merge_live(&mut reply, live_reply(&value));
+            }
+        }
+        for (bot, thread) in targets.threads {
+            if skip_thread.is_some_and(|(known_bot, known_thread)| known_bot == bot && known_thread == thread) {
+                continue;
+            }
+            let Ok(row) = self.get(&format!("/bots/{bot}/threads/{thread}/live")) else {
+                continue;
+            };
+            let mut one = live_reply(&json!({ "threads": [row] }));
+            if let Some(reading) = one.threads.first() {
+                one.captains = vec![(bot.clone(), reading.status)];
+            }
+            merge_live(&mut reply, one);
+        }
+        reply
     }
 
     /// The project and thread to show, from `--project` or the only project there is.
@@ -360,8 +429,11 @@ impl Backend for UnixBackend {
                     let mut snapshot = Snapshot { bots, captains, ..Snapshot::default() };
                     if let Ok(home) = self.get("/home") {
                         let (bands, asks) = home_view(&home);
+                        self.note_home_targets(&bands.threads);
                         snapshot.home = bands;
                         snapshot.take_asks(asks);
+                        let live = self.home_live_reply(None, None);
+                        snapshot.apply_live(&live);
                     }
                     self.attach_threadless(&mut snapshot, None);
                     return Ok(snapshot);
@@ -420,6 +492,7 @@ impl Backend for UnixBackend {
             }),
             bots: Vec::new(),
             home: Default::default(),
+            home_works: Vec::new(),
             project_names: self.names.lock().expect("names lock").clone(),
             captains,
             plan,
@@ -437,6 +510,7 @@ impl Backend for UnixBackend {
         // Home's three bands, in the order the route sequences them.
         if let Ok(home) = self.get("/home") {
             let (bands, asks) = home_view(&home);
+            self.note_home_targets(&bands.threads);
             snapshot.home = bands;
             if !asks.is_empty() {
                 snapshot.take_asks(asks);
@@ -446,9 +520,13 @@ impl Backend for UnixBackend {
         // The engine's turn state and its asks. Both routes are newer than the daemon this
         // window first learned from, so a route that does not exist yet is a quiet default
         // — settled, nothing waiting — never a failed window.
-        if let Ok(live) = self.get(&format!("/projects/{project}/live")) {
-            snapshot.apply_live(&live_reply(&live));
+        let mut live = crate::state::LiveReply::default();
+        if let Ok(value) = self.get(&format!("/projects/{project}/live")) {
+            merge_live(&mut live, live_reply(&value));
         }
+        let home_live = self.home_live_reply(Some(&project), None);
+        merge_live(&mut live, home_live);
+        snapshot.apply_live(&live);
         if let Ok(asks) = self.get(&format!("/projects/{project}/asks")) {
             let project_asks: Vec<crate::state::AskView> = asks["asks"]
                 .as_array()
@@ -473,7 +551,7 @@ impl Backend for UnixBackend {
             None => crate::state::LiveReply::default(),
         };
         let root = self.root_target.lock().expect("root target lock").clone();
-        if let Some((bot, Some(thread))) = root {
+        if let Some((bot, Some(thread))) = root.clone() {
             let row = self.get(&format!("/bots/{bot}/threads/{thread}/live"))?;
             let root_live = live_reply(&json!({ "threads": [row] }));
             if let Some(mut reading) = root_live.threads.into_iter().next() {
@@ -495,6 +573,11 @@ impl Backend for UnixBackend {
                 reply.threads.push(reading);
             }
         }
+        let skip_thread = root.as_ref().and_then(|(bot, thread)| {
+            thread.as_ref().map(|thread| (bot.as_str(), thread.as_str()))
+        });
+        let extra = self.home_live_reply(project.as_deref(), skip_thread);
+        merge_live(&mut reply, extra);
         if fetch_asks {
             let mut rows: Vec<crate::state::AskView> = match project {
                 Some(project) => self.get(&format!("/projects/{project}/asks"))?["asks"]
@@ -686,6 +769,23 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
     }
 }
 
+/// Combines live readings from several routes into one reply: threads and captain rollups
+/// are kept once each, the first read winning a duplicate thread.
+fn merge_live(base: &mut crate::state::LiveReply, extra: crate::state::LiveReply) {
+    for reading in extra.threads {
+        if !base.threads.iter().any(|known| known.thread == reading.thread) {
+            base.threads.push(reading);
+        }
+    }
+    for (id, status) in extra.captains {
+        if let Some((_, known)) = base.captains.iter_mut().find(|(known, _)| *known == id) {
+            *known = status;
+        } else {
+            base.captains.push((id, status));
+        }
+    }
+}
+
 fn attach_work_dispatches(threads: &mut [crate::state::ThreadLive]) {
     let records: Vec<crate::state::ConversationDispatch> = threads.iter()
         .flat_map(|thread| thread.dispatches.iter().flatten().cloned())
@@ -818,8 +918,12 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
     ConversationDispatch {
         id: value["id"].as_str().unwrap_or_default().to_string(),
         bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        thread: value["thread"].as_str().filter(|thread| !thread.is_empty()).map(str::to_string),
         project: value["project"].as_str().unwrap_or_default().to_string(),
+        assignment: value["assignment"].as_str().unwrap_or_default().to_string(),
         state: value["state"].as_str().unwrap_or_default().to_string(),
+        at: value["at"].as_str().map(clock_of).unwrap_or_default(),
+        cost: dispatch_cost(&value["cost"]),
         reason: value["reason"].as_str().map(str::to_string),
         result: result_view(&value["result"]),
         // An old record without these reads as not applied, with no issue and no draft.
@@ -885,13 +989,17 @@ fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView
             .map(clock_of)
             .unwrap_or_default(),
         needs_asks: asks.iter().map(|ask| ask.id.clone()).collect(),
+        proposals: home["needs"]["proposals"]
+            .as_array()
+            .map(|proposals| proposals.iter().filter_map(proposal_view).collect())
+            .unwrap_or_default(),
         changed_bots: home["changed"]["bots"]
             .as_array()
             .map(|bots| bots.iter().map(catch_up_view).collect())
             .unwrap_or_default(),
         changed_dispatches: home["changed"]["dispatches"]
             .as_array()
-            .map(|dispatches| dispatches.iter().map(dispatch_view).collect())
+            .map(|dispatches| dispatches.iter().map(conversation_dispatch).collect())
             .unwrap_or_default(),
         changed_plans: home["changed"]["plans"]
             .as_array()
@@ -936,17 +1044,6 @@ fn catch_up_view(value: &Value) -> crate::state::BotCatchUp {
         kind: crate::state::BotKind::parse(value["kind"].as_str().unwrap_or("specialist")),
         catch_up: value["catch_up"].as_str().unwrap_or_default().to_string(),
         updated_at: value["updated_at"].as_str().map(clock_of).unwrap_or_default(),
-    }
-}
-
-fn dispatch_view(value: &Value) -> crate::state::DispatchView {
-    crate::state::DispatchView {
-        id: value["id"].as_str().unwrap_or_default().to_string(),
-        bot: value["bot"].as_str().unwrap_or_default().to_string(),
-        assignment: value["assignment"].as_str().unwrap_or_default().to_string(),
-        state: value["state"].as_str().unwrap_or_default().to_string(),
-        at: value["at"].as_str().map(clock_of).unwrap_or_default(),
-        cost: dispatch_cost(&value["cost"]),
     }
 }
 
@@ -1166,6 +1263,7 @@ fn proposal_view(value: &Value) -> Option<crate::state::ProposalView> {
         .to_string();
     Some(crate::state::ProposalView {
         id: value["id"].as_str().unwrap_or_default().to_string(),
+        ask: value["ask"].as_str().unwrap_or_default().to_string(),
         name,
         charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
         evidence: value["evidence"]
@@ -1405,15 +1503,15 @@ mod avatar_tests {
 
     #[test]
     fn changed_dispatch_preserves_numeric_cost() {
-        let dispatch = dispatch_view(&json!({"id":"d1","cost":0.41}));
+        let dispatch = conversation_dispatch(&json!({"id":"d1","cost":0.41}));
         assert_eq!(dispatch.cost, "$0.41");
-        let absent = dispatch_view(&json!({"id":"d2","cost":null}));
+        let absent = conversation_dispatch(&json!({"id":"d2","cost":null}));
         assert!(absent.cost.is_empty());
-        let written = dispatch_view(&json!({"id":"d3","cost":"$1.25"}));
+        let written = conversation_dispatch(&json!({"id":"d3","cost":"$1.25"}));
         assert_eq!(written.cost, "$1.25", "a string cost is drawn as the daemon sent it");
-        let sub_cent = dispatch_view(&json!({"id":"d4","cost":0.004}));
+        let sub_cent = conversation_dispatch(&json!({"id":"d4","cost":0.004}));
         assert_eq!(sub_cent.cost, "$0.00", "a numeric cost keeps two decimals");
-        let large = dispatch_view(&json!({"id":"d5","cost":2.5}));
+        let large = conversation_dispatch(&json!({"id":"d5","cost":2.5}));
         assert_eq!(large.cost, "$2.50");
     }
 
@@ -1628,6 +1726,243 @@ mod avatar_tests {
         assert_eq!(&*backend.avatar("b1", &first).unwrap().bytes, b"first");
         assert_eq!(&*backend.avatar("b1", &first).unwrap().bytes, b"first");
         assert_eq!(&*backend.avatar("b1", &second).unwrap().bytes, b"second");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn home_payload_is_typed_for_inbox_dispatches_and_proposals() {
+        let (home, asks) = home_view(&json!({
+            "root": {
+                "bot": "root",
+                "catch_up": "Two asks are waiting.",
+                "updated_at": "2026-12-17T14:31:00Z"
+            },
+            "needs": {
+                "asks": [
+                    {
+                        "id": "a1",
+                        "title": "Investigate the failed check?",
+                        "detail": "checks / release",
+                        "options": ["Investigate", "Leave it"],
+                        "resolution": "open",
+                        "at": "2026-12-17T14:28:00Z",
+                        "bot": "root",
+                        "thread": "t1"
+                    },
+                    {
+                        "id": "a2",
+                        "title": "Create a bot: helper",
+                        "options": ["Accept"],
+                        "resolution": "open",
+                        "at": "2026-12-17T14:29:00Z",
+                        "bot": "root",
+                        "thread": "t1",
+                        "proposal": {
+                            "id": "p2",
+                            "ask": "a2",
+                            "pattern": "helper",
+                            "name": "Helper",
+                            "charter_draft": "Writes notes from what landed.",
+                            "state": "open",
+                            "evidence": [{
+                                "at": "2026-12-17T14:02:00Z",
+                                "line": "Wrote Friday's note by hand.",
+                                "thread": "t1"
+                            }]
+                        }
+                    }
+                ],
+                "proposals": [{
+                    "id": "p2",
+                    "ask": "a2",
+                    "pattern": "helper",
+                    "name": "Helper",
+                    "charter_draft": "Writes notes from what landed.",
+                    "state": "open",
+                    "evidence": [{
+                        "at": "2026-12-17T14:02:00Z",
+                        "line": "Wrote Friday's note by hand.",
+                        "thread": "t1"
+                    }]
+                }]
+            },
+            "changed": {
+                "bots": [],
+                "dispatches": [
+                    {
+                        "id": "d1",
+                        "bot": "b1",
+                        "thread": "t1",
+                        "project": "p1",
+                        "assignment": "Review the worker",
+                        "state": "settled",
+                        "at": "2026-12-17T14:26:00Z",
+                        "cost": 0.41,
+                        "result": {
+                            "summary": "Reviewed the worker.",
+                            "changed": ["a.rs"],
+                            "findings": ["No loss observed."],
+                            "questions": [],
+                            "report": null
+                        },
+                        "reason": null,
+                        "applied": true,
+                        "issue": "i1",
+                        "pull": {"url": "https://github.com/example/monkey/pull/7", "number": 7},
+                        "progress": null
+                    },
+                    {
+                        "id": "d2",
+                        "bot": "b2",
+                        "thread": null,
+                        "project": "p1",
+                        "assignment": "Count the diff",
+                        "state": "failed",
+                        "at": "2026-12-17T13:58:00Z",
+                        "cost": 0.08,
+                        "result": null,
+                        "reason": "The engine exited.",
+                        "applied": false,
+                        "issue": null,
+                        "pull": null,
+                        "progress": null
+                    },
+                    {
+                        "id": "d3",
+                        "bot": "b2",
+                        "thread": "t1",
+                        "project": "p1",
+                        "assignment": "Read the file",
+                        "state": "running",
+                        "at": "2026-12-17T14:30:00Z",
+                        "cost": null,
+                        "result": null,
+                        "reason": null,
+                        "applied": false,
+                        "issue": null,
+                        "pull": null,
+                        "progress": {
+                            "text": "Reading retry.rs",
+                            "tools": [{"call": "c1", "name": "read"}]
+                        }
+                    }
+                ],
+                "plans": []
+            },
+            "threads": [{
+                "id": "t1",
+                "bot": "root",
+                "bot_kind": "root",
+                "project": null,
+                "status": "working",
+                "open_asks": 2,
+                "last": {
+                    "at": "2026-12-17T14:31:00Z",
+                    "role": "captain",
+                    "text": "Two asks are waiting."
+                }
+            }],
+            "projects": [{
+                "id": "p1",
+                "name": "monkey",
+                "roots": ["/tmp/monkey"],
+                "issues": [{
+                    "id": "i1",
+                    "title": "Fix the build",
+                    "status": "in_review",
+                    "assignee": "b1",
+                    "dispatch_running": true,
+                    "pull_request": "https://github.com/example/monkey/pull/42"
+                }]
+            }],
+            "suggestions": []
+        }));
+        assert_eq!(home.root_bot, "root");
+        assert_eq!(home.root_updated, "14:31");
+        assert_eq!(home.needs_asks, ["a1", "a2"]);
+        assert_eq!(asks.len(), 2);
+        assert_eq!(asks[0].options, ["Investigate", "Leave it"]);
+        assert_eq!(asks[0].opened_at, "14:28");
+        let proposal = asks[1].proposal.as_ref().expect("the ask carries its proposal");
+        assert_eq!(proposal.ask, "a2");
+        assert_eq!(proposal.name, "Helper");
+        assert_eq!(proposal.charter, "Writes notes from what landed.");
+        assert_eq!(proposal.evidence[0].line, "Wrote Friday's note by hand.");
+        assert_eq!(proposal.evidence[0].at, "14:02");
+        assert_eq!(home.proposals.len(), 1);
+        assert_eq!(home.proposals[0].ask, "a2", "needs.proposals is typed too");
+
+        assert_eq!(home.changed_dispatches.len(), 3);
+        let settled = &home.changed_dispatches[0];
+        assert_eq!(settled.state, "settled");
+        assert_eq!(settled.thread.as_deref(), Some("t1"));
+        assert_eq!(settled.assignment, "Review the worker");
+        assert_eq!(settled.at, "14:26");
+        assert_eq!(settled.cost, "$0.41");
+        assert!(settled.result.as_ref().is_some_and(|result| result.summary == "Reviewed the worker."));
+        assert!(settled.applied);
+        assert_eq!(settled.issue.as_deref(), Some("i1"));
+        assert_eq!(settled.pull.as_ref().map(|pull| pull.number), Some(7));
+        assert!(settled.offers_landing());
+        let failed = &home.changed_dispatches[1];
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.reason.as_deref(), Some("The engine exited."));
+        assert!(failed.failed());
+        assert!(!failed.offers_landing());
+        let running = &home.changed_dispatches[2];
+        assert_eq!(running.state, "running");
+        assert!(running.progress.as_ref().is_some_and(|progress| progress.text == "Reading retry.rs"));
+        assert_eq!(running.progress.as_ref().unwrap().tools, ["read"]);
+        assert!(!running.terminal());
+
+        assert_eq!(home.threads[0].status, crate::state::TurnState::Working);
+        assert_eq!(home.threads[0].last_text, "Two asks are waiting.");
+        assert_eq!(home.projects[0].issues[0].status, "in_review");
+        assert_eq!(home.projects[0].issues[0].assignee.as_deref(), Some("b1"));
+        assert!(home.projects[0].issues[0].dispatch_running);
+    }
+
+    /// Home's active work mirrors every live route the /home threads name: project live
+    /// reads for project threads and bot-thread live reads for the rest.
+    #[test]
+    fn home_live_poll_reads_works_from_every_home_route() {
+        let path = std::env::temp_dir().join(format!("monkey-home-live-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let project_live = r#"{"project":"p1","captains":[],"threads":[{"id":"t1","bot":"b1","captain":"b1","status":"working","open_asks":0,"live":{"streaming":true,"settled":false},"works":[{"work":null,"message_id":"m1","text":"Checking","thinking":"Weighing it","streaming":true,"settled":false,"progress":{"steps":2,"last_tool":"read","last_activity":"14:31"},"tools":[{"call_id":"c1","name":"read","summary":"retry.rs","tail":"one","lines":1,"done":false}]}]}]}"#;
+            let thread_live = r#"{"id":"t2","bot":"b2","captain":"b2","status":"working","open_asks":0,"live":{"streaming":true,"settled":false},"works":[{"work":"d1","message_id":"m2","text":"Reading","thinking":"","streaming":true,"settled":false}],"dispatches":[{"id":"d1","bot":"b2","project":"p1","state":"running","result":null,"progress":{"text":"Reading","tools":[{"call":"c1","name":"read"}]}}]}"#;
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /projects/p1/live ", project_live),
+                ("GET /bots/b2/threads/t2/live ", thread_live),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        *backend.home_live.lock().unwrap() = HomeLiveTargets {
+            projects: vec!["p1".into()],
+            threads: vec![("b2".into(), "t2".into())],
+        };
+        let reply = backend.poll_live(false).unwrap();
+        assert_eq!(reply.threads.len(), 2);
+        let project = reply.threads.iter().find(|thread| thread.thread == "t1").expect("project thread");
+        assert_eq!(project.works[0].thinking, "Weighing it");
+        assert_eq!(project.works[0].text, "Checking");
+        assert_eq!(project.works[0].tools[0].name, "read");
+        assert_eq!(project.works[0].steps, Some(2));
+        let other = reply.threads.iter().find(|thread| thread.thread == "t2").expect("bot thread");
+        assert_eq!(other.works[0].work.as_deref(), Some("d1"));
+        assert_eq!(
+            other.dispatches.as_ref().unwrap()[0].progress.as_ref().unwrap().text,
+            "Reading"
+        );
+        assert!(reply.streaming());
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }
