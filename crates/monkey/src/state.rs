@@ -396,6 +396,9 @@ pub enum PartView {
     },
     /// One crew member on the roster, one line: its name and where its life stands.
     Crew { name: String, line: String },
+    /// One file stored with the person's message: its display name, stored size and durable
+    /// absolute path on the daemon's machine.
+    File { name: String, size: u64, path: String },
     WorkJournal {
         work: String,
         state: Option<String>,
@@ -410,6 +413,71 @@ pub struct EntryView {
     pub parts: Vec<PartView>,
     /// The route decision the daemon recorded with this entry, when routing ran for the turn.
     pub route: Option<crate::route::WorkRoute>,
+    /// The entry in this thread this one replies to, when it replies.
+    pub reply_to: Option<String>,
+}
+
+/// One file waiting in the composer, before the daemon stores its own copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAttachment {
+    /// The path the person gave: absolute, or relative to the thread's project root.
+    pub path: String,
+    /// The name the chip shows: the source path's basename.
+    pub name: String,
+}
+
+/// One message as the composer sends it: the text, the files to attach and the entry it
+/// replies to. The wire accepts the text empty or omitted when files are attached.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutgoingMessage {
+    pub text: String,
+    pub attachments: Vec<PendingAttachment>,
+    pub reply_to: Option<String>,
+}
+
+/// Everything a refused send puts back in the composer: what was typed, the pending files
+/// and the reply target, all kept for the retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentDraft {
+    key: String,
+    text: String,
+    attachments: Vec<PendingAttachment>,
+    reply_to: Option<String>,
+}
+
+/// One send in flight, as the identity a second press would repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendKey {
+    key: String,
+    text: String,
+    attachments: Vec<String>,
+    reply_to: Option<String>,
+}
+
+impl SentDraft {
+    fn send_key(&self) -> SendKey {
+        SendKey {
+            key: self.key.clone(),
+            text: self.text.clone(),
+            attachments: self.attachments.iter().map(|file| file.path.clone()).collect(),
+            reply_to: self.reply_to.clone(),
+        }
+    }
+}
+
+fn send_key_of(key: &str, text: &str) -> SendKey {
+    SendKey {
+        key: key.to_string(),
+        text: text.to_string(),
+        attachments: Vec::new(),
+        reply_to: None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ComposerExtras {
+    attachments: Vec<PendingAttachment>,
+    reply_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2203,6 +2271,29 @@ pub trait Backend: Send + Sync {
     fn send_to_bot(&self, _bot: &str, _thread: Option<&str>, text: &str) -> Result<(), String> {
         self.send(text)
     }
+    /// `POST /projects/{project}/threads/{thread}/messages` with the full body: text,
+    /// attachments and reply target. A backend that only knows plain text keeps working
+    /// through `send`.
+    fn send_message(&self, message: &OutgoingMessage) -> Result<(), String> {
+        if message.attachments.is_empty() && message.reply_to.is_none() {
+            self.send(&message.text)
+        } else {
+            Err("This daemon link cannot send attachments or replies.".into())
+        }
+    }
+    /// `POST /bots/{bot}/threads/{thread}/messages` with the full body.
+    fn send_message_to_bot(
+        &self,
+        bot: &str,
+        thread: Option<&str>,
+        message: &OutgoingMessage,
+    ) -> Result<(), String> {
+        if message.attachments.is_empty() && message.reply_to.is_none() {
+            self.send_to_bot(bot, thread, &message.text)
+        } else {
+            Err("This daemon link cannot send attachments or replies.".into())
+        }
+    }
     fn create_project(&self, _repo: Option<&str>, _folder: Option<&str>) -> Result<String, String> {
         Err("Adding a project is unavailable".into())
     }
@@ -2547,15 +2638,15 @@ impl Snapshot {
 
 enum Command {
     Send {
-        text: String,
-        restore: (String, String),
+        message: OutgoingMessage,
+        restore: SentDraft,
     },
     CreateProject(Option<String>, Option<String>),
     SendToBot {
         bot: String,
         thread: Option<String>,
-        text: String,
-        restore: (String, String),
+        message: OutgoingMessage,
+        restore: SentDraft,
     },
     Dispatch {
         bot: String,
@@ -2617,7 +2708,12 @@ pub enum Message {
         error: String,
         of_command: bool,
         ask: Option<String>,
-        restore: Option<(String, String)>,
+    },
+    /// A message the daemon refused: the full draft — its words, its pending files and its
+    /// reply target — comes back exactly as it was typed, storing nothing.
+    SendFailed {
+        error: String,
+        restore: SentDraft,
     },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
@@ -2694,7 +2790,7 @@ pub struct Link {
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
-    completed_sends: Arc<Mutex<Vec<(String, String)>>>,
+    completed_sends: Arc<Mutex<Vec<SendKey>>>,
     setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
     doctor_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
     route_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
@@ -2789,25 +2885,25 @@ impl Link {
         let _ = self.commands.send(Command::Refresh);
     }
 
-    pub fn send(&self, text: String, restore: (String, String)) {
-        let _ = self.commands.send(Command::Send { text, restore });
+    pub fn send_message(&self, message: OutgoingMessage, restore: SentDraft) {
+        let _ = self.commands.send(Command::Send { message, restore });
     }
 
     pub fn create_project(&self, repo: Option<String>, folder: Option<String>) {
         let _ = self.commands.send(Command::CreateProject(repo, folder));
     }
 
-    pub fn send_to_bot(
+    pub fn send_message_to_bot(
         &self,
         bot: String,
         thread: Option<String>,
-        text: String,
-        restore: (String, String),
+        message: OutgoingMessage,
+        restore: SentDraft,
     ) {
         let _ = self.commands.send(Command::SendToBot {
             bot,
             thread,
-            text,
+            message,
             restore,
         });
     }
@@ -3369,7 +3465,7 @@ fn offload(
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
-    completed_sends: Arc<Mutex<Vec<(String, String)>>>,
+    completed_sends: Arc<Mutex<Vec<SendKey>>>,
     command: Command,
 ) {
     thread::spawn(move || {
@@ -3427,24 +3523,24 @@ fn offload(
             return;
         }
         let mut failed_ask = None;
-        let mut restore = None;
+        let mut failed_draft = None;
         let mut sent = None;
         let result = match command {
-            Command::Send { text, restore: where_to } => {
-                sent = Some(where_to.clone());
-                restore = Some(where_to);
-                backend.send(&text).map(|()| None)
+            Command::Send { message, restore } => {
+                sent = Some(restore.send_key());
+                failed_draft = Some(restore);
+                backend.send_message(&message).map(|()| None)
             }
             Command::SendToBot {
                 bot,
                 thread,
-                text,
-                restore: where_to,
+                message,
+                restore,
             } => {
-                sent = Some(where_to.clone());
-                restore = Some(where_to);
+                sent = Some(restore.send_key());
+                failed_draft = Some(restore);
                 backend
-                    .send_to_bot(&bot, thread.as_deref(), &text)
+                    .send_message_to_bot(&bot, thread.as_deref(), &message)
                     .map(|()| None)
             }
             Command::AnswerAsk(ask, answer, decline) => {
@@ -3472,12 +3568,14 @@ fn offload(
                 }
                 answer
             }
-            Err(error) => Some(Message::Failed {
-                error,
-                of_command: true,
-                ask: failed_ask,
-                restore,
-            }),
+            Err(error) => match failed_draft {
+                Some(restore) => Some(Message::SendFailed { error, restore }),
+                None => Some(Message::Failed {
+                    error,
+                    of_command: true,
+                    ask: failed_ask,
+                }),
+            },
         };
         if let Some(message) = message {
             inbox.lock().expect("inbox lock").push_back(message);
@@ -3500,7 +3598,6 @@ fn branch(
             error,
             of_command: true,
             ask: None,
-            restore: None,
         }),
     }
 }
@@ -3531,6 +3628,33 @@ pub fn entry_copy_text(entry: &EntryView) -> String {
         .join("\n\n")
 }
 
+/// The chip name a pending path earns: its last non-empty component, or the path itself.
+pub fn attachment_name(path: &str) -> String {
+    let trimmed = path.trim();
+    let name = trimmed
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    if name.is_empty() { trimmed.to_string() } else { name.to_string() }
+}
+
+/// One pending file drawn in the optimistic row before the daemon's stored copy arrives.
+/// An absolute path's size is read here; a relative one shows 0 until the store echoes the
+/// real size, since the window does not know the project root.
+fn pending_file_part(file: &PendingAttachment) -> PartView {
+    let size = if std::path::Path::new(&file.path).is_absolute() {
+        std::fs::metadata(&file.path).map(|meta| meta.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    PartView::File {
+        name: file.name.clone(),
+        size,
+        path: file.path.clone(),
+    }
+}
+
 /// The words of one entry, when it is prose.
 fn entry_text(entry: &EntryView) -> String {
     entry
@@ -3541,6 +3665,21 @@ fn entry_text(entry: &EntryView) -> String {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// What a person's optimistic row and the daemon's stored copy of it share: the words, the
+/// attached files' display names and the reply target. Two attachment-only messages differ
+/// here, so neither replaces the other.
+fn entry_identity(entry: &EntryView) -> (String, Vec<String>, Option<String>) {
+    let files = entry
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            PartView::File { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    (entry_text(entry), files, entry.reply_to.clone())
 }
 
 /// Keeps a person's row that the latest reading dropped, until that reading carries its own
@@ -3569,14 +3708,14 @@ fn merged_entries(old: &[EntryView], new: &[EntryView], streaming: bool) -> Vec<
     if !streaming {
         let mut merged = new.to_vec();
         for entry in old.iter().filter(|entry| entry.id.starts_with("pending-")) {
-            let text = entry_text(entry);
+            let identity = entry_identity(entry);
             let stored_before = old
                 .iter()
-                .filter(|known| known.role == "person" && !known.id.starts_with("pending-") && entry_text(known) == text)
+                .filter(|known| known.role == "person" && !known.id.starts_with("pending-") && entry_identity(known) == identity)
                 .count();
             let stored_now = new
                 .iter()
-                .filter(|known| known.role == "person" && entry_text(known) == text)
+                .filter(|known| known.role == "person" && entry_identity(known) == identity)
                 .count();
             if stored_now <= stored_before && !merged.iter().any(|known| known.id == entry.id) {
                 merged.push(entry.clone());
@@ -3595,10 +3734,10 @@ fn merged_entries(old: &[EntryView], new: &[EntryView], streaming: bool) -> Vec<
         if entry.role != "person" {
             continue;
         }
-        let text = entry_text(entry);
+        let identity = entry_identity(entry);
         if let Some(replacement) = new.iter().find(|known| {
             known.role == "person"
-                && entry_text(known) == text
+                && entry_identity(known) == identity
                 && !used.contains(&known.id)
                 && !old.iter().any(|earlier| earlier.id == known.id)
         }) {
@@ -3686,7 +3825,6 @@ fn read(backend: &dyn Backend) -> Option<Message> {
             error,
             of_command: false,
             ask: None,
-            restore: None,
         },
     })
 }
@@ -4010,6 +4148,14 @@ pub struct State {
     pub link: Link,
     pub snapshot: Snapshot,
     pub draft: TextEdit,
+    /// Files waiting to be attached to the next message, shown as removable chips above the
+    /// field and sent with the message body.
+    pub pending_attachments: Vec<PendingAttachment>,
+    /// The entry in this thread the next message replies to, when the person chose one.
+    pub reply_to: Option<String>,
+    /// Whether the Attach control's inline path field is open, and what is typed in it.
+    pub attach_open: bool,
+    pub attach_path: TextEdit,
     pub add_project_open: bool,
     pub project_repo: TextEdit,
     pub project_folder: TextEdit,
@@ -4026,7 +4172,7 @@ pub struct State {
     pub daemon_offline: bool,
     /// Composer sends that reached the worker and have not answered yet, as the draft they
     /// were sent from. A second press with the same words is the same send, not another.
-    send_in_flight: Vec<(String, String)>,
+    send_in_flight: Vec<SendKey>,
     pub page: Page,
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
@@ -4068,6 +4214,9 @@ pub struct State {
     pub expanded: Vec<String>,
     pub conversation_tabs: Vec<String>,
     pub conversation_drafts: std::collections::BTreeMap<String, TextEdit>,
+    /// Each conversation's pending files and reply target, saved and returned with its draft
+    /// so switching threads never carries a reply target into another thread.
+    composer_extras: std::collections::BTreeMap<String, ComposerExtras>,
     /// The inline answers Home's free-text ask cards hold, by ask id. Kept across a refused
     /// answer so the person's words stay where they typed them.
     pub home_ask_drafts: std::collections::BTreeMap<String, TextEdit>,
@@ -4255,6 +4404,10 @@ impl State {
             link,
             snapshot: Snapshot::default(),
             draft: TextEdit::default(),
+            pending_attachments: Vec::new(),
+            reply_to: None,
+            attach_open: false,
+            attach_path: TextEdit::default(),
             add_project_open: false,
             project_repo: TextEdit::default(),
             project_folder: TextEdit::default(),
@@ -4287,6 +4440,7 @@ impl State {
             expanded: Vec::new(),
             conversation_tabs: Vec::new(),
             conversation_drafts: std::collections::BTreeMap::new(),
+            composer_extras: std::collections::BTreeMap::new(),
             home_ask_drafts: std::collections::BTreeMap::new(),
             conversation_scrolls: std::collections::BTreeMap::new(),
             transcript_at_bottom: std::collections::BTreeMap::new(),
@@ -5319,6 +5473,7 @@ impl State {
                     role: "captain".to_string(),
                     parts: vec![PartView::Text(words.to_string())],
                     route: None,
+                    reply_to: None,
                 });
                 self.snapshot.captains[captain_at].turn = TurnState::Working;
             }
@@ -6000,12 +6155,35 @@ impl State {
             .filter(move |issue| issue.captain == captain)
     }
 
+    /// Puts this conversation's draft, pending files and reply target away under `key`.
+    fn stash_composer(&mut self, key: &str) {
+        self.conversation_drafts.insert(key.to_string(), self.draft.clone());
+        self.composer_extras.insert(
+            key.to_string(),
+            ComposerExtras {
+                attachments: self.pending_attachments.clone(),
+                reply_to: self.reply_to.clone(),
+            },
+        );
+    }
+
+    /// Returns the draft, pending files and reply target kept under `key`. The inline attach
+    /// field closes on a switch so it never follows the person into another thread.
+    fn load_composer(&mut self, key: &str) {
+        self.draft = self.conversation_drafts.get(key).cloned().unwrap_or_default();
+        let extras = self.composer_extras.get(key).cloned().unwrap_or_default();
+        self.pending_attachments = extras.attachments;
+        self.reply_to = extras.reply_to;
+        self.attach_open = false;
+        self.attach_path = TextEdit::default();
+    }
+
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
         if self.page != page && matches!(self.page, Page::Home | Page::Thread) {
             let key = self.conversation_key();
-            self.conversation_drafts.insert(key, self.draft.clone());
-            self.draft = self.conversation_drafts.get("__home").cloned().unwrap_or_default();
+            self.stash_composer(&key);
+            self.load_composer("__home");
         }
         self.page = page;
         self.status_menu = false;
@@ -6052,14 +6230,15 @@ impl State {
             return;
         }
         if matches!(self.page, Page::Home | Page::Thread) {
-            self.conversation_drafts.insert(self.conversation_key(), self.draft.clone());
+            let key = self.conversation_key();
+            self.stash_composer(&key);
         }
         if !self.conversation_tabs.iter().any(|known| known == id) {
             self.conversation_tabs.push(id.to_string());
         }
         self.conversation_scrolls.entry(id.to_string()).or_insert_with(|| rune::Live::new(-1.0));
         self.thread = id.to_string();
-        self.draft = self.conversation_drafts.get(id).cloned().unwrap_or_default();
+        self.load_composer(id);
         self.page = Page::Thread;
         self.status_menu = false;
         self.seen_refused.retain(|(known, _)| known != id);
@@ -7279,11 +7458,19 @@ impl State {
                 };
                 changed || noted || had_error || was_offline || expired || diff_changed
             }
+            Some(Message::SendFailed { error, restore }) => {
+                self.send_in_flight.retain(|known| known != &restore.send_key());
+                self.awaiting_root_thread = false;
+                self.drop_pending(&restore);
+                self.restore_sent(restore);
+                self.error = Some(error);
+                self.error_of_command = true;
+                true
+            }
             Some(Message::Failed {
                 error,
                 of_command,
                 ask,
-                restore,
             }) => {
                 let offline_changed = if of_command {
                     self.awaiting_root_thread = false;
@@ -7294,12 +7481,6 @@ impl State {
                     !was
                 };
                 let mut changed = offline_changed;
-                if let Some((key, text)) = restore {
-                    self.send_in_flight.retain(|known| known.0 != key || known.1 != text);
-                    self.drop_pending(&text);
-                    self.restore_draft(&key, text);
-                    changed = true;
-                }
                 if let Some(ask) = ask {
                     // The optimistic decision was never recorded: put the card back to open so
                     // the controls stay as they were and the daemon's words can be retried.
@@ -7323,7 +7504,8 @@ impl State {
                 changed || expired
             }
             Some(Message::DispatchFiled { result, restore }) => {
-                self.send_in_flight.retain(|known| known != &restore);
+                let key = send_key_of(&restore.0, &restore.1);
+                self.send_in_flight.retain(|known| known != &key);
                 if let Err(error) = result {
                     self.restore_draft(&restore.0, restore.1);
                     self.error = Some(error);
@@ -7337,7 +7519,8 @@ impl State {
                 restore,
             }) => {
                 if let Some(restore) = &restore {
-                    self.send_in_flight.retain(|known| known != restore);
+                    let key = send_key_of(&restore.0, &restore.1);
+                    self.send_in_flight.retain(|known| known != &key);
                 }
                 match result {
                     Ok(issue) => {
@@ -7503,10 +7686,12 @@ impl State {
     /// comes back.
     pub fn submit(&mut self) {
         let text = self.draft.text.trim().to_string();
-        if text.is_empty() {
+        let attachments = self.pending_attachments.clone();
+        let reply_to = self.reply_to.clone();
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
-        if self.submit_slash(&text) {
+        if attachments.is_empty() && reply_to.is_none() && self.submit_slash(&text) {
             return;
         }
         let target = if matches!(self.page, Page::Home | Page::Triage) {
@@ -7538,20 +7723,40 @@ impl State {
         {
             return;
         }
-        let restore = (self.conversation_key(), self.draft.text.clone());
-        if self.send_in_flight.contains(&restore) {
+        let restore_key = target
+            .as_ref()
+            .and_then(|(_, thread)| thread.clone())
+            .filter(|thread| !thread.is_empty())
+            .unwrap_or_else(|| self.conversation_key());
+        let restore = SentDraft {
+            key: restore_key,
+            text: self.draft.text.clone(),
+            attachments: attachments.clone(),
+            reply_to: reply_to.clone(),
+        };
+        let send_key = restore.send_key();
+        if self.send_in_flight.contains(&send_key) {
             return;
         }
         self.draft = TextEdit::default();
+        self.pending_attachments.clear();
+        self.reply_to = None;
+        self.attach_open = false;
+        self.attach_path = TextEdit::default();
         self.dismiss_error();
         if self.scripted {
-            self.submit_scripted(&text);
+            self.submit_scripted(&text, &attachments, reply_to);
             return;
         }
-        self.send_in_flight.push(restore.clone());
+        self.send_in_flight.push(send_key);
         // The row is the window's until the store's own row arrives. A streaming snapshot that
         // does not carry it yet must not be the frame where it disappears.
-        self.show_pending(&text);
+        self.show_pending(&text, &attachments, reply_to.clone());
+        let message = OutgoingMessage {
+            text,
+            attachments,
+            reply_to,
+        };
         if let Some((bot, thread)) = target {
             if let Some(id) = &thread {
                 self.open_thread(id);
@@ -7560,9 +7765,9 @@ impl State {
                 self.awaiting_root_thread = true;
                 self.goto(Page::Thread);
             }
-            self.link.send_to_bot(bot, thread, text, restore);
+            self.link.send_message_to_bot(bot, thread, message, restore);
         } else {
-            self.link.send(text, restore);
+            self.link.send_message(message, restore);
         }
     }
 
@@ -7598,13 +7803,14 @@ impl State {
             return true;
         }
         let restore = (self.conversation_key(), self.draft.text.clone());
-        if self.send_in_flight.contains(&restore) {
+        let key = send_key_of(&restore.0, &restore.1);
+        if self.send_in_flight.contains(&key) {
             return true;
         }
         self.draft = TextEdit::default();
         self.dismiss_error();
         if !self.scripted {
-            self.send_in_flight.push(restore.clone());
+            self.send_in_flight.push(key);
         }
         if word == "/dispatch" {
             self.link
@@ -7629,20 +7835,29 @@ impl State {
     /// Whether the composer's current draft is already on its way to the daemon. The send
     /// control reads this so a failing send cannot be pressed twice.
     pub fn send_busy(&self) -> bool {
-        let draft = (self.conversation_key(), self.draft.text.clone());
+        let draft = SendKey {
+            key: self.conversation_key(),
+            text: self.draft.text.clone(),
+            attachments: self.pending_attachments.iter().map(|file| file.path.clone()).collect(),
+            reply_to: self.reply_to.clone(),
+        };
         self.send_in_flight.contains(&draft)
     }
 
     /// Takes back the optimistic person row a failed send was drawing: the daemon never
     /// stored it, so it must not outlive the failure.
-    fn drop_pending(&mut self, text: &str) {
-        let text = text.trim();
+    fn drop_pending(&mut self, sent: &SentDraft) {
+        let want = (
+            sent.text.trim().to_string(),
+            sent.attachments.iter().map(|file| file.name.clone()).collect::<Vec<_>>(),
+            sent.reply_to.clone(),
+        );
         for captain in &mut self.snapshot.captains {
             for thread in &mut captain.threads {
                 thread.entries.retain(|entry| {
                     !(entry.id.starts_with("pending-")
                         && entry.role == "person"
-                        && entry_text(entry) == text)
+                        && entry_identity(entry) == want)
                 });
             }
         }
@@ -7666,8 +7881,117 @@ impl State {
         }
     }
 
+    /// Puts a refused message's whole draft back — words, pending files and reply target —
+    /// if the person has not already written over it. A conversation no longer on screen
+    /// keeps it for when it returns.
+    fn restore_sent(&mut self, sent: SentDraft) {
+        if self.conversation_key() == sent.key {
+            if self.draft.text.is_empty() {
+                self.draft = TextEdit::new(sent.text);
+            }
+            if self.pending_attachments.is_empty() {
+                self.pending_attachments = sent.attachments;
+            }
+            if self.reply_to.is_none() {
+                self.reply_to = sent.reply_to;
+            }
+        } else {
+            let held = self
+                .conversation_drafts
+                .entry(sent.key.clone())
+                .or_insert_with(|| TextEdit::new(sent.text.clone()));
+            if held.text.is_empty() {
+                *held = TextEdit::new(sent.text);
+            }
+            let extras = self.composer_extras.entry(sent.key).or_default();
+            if extras.attachments.is_empty() {
+                extras.attachments = sent.attachments;
+            }
+            if extras.reply_to.is_none() {
+                extras.reply_to = sent.reply_to;
+            }
+        }
+    }
+
+    /// Adds the inline attach field's path as a pending chip and clears the field.
+    pub fn attach_pending(&mut self) -> bool {
+        let path = self.attach_path.text.trim().to_string();
+        if path.is_empty() {
+            return false;
+        }
+        self.add_attachment(&path);
+        self.attach_path = TextEdit::default();
+        true
+    }
+
+    /// Adds one pending attachment, absolute or relative to the thread's project root,
+    /// labelled by its basename. The daemon resolves and validates it on send.
+    pub fn add_attachment(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        let name = attachment_name(path);
+        self.pending_attachments.push(PendingAttachment {
+            path: path.to_string(),
+            name,
+        });
+    }
+
+    pub fn remove_attachment(&mut self, index: usize) {
+        if index < self.pending_attachments.len() {
+            self.pending_attachments.remove(index);
+        }
+    }
+
+    pub fn toggle_attach_field(&mut self) {
+        if self.attach_open {
+            self.attach_open = false;
+            self.attach_path = TextEdit::default();
+        } else {
+            self.attach_open = true;
+        }
+    }
+
+    pub fn close_attach_field(&mut self) {
+        self.attach_open = false;
+        self.attach_path = TextEdit::default();
+    }
+
+    /// Sets the entry the composer replies to. Only an entry in the shown thread is a
+    /// valid target; nothing is invented for an unknown id.
+    pub fn set_reply_target(&mut self, entry_id: &str) {
+        let known = self.shown_thread().is_some_and(|thread| {
+            thread
+                .entries
+                .iter()
+                .any(|entry| entry.id == entry_id && !entry.id.starts_with("pending-"))
+        });
+        if known {
+            self.reply_to = Some(entry_id.to_string());
+        }
+    }
+
+    pub fn clear_reply_target(&mut self) {
+        self.reply_to = None;
+    }
+
+    /// The entry the composer's reply bar names, when it is in the shown thread.
+    pub fn reply_target_entry(&self) -> Option<&EntryView> {
+        let id = self.reply_to.as_deref()?;
+        self.shown_thread()?
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+    }
+
+    /// Whether the composer has something to send: words, or at least one pending file.
+    pub fn has_composer_content(&self) -> bool {
+        !self.draft.text.trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
     /// The person's words, on screen at the moment of send, under an id the store will never use.
-    fn show_pending(&mut self, text: &str) {
+    fn show_pending(&mut self, text: &str, attachments: &[PendingAttachment], reply_to: Option<String>) {
         let thread = self.shown_thread_id();
         if thread.is_empty() {
             return;
@@ -7683,16 +8007,24 @@ impl State {
         else {
             return;
         };
+        let mut parts = Vec::new();
+        if !text.is_empty() || attachments.is_empty() {
+            parts.push(PartView::Text(text.to_string()));
+        }
+        for file in attachments {
+            parts.push(pending_file_part(file));
+        }
         shown.entries.push(EntryView {
             id,
             role: "person".to_string(),
-            parts: vec![PartView::Text(text.to_string())],
+            parts,
             route: None,
+            reply_to,
         });
     }
 
     /// The fixture's message route. Exact about the case the wire must one day carry.
-    fn submit_scripted(&mut self, text: &str) {
+    fn submit_scripted(&mut self, text: &str, attachments: &[PendingAttachment], reply_to: Option<String>) {
         let thread = self.shown_thread_id();
         let state = self
             .snapshot
@@ -7711,13 +8043,15 @@ impl State {
         match state {
             TurnState::Working => self.hold_queued(&thread),
             TurnState::Waiting => {
-                if let Some(ask) = open_ask {
+                if let Some(ask) = open_ask
+                    && !text.is_empty()
+                {
                     self.answer_ask(&ask.id, text);
                 }
-                self.say_on(&thread, text);
+                self.say_on(&thread, text, attachments, reply_to);
             }
             TurnState::Idle => {
-                self.say_on(&thread, text);
+                self.say_on(&thread, text, attachments, reply_to);
                 if let Some((entry, steps)) = crate::demo::turn(&thread) {
                     let mut cues = Cues::new(&thread, entry, steps);
                     cues.offset = self.clock;
@@ -7742,7 +8076,7 @@ impl State {
     }
 
     /// The person's words take their place on a thread's record.
-    fn say_on(&mut self, thread: &str, text: &str) {
+    fn say_on(&mut self, thread: &str, text: &str, attachments: &[PendingAttachment], reply_to: Option<String>) {
         if let Some(shown) = self
             .snapshot
             .captains
@@ -7750,11 +8084,19 @@ impl State {
             .flat_map(|captain| captain.threads.iter_mut())
             .find(|known| known.id == thread)
         {
+            let mut parts = Vec::new();
+            if !text.is_empty() || attachments.is_empty() {
+                parts.push(PartView::Text(text.to_string()));
+            }
+            for file in attachments {
+                parts.push(pending_file_part(file));
+            }
             shown.entries.push(EntryView {
                 id: format!("p{}", shown.entries.len() + 1),
                 role: "person".to_string(),
-                parts: vec![PartView::Text(text.to_string())],
+                parts,
                 route: None,
+                reply_to,
             });
         }
     }
@@ -7799,12 +8141,16 @@ impl State {
     /// What to do next about the error, when the daemon's own words give no instruction.
     pub fn error_hint(&self) -> Option<&'static str> {
         let error = self.error.as_deref()?.to_lowercase();
-        let says_what_to_do = [
-            "run ", "start ", "write ", "create ", "config", "check ", "add ", "install ",
-            "connect", "set ",
-        ]
-        .iter()
-        .any(|word| error.contains(word));
+        let names_its_own_fix = error.contains("attachment")
+            || error.contains("reply")
+            || (error.contains("entry ") && error.contains("not found"));
+        let says_what_to_do = names_its_own_fix
+            || [
+                "run ", "start ", "write ", "create ", "config", "check ", "add ", "install ",
+                "connect", "set ",
+            ]
+            .iter()
+            .any(|word| error.contains(word));
         (!says_what_to_do).then_some("Check that monkeyd is running, then try again.")
     }
 

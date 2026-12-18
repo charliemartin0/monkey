@@ -655,15 +655,38 @@ impl Backend for UnixBackend {
     }
 
     fn send(&self, text: &str) -> Result<(), String> {
+        self.send_message(&crate::state::OutgoingMessage {
+            text: text.to_string(),
+            ..Default::default()
+        })
+    }
+
+    fn send_to_bot(&self, bot: &str, thread: Option<&str>, text: &str) -> Result<(), String> {
+        self.send_message_to_bot(
+            bot,
+            thread,
+            &crate::state::OutgoingMessage {
+                text: text.to_string(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn send_message(&self, message: &crate::state::OutgoingMessage) -> Result<(), String> {
         let (project, thread) = self.target()?;
         self.post(
             &format!("/projects/{project}/threads/{thread}/messages"),
-            &json!({ "text": text }),
+            &message_body(message),
         )?;
         Ok(())
     }
 
-    fn send_to_bot(&self, bot: &str, thread: Option<&str>, text: &str) -> Result<(), String> {
+    fn send_message_to_bot(
+        &self,
+        bot: &str,
+        thread: Option<&str>,
+        message: &crate::state::OutgoingMessage,
+    ) -> Result<(), String> {
         let thread = match thread {
             Some(thread) => thread.to_string(),
             None => {
@@ -683,7 +706,10 @@ impl Backend for UnixBackend {
                 *known_thread = Some(thread.clone());
             }
         }
-        self.post(&format!("/bots/{bot}/threads/{thread}/messages"), &json!({ "text": text }))?;
+        self.post(
+            &format!("/bots/{bot}/threads/{thread}/messages"),
+            &message_body(message),
+        )?;
         Ok(())
     }
 
@@ -1329,6 +1355,10 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
                         role: entry["role"].as_str().unwrap_or("system").to_string(),
                         parts,
                         route: crate::route::WorkRoute::from_json(&entry["route"]),
+                        reply_to: entry["reply_to"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string),
                     }
                 })
                 .collect()
@@ -1595,6 +1625,35 @@ fn lines_of(text: &str) -> Vec<String> {
     body.split('\n').map(str::to_string).collect()
 }
 
+/// One message body for either message route: text, optional attachments with their paths
+/// and display names, and the reply target when one is set. An attachment-only message
+/// omits the text field; the daemon accepts either an empty string or an omitted text.
+fn message_body(message: &crate::state::OutgoingMessage) -> Value {
+    let mut body = serde_json::Map::new();
+    if !message.text.trim().is_empty() || message.attachments.is_empty() {
+        body.insert("text".into(), Value::String(message.text.clone()));
+    }
+    if !message.attachments.is_empty() {
+        let items: Vec<Value> = message
+            .attachments
+            .iter()
+            .map(|file| {
+                let mut item = serde_json::Map::new();
+                item.insert("path".into(), Value::String(file.path.clone()));
+                if !file.name.trim().is_empty() {
+                    item.insert("name".into(), Value::String(file.name.clone()));
+                }
+                Value::Object(item)
+            })
+            .collect();
+        body.insert("attachments".into(), Value::Array(items));
+    }
+    if let Some(reply_to) = message.reply_to.as_deref().filter(|id| !id.trim().is_empty()) {
+        body.insert("reply_to".into(), Value::String(reply_to.to_string()));
+    }
+    Value::Object(body)
+}
+
 fn part_view(part: &Value) -> crate::state::PartView {
     match part["kind"].as_str().unwrap_or("text") {
         "table" => crate::state::PartView::Table {
@@ -1625,6 +1684,11 @@ fn part_view(part: &Value) -> crate::state::PartView {
         "crew" => crate::state::PartView::Crew {
             name: part["name"].as_str().unwrap_or_default().to_string(),
             line: part["line"].as_str().unwrap_or_default().to_string(),
+        },
+        "file" => crate::state::PartView::File {
+            name: part["name"].as_str().unwrap_or("file").to_string(),
+            size: part["size"].as_u64().unwrap_or(0),
+            path: part["path"].as_str().unwrap_or_default().to_string(),
         },
         _ => crate::state::PartView::Text(
             part["text"].as_str().unwrap_or_default().to_string(),
@@ -3358,5 +3422,106 @@ mod pull_wire_tests {
         assert_eq!(old.qualified(), "alpha/i2");
         assert_eq!(old.priority, None);
         assert!(old.labels.is_empty());
+    }
+
+    #[test]
+    fn thread_view_parses_file_parts_and_reply_to_keeping_legacy_entries() {
+        let thread = thread_view(&json!({"id":"t1","entries":[
+            {"id":"e1","role":"person","reply_to":null,"parts":[{"kind":"text","text":"hello"}]},
+            {"id":"e2","role":"person","reply_to":"e1","parts":[
+                {"kind":"file","name":"Spec.txt","size":1234,"path":"/state/threads/t1/attachments/e2/0-Spec.txt"}
+            ]},
+            {"id":"e3","role":"captain","parts":[{"kind":"text","text":"legacy"}]}
+        ]}));
+        assert_eq!(thread.entries[0].reply_to, None);
+        assert_eq!(thread.entries[1].reply_to.as_deref(), Some("e1"));
+        assert_eq!(
+            thread.entries[1].parts,
+            vec![crate::state::PartView::File {
+                name: "Spec.txt".into(),
+                size: 1234,
+                path: "/state/threads/t1/attachments/e2/0-Spec.txt".into(),
+            }]
+        );
+        assert_eq!(thread.entries[2].reply_to, None, "a legacy entry without reply_to reads as null");
+        assert!(matches!(thread.entries[2].parts[0], crate::state::PartView::Text(_)));
+    }
+
+    #[test]
+    fn message_body_encodes_attachments_reply_and_attachment_only_messages() {
+        let plain = message_body(&crate::state::OutgoingMessage {
+            text: "hello".into(),
+            ..Default::default()
+        });
+        assert_eq!(plain, json!({ "text": "hello" }));
+
+        let only_file = message_body(&crate::state::OutgoingMessage {
+            text: String::new(),
+            attachments: vec![crate::state::PendingAttachment {
+                path: "/tmp/spec.txt".into(),
+                name: "spec.txt".into(),
+            }],
+            reply_to: Some("e1".into()),
+        });
+        assert_eq!(
+            only_file,
+            json!({
+                "attachments": [{ "path": "/tmp/spec.txt", "name": "spec.txt" }],
+                "reply_to": "e1"
+            }),
+            "an attachment-only message omits text and carries the reply target"
+        );
+
+        let relative = message_body(&crate::state::OutgoingMessage {
+            text: "see attached".into(),
+            attachments: vec![crate::state::PendingAttachment {
+                path: "docs/report.csv".into(),
+                name: "report.csv".into(),
+            }],
+            reply_to: None,
+        });
+        assert_eq!(
+            relative,
+            json!({
+                "text": "see attached",
+                "attachments": [{ "path": "docs/report.csv", "name": "report.csv" }]
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_attachment_send_keeps_the_daemons_own_error_text() {
+        let path = std::env::temp_dir().join(format!("monkey-attach-refusal-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let refusal = "attachment \"/tmp/missing.txt\" was not found";
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            assert!(request.starts_with("POST /projects/p1/threads/t1/messages "), "{request}");
+            assert!(request.contains("\"attachments\""), "{request}");
+            let body = json!({ "error": refusal }).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let backend = UnixBackend::new(&path, Some("p1".into()));
+        *backend.resolved.lock().unwrap() = Some(("p1".into(), "t1".into()));
+        let error = backend
+            .send_message(&crate::state::OutgoingMessage {
+                text: "see attached".into(),
+                attachments: vec![crate::state::PendingAttachment {
+                    path: "/tmp/missing.txt".into(),
+                    name: "missing.txt".into(),
+                }],
+                reply_to: None,
+            })
+            .unwrap_err();
+        assert_eq!(error, refusal, "the daemon's message names the offending path");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

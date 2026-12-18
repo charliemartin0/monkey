@@ -56,7 +56,9 @@ route-dispatch-fixture, route-degraded-fixture, settings-route-fixture — and t
 attention scenes: attention-rail-fixture, attention-threads-fixture,
 attention-ask-fixture, attention-proposal-fixture — and the issues scenes:
 issue-compose-enriched-fixture, issue-detail-chips-fixture, pr-issues-fixture,
-issues-cross-project-fixture, issue-cross-project-detail-fixture.
+issues-cross-project-fixture, issue-cross-project-detail-fixture — and the
+composer scenes: composer-attachments-fixture, composer-attach-field-fixture,
+composer-reply-fixture, composer-sent-fixture, composer-refusal-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -117,6 +119,11 @@ const SCENES: &[Scene] = &[
     ("palette", monkey::demo::palette_scene),
     ("palette-keyboard", monkey::demo::palette_keyboard_scene),
     ("palette-scroll-fixture", monkey::demo::palette_scroll_fixture_scene),
+    ("composer-attachments-fixture", monkey::demo::composer_attachments_fixture),
+    ("composer-attach-field-fixture", monkey::demo::composer_attach_field_fixture),
+    ("composer-reply-fixture", monkey::demo::composer_reply_fixture),
+    ("composer-sent-fixture", monkey::demo::composer_sent_fixture),
+    ("composer-refusal-fixture", monkey::demo::composer_refusal_fixture),
     ("slash-suggestions", monkey::demo::slash_suggestions_scene),
     ("slash-suggestions-keyboard", monkey::demo::slash_suggestions_keyboard_scene),
     ("mention-suggestions", monkey::demo::mention_suggestions_scene),

@@ -98,6 +98,7 @@ fn long_entries(count: usize) -> Vec<EntryView> {
                 parts: vec![PartView::Text(words)],
 
                 route: None,
+                reply_to: None,
             }
         })
         .collect()
@@ -173,6 +174,7 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
                 parts: vec![PartView::Text(format!("Appended entry {index}."))],
 
                 route: None,
+                reply_to: None,
             });
         }
     });
@@ -196,6 +198,7 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
             parts: vec![PartView::Text("The newest appended entry.".into())],
 
             route: None,
+            reply_to: None,
         });
     });
     settle(&mut runtime);
@@ -242,6 +245,7 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
             }],
 
             route: None,
+            reply_to: None,
         });
         entries.push(EntryView {
             id: format!("note-{index}"),
@@ -249,6 +253,7 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
             parts: vec![PartView::Text(format!("Question {index}: what did step {index} find?"))],
 
             route: None,
+            reply_to: None,
         });
     }
     let mut runtime = scene(entries, "focus-thread", (1080.0, 720.0));
@@ -306,6 +311,7 @@ fn stream_state(size: (f32, f32)) -> Runtime<State> {
         parts: vec![PartView::Text("What gives way first?".into())],
 
         route: None,
+        reply_to: None,
     }];
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
     state.snapshot = demo::snapshot();
@@ -423,6 +429,7 @@ fn reply_text_reveals_character_by_character_without_reflow_and_settles_identica
             parts: vec![PartView::Text(final_chunk.clone())],
 
             route: None,
+            reply_to: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;
@@ -519,6 +526,7 @@ fn a_turn_has_no_duplicate_or_missing_entry_from_stream_to_settle() {
             parts: vec![PartView::Text(full.into())],
 
             route: None,
+            reply_to: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;
