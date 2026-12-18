@@ -513,6 +513,80 @@ pub fn set_engine_kind(
     write_config(state_root, &path, &file)
 }
 
+/// One engine kind's settings as the window saves them. Each field is what the
+/// request said: `None` keeps the value as it is, `Some(None)` clears it back
+/// to its default, `Some(Some(value))` sets it.
+#[derive(Debug)]
+pub struct EngineSettings {
+    pub kind: EngineKind,
+    pub model: Option<Option<String>>,
+    pub overlay: Option<Option<String>>,
+    pub agent_dir: Option<Option<String>>,
+}
+
+/// Writes one engine kind's settings into `[engine]`, keeping the model and
+/// image sections and the key file as they are. The kind is the one the
+/// settings belong to: posting a different kind than the one stored switches
+/// to it, clearing the fields only the old engine understood — the same rule
+/// `set_engine_kind` applies.
+pub fn save_engine_settings(
+    state_root: &Path,
+    settings: EngineSettings,
+) -> Result<(), ConfigError> {
+    let path = ModelConfig::path(state_root);
+    let mut file: ConfigFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default();
+    let previous = file.engine.clone().unwrap_or_default();
+    let previous_kind = previous
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .and_then(EngineKind::parse)
+        .unwrap_or(EngineKind::Omp);
+    let same = previous_kind == settings.kind;
+    let model = match settings.model {
+        Some(Some(value)) => value.trim().to_string(),
+        Some(None) => String::new(),
+        None if same => previous.model.trim().to_string(),
+        None => String::new(),
+    };
+    if settings.kind.model_required() && model.is_empty() {
+        return Err(ConfigError::MissingField("engine.model", path));
+    }
+    let text_setting = |update: Option<Option<String>>, stored: Option<String>| {
+        match update {
+            Some(value) => value
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            None if same => stored,
+            None => None,
+        }
+    };
+    file.engine = Some(EngineSection {
+        kind: Some(settings.kind.as_str().to_string()),
+        model,
+        overlay: text_setting(settings.overlay, previous.overlay),
+        agent_dir: text_setting(settings.agent_dir, previous.agent_dir),
+        key_file: previous.key_file,
+        base_url: if same { previous.base_url } else { None },
+        probed: if same { previous.probed } else { None },
+        legacy_agent_dir: if same {
+            previous.legacy_agent_dir
+        } else {
+            None
+        },
+        context_window: if same { previous.context_window } else { None },
+        max_output_tokens: if same {
+            previous.max_output_tokens
+        } else {
+            None
+        },
+    });
+    write_config(state_root, &path, &file)
+}
+
 /// Writes the `[image]` section, keeping everything else as it is.
 pub fn save_image(
     state_root: &Path,
@@ -740,6 +814,86 @@ mod tests {
         let back = EngineConfig::load(root).unwrap().unwrap();
         assert_eq!(back.kind, EngineKind::Omp);
         assert_eq!(back.agent_dir, root.join("engine/omp"));
+    }
+
+    #[test]
+    fn engine_settings_save_sets_clears_and_switches_without_clobbering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        save_config(root, "http://127.0.0.1:9/v1", "mock-model", None).unwrap();
+        save_engine(root, "synthetic/a-model", None, Some("engine.key"), None).unwrap();
+        save_image(root, "http://127.0.0.1:8/v1", "an-image-model", None).unwrap();
+
+        // A settings save touches only the fields it names.
+        save_engine_settings(
+            root,
+            EngineSettings {
+                kind: EngineKind::Omp,
+                model: None,
+                overlay: Some(Some("engine/extra.yml".to_string())),
+                agent_dir: Some(Some("engine/custom".to_string())),
+            },
+        )
+        .unwrap();
+        let omp = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(omp.kind, EngineKind::Omp);
+        assert_eq!(omp.model, "synthetic/a-model");
+        assert_eq!(omp.overlay, Some(root.join("engine/extra.yml")));
+        assert_eq!(omp.agent_dir, root.join("engine/custom"));
+        assert_eq!(omp.key_file, root.join("engine.key"));
+        assert!(
+            ImageConfig::load(root).unwrap().is_some(),
+            "the image section survived the settings save"
+        );
+
+        // A null clears; what was not named keeps its value.
+        save_engine_settings(
+            root,
+            EngineSettings {
+                kind: EngineKind::Omp,
+                model: Some(Some("synthetic/next".to_string())),
+                overlay: Some(None),
+                agent_dir: None,
+            },
+        )
+        .unwrap();
+        let omp = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(omp.model, "synthetic/next");
+        assert_eq!(omp.overlay, None);
+        assert_eq!(omp.agent_dir, root.join("engine/custom"));
+
+        // Posting another kind switches to it, clearing omp-only fields.
+        save_engine_settings(
+            root,
+            EngineSettings {
+                kind: EngineKind::Codex,
+                model: None,
+                overlay: Some(Some("engine/codex-extra.yml".to_string())),
+                agent_dir: None,
+            },
+        )
+        .unwrap();
+        let codex = EngineConfig::load(root).unwrap().unwrap();
+        assert_eq!(codex.kind, EngineKind::Codex);
+        assert_eq!(codex.model, "");
+        assert_eq!(codex.overlay, Some(root.join("engine/codex-extra.yml")));
+        assert_eq!(codex.agent_dir, root.join("engine/codex"));
+
+        // omp still requires its model selector, whichever way it is dropped.
+        for model in [None, Some(None), Some(Some("  ".to_string()))] {
+            assert!(matches!(
+                save_engine_settings(
+                    root,
+                    EngineSettings {
+                        kind: EngineKind::Omp,
+                        model,
+                        overlay: None,
+                        agent_dir: None,
+                    },
+                ),
+                Err(ConfigError::MissingField("engine.model", _))
+            ));
+        }
     }
 
     #[test]
