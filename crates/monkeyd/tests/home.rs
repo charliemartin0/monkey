@@ -563,3 +563,107 @@ fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
     assert!(!line.contains("plan"), "{line}");
     assert_eq!(home["changed"]["plans"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn home_carries_recently_completed_with_its_exact_shape() {
+    use monkey_domain::{Issue, IssueStatus, Timestamp};
+
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let store = &*f.api.store;
+    let project = Id::parse(&f.project).unwrap();
+    let bot = Id::parse(&f.bot).unwrap();
+
+    let mut newer = Issue::new(
+        Id::parse("done-newer").unwrap(),
+        bot.clone(),
+        "Newest done",
+        "",
+    )
+    .unwrap();
+    newer.assign(bot.clone());
+    newer
+        .link_pull_request("https://github.com/example/repo/pull/42")
+        .unwrap();
+    newer.set_status(IssueStatus::Done, Timestamp::from_millis(1_700_000_060_000));
+    store.save_issue(&project, &newer).unwrap();
+
+    let mut older = Issue::new(
+        Id::parse("done-older").unwrap(),
+        bot.clone(),
+        "Older done",
+        "",
+    )
+    .unwrap();
+    older.set_status(IssueStatus::Done, Timestamp::from_millis(1_700_000_000_000));
+    store.save_issue(&project, &older).unwrap();
+
+    let legacy = Issue::restore(
+        Id::parse("done-legacy").unwrap(),
+        bot.clone(),
+        "Legacy done",
+        IssueStatus::Done,
+        "",
+    )
+    .unwrap();
+    store.save_issue(&project, &legacy).unwrap();
+
+    let mut canceled = Issue::new(
+        Id::parse("canceled").unwrap(),
+        bot.clone(),
+        "Dropped",
+        "",
+    )
+    .unwrap();
+    canceled.set_status(IssueStatus::Canceled, Timestamp::from_millis(1_700_000_100_000));
+    store.save_issue(&project, &canceled).unwrap();
+
+    let open = Issue::new(Id::parse("still-open").unwrap(), bot.clone(), "Still open", "").unwrap();
+    store.save_issue(&project, &open).unwrap();
+
+    let home = get(&f.api, "/home");
+    let row = &home["projects"][0];
+
+    // The contract is additive: projects[].issues[] stays open-only and reads
+    // exactly as before, and recently_completed is a new sibling key whose
+    // legacy rows omit completed_at.
+    assert_eq!(row["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(row["issues"][0]["id"], "still-open");
+    assert_eq!(
+        row["recently_completed"],
+        json!([
+            {
+                "id": "done-newer",
+                "title": "Newest done",
+                "status": "done",
+                "assignee": f.bot,
+                "pull_request": "https://github.com/example/repo/pull/42",
+                "completed_at": "2023-11-14T22:14:20.000Z"
+            },
+            {
+                "id": "done-older",
+                "title": "Older done",
+                "status": "done",
+                "assignee": Value::Null,
+                "pull_request": Value::Null,
+                "completed_at": "2023-11-14T22:13:20.000Z"
+            },
+            {
+                "id": "done-legacy",
+                "title": "Legacy done",
+                "status": "done",
+                "assignee": Value::Null,
+                "pull_request": Value::Null
+            }
+        ]),
+        "recently_completed is newest-completed first, excludes Canceled and open issues, and omits completed_at on legacy rows"
+    );
+    assert!(
+        row["recently_completed"][2]
+            .as_object()
+            .unwrap()
+            .get("completed_at")
+            .is_none(),
+        "a legacy Done issue omits completed_at rather than sending null"
+    );
+}
