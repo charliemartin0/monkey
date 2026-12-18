@@ -451,6 +451,29 @@ typed result's `questions`; conversational omp sessions can additionally call
   over stdio. No vendor CLI is installed on otter-client, so none of the three
   adapters has been run against a real vendor binary yet.
 
+### Per-engine settings
+
+Each entry in `engine.engines[]` carries a `settings` object, and
+`POST /config/engine/settings` (alias `POST /bootstrap/engine/settings`) saves
+one kind's settings into `[engine]`: a field the request leaves out keeps its
+value, `null` clears it. The settings each engine supports:
+
+- **omp**: the model selector (`provider/model-id`, required — the managed
+  endpoint also writes it, through the existing `POST /config/engine`), the
+  extra overlay, and its agent directory, which must live inside the state
+  root. Its settings also report whether the key file is present and its mode
+  is 0600 — never the key's path beyond what `/config` already exposes, and
+  never its bytes.
+- **claude-code, codex, grok-build**: the extra overlay only. A CLI's state
+  directory is the adapter's own; it does not take a model from this route, and
+  it never holds a key for the daemon.
+
+A save persists even when the kind's binary is missing — availability is the
+picker's typed state. Posting a kind other than the one stored selects it, the
+same rule the kind route applies. Typed refusals: `invalid_kind`,
+`not_a_setting_for_kind`, `overlay_not_found`, `overlay_unreadable`,
+`agent_dir_outside_state_root`, `model_required`.
+
 ## State root layout
 
 One directory holds all durable state. The default is `$MONKEY_STATE`, else
