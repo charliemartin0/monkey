@@ -4,7 +4,7 @@
 //! conversation. It never asks the person anything, and once it is finished
 //! nothing in the app may make it live again.
 
-use crate::{DomainError, Id, Timestamp};
+use crate::{DomainError, Id, RouteRecord, Timestamp};
 
 /// Where a dispatch stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +261,7 @@ pub struct Dispatch {
     issue: Option<Id>,
     applied: bool,
     pull: Option<DispatchPull>,
+    route: Option<RouteRecord>,
 }
 
 impl Dispatch {
@@ -295,6 +296,7 @@ impl Dispatch {
             issue: None,
             applied: false,
             pull: None,
+            route: None,
         })
     }
 
@@ -484,6 +486,30 @@ impl Dispatch {
     pub fn with_issue(mut self, issue: Option<Id>) -> Dispatch {
         self.issue = issue;
         self
+    }
+
+    /// Rebuilds the route record a file stored. An old file has none.
+    pub fn with_route(mut self, route: Option<RouteRecord>) -> Dispatch {
+        self.route = route;
+        self
+    }
+
+    /// How routing chose the model for this dispatch, when routing was enabled.
+    pub fn route(&self) -> Option<&RouteRecord> {
+        self.route.as_ref()
+    }
+
+    /// Records the route decision before the engine is spawned.
+    pub fn record_route(&mut self, route: RouteRecord) -> Result<(), DomainError> {
+        if self.state.is_terminal() {
+            return Err(DomainError::invalid(format!(
+                "dispatch {} is {}, so it cannot be routed",
+                self.id,
+                self.state.as_str()
+            )));
+        }
+        self.route = Some(route);
+        Ok(())
     }
 
     fn require_settled(&self, verb: &str) -> Result<(), DomainError> {

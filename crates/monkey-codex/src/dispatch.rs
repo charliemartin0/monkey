@@ -254,7 +254,8 @@ impl Run {
         let session = uuid::Uuid::new_v4().to_string();
         let (outbox, inbox) = mpsc::channel();
 
-        let mut args = base_args(&config.model);
+        let model = request.model_override().unwrap_or(config.model.as_str());
+        let mut args = base_args(model);
         args.push("--output-schema".to_string());
         args.push(schema_path.to_string_lossy().to_string());
         args.push("-".to_string());

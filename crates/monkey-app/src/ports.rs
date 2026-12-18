@@ -218,6 +218,14 @@ impl std::fmt::Display for EngineKind {
     }
 }
 
+impl DispatchRequest<'_> {
+    /// The routed model to pass to the engine, when routing chose one. `None`
+    /// leaves the engine's configured default in place.
+    pub fn model_override(&self) -> Option<&str> {
+        self.dispatch.route().and_then(|route| route.model())
+    }
+}
+
 /// What an engine can actually do, declared by its adapter. The window gates
 /// controls on these; nothing promises omp's shape for another engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

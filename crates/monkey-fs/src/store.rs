@@ -50,7 +50,7 @@ use monkey_domain::{
 
 use crate::dto::{
     self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DispatchDto, EntryDto, IssueDto,
-    PlanDto, ProjectDto, ProposalDto, RoutineDto, ThreadFile,
+    PlanDto, ProjectDto, ProposalDto, RouteRecordDto, RoutineDto, ThreadFile,
 };
 
 pub struct FsStore {
@@ -1152,6 +1152,23 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         }
     };
     let issue = dto.issue.as_deref().map(id).transpose()?;
+    let route = match &dto.route {
+        Some(route) => Some(
+            monkey_domain::RouteRecord::new(
+                route.model.clone(),
+                route.reason.clone(),
+                monkey_domain::RouteBackend::parse(&route.backend).ok_or_else(|| {
+                    StoreError::Invalid {
+                        what: "dispatch",
+                        why: format!("unknown route backend {:?}", route.backend),
+                    }
+                })?,
+                route.degraded.clone(),
+            )
+            .map_err(invalid)?,
+        ),
+        None => None,
+    };
     Dispatch::restore(
         id(&dto.id)?,
         id(&dto.bot)?,
@@ -1169,6 +1186,7 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
     )
     .map_err(invalid)?
     .with_issue(issue)
+    .with_route(route)
     .with_landing(dto.applied, pull)
     .map_err(invalid)
 }
@@ -1203,6 +1221,12 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
         applied: dispatch.applied(),
         pull_url: dispatch.pull().map(|pull| pull.url().to_string()),
         pull_number: dispatch.pull().map(|pull| pull.number()),
+        route: dispatch.route().map(|route| RouteRecordDto {
+            model: route.model().map(str::to_string),
+            reason: route.reason().to_string(),
+            backend: route.backend().as_str().to_string(),
+            degraded: route.degraded().map(str::to_string),
+        }),
     }
 }
 

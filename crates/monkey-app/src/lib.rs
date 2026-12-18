@@ -8,11 +8,18 @@ pub mod prompt;
 pub mod prs;
 pub mod pulls;
 pub mod release;
+pub mod route;
 pub mod tail;
 pub mod use_cases;
 
 pub use avatar::{AVATAR_BRIEF, AvatarGeneration, avatar_prompt, generate_avatar};
 pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
+pub use monkey_domain::{RouteBackend, RouteRecord};
+pub use route::{
+    Budget, BudgetError, DEFAULT_RESERVE_PCT, DEFAULT_SPEND_DOWN_HOURS, ModelCandidate,
+    QuotaProvider, RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, RulesRouter,
+    WorkClass, route_by_rules,
+};
 pub use ports::{
     AskDraft, AskKind, BotRules, CatchUp, ChangedPath, CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead,
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,

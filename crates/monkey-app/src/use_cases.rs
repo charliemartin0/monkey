@@ -10,15 +10,19 @@ use std::time::{Duration, Instant};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
     DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssueStatus, Part,
-    Plan, Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
+    Plan, Project, Proposal, ProposalState, Role, RouteBackend, RouteRecord, Routine, SessionId,
+    Thread, Timestamp,
 };
 use sha2::{Digest, Sha256};
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineEvent, Landing, LandingError, ProjectStore, RosterEntry, SessionRequest, StoreError,
-    ThreadRef, UseCaseError,
+    EngineCapabilities, EngineEvent, Landing, LandingError, ProjectStore, RosterEntry,
+    SessionRequest, StoreError, ThreadRef, UseCaseError,
+};
+use crate::route::{
+    QuotaProvider, RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, WorkClass,
 };
 use crate::prompt;
 use crate::tail;
@@ -1524,6 +1528,80 @@ const DISPATCH_TICK: Duration = Duration::from_secs(1);
 pub struct Created {
     pub dispatch: Dispatch,
     pub run: Option<Arc<dyn DispatchRun>>,
+}
+
+/// What routing one dispatch needs: the policy read from `[route]`, the rules
+/// router, the quota provider and the capabilities the configured engine reported.
+pub struct DispatchRouting<'a> {
+    pub clock: &'a dyn Clock,
+    pub router: &'a dyn Router,
+    pub policy: &'a RoutePolicy,
+    pub quota: &'a dyn QuotaProvider,
+    pub capabilities: EngineCapabilities,
+}
+
+/// Routes one queued dispatch before the engine is spawned, recording the
+/// decision on the dispatch and persisting it so a failed spawn still shows why.
+/// A disabled policy is a no-op; every provider or configuration problem
+/// degrades to the engine default with a recorded reason.
+pub fn route_dispatch(
+    store: &dyn ProjectStore,
+    dispatch: &mut Dispatch,
+    routing: &DispatchRouting<'_>,
+) -> Result<(), UseCaseError> {
+    let policy = routing.policy;
+    if !policy.enabled {
+        return Ok(());
+    }
+    let decision = if policy.backend != RouteBackend::Rules {
+        RouteDecision::leave_default(
+            format!(
+                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
+                policy.backend.as_str()
+            ),
+            "backend_unavailable",
+        )
+    } else if policy.mode != RouteMode::Subscription {
+        RouteDecision::leave_default(
+            format!(
+                "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
+                policy.mode.as_str()
+            ),
+            "mode_unavailable",
+        )
+    } else {
+        let (budget, budget_error) = match routing.quota.read_quotas() {
+            Ok(budget) => (Some(budget), None),
+            Err(error) => (None, Some(error)),
+        };
+        let excerpt: String = dispatch.assignment().chars().take(2000).collect();
+        let request = RouteRequest {
+            work: WorkClass::Dispatch,
+            instruction: &excerpt,
+            context_tokens: None,
+            capabilities: routing.capabilities,
+            models: &policy.models,
+            budget: budget.as_ref(),
+            budget_error: budget_error.as_ref(),
+            reserve_pct: policy.reserve_pct,
+            spend_down_hours: policy.spend_down_hours,
+            now: routing.clock.now(),
+            default_model: policy.default_model.as_deref(),
+        };
+        routing.router.route(&request)
+    };
+    let record = decision.into_record().unwrap_or_else(|error| {
+        RouteRecord::new(
+            None,
+            format!("route_failed: {error}"),
+            RouteBackend::Rules,
+            Some("route_failed".to_string()),
+        )
+        .expect("a route failure record always has a reason")
+    });
+    dispatch.record_route(record)?;
+    store.save_dispatch(dispatch)?;
+    Ok(())
 }
 
 /// Files a dispatch and hands it to the engine.
