@@ -3,6 +3,7 @@
 //! No filesystem, no HTTP, no clock of its own: everything outside this crate is
 //! a port.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ use crate::tail;
 /// How long one turn may take, asks and tool calls included, before monkeyd
 /// files it as interrupted instead of leaving the person waiting forever.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// How long one automatic parent-answer turn may take. It is a background
+/// answer, not the person waiting: short enough that a stuck parent escalates
+/// instead of parking the question forever.
+pub const PARENT_ANSWER_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// How long a turn waits on the engine in one go. A wake-up with nothing to fold
 /// is what refreshes a live read during a silent stretch (a tool running, a
@@ -499,7 +505,16 @@ pub fn take_turn_within(
     text: &str,
     timeout: Duration,
 ) -> Result<Turn, UseCaseError> {
-    drive_turn(store, engine, clock, None, None, bot, thread, text, timeout)
+    drive_turn(
+        store,
+        engine,
+        clock,
+        bot,
+        thread,
+        text,
+        timeout,
+        TurnMode::Person,
+    )
 }
 
 /// [`take_turn`], reporting the turn while it runs: the daemon polls the same
@@ -517,12 +532,11 @@ pub fn take_turn_live(
         store,
         engine,
         clock,
-        Some(live),
-        None,
         bot,
         thread,
         text,
         TURN_TIMEOUT,
+        TurnMode::Live { live, routing: None },
     )
 }
 
@@ -544,13 +558,59 @@ pub fn take_turn_live_routed(
         store,
         engine,
         clock,
-        Some(live),
-        Some(routing),
         bot,
         thread,
         text,
         TURN_TIMEOUT,
+        TurnMode::Live {
+            live,
+            routing: Some(routing),
+        },
     )
+}
+
+/// How one turn is run: a person's turn, a live turn, or an automatic
+/// parent-answer turn that a routine wake owns and that stops at an ask rather
+/// than waiting for a person who is not in this loop.
+#[derive(Clone, Copy)]
+enum TurnMode<'a> {
+    Person,
+    Live {
+        live: &'a Live,
+        routing: Option<&'a SessionRouting>,
+    },
+    ParentAnswer {
+        live: Option<&'a Live>,
+        routing: Option<&'a SessionRouting>,
+    },
+}
+
+impl TurnMode<'_> {
+    fn live(&self) -> Option<&Live> {
+        match self {
+            TurnMode::Person => None,
+            TurnMode::Live { live, .. } => Some(live),
+            TurnMode::ParentAnswer { live, .. } => *live,
+        }
+    }
+
+    fn routing(&self) -> Option<&SessionRouting> {
+        match self {
+            TurnMode::Person => None,
+            TurnMode::Live { routing, .. } | TurnMode::ParentAnswer { routing, .. } => *routing,
+        }
+    }
+
+    fn role(&self) -> Role {
+        match self {
+            TurnMode::ParentAnswer { .. } => Role::Routine,
+            _ => Role::Person,
+        }
+    }
+
+    fn stop_on_ask(&self) -> bool {
+        matches!(self, TurnMode::ParentAnswer { .. })
+    }
 }
 
 /// One turn, with somewhere to report it while it runs.
@@ -559,12 +619,11 @@ fn drive_turn(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
     clock: &dyn Clock,
-    live: Option<&Live>,
-    routing: Option<&SessionRouting>,
     bot_id: &str,
     thread_id: &str,
     text: &str,
     timeout: Duration,
+    mode: TurnMode<'_>,
 ) -> Result<Turn, UseCaseError> {
     let bot = store.bot(&Id::parse(bot_id)?)?;
     let id = bot.id().clone();
@@ -576,15 +635,16 @@ fn drive_turn(
         },
         other => other,
     })?;
-    let route = match routing {
+    let route = match mode.routing() {
         Some(routing) => route_thread_session(&stored, text, routing, clock)?,
         None => None,
     };
+    let live = mode.live();
 
     // The turn's start names every entry this turn writes: the live block's
     // message id carries it, so a store entry and its block can be one row.
     let started = clock.now();
-    let message = Entry::new(new_id(clock)?, started, Role::Person, text)?;
+    let message = Entry::new(new_id(clock)?, started, mode.role(), text)?;
     store.append_entry(&id, &thread, &message)?;
 
     let thread = store.thread(&id, &thread)?;
@@ -620,6 +680,7 @@ fn drive_turn(
     let mut cost = None;
     let mut answer: Option<Entry> = None;
     let mut finished = false;
+    let mut stopped_on_ask = false;
 
     while !finished {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -706,7 +767,25 @@ fn drive_turn(
                     draft.detail,
                     draft.options,
                 )?;
+                if mode.stop_on_ask() {
+                    asks.push(ask);
+                    stopped_on_ask = true;
+                    break;
+                }
                 store.save_ask(&id, thread.id(), &ask)?;
+                if !bot.is_root()
+                    && let Some((parent_bot, parent_thread)) =
+                        parent_conversation(store, &bot, &thread)?
+                {
+                    record_child_question_to_parent(
+                        store,
+                        clock,
+                        thread.id(),
+                        &parent_bot,
+                        &parent_thread,
+                        &ask,
+                    )?;
+                }
                 asks.push(ask);
             }
             EngineEvent::Settled => {
@@ -733,8 +812,17 @@ fn drive_turn(
         refreshed(live, session.as_ref(), &id, thread.id(), &mut last_refresh);
     }
 
+    if stopped_on_ask {
+        session.park();
+    }
     let answer = match answer {
         Some(answer) => answer,
+        None if stopped_on_ask => Entry::new(
+            new_id(clock)?,
+            clock.now(),
+            Role::System,
+            "the parent asked a question back",
+        )?,
         None => interrupted(
             store,
             clock,
@@ -930,6 +1018,7 @@ pub fn decline_ask(
 
 fn is_status_ask(ask: &Ask) -> bool {
     ask.id().as_str().starts_with("home-issue-")
+        || ask.id().as_str().starts_with("child-escalation-")
         || ask
             .detail()
             .is_some_and(|detail| detail.lines().any(|line| line.starts_with("watch:")))
@@ -973,10 +1062,16 @@ pub struct OpenAsk {
     pub ask: Ask,
 }
 
-/// Every ask still waiting for the person, across every bot and thread.
+/// Every person-addressed ask still waiting, across the root conversation.
+/// An ask filed in a child bot's conversation is addressed to its parent, not
+/// the person: it reaches this list only after the parent cannot resolve it
+/// and the daemon files an escalation ask in the root thread.
 pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError> {
     let mut open = Vec::new();
     for named in store.threads()? {
+        if !store.bot(&named.bot)?.is_root() {
+            continue;
+        }
         for ask in store.asks(&named.bot, &named.thread)? {
             if ask.resolution().is_open() {
                 open.push(OpenAsk {
@@ -2109,8 +2204,10 @@ pub fn drive_dispatch(
 }
 
 /// What every terminal dispatch owes its handing conversation: a durable
-/// parent report, and for a settled one the questions a person must decide.
-/// Runs again at boot through reconciliation and does not write twice.
+/// parent report. A settled dispatch's questions are read from that report as
+/// child questions and answered by the parent first; only a question the
+/// parent cannot answer is escalated to the person. Runs again at boot through
+/// reconciliation and does not write twice.
 fn finish_terminal_dispatch(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
@@ -2120,9 +2217,6 @@ fn finish_terminal_dispatch(
         return Ok(());
     }
     report_dispatch_terminal(store, clock, dispatch)?;
-    if dispatch.state() == DispatchState::Settled {
-        questions_become_asks(store, clock, dispatch)?;
-    }
     record_what_it_did(store, clock, dispatch)?;
     Ok(())
 }
@@ -2292,6 +2386,531 @@ pub fn report_from_thread(
     Ok(entry)
 }
 
+/// A question a child bot asked its parent, read from the durable parent-report
+/// entries in the parent's thread. No separate question record exists: the
+/// dispatch result's typed questions, a stuck report, and an ask filed in a
+/// child conversation all become durable parent-report entries first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildQuestion {
+    /// A stable id derived from the report entry and question, so one question
+    /// is attempted at most once across retries and restarts.
+    pub id: Id,
+    pub parent_bot: Id,
+    /// The parent thread the durable report entry lives in.
+    pub parent_thread: Id,
+    /// The bot that asked the question.
+    pub origin_bot: Id,
+    /// The dispatch that carried the question, when one did.
+    pub dispatch: Option<Id>,
+    /// The child conversation the question came from, when one did.
+    pub thread: Option<Id>,
+    pub question: String,
+}
+
+/// Every child question recorded in one parent thread, oldest first.
+pub fn child_questions_in_thread(
+    store: &dyn ProjectStore,
+    parent_bot: &Id,
+    parent_thread: &Id,
+) -> Result<Vec<ChildQuestion>, UseCaseError> {
+    let record = store.thread(parent_bot, parent_thread)?;
+    let named = store.threads()?;
+    let mut out = Vec::new();
+    for entry in record.entries() {
+        if entry.role() != Role::Routine {
+            continue;
+        }
+        if let Some(result) = entry.dispatch_result() {
+            let Some(work) = entry.work() else {
+                continue;
+            };
+            let Ok(dispatch) = store.dispatch(work) else {
+                continue;
+            };
+            for (index, question) in result.questions().iter().enumerate() {
+                let question = question.trim();
+                if question.is_empty() {
+                    continue;
+                }
+                let id = derived_id(
+                    "child-question",
+                    &[
+                        parent_bot.as_str(),
+                        parent_thread.as_str(),
+                        entry.id().as_str(),
+                        &index.to_string(),
+                        question,
+                    ],
+                )?;
+                out.push(ChildQuestion {
+                    id,
+                    parent_bot: parent_bot.clone(),
+                    parent_thread: parent_thread.clone(),
+                    origin_bot: dispatch.bot().clone(),
+                    dispatch: Some(dispatch.id().clone()),
+                    thread: None,
+                    question: question.to_string(),
+                });
+            }
+            continue;
+        }
+        let state = entry.work_state();
+        if state != Some("stuck") && state != Some("question") {
+            continue;
+        }
+        let Some(work) = entry.work() else {
+            continue;
+        };
+        let question = entry.text().trim().to_string();
+        if question.is_empty() {
+            continue;
+        }
+        let (origin_bot, dispatch, child_thread) = match store.dispatch(work) {
+            Ok(dispatch) if state == Some("stuck") => {
+                (dispatch.bot().clone(), Some(dispatch.id().clone()), None)
+            }
+            _ => {
+                let Some(child) = named.iter().find(|known| known.thread == *work) else {
+                    continue;
+                };
+                (child.bot.clone(), None, Some(child.thread.clone()))
+            }
+        };
+        let index = if dispatch.is_some() { "stuck" } else { "question" };
+        let id = derived_id(
+            "child-question",
+            &[
+                parent_bot.as_str(),
+                parent_thread.as_str(),
+                entry.id().as_str(),
+                index,
+                &question,
+            ],
+        )?;
+        out.push(ChildQuestion {
+            id,
+            parent_bot: parent_bot.clone(),
+            parent_thread: parent_thread.clone(),
+            origin_bot,
+            dispatch,
+            thread: child_thread,
+            question,
+        });
+    }
+    Ok(out)
+}
+
+/// Every child question recorded in the store's parent threads.
+pub fn all_child_questions(store: &dyn ProjectStore) -> Result<Vec<ChildQuestion>, UseCaseError> {
+    let mut out = Vec::new();
+    for named in store.threads()? {
+        out.extend(child_questions_in_thread(
+            store,
+            &named.bot,
+            &named.thread,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Child questions with no parent-answer attempt on disk yet. The attempt
+/// marker is the once-only gate; a question that has one is never attempted a
+/// second time, including after a restart.
+pub fn pending_child_questions(
+    store: &dyn ProjectStore,
+) -> Result<Vec<ChildQuestion>, UseCaseError> {
+    let mut out = Vec::new();
+    for question in all_child_questions(store)? {
+        let attempt = parent_attempt_id(&question.id)?;
+        let record = store.thread(&question.parent_bot, &question.parent_thread)?;
+        if !record.entries().iter().any(|entry| entry.id() == &attempt) {
+            out.push(question);
+        }
+    }
+    Ok(out)
+}
+
+fn parent_attempt_id(question: &Id) -> Result<Id, DomainError> {
+    derived_id("child-answer", &[question.as_str(), "attempt"])
+}
+
+fn parent_outcome_id(question: &Id, state: &str) -> Result<Id, DomainError> {
+    derived_id("child-answer", &[question.as_str(), state])
+}
+
+/// A hard cap on concurrent parent turns: at most one per parent bot. Keyed by
+/// the parent bot id; the daemon slot table and the use-case tests share it.
+#[derive(Default)]
+pub struct ParentSlots {
+    active: Mutex<HashSet<Id>>,
+}
+
+impl ParentSlots {
+    pub fn new() -> ParentSlots {
+        ParentSlots::default()
+    }
+
+    /// Enters a parent's turn when no other turn for that parent is running.
+    pub fn try_enter(&self, parent: &Id) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(parent.clone())
+    }
+
+    pub fn leave(&self, parent: &Id) {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(parent);
+    }
+
+    pub fn busy(&self, parent: &Id) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(parent)
+    }
+}
+
+/// What the one automatic parent-answer attempt produced.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParentAnswer {
+    /// The parent answered in its own thread; no person-facing ask was filed.
+    Answered(Entry),
+    /// The parent could not answer (it asked back or its turn failed/timed
+    /// out); one escalation ask is filed to the person with the attempt attached.
+    Escalated { ask: Ask, reason: String },
+    /// The question already had its one attempt; nothing was called.
+    AlreadyAttempted,
+}
+
+/// Runs at most one automatic parent-answer attempt for a question without
+/// holding a parent slot across a busy parent. This is the app-level entry the
+/// tests use; the daemon worker also uses [`ParentSlots`] around
+/// [`answer_child_question`].
+#[allow(clippy::too_many_arguments)]
+pub fn answer_child_question_once(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: Option<&Live>,
+    routing: Option<&SessionRouting>,
+    slots: &ParentSlots,
+    question: &ChildQuestion,
+    timeout: Duration,
+) -> Result<Option<ParentAnswer>, UseCaseError> {
+    if !slots.try_enter(&question.parent_bot) {
+        return Ok(None);
+    }
+    let result = answer_child_question(store, engine, clock, live, routing, question, timeout);
+    slots.leave(&question.parent_bot);
+    match result? {
+        ParentAnswer::AlreadyAttempted => Ok(None),
+        other => Ok(Some(other)),
+    }
+}
+
+/// The one automatic attempt to answer a child question from the parent's own
+/// context. It claims a durable attempt marker before opening the engine, so a
+/// second caller — concurrent or after a restart — returns
+/// [`ParentAnswer::AlreadyAttempted`] and opens no session. If the parent turn
+/// asks back, fails, or times out, the question escalates as an ask to the
+/// person with the parent's attempt attached; there is no retry loop.
+pub fn answer_child_question(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: Option<&Live>,
+    routing: Option<&SessionRouting>,
+    question: &ChildQuestion,
+    timeout: Duration,
+) -> Result<ParentAnswer, UseCaseError> {
+    let attempt = Entry::new(
+        parent_attempt_id(&question.id)?,
+        clock.now(),
+        Role::System,
+        format!("parent answer attempted for child question {}", question.id),
+    )?
+    .with_work(Some(question.id.clone()))
+    .with_work_state(Some("parent-attempt".to_string()));
+    if !store.append_entry_once(&question.parent_bot, &question.parent_thread, &attempt)? {
+        return Ok(ParentAnswer::AlreadyAttempted);
+    }
+    let parent = store.bot(&question.parent_bot)?;
+    let answer_thread = main_thread_for(store, &parent, &question.parent_thread)?;
+    let text = child_question_prompt(store, question)?;
+    let outcome = drive_turn(
+        store,
+        engine,
+        clock,
+        parent.id().as_str(),
+        answer_thread.as_str(),
+        &text,
+        timeout,
+        TurnMode::ParentAnswer { live, routing },
+    );
+    match outcome {
+        Ok(turn) => {
+            if !turn.asks.is_empty() {
+                let asked = turn
+                    .asks
+                    .iter()
+                    .map(|ask| ask_question_text(ask))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let reason = format!("the parent asked a question back: {asked}");
+                let ask = escalate_child_question(store, clock, question, &reason)?;
+                record_parent_outcome(store, clock, question, "parent-escalated", &reason)?;
+                Ok(ParentAnswer::Escalated { ask, reason })
+            } else if turn.answer.role() == Role::Captain {
+                let answer = format!("answered: {}", turn.answer.text());
+                record_parent_outcome(store, clock, question, "parent-answered", &answer)?;
+                Ok(ParentAnswer::Answered(turn.answer))
+            } else {
+                let reason = turn.answer.text().trim().to_string();
+                let attempt = format!("the parent could not answer: {reason}");
+                let ask = escalate_child_question(store, clock, question, &attempt)?;
+                record_parent_outcome(store, clock, question, "parent-escalated", &attempt)?;
+                Ok(ParentAnswer::Escalated { ask, reason })
+            }
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            let attempt = format!("the parent turn failed: {reason}");
+            let ask = escalate_child_question(store, clock, question, &attempt)?;
+            let _ = record_parent_outcome(store, clock, question, "parent-escalated", &attempt);
+            Ok(ParentAnswer::Escalated { ask, reason })
+        }
+    }
+}
+
+/// Reconciles an attempt a previous daemon left without an outcome: the
+/// question escalates with the interruption reason instead of retrying.
+pub fn reconcile_parent_answers(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+) -> Result<usize, UseCaseError> {
+    let mut escalated = 0;
+    for question in all_child_questions(store)? {
+        let attempt = parent_attempt_id(&question.id)?;
+        let answered = parent_outcome_id(&question.id, "parent-answered")?;
+        let escalated_id = parent_outcome_id(&question.id, "parent-escalated")?;
+        let record = store.thread(&question.parent_bot, &question.parent_thread)?;
+        let attempted = record.entries().iter().any(|entry| entry.id() == &attempt);
+        let settled = record
+            .entries()
+            .iter()
+            .any(|entry| entry.id() == &answered || entry.id() == &escalated_id);
+        if !attempted || settled {
+            continue;
+        }
+        let reason = "the parent answer attempt was interrupted before it settled";
+        escalate_child_question(store, clock, &question, reason)?;
+        record_parent_outcome(store, clock, &question, "parent-escalated", reason)?;
+        escalated += 1;
+    }
+    Ok(escalated)
+}
+
+fn record_parent_outcome(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    question: &ChildQuestion,
+    state: &str,
+    text: &str,
+) -> Result<(), UseCaseError> {
+    let entry = Entry::new(
+        parent_outcome_id(&question.id, state)?,
+        clock.now(),
+        Role::System,
+        format!("child question {} {state}: {text}", question.id),
+    )?
+    .with_work(Some(question.id.clone()))
+    .with_work_state(Some(state.to_string()));
+    store.append_entry_once(&question.parent_bot, &question.parent_thread, &entry)?;
+    Ok(())
+}
+
+fn escalate_child_question(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    question: &ChildQuestion,
+    attempt: &str,
+) -> Result<Ask, UseCaseError> {
+    let (bot, thread) = match root_thread(store)? {
+        Some(root) => root,
+        None => (question.parent_bot.clone(), question.parent_thread.clone()),
+    };
+    let id = derived_id("child-escalation", &[question.id.as_str()])?;
+    if let Some(existing) = store
+        .asks(&bot, &thread)?
+        .into_iter()
+        .find(|ask| ask.id() == &id)
+    {
+        return Ok(existing);
+    }
+    let mut detail = question.question.trim().to_string();
+    if let Some(dispatch) = &question.dispatch {
+        detail.push_str(&format!("\n\nDispatch: {dispatch}"));
+    }
+    detail.push_str(&format!("\nBot: {}", question.origin_bot));
+    if let Some(child_thread) = &question.thread {
+        detail.push_str(&format!("\nThread: {child_thread}"));
+    }
+    detail.push_str(&format!("\nParent attempt: {}", attempt.trim()));
+    let ask = Ask::new(
+        id,
+        clock.now(),
+        first_line(&question.question),
+        Some(detail),
+        Vec::new(),
+    )?;
+    store.save_ask(&bot, &thread, &ask)?;
+    Ok(ask)
+}
+
+fn child_question_prompt(
+    store: &dyn ProjectStore,
+    question: &ChildQuestion,
+) -> Result<String, UseCaseError> {
+    let origin = store
+        .bot(&question.origin_bot)
+        .map(|bot| format!("{} ({})", bot.name(), bot.id()))
+        .unwrap_or_else(|_| question.origin_bot.to_string());
+    let mut text = String::from(
+        "A child bot is waiting on this question. Answer it from your own context and tools when you can; if only the person can decide, raise an ask and it will be escalated to the person.",
+    );
+    text.push_str(&format!("\n\nChild bot: {origin}"));
+    if let Some(dispatch_id) = &question.dispatch {
+        match store.dispatch(dispatch_id) {
+            Ok(dispatch) => {
+                text.push_str(&format!(
+                    "\nDispatch: {} ({})\nAssignment: {}",
+                    dispatch.id(),
+                    dispatch.state().as_str(),
+                    dispatch.assignment()
+                ));
+                if let Some(result) = dispatch.result() {
+                    text.push_str(&format!("\nDispatch summary: {}", result.summary()));
+                    if !result.findings().is_empty() {
+                        text.push_str(&format!("\nFindings: {}", result.findings().join("; ")));
+                    }
+                }
+            }
+            Err(_) => text.push_str(&format!("\nDispatch: {dispatch_id}")),
+        }
+    }
+    if let Some(thread) = &question.thread {
+        text.push_str(&format!("\nChild thread: {thread}"));
+    }
+    text.push_str(&format!("\nQuestion: {}", question.question.trim()));
+    Ok(text)
+}
+
+fn ask_question_text(ask: &Ask) -> String {
+    let mut text = ask.title().trim().to_string();
+    if let Some(detail) = ask.detail()
+        && !detail.trim().is_empty()
+    {
+        text.push_str("\n\n");
+        text.push_str(detail.trim());
+    }
+    if !ask.options().is_empty() {
+        text.push_str("\nOptions: ");
+        text.push_str(&ask.options().join(" | "));
+    }
+    text
+}
+
+/// Files a child conversation's question into its parent thread as a durable
+/// parent-report entry, reusing the same shape as dispatch reports. The child's
+/// own thread and ask stay where they are; the parent is the one addressed.
+fn record_child_question_to_parent(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    child_thread: &Id,
+    parent_bot: &Id,
+    parent_thread: &Id,
+    ask: &Ask,
+) -> Result<Entry, UseCaseError> {
+    let question = ask_question_text(ask);
+    let id = derived_id(
+        "child-report",
+        &[
+            child_thread.as_str(),
+            ask.id().as_str(),
+            question.as_str(),
+        ],
+    )?;
+    let entry = Entry::new(id, clock.now(), Role::Routine, question)?
+        .with_work(Some(child_thread.clone()))
+        .with_work_state(Some("question".to_string()));
+    store.append_entry_once(parent_bot, parent_thread, &entry)?;
+    Ok(entry)
+}
+
+/// Where a child bot asks its parent: a project bot's parent is the root bot;
+/// a specialist's parent is the project's bot when the thread runs in a
+/// project, else the root bot. Root has no parent.
+fn parent_conversation(
+    store: &dyn ProjectStore,
+    bot: &Bot,
+    thread: &Thread,
+) -> Result<Option<(Id, Id)>, UseCaseError> {
+    match bot.kind() {
+        BotKind::Root => Ok(None),
+        BotKind::Project => Ok(root_thread(store)?),
+        BotKind::Specialist => {
+            if let Some(project_id) = thread.project() {
+                let project = store.project(project_id)?;
+                let parent_bot = project.default_bot().clone();
+                let parent_thread = store
+                    .roster(project_id)?
+                    .into_iter()
+                    .find(|entry| entry.bot == parent_bot)
+                    .map(|entry| entry.thread)
+                    .or_else(|| {
+                        store
+                            .threads()
+                            .ok()?
+                            .into_iter()
+                            .find(|known| {
+                                known.bot == parent_bot
+                                    && known.project.as_ref() == Some(project_id)
+                            })
+                            .map(|known| known.thread)
+                    });
+                if let Some(parent_thread) = parent_thread {
+                    return Ok(Some((parent_bot, parent_thread)));
+                }
+            }
+            Ok(root_thread(store)?)
+        }
+    }
+}
+
+/// The parent's main thread: the root conversation for the root bot, else the
+/// bot's first thread. Falls back to the parent thread the report landed in
+/// when the bot has no other thread record.
+fn main_thread_for(
+    store: &dyn ProjectStore,
+    bot: &Bot,
+    fallback: &Id,
+) -> Result<Id, UseCaseError> {
+    if bot.is_root() {
+        if let Some((_, thread)) = root_thread(store)? {
+            return Ok(thread);
+        }
+        return Ok(fallback.clone());
+    }
+    let named = store.threads()?;
+    if let Some(found) = named.into_iter().find(|known| known.bot == *bot.id()) {
+        return Ok(found.thread);
+    }
+    Ok(fallback.clone())
+}
+
 /// Appends what a linked dispatch did onto its issue. A second call for the
 /// same dispatch does not append a second comment.
 fn record_what_it_did(
@@ -2347,83 +2966,6 @@ pub fn reconcile_dispatches(store: &dyn ProjectStore) -> Result<usize, UseCaseEr
         filed += 1;
     }
     Ok(filed)
-}
-
-/// Turns what a settled dispatch needed a person for into asks in the root
-/// bot's thread, so what needs the person is always in the root conversation.
-/// An older store with no root thread falls back to the handing conversation,
-/// else the executing bot's own thread. Ids are derived from the dispatch and
-/// question index, so a restart or a retry never duplicates an ask or
-/// overwrites its answer, and unrelated dispatches asking the same text keep
-/// their own asks.
-pub fn questions_become_asks(
-    store: &dyn ProjectStore,
-    clock: &dyn Clock,
-    dispatch: &Dispatch,
-) -> Result<usize, UseCaseError> {
-    let Some(result) = dispatch.result() else {
-        return Ok(0);
-    };
-    let questions = result.questions();
-    if questions.is_empty() {
-        return Ok(0);
-    }
-    let (bot, thread) = asking_thread(store, clock, dispatch)?;
-    let known: Vec<Id> = store
-        .asks(&bot, &thread)?
-        .into_iter()
-        .map(|ask| ask.id().clone())
-        .collect();
-    let mut created = 0;
-    for (index, question) in questions.iter().enumerate() {
-        let id = ask_id(dispatch, index)?;
-        if known.contains(&id) {
-            continue;
-        }
-        let detail = if store.bot(&bot)?.is_root() {
-            format!("{question}\n\nDispatch: {}\nBot: {}", dispatch.id(), dispatch.bot())
-        } else {
-            question.clone()
-        };
-        let ask = Ask::new(
-            id,
-            clock.now(),
-            first_line(question),
-            Some(detail),
-            Vec::new(),
-        )?;
-        store.save_ask(&bot, &thread, &ask)?;
-        created += 1;
-    }
-    Ok(created)
-}
-
-fn ask_id(dispatch: &Dispatch, index: usize) -> Result<Id, DomainError> {
-    derived_id(
-        "dispatch-ask",
-        &[
-            dispatch.id().as_str(),
-            &index.to_string(),
-        ],
-    )
-}
-
-/// Where a dispatch's question is asked: the root bot's thread (the root
-/// conversation, no project) when the store has one; otherwise the handing
-/// conversation, else the executing bot's own thread fallback.
-fn asking_thread(
-    store: &dyn ProjectStore,
-    clock: &dyn Clock,
-    dispatch: &Dispatch,
-) -> Result<(Id, Id), UseCaseError> {
-    if let Some(root) = root_thread(store)? {
-        return Ok(root);
-    }
-    if let Some((bot, thread)) = handing_thread(store, dispatch)? {
-        return Ok((bot, thread));
-    }
-    let thread = executing_thread(store, clock, dispatch)?;
-    Ok((dispatch.bot().clone(), thread))
 }
 
 fn root_thread(store: &dyn ProjectStore) -> Result<Option<(Id, Id)>, UseCaseError> {

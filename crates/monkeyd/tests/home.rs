@@ -283,6 +283,23 @@ fn get(api: &Api, path: &str) -> Value {
     value
 }
 
+/// Polls the child's own ask list until its ask is open.
+fn until_project_asks(api: &Api, project: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, value) = call(api, "GET", &format!("/projects/{project}/asks"), "");
+        assert_eq!(status, 200, "{value}");
+        if value["open"] == 1 {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the project's ask list never opened an ask: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Polls home until `done` holds, so a test never races the turn it started.
 fn until(api: &Api, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -434,7 +451,10 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
     let tmp = TempDir::new().unwrap();
     let fixture = fixture(&tmp);
 
-    // The turn asks mid-way, as a real engine does; answer it in place.
+    // The turn asks mid-way, as a real engine does. Contract update
+    // (2026-12-18): an ask filed in a child bot's conversation is addressed to
+    // its parent, so it stays out of Home's person-facing list; the child's own
+    // ask still lives in its thread and can be answered there.
     let api = Arc::clone(&fixture.api);
     let project = fixture.project.clone();
     let thread = fixture.thread.clone();
@@ -445,14 +465,19 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
             body: json!({ "text": "hello" }).to_string(),
         })
     });
-    let home = until(&fixture.api, |home| {
-        !home["needs"]["asks"].as_array().unwrap().is_empty()
-    });
-    let ask = home["needs"]["asks"][0]["id"].as_str().unwrap().to_string();
+    let listed = until_project_asks(&fixture.api, &fixture.project);
+    assert!(
+        get(&fixture.api, "/home")["needs"]["asks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a child conversation ask does not surface to the person before its parent tries"
+    );
+    let ask = listed["asks"][0]["id"].as_str().unwrap().to_string();
     let (status, _) = call(
         &fixture.api,
         "POST",
-        &format!("/asks/{ask}/answer"),
+        &format!("/projects/{}/asks/{ask}/answer", fixture.project),
         &json!({ "answer": "main" }).to_string(),
     );
     assert_eq!(status, 200);

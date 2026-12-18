@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use monkey_app::{Clock, ProjectStore, use_cases};
+use monkey_app::{Clock, Engine, Live, ProjectStore, use_cases};
 
 /// How often the scheduler looks for work.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -35,6 +35,85 @@ pub fn run(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) 
 /// Starts the scheduler on its own thread.
 pub fn spawn(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) {
     thread::spawn(move || run(store, clock, tick));
+}
+
+/// How often the daemon looks for child questions with no parent answer yet.
+pub const PARENT_TICK: Duration = Duration::from_millis(500);
+
+/// Runs the parent-answer worker forever. It claims at most one automatic
+/// attempt per child question (the durable attempt marker in the action sees
+/// to that) and keeps at most one parent turn in flight per parent bot.
+/// A failure escalates the question to the person; nothing retries.
+pub fn run_parents(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    engine: Arc<dyn Engine>,
+    live: Arc<Live>,
+    dispatches: Arc<crate::dispatch::Dispatches>,
+    tick: Duration,
+) {
+    let slots = Arc::new(use_cases::ParentSlots::new());
+    loop {
+        match use_cases::pending_child_questions(&*store) {
+            Ok(pending) => {
+                for question in pending {
+                    let parent = question.parent_bot.clone();
+                    if !slots.try_enter(&parent) {
+                        continue;
+                    }
+                    let store = Arc::clone(&store);
+                    let clock = Arc::clone(&clock);
+                    let engine = Arc::clone(&engine);
+                    let live = Arc::clone(&live);
+                    let routing = dispatches.session_routing();
+                    let slots_for = Arc::clone(&slots);
+                    let parent_for = parent.clone();
+                    let spawned = thread::Builder::new()
+                        .name(format!("parent-{parent}"))
+                        .spawn(move || {
+                            match use_cases::answer_child_question(
+                                &*store,
+                                &*engine,
+                                &*clock,
+                                Some(&live),
+                                Some(&routing),
+                                &question,
+                                use_cases::PARENT_ANSWER_TIMEOUT,
+                            ) {
+                                Ok(use_cases::ParentAnswer::Escalated { ask, reason }) => {
+                                    eprintln!(
+                                        "monkeyd: child question escalated as ask {}: {reason}",
+                                        ask.id()
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    eprintln!("monkeyd: parent answer failed: {error}");
+                                }
+                            }
+                            slots_for.leave(&parent_for);
+                        });
+                    if spawned.is_err() {
+                        slots.leave(&parent);
+                    }
+                }
+            }
+            Err(error) => eprintln!("monkeyd: parent answers: {error}"),
+        }
+        thread::sleep(tick);
+    }
+}
+
+/// Starts the parent-answer worker on its own thread.
+pub fn spawn_parents(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    engine: Arc<dyn Engine>,
+    live: Arc<Live>,
+    dispatches: Arc<crate::dispatch::Dispatches>,
+    tick: Duration,
+) {
+    thread::spawn(move || run_parents(store, clock, engine, live, dispatches, tick));
 }
 
 /// How often open linked pull requests are polled while the daemon is up.

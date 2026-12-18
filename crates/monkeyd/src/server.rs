@@ -120,6 +120,11 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         .map_err(|error| ServerError::Engine(error.to_string()))?;
     use_cases::reconcile_dispatch_journals(&*store_port, &*clock)
         .map_err(|error| ServerError::Engine(error.to_string()))?;
+    let orphaned_answers = use_cases::reconcile_parent_answers(&*store_port, &*clock)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
+    if orphaned_answers > 0 {
+        eprintln!("monkeyd: escalated {orphaned_answers} interrupted child question(s)");
+    }
     if interrupted > 0 {
         eprintln!("monkeyd: failed {interrupted} dispatch(es) the last daemon was running");
     }
@@ -152,6 +157,14 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         image: Arc::new(crate::image::Images::new(state_root)),
         github,
     });
+    crate::scheduler::spawn_parents(
+        Arc::clone(&api.store) as Arc<dyn ProjectStore>,
+        Arc::clone(&api.clock),
+        Arc::clone(&api.engine),
+        Arc::clone(&api.live),
+        Arc::clone(&api.dispatches),
+        crate::scheduler::PARENT_TICK,
+    );
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {
         let stream = match connection {
