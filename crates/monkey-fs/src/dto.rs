@@ -1,6 +1,8 @@
 //! On-disk shapes. These are the adapter's own types: domain types never
 //! serialize themselves.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -212,7 +214,7 @@ pub struct DispatchDto {
 
 /// A dispatch's route decision on disk: the chosen model (or none, left to the
 /// engine default), the reason, which backend decided and any degradation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RouteRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -227,6 +229,72 @@ pub struct RouteRecordDto {
     pub abilities_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices_version: Option<String>,
+    /// Jev's top probability when a Choice answer was parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    /// Jev's typed answer evidence when a Choice answer was parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev: Option<JevRecordDto>,
+}
+
+/// The Jev answer evidence stored with a route record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JevRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_noul: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probabilities: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+impl JevRecordDto {
+    pub fn from_domain(record: &monkey_domain::JevRecord) -> JevRecordDto {
+        JevRecordDto {
+            model: record.model().map(str::to_string),
+            choice: record.choice().map(str::to_string),
+            top_probability: record.top_probability(),
+            margin: record.margin(),
+            fits_noul: record.fits_noul(),
+            reported_confidence: record.reported_confidence(),
+            probabilities: record.probabilities().clone(),
+            input_tokens: record.input_tokens(),
+            output_tokens: record.output_tokens(),
+        }
+    }
+
+    pub fn to_domain(&self, what: &'static str) -> Result<monkey_domain::JevRecord, StoreError> {
+        monkey_domain::JevRecord::new(
+            self.model.clone(),
+            self.choice.clone(),
+            self.probabilities.clone(),
+        )
+        .and_then(|record| {
+            record.with_scoring(
+                self.top_probability,
+                self.margin,
+                self.fits_noul,
+                self.reported_confidence,
+            )
+        })
+        .map(|record| record.with_usage(self.input_tokens, self.output_tokens))
+        .map_err(|error| StoreError::Invalid {
+            what,
+            why: error.to_string(),
+        })
+    }
 }
 
 impl RouteRecordDto {
@@ -239,6 +307,8 @@ impl RouteRecordDto {
             degraded: route.degraded().map(str::to_string),
             abilities_version: route.abilities_version().map(str::to_string),
             prices_version: route.prices_version().map(str::to_string),
+            confidence: route.confidence(),
+            jev: route.jev().map(JevRecordDto::from_domain),
         }
     }
 
@@ -259,6 +329,11 @@ impl RouteRecordDto {
             what,
             why: error.to_string(),
         })?;
+        let jev = match &self.jev {
+            Some(jev) => Some(jev.to_domain(what)?),
+            None => None,
+        };
+        let record = record.with_jev(self.confidence, jev);
         let record = match &self.engine {
             Some(engine) => record.with_engine(engine.clone()),
             None => record,

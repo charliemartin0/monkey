@@ -1,11 +1,12 @@
 # Jev compatibility and model routing
 
-Status: **design and research, 2026-12-18**, with **slices 1, 2 and 3
+Status: **design and research, 2026-12-18**, with **slices 1, 2, 3, 4 and 5
 implemented** on 2026-12-18 (Synthetic quota provider, subscription rules on
 dispatch and session open, priced mode over embedded ability/price snapshots,
-opt-in `[route]` read and write, `RouteRecord` on dispatches and thread entries,
-quota view and route preview). No window change (`crates/monkey`), no Jev HTTP
-call yet. The reference snapshot beside this file is
+engine-kind selection, opt-in `[route]` read and write, `RouteRecord` on
+dispatches and thread entries, quota view, route preview, and the Jev System One
+backend with typed questions and degradation). No window change
+(`crates/monkey`). The reference snapshot beside this file is
 `plans/jev-routing.reference.json`; runtime snapshots live in
 `crates/monkey-app/data/`.
 
@@ -1124,7 +1125,7 @@ warnings` green. No merge/ready without Charlie.
 | **2. Session routing, config wire, preview** — **built** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
 | **3. Priced mode + snapshots** — **built** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
 | **4. Engine-kind selection** — **built** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
-| **5. Jev backend** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
+| **5. Jev backend** — **built** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
 | **6. Window/Home reason display (separate Frontend handoff)** | Read `route` from dispatch/thread/config/preview; show “why this model” in dispatch detail/Home and route settings controls if Frontend picks it up | `crates/monkey` (window owner, not this slice) | No product rule in the window; renders daemon-provided route fields |
 
 
@@ -1224,7 +1225,60 @@ still reopens on its prior kind. `[route] enabled = false` remains the default
 and kind selection is inactive while routing is disabled. Resume constraint:
 engine-native history (omp session id, Claude `--resume`, Codex thread id, Grok
 session id) is bound to the kind that created it, so a parked thread never
-switches kind; only new threads and dispatches can. Jev remains slice 5.
+switches kind; only new threads and dispatches can.
+
+Slice 5 status (2026-12-18): the Jev backend is built in `monkey-app`
+(`jev.rs`) and `monkeyd` (`jev.rs`), with `monkey-domain` and `monkey-fs` route
+metadata and `monkeyd` config/wire/preview. The pure `JevPolicy` defaults are
+`jev-1.16.0`, `min_probability = 0.65`, `min_margin = 0.10`,
+`min_fits_noul = 0.70`, `timeout_ms = 2000`, `max_instruction_chars = 2000` and
+at most 8 eligible candidates. `evaluate_with_jev` runs the deterministic rules
+first and asks Jev only when the rules chose a model from at least two eligible
+candidates; it builds one typed System One request containing a `Choice`
+(`route`) over the rules' ranked shortlist (rules choice first; criteria
+descriptions carry engine kind, model, ability + source, subscription burn or
+expected price, subscription eligibility, context limit and quota headroom) and
+a companion `Noul` (`fits`) guard, with a bounded instruction excerpt and
+routing features as state (work class, context tokens, mode, normalized quota
+and candidate features; never whole source, transcript or secrets). Answers are
+validated as typed `Choice`/`Noul`: the choice must be one of the shortlisted
+candidate ids, probabilities must cover the criteria, be finite in `[0, 1]` and
+sum to 1 within `1e-3`, and confidence and noul must be finite in `[0, 1]`.
+Jev only ever refines that shortlist; a choice outside it is
+`jev_invalid_response`. The degradation matrix maps absent `[route.jev]` or a
+missing key to `jev_not_configured`, an insecure/empty/unreadable key to
+`jev_key_rejected`, DNS/TLS/timeout/connection failures to `jev_unreachable`,
+HTTP 401/403 to `jev_auth_rejected`, 400/413/415/422 to `jev_request_rejected`,
+429 to `jev_rate_limited`, 529 to `jev_overloaded`, other 5xx to
+`jev_upstream_error`, malformed JSON or invalid/missing answers to
+`jev_invalid_response`, and low top probability, low top-two margin or uncertain
+`fits` noul to `jev_low_confidence`. Every degradation returns the rules
+decision with the typed reason recorded and the Jev suggestion (choice,
+probability, margin, noul) kept as context, never as the route; when rules leave
+the engine default or only one candidate is eligible Jev is not called. The
+`JevClient` HTTP adapter in `monkeyd/jev.rs` posts JSON to
+`<base_url>/v1/systemone` with the pinned model, the `timeout_ms` request
+timeout and the Jev key from its 0600 file (`jev.key` under the state root) in
+an `Authorization: Bearer` header only; key bytes, bodies and URLs never enter
+logs or error values. `[route.jev]` (`base_url`/`endpoint`, `model`, `key_file`,
+`min_probability`, `timeout_ms`, `max_instruction_chars`) is parsed from
+`config.toml` and persisted through `POST /config/route/settings` (`jev`
+object with #88 merge rules; `invalid_jev_entry` refusals); an absent
+`[route.jev]` table leaves the backend unavailable (`jev_not_configured`).
+`backend = "jev"` is now selectable in settings (the old
+`jev_backend_not_available` / `backend_not_implemented` refusals are gone), and
+`GET /config` reports `route.jev { base_url, model, key_file, key, configured,
+min_probability, timeout_ms, max_instruction_chars }`. `RouteRecord` and route
+JSON carry `confidence` and a `jev` metadata object (`model`, `choice`,
+`top_probability`, `margin`, `fits_noul`, `reported_confidence`,
+`probabilities`, token usage) alongside `degraded`; `POST /route/preview`
+returns the final decision plus `rules` (the rules decision), `confidence` and
+`jev` (`status` `refined`/`degraded`/`skipped`, asked/answered model, choice,
+probabilities, token usage, `degraded` and `notes`). Tests cover the adapter
+against a local HTTP fixture (success refinement, low confidence/margin/noul,
+invalid JSON and choice outside the shortlist, 401/403/400/422/429/529/500,
+timeout, unreachable, missing/insecure/empty key, absent section) and the
+settings/config/preview wire; no test touches the live network.
 ---
 
 ## 5. Out of scope for v1

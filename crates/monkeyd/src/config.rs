@@ -33,7 +33,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use monkey_app::{
-    EngineKind, ModelCandidate, ModelError, RouteBackend, RouteMode, RoutePolicy,
+    DEFAULT_JEV_BASE_URL, DEFAULT_JEV_MAX_INSTRUCTION_CHARS, DEFAULT_JEV_MIN_MARGIN,
+    DEFAULT_JEV_MIN_FITS_NOUL, DEFAULT_JEV_MIN_PROBABILITY, DEFAULT_JEV_MODEL,
+    DEFAULT_JEV_TIMEOUT_MS, EngineKind, JevPolicy, ModelCandidate, ModelError, RouteBackend,
+    RouteMode, RoutePolicy,
 };
 use serde::{Deserialize, Serialize};
 
@@ -340,9 +343,22 @@ pub struct SubscriptionConfig {
     pub refresh_secs: u64,
 }
 
+/// `[route.jev]`: the System One endpoint, pinned model, 0600 key file and
+/// thresholds. The section's presence is recorded separately: an absent
+/// `[route.jev]` means the Jev backend is not configured and degrades with
+/// `jev_not_configured`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JevConfig {
+    pub base_url: String,
+    pub model: String,
+    pub key_file: PathBuf,
+    pub min_probability: f64,
+    pub timeout_ms: u64,
+    pub max_instruction_chars: usize,
+}
+
 /// The `[route]` section of `config.toml`: opt-in, enabled only when the file
-/// says `enabled = true`. Settings are edited in the file in slice 1; no write
-/// route exists yet.
+/// says `enabled = true`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteConfig {
     pub enabled: bool,
@@ -353,6 +369,9 @@ pub struct RouteConfig {
     pub allow_overage: bool,
     pub models: Vec<RouteModelConfig>,
     pub subscription: SubscriptionConfig,
+    pub jev: JevConfig,
+    /// True when config.toml carries a `[route.jev]` table.
+    pub jev_section_present: bool,
     pub default_model: Option<String>,
     pub ability_floor: Option<f64>,
     pub price_overrides: Vec<RoutePriceConfig>,
@@ -374,6 +393,15 @@ impl RouteConfig {
                 key_file: state_root.join("model.key"),
                 refresh_secs: 60,
             },
+            jev: JevConfig {
+                base_url: DEFAULT_JEV_BASE_URL.to_string(),
+                model: DEFAULT_JEV_MODEL.to_string(),
+                key_file: state_root.join("jev.key"),
+                min_probability: DEFAULT_JEV_MIN_PROBABILITY,
+                timeout_ms: DEFAULT_JEV_TIMEOUT_MS,
+                max_instruction_chars: DEFAULT_JEV_MAX_INSTRUCTION_CHARS,
+            },
+            jev_section_present: false,
             default_model: None,
             ability_floor: None,
             price_overrides: Vec::new(),
@@ -576,6 +604,58 @@ impl RouteConfig {
                 });
             }
         }
+        if let Some(jev) = route.get("jev").and_then(toml::Value::as_table) {
+            config.jev_section_present = true;
+            if let Some(base) = jev
+                .get("base_url")
+                .or_else(|| jev.get("endpoint"))
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .map(|base| base.trim_end_matches('/'))
+                .filter(|base| !base.is_empty())
+            {
+                config.jev.base_url = base.to_string();
+            }
+            if let Some(model) = jev
+                .get("model")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                config.jev.model = model.to_string();
+            }
+            if let Some(relative) = jev
+                .get("key_file")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|relative| !relative.is_empty())
+            {
+                config.jev.key_file = resolve(state_root, relative);
+            }
+            if let Some(probability) = jev.get("min_probability").and_then(number)
+                && probability.is_finite()
+                && (0.0..=1.0).contains(&probability)
+            {
+                config.jev.min_probability = probability;
+            }
+            if let Some(timeout) = jev
+                .get("timeout_ms")
+                .and_then(|value| value.as_integer())
+                .and_then(|value| u64::try_from(value).ok())
+                .filter(|value| *value > 0)
+            {
+                config.jev.timeout_ms = timeout;
+            }
+            if let Some(max_chars) = jev
+                .get("max_instruction_chars")
+                .and_then(|value| value.as_integer())
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value > 0)
+            {
+                config.jev.max_instruction_chars =
+                    max_chars.min(DEFAULT_JEV_MAX_INSTRUCTION_CHARS);
+            }
+        }
         if let Some(subscription) = route.get("subscription").and_then(toml::Value::as_table) {
             if let Some(provider) = subscription
                 .get("provider")
@@ -622,10 +702,25 @@ impl RouteConfig {
     /// The app-side policy; unknown modes/backends degrade in the use case
     /// rather than silently running a backend the build does not implement.
     pub fn policy(&self) -> RoutePolicy {
+        let (backend, backend_valid) = match RouteBackend::parse(&self.backend) {
+            Some(backend) => (backend, true),
+            None => (RouteBackend::Rules, false),
+        };
         RoutePolicy {
             enabled: self.enabled,
             mode: RouteMode::parse(&self.mode).unwrap_or(RouteMode::Unsupported),
-            backend: RouteBackend::parse(&self.backend).unwrap_or(RouteBackend::Jev),
+            backend,
+            backend_valid,
+            jev: JevPolicy {
+                model: self.jev.model.clone(),
+                min_probability: self.jev.min_probability,
+                min_margin: DEFAULT_JEV_MIN_MARGIN,
+                min_fits_noul: DEFAULT_JEV_MIN_FITS_NOUL,
+                max_instruction_chars: self
+                    .jev
+                    .max_instruction_chars
+                    .clamp(1, DEFAULT_JEV_MAX_INSTRUCTION_CHARS),
+            },
             reserve_pct: self.reserve_pct,
             spend_down_hours: self.spend_down_hours,
             allow_overage: self.allow_overage,
@@ -676,6 +771,19 @@ pub struct RouteSettings {
     pub models: Option<Option<Vec<RouteModelConfig>>>,
     pub ability_floor: Option<Option<f64>>,
     pub price_overrides: Option<Option<Vec<RoutePriceConfig>>>,
+    pub jev: Option<Option<JevSettings>>,
+}
+
+/// `[route.jev]` as the settings endpoint writes it. Key bytes are never part
+/// of this shape; only the path to the 0600 key file is stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JevSettings {
+    pub base_url: String,
+    pub model: String,
+    pub key_file: String,
+    pub min_probability: f64,
+    pub timeout_ms: u64,
+    pub max_instruction_chars: usize,
 }
 
 /// Writes the [route] settings, keeping [route.subscription] and every other
@@ -865,6 +973,41 @@ pub fn save_route_settings(
             }
             None => {
                 route.remove("price_overrides");
+            }
+        }
+    }
+    if let Some(jev) = settings.jev {
+        match jev {
+            Some(jev) => {
+                let mut entry = toml::map::Map::new();
+                entry.insert(
+                    "base_url".to_string(),
+                    toml::Value::String(jev.base_url.clone()),
+                );
+                entry.insert(
+                    "model".to_string(),
+                    toml::Value::String(jev.model.clone()),
+                );
+                entry.insert(
+                    "key_file".to_string(),
+                    toml::Value::String(jev.key_file.clone()),
+                );
+                entry.insert(
+                    "min_probability".to_string(),
+                    toml::Value::Float(jev.min_probability),
+                );
+                entry.insert(
+                    "timeout_ms".to_string(),
+                    toml::Value::Integer(jev.timeout_ms as i64),
+                );
+                entry.insert(
+                    "max_instruction_chars".to_string(),
+                    toml::Value::Integer(jev.max_instruction_chars as i64),
+                );
+                route.insert("jev".to_string(), toml::Value::Table(entry));
+            }
+            None => {
+                route.remove("jev");
             }
         }
     }
@@ -1640,6 +1783,7 @@ burn = 0.5
                 }])),
                 ability_floor: None,
                 price_overrides: None,
+                jev: None,
             },
         )
         .unwrap();

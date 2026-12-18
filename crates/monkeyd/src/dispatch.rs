@@ -16,11 +16,12 @@ use monkey_app::use_cases::{RoutePreview, SessionRouting};
 use monkey_app::{
     Budget, BudgetError, Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCandidate,
     EngineError, EngineKind, EngineStatus, Live, ProjectStore, QuotaProvider, RoutePolicy, Router,
-    RulesRouter, StoreError, UseCaseError, WorkClass, build_engines, use_cases,
+    RulesRouter, StoreError, SystemOne, UseCaseError, WorkClass, build_engines, use_cases,
 };
 use monkey_domain::{Dispatch, Id};
 use monkey_fs::FsStore;
 
+use crate::jev::JevClient;
 use crate::quota::SyntheticQuota;
 
 pub struct Dispatches {
@@ -33,6 +34,7 @@ pub struct Dispatches {
     locations: Mutex<HashMap<String, (Id, Id)>>,
     journal_start: Mutex<()>,
     quota: Arc<SyntheticQuota>,
+    jev: Arc<dyn SystemOne>,
     router: Arc<dyn Router>,
     engines: RwLock<Option<Arc<crate::engine::EngineRegistry>>>,
 }
@@ -171,7 +173,8 @@ impl Dispatches {
         clock: Arc<dyn Clock>,
         dispatcher: Option<Arc<dyn Dispatcher>>,
     ) -> Dispatches {
-        let quota = Arc::new(SyntheticQuota::new(store.root().to_path_buf(), Arc::clone(&clock)));
+        let root = store.root().to_path_buf();
+        let quota = Arc::new(SyntheticQuota::new(root.clone(), Arc::clone(&clock)));
         Dispatches {
             store,
             clock,
@@ -182,6 +185,7 @@ impl Dispatches {
             locations: Mutex::new(HashMap::new()),
             journal_start: Mutex::new(()),
             quota,
+            jev: Arc::new(JevClient::new(root)),
             router: Arc::new(RulesRouter),
             engines: RwLock::new(None),
         }
@@ -231,6 +235,7 @@ impl Dispatches {
             policy,
             router: Arc::clone(&self.router),
             quota: Arc::clone(&self.quota) as Arc<dyn QuotaProvider>,
+            jev: Arc::clone(&self.jev),
             engines,
         }
     }
@@ -286,6 +291,7 @@ impl Dispatches {
             router: &*self.router,
             policy: &policy,
             quota: &*self.quota,
+            jev: &*self.jev,
             engines: &engines,
         };
         use_cases::route_dispatch(&*self.store, dispatch, &routing)

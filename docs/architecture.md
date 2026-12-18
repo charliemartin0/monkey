@@ -124,14 +124,16 @@ The rule is layering, not preference:
   update check and the mark. It depends on `monkey-app` for shared view-side types,
   but does not write to the store or drive the engine.
 
-### Model routing (slices 1, 2 and 3)
+### Model routing (slices 1–5)
 
-Routing is opt-in and model-only: `[route]` in `<state>/config.toml` is read with
+Routing is opt-in: `[route]` in `<state>/config.toml` is read with
 `enabled = false` by default, `mode = "subscription"` by default and
 `backend = "rules"`. When disabled nothing changes: no quota request, no route
-record, and the configured engine/model are left alone. Routing does not switch
-engine kinds and makes no Jev HTTP call (slices 4 and 5); `backend = "jev"`
-degrades to the engine default with a recorded reason until slice 5.
+record, and the configured engine/model are left alone. With `backend = "rules"`
+no Jev endpoint is contacted; `backend = "jev"` runs the deterministic rules
+first and asks the configured Jev System One endpoint to refine the rules'
+eligible shortlist, falling back to the rules decision with a typed degraded
+reason on any failure or weak answer.
 
 - **Ports and rules (`monkey-app`).** `route.rs` declares `QuotaProvider`
   (`read_quotas -> Budget { usage_pct, renews_at, limit, source, fetched_at }`),
@@ -199,11 +201,45 @@ degrades to the engine default with a recorded reason until slice 5.
   at the root or under `data`, ignores unknown fields, and leaves unusable
   numbers `None` rather than 0%. A read failure degrades that dispatch to no
   budget (a typed error class) and never fails the dispatch.
+- **Jev backend (`monkey-app/jev.rs`, `monkeyd/jev.rs`).** `backend = "jev"`
+  uses the deterministic rules as the eligibility filter and asks Jev to refine
+  only the ranked eligible shortlist (rules choice first, capped at 8): one
+  typed System One `Choice` (`route`) over candidate ids whose criteria
+  descriptions carry engine kind, model, ability + source, subscription burn or
+  expected price, subscription eligibility, context limit and quota headroom,
+  plus a companion `Noul` (`fits`) guard. The state is minimal and bounded: work
+  class, mode, estimated context tokens, normalized quota (usage/remaining,
+  renewal, reserve, source) and candidate features, with the instruction
+  excerpt capped at `max_instruction_chars` (default 2000; never transcripts,
+  files or secrets). The pinned model defaults to `jev-1.16.0`. Answer
+  validation requires a typed `Choice` whose option is one of the shortlisted
+  ids, probabilities covering the criteria, finite in `[0, 1]` and summing to 1
+  within `1e-3`, a finite reported confidence, and a finite `Noul`. Thresholds
+  live in `JevPolicy`: `min_probability = 0.65`, `min_margin = 0.10`,
+  `min_fits_noul = 0.70`. Jev is skipped without a network call when rules leave
+  the engine default or fewer than two candidates are eligible. Every failure
+  returns the rules decision with `backend: rules`, a typed `degraded` code and
+  the Jev suggestion as context in the reason: `jev_not_configured` (absent
+  `[route.jev]`/missing key), `jev_key_rejected` (insecure/empty/unreadable
+  key), `jev_unreachable` (DNS/TLS/timeout/connection), `jev_auth_rejected`
+  (401/403), `jev_request_rejected` (400/413/415/422), `jev_rate_limited`
+  (429), `jev_overloaded` (529), `jev_upstream_error` (other 5xx),
+  `jev_invalid_response` (malformed JSON, missing/wrong answer type, choice
+  outside the shortlist, invalid probabilities) and `jev_low_confidence` (top
+  probability, top-two margin or `fits` noul below threshold). The `JevClient`
+  adapter posts JSON to `<base_url>/v1/systemone` with the pinned model, the
+  `timeout_ms` timeout (default 2000 ms) and the key from its 0600 file
+  (`jev.key` under the state root) in an `Authorization: Bearer` header only;
+  keys, bodies and URLs never enter logs or typed errors. `RouteRecord`/route
+  JSON gain `confidence` and `jev` metadata (answered model, suggested choice,
+  top probability, margin, fits noul, reported confidence, probabilities, token
+  usage).
 - **Recording and spawn.** `use_cases::route_dispatch` runs when routing is
   enabled, before the engine spawns, and persists a `RouteRecord` on the
   dispatch (`dispatches/<id>.toml`; old files without one still load). The
-  dispatch JSON carries `"route": { model, reason, backend, degraded,
-  abilities_version, prices_version }` (or `null` when routing was off). Adapters read the chosen model from the
+  dispatch JSON carries `"route": { engine, model, reason, backend, degraded,
+  confidence, jev, abilities_version, prices_version }` (or `null` when routing
+  was off). Adapters read the chosen model from the
   dispatch via `DispatchRequest::model_override()`; `None` leaves the configured
   model in place. On a thread turn, `use_cases::route_thread_session` routes the
   session (re)open with the thread's last recorded entry route as `previous`:
@@ -214,10 +250,13 @@ degrades to the engine default with a recorded reason until slice 5.
   its model). The decision is attached to the turn's answer or interrupted
   entry, persisted in the transcript DTO and exposed as `"route"` on thread
   entries (absent on old entries).
-- **Config and wire.** `[route]` and `[route.subscription]` are preserved when
+- **Config and wire.** `[route]`, `[route.subscription]` and `[route.jev]` are preserved when
   other config writers rewrite `config.toml`. `GET /config` carries the settings
   in the #88 settings style (`route.enabled`, `mode`, `backend`, `modes`,
   `backends`, `reserve_pct`, `spend_down_hours`, `allow_overage`, `models`,
+  `jev { base_url, model, key_file, key: present|missing|insecure|empty|
+  unreadable|not_file, configured, min_probability, timeout_ms,
+  max_instruction_chars }`,
   `subscription { provider, quota_base_url, key_file, key: present|missing,
   refresh_secs }`, `ability_floor`, `price_overrides`, per-model `ability`,
   and snapshot metadata `abilities { snapshot_version, source, index_version,
@@ -225,15 +264,17 @@ degrades to the engine default with a recorded reason until slice 5.
   `POST /config/route/settings` (alias `POST /bootstrap/route/settings`) saves
   `enabled`, `mode`, `backend`, `reserve_pct` (0–100), `spend_down_hours`
   (0–8760), `allow_overage`, `models` (optional `ability` in 0–1),
-  `ability_floor` (0–1) and `price_overrides` with the #88 rules (`null`
-  clears to the default, absent keeps); it returns the updated config view and
-  refuses with a typed 400 `{ section: "route", field, reason }` naming
-  `unknown_mode`, `unknown_backend`, `invalid_reserve_pct`,
-  `invalid_spend_down_hours`, `invalid_model_entry`, `invalid_ability_floor`,
-  `invalid_price_entry`, `jev_backend_not_available`,
-  `priced_without_models` or `backend_not_implemented` (enabling
-  `backend = "jev"` is refused until slice 5), and 409 `active_turn` while
-  work runs. `GET /config/route` is the explicit
+  `ability_floor` (0–1), `price_overrides` and `jev { base_url|endpoint,
+  model, key_file, min_probability, timeout_ms, max_instruction_chars }` with
+  the #88 rules (`null` clears to the default or removes `[route.jev]`, absent
+  keeps); it returns the updated config view and refuses with a typed 400
+  `{ section: "route", field, reason }` naming `unknown_mode`,
+  `unknown_backend`, `invalid_reserve_pct`, `invalid_spend_down_hours`,
+  `invalid_model_entry`, `invalid_ability_floor`, `invalid_price_entry`,
+  `invalid_jev_entry` or `priced_without_models` (`backend = "jev"` is
+  selectable; an absent `[route.jev]` degrades at routing time with
+  `jev_not_configured`), and 409 `active_turn` while work runs. Keys are never
+  accepted or echoed through settings JSON. `GET /config/route` is the explicit
   quota view: `{ config_version: 1, route, quota: { state, budget, reason } }`
   where `state` is `ok` or a typed error (`unreachable`, `refused`, `malformed`,
   `key_unavailable`, `config`) and `budget` is
@@ -242,6 +283,10 @@ degrades to the engine default with a recorded reason until slice 5.
   `{ work?, instruction?, context_tokens?, engine_kind? }` (`work` is `dispatch`
   or `conversation_turn`) and returns `enabled`, `work`, `engine_kind`, `target`
   (`model` or `engine_default`), `model`, `reason`, `backend`, `degraded`,
+  `confidence`, `rules` (the rules decision before Jev refinement), `jev` (when
+  `backend = "jev"`: `called`, `status` `refined`/`degraded`/`skipped`, asked
+  and answered model, choice, probabilities, `top_probability`, `margin`,
+  `fits_noul`, token usage, `degraded` and `notes`),
   `abilities_version`, `prices_version`, the `candidates` list with
   `eligible`/`chosen`/`notes` plus priced columns (`ability`,
   `ability_source`, `wall_time_sec`, `expected_cost_usd`,

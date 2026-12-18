@@ -1803,6 +1803,18 @@ fn route_json(route: &monkey_domain::RouteRecord) -> Value {
         "reason": route.reason(),
         "backend": route.backend().as_str(),
         "degraded": route.degraded(),
+        "confidence": route.confidence(),
+        "jev": route.jev().map(|jev| json!({
+            "model": jev.model(),
+            "choice": jev.choice(),
+            "top_probability": jev.top_probability(),
+            "margin": jev.margin(),
+            "fits_noul": jev.fits_noul(),
+            "reported_confidence": jev.reported_confidence(),
+            "probabilities": jev.probabilities(),
+            "input_tokens": jev.input_tokens(),
+            "output_tokens": jev.output_tokens(),
+        })),
         "abilities_version": route.abilities_version(),
         "prices_version": route.prices_version(),
     })

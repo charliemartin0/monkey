@@ -5,9 +5,10 @@
 //! reason. They never invent quota percentages, ability or price values; every
 //! input is either read from the quota provider or configured by the person.
 
-use monkey_domain::{DomainError, RouteBackend, RouteRecord, Timestamp};
+use monkey_domain::{DomainError, JevRecord, RouteBackend, RouteRecord, Timestamp};
 
 use crate::data::{AbilityTable, PriceOverride, PriceRow, PriceTable};
+use crate::jev::JevPolicy;
 use crate::ports::{EngineCapabilities, EngineKind, EngineStatus};
 
 /// Default tail reserve: below this percentage remaining, a dispatch prefers the
@@ -224,6 +225,11 @@ pub struct RoutePolicy {
     pub enabled: bool,
     pub mode: RouteMode,
     pub backend: RouteBackend,
+    /// False when `[route] backend` named a backend this build does not know;
+    /// routing and preview then degrade with `backend_unavailable` instead of
+    /// running a different backend.
+    pub backend_valid: bool,
+    pub jev: JevPolicy,
     pub reserve_pct: f32,
     pub spend_down_hours: f32,
     pub allow_overage: bool,
@@ -241,6 +247,8 @@ impl Default for RoutePolicy {
             enabled: false,
             mode: RouteMode::Subscription,
             backend: RouteBackend::Rules,
+            backend_valid: true,
+            jev: JevPolicy::default(),
             reserve_pct: DEFAULT_RESERVE_PCT,
             spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
             allow_overage: false,
@@ -337,13 +345,17 @@ pub struct RulesEvaluation {
 /// What routing decides for one request. `engine: None` and `model: None` leave
 /// the configured engine kind and its default in place; the reason always says
 /// why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RouteDecision {
     pub engine: Option<EngineKind>,
     pub model: Option<String>,
     pub reason: String,
     pub backend: RouteBackend,
     pub degraded: Option<String>,
+    /// Jev's top probability when a Choice answer was parsed.
+    pub confidence: Option<f64>,
+    /// Jev's typed answer evidence when a Choice answer was parsed.
+    pub jev: Option<JevRecord>,
 }
 
 impl RouteDecision {
@@ -358,6 +370,8 @@ impl RouteDecision {
             reason: reason.into(),
             backend: RouteBackend::Rules,
             degraded: None,
+            confidence: None,
+            jev: None,
         }
     }
 
@@ -371,6 +385,8 @@ impl RouteDecision {
             reason: reason.into(),
             backend: RouteBackend::Rules,
             degraded: Some(degraded.into()),
+            confidence: None,
+            jev: None,
         }
     }
 
@@ -378,6 +394,7 @@ impl RouteDecision {
         let engine = self.engine;
         let record =
             RouteRecord::new(self.model, self.reason, self.backend, self.degraded)?;
+        let record = record.with_jev(self.confidence, self.jev);
         Ok(match engine {
             Some(kind) => record.with_engine(kind.as_str()),
             None => record,
