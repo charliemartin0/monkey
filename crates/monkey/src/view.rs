@@ -1464,7 +1464,7 @@ fn sidebar_glyph(open: bool, right_side: bool) -> El {
 }
 
 fn settings(s: &State) -> El {
-    let mut content = col().key("settings-content").w(theme::MEASURE).shrink().pt(44.0).gap(16.0)
+    let mut content = col().key("settings-content").w(theme::MEASURE).shrink().pt(44.0).pb(32.0).gap(16.0)
         .child(text("Settings").key("settings-title").font(theme::TITLE).color(theme::text()))
         .child(text("Choose the engine Monkey runs on and review setup.").key("settings-description").font(theme::BODY).color(theme::muted()).wrap());
     if let Some(error) = &s.setup_error {
@@ -1487,6 +1487,9 @@ fn settings(s: &State) -> El {
     if let Some(error) = &s.engine_error {
         content = content.child(text(error.message()).key("settings-engine-error").font(theme::SMALL).color(theme::danger()).wrap());
     }
+    if let Some(settings_page) = crate::engine_settings::section(s) {
+        content = content.child(settings_page);
+    }
     content = content.child(row().key("settings-setup").role("button").label("Run setup again").focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press(|s: &mut State| s.restart_setup())
@@ -1496,7 +1499,9 @@ fn settings(s: &State) -> El {
             } else { false }
         })
         .child(text("Run setup again").font(theme::LABEL).color(theme::text())));
-    row().key("settings").w_full().grow(1.0).justify_center().child(content)
+    col().key("settings").w_full().grow(1.0).min_h(0.0).min_w(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(row().key("settings-center").w_full().justify_center().child(content))
 }
 
 /// The reading column: the measure, centred in the page, so its margins are felt rather than

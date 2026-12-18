@@ -8,6 +8,7 @@ pub mod demo;
 pub mod diff;
 pub mod dispatch_diff;
 pub mod engine;
+pub mod engine_settings;
 pub mod github;
 pub mod mark;
 pub mod markdown;

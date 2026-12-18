@@ -42,7 +42,9 @@ dispatch-diff-side-by-side-fixture, dispatch-diff-truncated-fixture,
 dispatch-diff-empty-fixture, dispatch-diff-error-fixture — and the
 pull request scenes: pr-detail-fixture, pr-reply-fixture,
 pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
-pr-issue-link-fixture.
+pr-issue-link-fixture — and the engineer settings scenes:
+settings-engine-omp, settings-engine-omp-key-mode, settings-engine-cli,
+settings-engine-overlay-error, settings-engine-agent-dir-error.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -113,6 +115,11 @@ const SCENES: &[Scene] = &[
     ("setup-first-boot", monkey::demo::setup_first_boot_scene),
     ("setup-configured-boot", monkey::demo::setup_configured_boot_scene),
     ("setup-settings-rerun", monkey::demo::setup_settings_rerun_scene),
+    ("settings-engine-omp", monkey::demo::settings_engine_omp_scene),
+    ("settings-engine-omp-key-mode", monkey::demo::settings_engine_omp_key_mode_scene),
+    ("settings-engine-cli", monkey::demo::settings_engine_cli_scene),
+    ("settings-engine-overlay-error", monkey::demo::settings_engine_overlay_error_scene),
+    ("settings-engine-agent-dir-error", monkey::demo::settings_engine_agent_dir_error_scene),
     ("streaming-keeps-message", monkey::demo::streaming_keeps_message_scene),
     ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
     ("bot-conversation-closed", monkey::demo::bot_conversation_closed_scene),
