@@ -526,6 +526,163 @@ impl RouteConfig {
     }
 }
 
+/// Routing settings as the route settings endpoint saves them. Each field is
+/// what the request said: None keeps the stored value, Some(None) clears it
+/// back to its default, Some(Some(value)) sets it.
+#[derive(Debug)]
+pub struct RouteSettings {
+    pub enabled: Option<Option<bool>>,
+    pub mode: Option<Option<String>>,
+    pub backend: Option<Option<String>>,
+    pub reserve_pct: Option<Option<f32>>,
+    pub spend_down_hours: Option<Option<f32>>,
+    pub allow_overage: Option<Option<bool>>,
+    pub models: Option<Option<Vec<RouteModelConfig>>>,
+}
+
+/// Writes the [route] settings, keeping [route.subscription] and every other
+/// section in config.toml. A cleared field is removed so the loader's default
+/// applies; the key files are never touched here.
+pub fn save_route_settings(
+    state_root: &Path,
+    settings: RouteSettings,
+) -> Result<(), ConfigError> {
+    let path = ModelConfig::path(state_root);
+    let mut value: toml::Value = match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            toml::Value::Table(toml::map::Map::new())
+        }
+        Err(source) => return Err(ConfigError::Io { path, source }),
+    };
+    let table = value
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::MissingField("table", path.clone()))?;
+    let route = table
+        .entry("route".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let route = route
+        .as_table_mut()
+        .ok_or_else(|| ConfigError::MissingField("route", path.clone()))?;
+
+    if let Some(enabled) = settings.enabled {
+        match enabled {
+            Some(value) => {
+                route.insert("enabled".to_string(), toml::Value::Boolean(value));
+            }
+            None => {
+                route.remove("enabled");
+            }
+        }
+    }
+    for (key, update) in [
+        ("mode", settings.mode),
+        ("backend", settings.backend),
+    ] {
+        if let Some(value) = update {
+            match value {
+                Some(value) => {
+                    route.insert(key.to_string(), toml::Value::String(value));
+                }
+                None => {
+                    route.remove(key);
+                }
+            }
+        }
+    }
+    for (key, update) in [
+        ("reserve_pct", settings.reserve_pct),
+        ("spend_down_hours", settings.spend_down_hours),
+    ] {
+        if let Some(value) = update {
+            match value {
+                Some(value) => {
+                    route.insert(key.to_string(), toml::Value::Float(f64::from(value)));
+                }
+                None => {
+                    route.remove(key);
+                }
+            }
+        }
+    }
+    if let Some(allow_overage) = settings.allow_overage {
+        match allow_overage {
+            Some(value) => {
+                route.insert("allow_overage".to_string(), toml::Value::Boolean(value));
+            }
+            None => {
+                route.remove("allow_overage");
+            }
+        }
+    }
+    if let Some(models) = settings.models {
+        match models {
+            Some(models) => {
+                let entries: Vec<toml::Value> = models
+                    .iter()
+                    .map(|model| {
+                        let mut entry = toml::map::Map::new();
+                        entry.insert(
+                            "model".to_string(),
+                            toml::Value::String(model.model.clone()),
+                        );
+                        entry.insert(
+                            "strength".to_string(),
+                            toml::Value::Float(model.strength),
+                        );
+                        entry.insert("burn".to_string(), toml::Value::Float(model.burn));
+                        entry.insert(
+                            "subscription_eligible".to_string(),
+                            toml::Value::Boolean(model.subscription_eligible),
+                        );
+                        if let Some(context_tokens) = model.context_tokens {
+                            entry.insert(
+                                "context_tokens".to_string(),
+                                toml::Value::Integer(i64::from(context_tokens)),
+                            );
+                        }
+                        toml::Value::Table(entry)
+                    })
+                    .collect();
+                route.insert("models".to_string(), toml::Value::Array(entries));
+            }
+            None => {
+                route.remove("models");
+            }
+        }
+    }
+    let text = toml::to_string(&value).map_err(|source| ConfigError::TomlEncode {
+        path: path.clone(),
+        source,
+    })?;
+    fs::create_dir_all(state_root).map_err(|source| ConfigError::Io {
+        path: state_root.to_path_buf(),
+        source,
+    })?;
+    let mut temp = tempfile::NamedTempFile::new_in(state_root).map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    use std::io::Write;
+    temp.write_all(text.as_bytes())
+        .map_err(|source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    temp.as_file().sync_all().map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    temp.persist(&path).map_err(|error| ConfigError::Io {
+        path: path.clone(),
+        source: error.error,
+    })?;
+    Ok(())
+}
+
 fn str_at<'a>(config: &'a toml::Value, section: &str, field: &str) -> Option<&'a str> {
     config.get(section)?.get(field)?.as_str()
 }

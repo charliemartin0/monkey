@@ -124,7 +124,7 @@ impl QuotaProvider for SyntheticQuota {
             .set("accept", "application/json")
             .set("authorization", &format!("Bearer {key}"))
             .call();
-        let result = match response {
+        let mut result = match response {
             Ok(response) => {
                 let mut body = String::new();
                 let taken = response
@@ -139,6 +139,9 @@ impl QuotaProvider for SyntheticQuota {
             Err(ureq::Error::Status(_, _)) => Err(BudgetError::Refused),
             Err(ureq::Error::Transport(_)) => Err(BudgetError::Unreachable),
         };
+        if let Ok(budget) = &mut result {
+            budget.fetched_at = Some(now);
+        }
 
         if let Ok(budget) = &result
             && ttl_ms > 0
@@ -191,6 +194,7 @@ pub fn parse_budget(body: &str, source: &str) -> Result<Budget, BudgetError> {
         renews_at: None,
         limit: None,
         source: source.to_string(),
+        fetched_at: None,
     })
 }
 
@@ -220,6 +224,7 @@ fn parse_weekly(object: &Map<String, Value>, source: &str) -> Budget {
         renews_at: timestamp_at(object, &["renewsAt", "nextRegenAt"]),
         limit,
         source: source.to_string(),
+        fetched_at: None,
     }
 }
 
@@ -237,6 +242,7 @@ fn parse_subscription(object: &Map<String, Value>, source: &str) -> Budget {
         renews_at: timestamp_at(object, &["renewsAt", "renews_at", "nextRegenAt"]),
         limit,
         source: source.to_string(),
+        fetched_at: None,
     }
 }
 

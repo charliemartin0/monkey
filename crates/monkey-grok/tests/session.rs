@@ -38,6 +38,7 @@ fn request<'a>(bot: &'a Bot, thread: &'a Thread, prompt: &'a Prompt) -> SessionR
         project: None,
         thread,
         prompt,
+        model: None,
     }
 }
 

@@ -1153,20 +1153,7 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
     };
     let issue = dto.issue.as_deref().map(id).transpose()?;
     let route = match &dto.route {
-        Some(route) => Some(
-            monkey_domain::RouteRecord::new(
-                route.model.clone(),
-                route.reason.clone(),
-                monkey_domain::RouteBackend::parse(&route.backend).ok_or_else(|| {
-                    StoreError::Invalid {
-                        what: "dispatch",
-                        why: format!("unknown route backend {:?}", route.backend),
-                    }
-                })?,
-                route.degraded.clone(),
-            )
-            .map_err(invalid)?,
-        ),
+        Some(route) => Some(route.to_domain("dispatch")?),
         None => None,
     };
     Dispatch::restore(
@@ -1221,12 +1208,7 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
         applied: dispatch.applied(),
         pull_url: dispatch.pull().map(|pull| pull.url().to_string()),
         pull_number: dispatch.pull().map(|pull| pull.number()),
-        route: dispatch.route().map(|route| RouteRecordDto {
-            model: route.model().map(str::to_string),
-            reason: route.reason().to_string(),
-            backend: route.backend().as_str().to_string(),
-            degraded: route.degraded().map(str::to_string),
-        }),
+        route: dispatch.route().map(RouteRecordDto::from_domain),
     }
 }
 

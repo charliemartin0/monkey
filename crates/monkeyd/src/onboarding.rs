@@ -394,6 +394,44 @@ fn route_json(root: &Path, config: &toml::Value) -> Value {
     })
 }
 
+fn budget_json(budget: &monkey_app::Budget) -> Value {
+    json!({
+        "usage_pct": budget.usage_pct,
+        "renews_at": budget.renews_at.map(monkey_fs::dto::stamp_to_string),
+        "limit": budget.limit,
+        "source": budget.source,
+        "fetched_at": budget.fetched_at.map(monkey_fs::dto::stamp_to_string),
+    })
+}
+
+/// The route settings view plus one explicit quota read. GET /config never
+/// calls the quota endpoint; this route is how a client asks for the parsed
+/// budget and its typed failure states.
+pub fn route_view(api: &Api) -> Response {
+    let root = api.store.root();
+    let config = match load(root) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let quota = match api.dispatches.read_quota() {
+        Ok(budget) => json!({
+            "state": "ok",
+            "budget": budget_json(&budget),
+            "reason": Value::Null,
+        }),
+        Err(error) => json!({
+            "state": error.code(),
+            "budget": Value::Null,
+            "reason": error.to_string(),
+        }),
+    };
+    Response::ok(&json!({
+        "config_version": 1,
+        "route": route_json(root, &config),
+        "quota": quota,
+    }))
+}
+
 pub fn config(api: &Api) -> Response {
     let root = api.store.root();
     let config = match load(root) {
@@ -933,6 +971,314 @@ pub fn save_engine_settings(api: &Api, body: &str) -> Response {
     }
     binding.replace(started);
     config_response(api)
+}
+
+fn route_setting_number(value: &Value) -> Result<Option<f64>, ()> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()).map(Some).ok_or(()),
+        _ => Err(()),
+    }
+}
+
+fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelConfig>>, Response> {
+    let invalid_entry = || invalid("route", "models", "invalid_model_entry");
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let mut models = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    return Err(invalid_entry());
+                };
+                let allowed = [
+                    "model",
+                    "strength",
+                    "burn",
+                    "subscription_eligible",
+                    "context_tokens",
+                ];
+                if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+                    return Err(invalid_entry());
+                }
+                let Some(model) = object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                else {
+                    return Err(invalid_entry());
+                };
+                let Some(strength) = object
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite())
+                else {
+                    return Err(invalid_entry());
+                };
+                let Some(burn) = object
+                    .get("burn")
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                else {
+                    return Err(invalid_entry());
+                };
+                let subscription_eligible = match object.get("subscription_eligible") {
+                    None => true,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(invalid_entry()),
+                };
+                let context_tokens = match object.get("context_tokens") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(number)) => {
+                        let Some(value) = number
+                            .as_u64()
+                            .and_then(|value| u32::try_from(value).ok())
+                            .filter(|value| *value > 0)
+                        else {
+                            return Err(invalid_entry());
+                        };
+                        Some(value)
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
+                models.push(crate::config::RouteModelConfig {
+                    model: model.to_string(),
+                    strength,
+                    burn,
+                    subscription_eligible,
+                    context_tokens,
+                });
+            }
+            Ok(Some(models))
+        }
+        _ => Err(invalid_entry()),
+    }
+}
+
+/// Saves routing settings with the #88 rules: absent keeps, null clears to the
+/// default, a value sets. Every invalid field is a typed 400 naming the field
+/// and the reason; a turn or dispatch in flight is a 409 active_turn. Returns
+/// the updated config view, route section included.
+pub fn save_route_settings(api: &Api, body: &str) -> Response {
+    let value: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(_) => return invalid("route", "body", "invalid_fields"),
+    };
+    let Some(object) = value.as_object() else {
+        return invalid("route", "body", "invalid_fields");
+    };
+    let allowed = [
+        "enabled",
+        "mode",
+        "backend",
+        "reserve_pct",
+        "spend_down_hours",
+        "allow_overage",
+        "models",
+    ];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return invalid("route", "body", "invalid_fields");
+    }
+    let enabled = match object.get("enabled") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(value)) => Some(Some(*value)),
+        Some(_) => return invalid("route", "enabled", "invalid_fields"),
+    };
+    let mode = match object.get("mode") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if !matches!(value, "subscription" | "priced") {
+                return invalid("route", "mode", "unknown_mode");
+            }
+            Some(Some(value.to_string()))
+        }
+        Some(_) => return invalid("route", "mode", "unknown_mode"),
+    };
+    let backend = match object.get("backend") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if !matches!(value, "rules" | "jev") {
+                return invalid("route", "backend", "unknown_backend");
+            }
+            Some(Some(value.to_string()))
+        }
+        Some(_) => return invalid("route", "backend", "unknown_backend"),
+    };
+    let reserve_pct = match object.get("reserve_pct") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match route_setting_number(value) {
+            Ok(Some(value)) if (0.0..=100.0).contains(&value) => Some(Some(value as f32)),
+            Ok(Some(_)) | Err(()) => return invalid("route", "reserve_pct", "invalid_reserve_pct"),
+            Ok(None) => Some(None),
+        },
+    };
+    let spend_down_hours = match object.get("spend_down_hours") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match route_setting_number(value) {
+            Ok(Some(value)) if (0.0..=8760.0).contains(&value) => Some(Some(value as f32)),
+            Ok(Some(_)) | Err(()) => {
+                return invalid("route", "spend_down_hours", "invalid_spend_down_hours");
+            }
+            Ok(None) => Some(None),
+        },
+    };
+    let allow_overage = match object.get("allow_overage") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(value)) => Some(Some(*value)),
+        Some(_) => return invalid("route", "allow_overage", "invalid_fields"),
+    };
+    let models = match object.get("models") {
+        None => None,
+        Some(value) => match route_models(value) {
+            Ok(Some(models)) => Some(Some(models)),
+            Ok(None) => Some(None),
+            Err(response) => return response,
+        },
+    };
+    let root = api.store.root();
+    let existing = match crate::config::RouteConfig::load(root) {
+        Ok(config) => config,
+        Err(error) => return Response::error(500, error.to_string()),
+    };
+    let effective_enabled = match &enabled {
+        Some(Some(value)) => *value,
+        Some(None) => false,
+        None => existing.enabled,
+    };
+    let effective_mode = match &mode {
+        Some(Some(value)) => value.as_str(),
+        Some(None) => "subscription",
+        None => existing.mode.as_str(),
+    };
+    let effective_backend = match &backend {
+        Some(Some(value)) => value.as_str(),
+        Some(None) => "rules",
+        None => existing.backend.as_str(),
+    };
+    let effective_models = match &models {
+        Some(Some(value)) => value.len(),
+        Some(None) => 0,
+        None => existing.models.len(),
+    };
+    if effective_enabled && effective_backend == "jev" {
+        return invalid("route", "backend", "backend_not_implemented");
+    }
+    if matches!(&backend, Some(Some(value)) if value == "jev") {
+        return invalid("route", "backend", "jev_backend_not_available");
+    }
+    if effective_mode == "priced" && effective_models == 0 {
+        return invalid("route", "models", "priced_without_models");
+    }
+    let Some(binding) = &api.binding else {
+        return Response::error(503, "configuration unavailable");
+    };
+    let Ok(_guard) = binding.activity.try_write() else {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    };
+    if api.live.running() != 0 || api.dispatches.running() != 0 {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    }
+    let settings = crate::config::RouteSettings {
+        enabled,
+        mode,
+        backend,
+        reserve_pct,
+        spend_down_hours,
+        allow_overage,
+        models,
+    };
+    if let Err(error) = crate::config::save_route_settings(root, settings) {
+        return Response::error(500, error.to_string());
+    }
+    config_response(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutePreviewInput {
+    #[serde(default)]
+    work: Option<String>,
+    #[serde(default)]
+    instruction: Option<String>,
+    #[serde(default)]
+    context_tokens: Option<u32>,
+    #[serde(default)]
+    engine_kind: Option<String>,
+}
+
+/// Explains the rules decision for one typed preview request. Read-only: it
+/// never starts an engine or a turn; rules mode reads the quota provider and a
+/// quota failure is reported as a typed error alongside the degraded decision.
+pub fn route_preview(api: &Api, body: &str) -> Response {
+    let input: RoutePreviewInput = match serde_json::from_str(body) {
+        Ok(input) => input,
+        Err(_) => return invalid("route", "body", "invalid_fields"),
+    };
+    let work = match input.work.as_deref().map(str::trim) {
+        None | Some("") | Some("dispatch") => monkey_app::WorkClass::Dispatch,
+        Some("conversation_turn") => monkey_app::WorkClass::ConversationTurn,
+        Some(_) => return invalid("route", "work", "unknown_work"),
+    };
+    let engine_kind = match input.engine_kind.as_deref().map(str::trim) {
+        None | Some("") => api.dispatches.configured_engine_kind(),
+        Some(value) => match EngineKind::parse(value) {
+            Some(kind) => kind,
+            None => return invalid("route", "engine_kind", "unknown_engine_kind"),
+        },
+    };
+    let instruction = input.instruction.unwrap_or_default();
+    let preview = api.dispatches.route_preview(
+        work,
+        &instruction,
+        input.context_tokens,
+        engine_kind,
+    );
+    let target = if preview.decision.model.is_some() {
+        "model"
+    } else {
+        "engine_default"
+    };
+    let candidates: Vec<Value> = preview
+        .candidates
+        .iter()
+        .map(|candidate| {
+            json!({
+                "model": candidate.model,
+                "strength": candidate.strength,
+                "burn": candidate.burn,
+                "subscription_eligible": candidate.subscription_eligible,
+                "context_tokens": candidate.context_tokens,
+                "eligible": candidate.eligible,
+                "chosen": candidate.chosen,
+                "notes": candidate.notes,
+            })
+        })
+        .collect();
+    Response::ok(&json!({
+        "enabled": preview.enabled,
+        "work": preview.work.as_str(),
+        "engine_kind": preview.engine_kind.as_str(),
+        "target": target,
+        "model": preview.decision.model,
+        "reason": preview.decision.reason,
+        "backend": preview.decision.backend.as_str(),
+        "degraded": preview.decision.degraded,
+        "candidates": candidates,
+        "budget": preview.budget.as_ref().map(budget_json),
+        "budget_error": preview.budget_error.as_ref().map(|error| json!({
+            "code": error.code(),
+            "reason": error.to_string(),
+        })),
+    }))
 }
 
 pub fn skip_image(api: &Api) -> Response {
