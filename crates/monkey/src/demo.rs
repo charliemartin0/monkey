@@ -18,6 +18,8 @@ use crate::state::{
 /// into: the same id survives the settling, which is the join key the wire will carry.
 pub const LIVE_THREAD: &str = "live-thread";
 const LIVE_ENTRY: &str = "live-1";
+/// FIXTURE DATA: the pull request the PR pane scenes show.
+pub const FIXTURE_PULL_URL: &str = "https://github.com/charliemartin0/monkey/pull/84";
 
 /// The project the scenes show.
 pub fn snapshot() -> Snapshot {
@@ -390,6 +392,7 @@ fn worst_thread() -> Vec<EntryView> {
 pub fn issues() -> Vec<IssueView> {
     vec![
 IssueView {
+            pull_request: None,
             id: "01m9brk0000".to_string(),
             captain: "quality-lead".to_string(),
             title: "Investigate memory pressure in the ingestion worker during the quarterly backlog reconciliation window that Vera's team pinned to staging".to_string(),
@@ -397,6 +400,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: Some(FIXTURE_PULL_URL.to_string()),
             id: "01m9brk0001".to_string(),
             captain: "quality-lead".to_string(),
             title: "Incorrect 🌟 handling in the nightly sweep summary line".to_string(),
@@ -404,6 +408,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0002".to_string(),
             captain: "foreman-ivanov".to_string(),
             title: "Retry backoff decays without jitter on the dead-letter path".to_string(),
@@ -411,6 +416,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0003".to_string(),
             captain: "foreman-ivanov".to_string(),
             title: "S".to_string(),
@@ -418,6 +424,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0004".to_string(),
             captain: "quality-lead".to_string(),
             title: "p99 latency of the nightly reconciliation sweep regressed by 1,802 ms after the shared staging cluster moved".to_string(),
@@ -425,6 +432,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0005".to_string(),
             captain: "jo".to_string(),
             title: "Fix é handling in titles".to_string(),
@@ -432,6 +440,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0006".to_string(),
             captain: "quality-lead".to_string(),
             title: "bartholomew.fitzgerald@northwind-industries-holdings.example.com needs access to the throughput dashboard before Thursday's review with the whole team".to_string(),
@@ -439,6 +448,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0007".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 7".to_string(),
@@ -446,6 +456,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0008".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 8".to_string(),
@@ -453,6 +464,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0009".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 9".to_string(),
@@ -460,6 +472,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0010".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 10".to_string(),
@@ -467,6 +480,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0011".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 11".to_string(),
@@ -474,6 +488,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0012".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 12".to_string(),
@@ -481,6 +496,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0013".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 13".to_string(),
@@ -488,6 +504,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0014".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 14".to_string(),
@@ -495,6 +512,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0015".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 15".to_string(),
@@ -502,6 +520,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0016".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 16".to_string(),
@@ -509,6 +528,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0017".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 17".to_string(),
@@ -516,6 +536,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0018".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 18".to_string(),
@@ -523,6 +544,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0019".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 19".to_string(),
@@ -530,6 +552,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0020".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 20".to_string(),
@@ -537,6 +560,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0021".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 21".to_string(),
@@ -544,6 +568,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0022".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 22".to_string(),
@@ -551,6 +576,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0023".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 23".to_string(),
@@ -558,6 +584,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0024".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 24".to_string(),
@@ -565,6 +592,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0025".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 25".to_string(),
@@ -572,6 +600,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0026".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 26".to_string(),
@@ -579,6 +608,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0027".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 27".to_string(),
@@ -586,6 +616,7 @@ IssueView {
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0028".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 28".to_string(),
@@ -593,6 +624,7 @@ IssueView {
             body: "".to_string(),
         },
         IssueView {
+            pull_request: None,
             id: "01m9brk0029".to_string(),
             captain: "quality-lead".to_string(),
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 29".to_string(),
@@ -2386,6 +2418,168 @@ pub fn dispatch_diff_error_fixture_scene(state: &mut State) {
         "dispatch dispatch-1 has no branch to read: it has not settled, or the engine recorded none"
             .into(),
     );
+}
+
+/// FIXTURE DATA: the pull request overview the PR pane scenes show.
+pub fn pull_overview_fixture() -> crate::state::PullOverviewView {
+    crate::state::PullOverviewView {
+        repo: "charliemartin0/monkey".to_string(),
+        number: 84,
+        title: "Add the pull request pane beside the conversation".to_string(),
+        state: "open".to_string(),
+        draft: true,
+        url: FIXTURE_PULL_URL.to_string(),
+        base: "main".to_string(),
+        head: "feat/pr-pane".to_string(),
+        mergeable: Some("mergeable".to_string()),
+        review_decision: Some("review_required".to_string()),
+        approvals: 0,
+        additions: 412,
+        deletions: 37,
+        body: "Shows a pull request beside the conversation: its state, branches, checks and comments.\n\n## What the pane carries\n\n- the title, body, base and head from the daemon\n- a checks verdict that lists failing and pending checks\n- comments in the daemon's newest-first order, with a reply composer\n\n```rust\nlet pane = state.shown_pull();\n```".to_string(),
+    }
+}
+
+/// FIXTURE DATA: one failing check and two pending checks from the rollup shape.
+pub fn pull_checks_fixture() -> crate::state::PullChecksView {
+    crate::state::PullChecksView {
+        repo: "charliemartin0/monkey".to_string(),
+        number: 84,
+        verdict: crate::state::PullVerdict::Failing,
+        total: 6,
+        failing: vec![crate::state::PullCheckView {
+            name: "test".to_string(),
+            status: "completed".to_string(),
+            conclusion: Some("failure".to_string()),
+            url: Some("https://github.com/charliemartin0/monkey/runs/9".to_string()),
+        }],
+        pending: vec![
+            crate::state::PullCheckView {
+                name: "lint".to_string(),
+                status: "in_progress".to_string(),
+                conclusion: None,
+                url: Some("https://github.com/charliemartin0/monkey/runs/10".to_string()),
+            },
+            crate::state::PullCheckView {
+                name: "ci/legacy".to_string(),
+                status: "pending".to_string(),
+                conclusion: None,
+                url: None,
+            },
+        ],
+    }
+}
+
+/// FIXTURE DATA: two inline review comments and one issue comment, newest first.
+pub fn pull_comments_fixture() -> crate::state::PullCommentsView {
+    crate::state::PullCommentsView {
+        repo: "charliemartin0/monkey".to_string(),
+        number: 84,
+        comments: vec![
+            crate::state::PullCommentView {
+                id: "PRRC_2".to_string(),
+                kind: crate::state::PullCommentKind::Review,
+                author: "grace".to_string(),
+                body: "Inline: the composer stays under the comments when the pane is narrow. Looks right to me.".to_string(),
+                created_at: Some("2026-12-17T12:10:00Z".to_string()),
+                path: Some("crates/monkey/src/view.rs".to_string()),
+                line: Some(1142),
+                resolved: Some(false),
+            },
+            crate::state::PullCommentView {
+                id: "IC_1".to_string(),
+                kind: crate::state::PullCommentKind::Issue,
+                author: "ada".to_string(),
+                body: "The checks row names the failing and the pending check without turning either into a button.".to_string(),
+                created_at: Some("2026-12-17T11:40:00Z".to_string()),
+                path: None,
+                line: None,
+                resolved: None,
+            },
+            crate::state::PullCommentView {
+                id: "PRRC_1".to_string(),
+                kind: crate::state::PullCommentKind::Review,
+                author: "linus".to_string(),
+                body: "The earlier title wording is fixed.".to_string(),
+                created_at: Some("2026-12-17T09:05:00Z".to_string()),
+                path: Some("crates/monkey/src/state.rs".to_string()),
+                line: Some(1234),
+                resolved: Some(true),
+            },
+        ],
+    }
+}
+
+/// FIXTURE DATA: one loaded pull request pane.
+pub fn pull_pane_fixture() -> crate::state::PullPane {
+    let mut pane = crate::state::PullPane::new(FIXTURE_PULL_URL);
+    pane.loading = false;
+    pane.overview = Some(pull_overview_fixture());
+    pane.checks = Some(pull_checks_fixture());
+    pane.comments = Some(pull_comments_fixture());
+    pane
+}
+
+fn pr_pane_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    state.issues_open = true;
+    state.last_issue = Some("01m9brk0001".to_string());
+    state.pulls = vec![pull_pane_fixture()];
+    state.active_pull = Some(FIXTURE_PULL_URL.to_string());
+}
+
+/// FIXTURE DATA: the PR pane with checks, comments and the reply composer beside the conversation.
+pub fn pr_detail_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+}
+
+/// FIXTURE DATA: the same pane with the reply composer typed, before posting.
+pub fn pr_reply_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
+        pane.reply = rune::TextEdit::new(
+            "The pending lint job is queued; I will re-read the check once it finishes.",
+        );
+    }
+}
+
+/// FIXTURE DATA: a reply the daemon refused, its words kept under the composer and the draft kept.
+pub fn pr_reply_refused_fixture_scene(state: &mut State) {
+    pr_reply_fixture_scene(state);
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
+        pane.reply_error = Some("gh refused: HTTP 502: Reviews are not available for this repository".into());
+    }
+}
+
+/// FIXTURE DATA: the title and description editor open on the loaded pull request.
+pub fn pr_edit_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
+        let overview = pull_overview_fixture();
+        pane.edit_title = rune::TextEdit::new(overview.title);
+        pane.edit_body = rune::TextEdit::new(overview.body);
+        pane.editing = true;
+    }
+}
+
+/// FIXTURE DATA: GitHub not connected, in the daemon's own words, with no fake overview.
+pub fn pr_not_connected_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
+        pane.loading = false;
+        pane.overview = None;
+        pane.checks = None;
+        pane.comments = None;
+        pane.overview_error = Some("gh is not logged in; run `gh auth login` on this machine".into());
+    }
+}
+
+/// FIXTURE DATA: an issue detail carrying the linked pull request action that opens the pane.
+pub fn pr_issue_link_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    state.issues_open = true;
+    state.selected_issue = Some("01m9brk0001".to_string());
+    state.last_issue = Some("01m9brk0001".to_string());
 }
 
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.

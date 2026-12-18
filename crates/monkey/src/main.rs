@@ -36,10 +36,13 @@ ones: live, live-out, settled, ask, answered — the proposal ones: proposal,
 proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
 proposal-failed — the diff fixture scenes: diff-unified-fixture,
 diff-side-by-side-fixture, diff-context-expanded-fixture,
-diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture — and the
+diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture — the
 dispatch diff fixtures: dispatch-changes-fixture, dispatch-diff-unified-fixture,
 dispatch-diff-side-by-side-fixture, dispatch-diff-truncated-fixture,
-dispatch-diff-empty-fixture, dispatch-diff-error-fixture.
+dispatch-diff-empty-fixture, dispatch-diff-error-fixture — and the
+pull request scenes: pr-detail-fixture, pr-reply-fixture,
+pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
+pr-issue-link-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -146,6 +149,12 @@ const SCENES: &[Scene] = &[
     ("dispatch-diff-truncated-fixture", monkey::demo::dispatch_diff_truncated_fixture_scene),
     ("dispatch-diff-empty-fixture", monkey::demo::dispatch_diff_empty_fixture_scene),
     ("dispatch-diff-error-fixture", monkey::demo::dispatch_diff_error_fixture_scene),
+    ("pr-detail-fixture", monkey::demo::pr_detail_fixture_scene),
+    ("pr-reply-fixture", monkey::demo::pr_reply_fixture_scene),
+    ("pr-reply-refused-fixture", monkey::demo::pr_reply_refused_fixture_scene),
+    ("pr-edit-fixture", monkey::demo::pr_edit_fixture_scene),
+    ("pr-not-connected-fixture", monkey::demo::pr_not_connected_fixture_scene),
+    ("pr-issue-link-fixture", monkey::demo::pr_issue_link_fixture_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {

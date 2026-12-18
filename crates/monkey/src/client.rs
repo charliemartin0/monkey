@@ -615,6 +615,43 @@ impl Backend for UnixBackend {
         let value = self.get(&format!("/dispatches/{id}/diff"))?;
         crate::dispatch_diff::parse_diff(&value)
     }
+
+    fn pull_overview(&self, url: &str) -> Result<crate::state::PullOverviewView, String> {
+        let value = self.post("/pulls/get", &json!({ "url": url }))?;
+        crate::state::parse_pull_overview(&value)
+    }
+
+    fn pull_checks(&self, url: &str) -> Result<crate::state::PullChecksView, String> {
+        let value = self.post("/pulls/checks", &json!({ "url": url }))?;
+        crate::state::parse_pull_checks(&value)
+    }
+
+    fn pull_comments(&self, url: &str) -> Result<crate::state::PullCommentsView, String> {
+        let value = self.post("/pulls/comments", &json!({ "url": url }))?;
+        crate::state::parse_pull_comments(&value)
+    }
+
+    fn post_pull_comment(&self, url: &str, body: &str) -> Result<(), String> {
+        self.post("/pulls/comment", &json!({ "url": url, "body": body }))?;
+        Ok(())
+    }
+
+    fn edit_pull(
+        &self,
+        url: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<crate::state::PullOverviewView, String> {
+        let mut payload = json!({ "url": url });
+        if let Some(title) = title {
+            payload["title"] = json!(title);
+        }
+        if let Some(body) = body {
+            payload["body"] = json!(body);
+        }
+        let value = self.post("/pulls/edit", &payload)?;
+        crate::state::parse_pull_overview(&value)
+    }
 }
 
 impl UnixBackend {
@@ -765,6 +802,7 @@ fn issue_view(issue: &Value) -> crate::state::IssueView {
         title: issue["title"].as_str().unwrap_or_default().to_string(),
         status: crate::state::Status::parse(issue["status"].as_str().unwrap_or("todo")),
         body: issue["body"].as_str().unwrap_or_default().to_string(),
+        pull_request: issue["pull_request"].as_str().map(str::to_string),
     }
 }
 
@@ -1682,5 +1720,128 @@ mod avatar_tests {
         assert_eq!(&*backend.avatar("b1", &second).unwrap().bytes, b"second");
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod pull_wire_tests {
+    use super::*;
+    use crate::state::Backend;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    const URL: &str = "https://github.com/acme/demo/pull/12";
+
+    fn overview(title: &str) -> String {
+        json!({
+            "repo": "acme/demo",
+            "number": 12,
+            "title": title,
+            "state": "open",
+            "draft": true,
+            "url": URL,
+            "base": "main",
+            "head": "feat/demo",
+            "mergeable": "mergeable",
+            "review_decision": null,
+            "approvals": 0,
+            "additions": 10,
+            "deletions": 2,
+            "body": "hello"
+        }).to_string()
+    }
+
+    #[test]
+    fn pull_routes_post_the_url_and_keep_the_daemons_error_text() {
+        let path = std::env::temp_dir().join(format!("monkey-pulls-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let checks = json!({
+            "repo": "acme/demo",
+            "number": 12,
+            "verdict": "passing",
+            "total": 1,
+            "failing": [],
+            "pending": []
+        }).to_string();
+        let comments = json!({
+            "repo": "acme/demo",
+            "number": 12,
+            "comments": [
+                {"id": "1", "kind": "issue", "author": "ada", "body": "first", "created_at": "2026-12-17T12:00:00Z", "path": null, "line": null, "resolved": null}
+            ]
+        }).to_string();
+        let not_logged_in = "gh is not logged in; run `gh auth login` on this machine";
+        let refused = "gh refused: HTTP 502: upstream unavailable";
+        let expected = vec![
+            ("/pulls/get", json!({"url": URL}), 200, overview("Original title")),
+            ("/pulls/checks", json!({"url": URL}), 200, checks),
+            ("/pulls/comments", json!({"url": URL}), 200, comments),
+            ("/pulls/get", json!({"url": URL}), 503, json!({"error": not_logged_in}).to_string()),
+            ("/pulls/comment", json!({"url": URL, "body": "Thanks, fixing now."}), 201, json!({"url": format!("{URL}#issuecomment-1")}).to_string()),
+            ("/pulls/comment", json!({"url": URL, "body": "again"}), 502, json!({"error": refused}).to_string()),
+            ("/pulls/edit", json!({"url": URL, "title": "New title", "body": "New body"}), 200, overview("New title").replace("\"hello\"", "\"New body\"")),
+        ];
+        let server = std::thread::spawn(move || {
+            for (route, want_body, status, reply) in expected {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(&format!("POST {route} HTTP/1.1\r\n")), "{request}");
+                assert!(request.contains("Content-Type: application/json\r\n"), "{request}");
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body, want_body, "POST {route} body");
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                ).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let pull = backend.pull_overview(URL).unwrap();
+        assert_eq!(pull.title, "Original title");
+        assert_eq!(pull.repo, "acme/demo");
+        assert_eq!(pull.number, 12);
+        let rollup = backend.pull_checks(URL).unwrap();
+        assert_eq!(rollup.total, 1);
+        assert_eq!(rollup.verdict, crate::state::PullVerdict::Passing);
+        let thread = backend.pull_comments(URL).unwrap();
+        assert_eq!(thread.comments.len(), 1);
+        assert_eq!(thread.comments[0].author, "ada");
+        let error = backend.pull_overview(URL).unwrap_err();
+        assert_eq!(error, not_logged_in, "the daemon's own error text survives the client");
+        backend.post_pull_comment(URL, "Thanks, fixing now.").unwrap();
+        let error = backend.post_pull_comment(URL, "again").unwrap_err();
+        assert_eq!(error, refused, "a refused comment keeps its reason");
+        let edited = backend.edit_pull(URL, Some("New title"), Some("New body")).unwrap();
+        assert_eq!(edited.title, "New title");
+        assert_eq!(edited.body, "New body");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_issue_keeps_its_linked_pull_request_url() {
+        let issue = issue_view(&json!({
+            "id": "01m9brk0001",
+            "captain": "c1",
+            "title": "Fix it",
+            "status": "in_progress",
+            "body": "Body",
+            "pull_request": URL
+        }));
+        assert_eq!(issue.pull_request.as_deref(), Some(URL));
+        let unlinked = issue_view(&json!({
+            "id": "01m9brk0002",
+            "captain": "c1",
+            "title": "Other",
+            "status": "todo",
+            "body": "",
+            "pull_request": null
+        }));
+        assert!(unlinked.pull_request.is_none());
     }
 }

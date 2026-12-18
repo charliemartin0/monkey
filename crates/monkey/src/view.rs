@@ -15,8 +15,9 @@ use rune::tok::motion;
 use rune::{Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{
-    AskView, CaptainView, EntryView, IssueView, Page, PartView, State, Status, ThreadView,
-    TurnState, UpdateNotice,
+    AskView, CaptainView, EntryView, IssueView, Page, PartView, PullCheckView,
+    PullCommentKind, PullCommentView, PullOverviewView, PullPane, PullVerdict, State, Status,
+    ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -860,38 +861,31 @@ fn title_bar(s: &State) -> El {
 fn page_with_sidebar(s: &State) -> El {
     let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
-    let diff_pane = matches!(s.page, Page::Home | Page::Thread) && s.dispatch_diff.is_some();
-    if matches!(s.page, Page::Home | Page::Thread)
-        && s.issues_open
-        && s.snapshot.project.is_some()
-        && !diff_pane
-    {
+    if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.snapshot.project.is_some() {
         main = main.child(issues_pane(s));
     }
-    if diff_pane {
+    if matches!(s.page, Page::Home | Page::Thread) && !s.issues_open && s.dispatch_diff.is_some() {
         main = main.child(crate::dispatch_diff::pane(s));
     }
     main
 }
 
 fn issues_pane(s: &State) -> El {
+    let active_pull = s.active_pull.as_deref();
     let selected = s.selected_issue.as_deref()
         .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
     let open = s.last_issue.as_deref()
         .and_then(|id| s.snapshot.issues.iter().find(|issue| issue.id == id));
     let mut tabs = row().key("issues-tabs").w_full().h(44.0).shrink()
         .px(12.0).gap(6.0).center_y()
-        .role("tablist").label("Issues")
+        .role("tablist").label("Issues and pull requests")
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
         .child(issue_tab(
             "issues-list-tab",
             "Issues",
             "Issues".to_string(),
-            selected.is_none(),
-            |s: &mut State| {
-                s.selected_issue = None;
-                s.status_menu = false;
-            },
+            active_pull.is_none() && selected.is_none(),
+            |s: &mut State| s.show_issue_list(),
         ));
     if let Some(issue) = open {
         let id = issue.id.clone();
@@ -899,11 +893,21 @@ fn issues_pane(s: &State) -> El {
             "issues-detail-tab",
             &issue.short_id(),
             format!("{} · {}", issue.short_id(), issue.title),
-            selected.is_some_and(|shown| shown.id == issue.id),
-            move |s: &mut State| {
-                s.selected_issue = Some(id.clone());
-                s.status_menu = false;
-            },
+            active_pull.is_none() && selected.is_some_and(|shown| shown.id == issue.id),
+            move |s: &mut State| s.show_issue(&id),
+        ));
+    }
+    let pull_tabs: Vec<(String, String, String)> = s.pulls.iter()
+        .map(|pane| (pane.url.clone(), pane.tab_title(), pane.tab_name()))
+        .collect();
+    for (url, shown, name) in pull_tabs {
+        let press_url = url.clone();
+        tabs = tabs.child(issue_tab(
+            &format!("pr-tab-{url}"),
+            &shown,
+            name,
+            active_pull == Some(url.as_str()),
+            move |s: &mut State| s.show_pull(&press_url),
         ));
     }
     if let Some(project) = &s.snapshot.project {
@@ -912,14 +916,18 @@ fn issues_pane(s: &State) -> El {
                 .font(theme::SMALL).color(theme::muted()).max_w(140.0)
                 .min_w(0.0).shrink().truncate());
     }
+    let body = if let Some(pane) = s.shown_pull() {
+        pull_detail(pane)
+    } else if let Some(issue) = selected {
+        issue_detail(s, issue)
+    } else {
+        issue_list(s)
+    };
     col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
         .h_full().shrink().min_h(0.0).fill(theme::ground())
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
         .child(tabs)
-        .child(match selected {
-            Some(issue) => issue_detail(s, issue),
-            None => issue_list(s),
-        })
+        .child(body)
 }
 
 /// One tab in the pane's strip: the list, or the issue that was opened from it. The selected
@@ -949,6 +957,296 @@ where
         .child(text(shown.to_string()).font(theme::LABEL)
             .color(if selected { theme::text() } else { theme::muted() })
             .shrink().min_w(0.0).truncate())
+}
+
+/// A quiet text action: muted cream words, no fill, banana only as the focus ring. Fixed
+/// label and padding so pressing it never moves what is beside it.
+fn quiet_button<A>(key: &str, label: &str, action: A) -> El
+where
+    A: Fn(&mut State) + Clone + 'static,
+{
+    let press = action.clone();
+    let keys = action;
+    row().key(key.to_string()).shrink().px(8.0).py(4.0)
+        .radius(theme::RADIUS_CONTROL)
+        .role("button").label(label.to_string())
+        .focusable(true).tab_always(true)
+        .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| press(s))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                keys(s);
+                true
+            } else { false }
+        })
+        .child(text(label.to_string()).key(format!("{key}-label"))
+            .font(theme::SMALL).color(theme::muted()))
+}
+
+/// One pull request in the side pane: its title and prose, a checks verdict with the failing
+/// and pending checks, the comments newest first, a reply composer, and a minimal title/body
+/// editor. Nothing here merges, marks ready or approves.
+fn pull_detail(pane: &PullPane) -> El {
+    let url = pane.url.as_str();
+    let mut body = col().key("pr-detail").w_full().px(14.0).pt(20.0).pb(24.0).gap(0.0);
+    if pane.loading && pane.overview.is_none() && pane.overview_error.is_none() {
+        body = body.child(text("Loading pull request…")
+            .key("pr-loading").font(theme::BODY).color(theme::muted()).w_full().wrap());
+    }
+    if let Some(error) = &pane.overview_error {
+        let retry = url.to_string();
+        body = body.child(col().key("pr-overview-refusal").w_full().gap(8.0)
+            .child(text(error.clone()).key("pr-overview-error")
+                .font(theme::BODY).color(theme::danger()).w_full().wrap())
+            .child(quiet_button("pr-retry", "Try again", move |s: &mut State| s.retry_pull(&retry))));
+    }
+    if let Some(overview) = &pane.overview {
+        body = body.child(col().key("pr-overview").w_full().gap(0.0)
+            .child(pull_header(overview, pane, url))
+            .child(if pane.editing {
+                pull_editor(pane, url)
+            } else {
+                pull_body(overview)
+            }));
+        body = body.child(pull_checks(pane, url));
+        body = body.child(pull_comments(pane, url));
+        body = body.child(pull_reply(pane, url));
+    }
+    col().w_full().grow(1.0).min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(body)
+}
+
+fn pull_header(overview: &PullOverviewView, pane: &PullPane, url: &str) -> El {
+    let branches = format!("{} → {}", overview.head, overview.base);
+    let mut header = col().key("pr-header").w_full().gap(0.0)
+        .child(text(overview.title.clone()).key("pr-title")
+            .font(theme::TITLE).color(theme::text()).w_full().wrap())
+        .child(row().key("pr-byline").w_full().pt(6.0).gap(8.0).center_y()
+            .child(text(overview.state_label()).key("pr-state")
+                .font(theme::LABEL).color(theme::text()).shrink())
+            .child(text(format!("{}#{}", overview.repo, overview.number))
+                .key("pr-repo-number").font(theme::SMALL).color(theme::muted())
+                .grow(1.0).min_w(0.0).truncate()))
+        .child(text(branches).key("pr-branches")
+            .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap())
+        .child(text(format!("+{} −{}", overview.additions, overview.deletions))
+            .key("pr-stats").font(theme::SMALL).color(theme::muted()).pt(2.0).w_full());
+    if !pane.editing {
+        let press_url = url.to_string();
+        header = header.child(row().key("pr-actions").w_full().pt(8.0)
+            .child(quiet_button("pr-edit-toggle", "Edit", move |s: &mut State| {
+                s.toggle_pull_edit(&press_url);
+            })));
+    }
+    header
+}
+
+fn pull_body(overview: &PullOverviewView) -> El {
+    let prose = if overview.body.trim().is_empty() {
+        text("No description.").key("pr-body-empty")
+            .font(theme::BODY).color(theme::muted()).w_full().wrap()
+    } else {
+        crate::parts::prose("pr-body", &overview.body)
+    };
+    col().key("pr-reading").w_full().pt(14.0).child(prose)
+}
+
+fn pull_editor(pane: &PullPane, url: &str) -> El {
+    let title_url = url.to_string();
+    let body_url = url.to_string();
+    let save_url = url.to_string();
+    let cancel_url = url.to_string();
+    let mut form = col().key("pr-edit-form").w_full().pt(14.0).gap(8.0)
+        .child(col().key("pr-edit-title-group").w_full().gap(4.0)
+            .child(text("Title").key("pr-edit-title-caption").font(theme::SMALL).color(theme::muted()))
+            .child(text_input(&pane.edit_title, theme::BODY)
+                .key("pr-edit-title").label_static("Title").single_line()
+                .w_full().h(36.0).color(theme::text())
+                .placeholder("Pull request title", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0],
+                    if pane.edit_title.focused { theme::accent() } else { theme::line() })
+                .on_edit_opt(move |s: &mut State| s.pull_mut(&title_url).map(|pane| &mut pane.edit_title))))
+        .child(col().key("pr-edit-body-group").w_full().gap(4.0)
+            .child(text("Description").key("pr-edit-body-caption").font(theme::SMALL).color(theme::muted()))
+            .child(text_input(&pane.edit_body, theme::BODY)
+                .key("pr-edit-body").label_static("Description")
+                .w_full().min_h(96.0).color(theme::text())
+                .placeholder("Describe the pull request", theme::muted())
+                .border_sides([0.0, 0.0, 1.0, 0.0],
+                    if pane.edit_body.focused { theme::accent() } else { theme::line() })
+                .on_edit_opt(move |s: &mut State| s.pull_mut(&body_url).map(|pane| &mut pane.edit_body))));
+    if let Some(error) = &pane.edit_error {
+        form = form.child(text(error.clone()).key("pr-edit-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    }
+    form = form.child(row().key("pr-edit-actions").w_full().pt(4.0).gap(8.0).center_y()
+        .child(quiet_button("pr-edit-save", "Save changes", move |s: &mut State| {
+            s.save_pull_edit(&save_url);
+        }))
+        .child(quiet_button("pr-edit-cancel", "Cancel", move |s: &mut State| {
+            s.toggle_pull_edit(&cancel_url);
+        })));
+    form
+}
+
+fn pull_checks(pane: &PullPane, url: &str) -> El {
+    let mut section = col().key("pr-checks").w_full().gap(4.0).pt(22.0)
+        .child(text("CHECKS").key("pr-checks-caption")
+            .font(theme::CAPTION).color(theme::muted()));
+    if let Some(error) = &pane.checks_error {
+        let retry = url.to_string();
+        section = section.child(col().key("pr-checks-refusal").w_full().pt(4.0).gap(6.0)
+            .child(text(error.clone()).key("pr-checks-error")
+                .font(theme::SMALL).color(theme::danger()).w_full().wrap())
+            .child(quiet_button("pr-checks-retry", "Try again", move |s: &mut State| {
+                s.retry_pull(&retry);
+            })));
+        return section;
+    }
+    let Some(checks) = &pane.checks else {
+        if pane.loading {
+            section = section.child(text("Loading checks…").key("pr-checks-loading")
+                .font(theme::SMALL).color(theme::muted()).pt(4.0));
+        }
+        return section;
+    };
+    let verdict_ink = if checks.verdict == PullVerdict::Failing {
+        theme::danger()
+    } else if checks.verdict == PullVerdict::None {
+        theme::muted()
+    } else {
+        theme::text()
+    };
+    section = section.child(text(checks.verdict_line()).key("pr-checks-verdict")
+        .font(theme::BODY).color(verdict_ink).w_full().wrap());
+    for (index, check) in checks.failing.iter().enumerate() {
+        section = section.child(pull_check_row(
+            &format!("pr-check-failing-{index}"), check, theme::danger()));
+    }
+    for (index, check) in checks.pending.iter().enumerate() {
+        section = section.child(pull_check_row(
+            &format!("pr-check-pending-{index}"), check, theme::muted()));
+    }
+    section
+}
+
+fn pull_check_row(key: &str, check: &PullCheckView, detail_ink: rune::Color) -> El {
+    let mut line = row().key(key.to_string()).w_full().gap(8.0).pt(4.0).center_y()
+        .child(text(check.name.clone()).key(format!("{key}-name"))
+            .font(theme::LABEL).color(theme::text()).grow(1.0).min_w(0.0).truncate());
+    let detail = check.detail();
+    if !detail.is_empty() {
+        line = line.child(text(detail).key(format!("{key}-detail"))
+            .font(theme::SMALL).color(detail_ink).shrink());
+    }
+    line
+}
+
+fn pull_comments(pane: &PullPane, url: &str) -> El {
+    let mut section = col().key("pr-comments").w_full().pt(22.0).gap(0.0)
+        .child(text("COMMENTS").key("pr-comments-caption")
+            .font(theme::CAPTION).color(theme::muted()));
+    if let Some(error) = &pane.comments_error {
+        let retry = url.to_string();
+        section = section.child(col().key("pr-comments-refusal").w_full().pt(4.0).gap(6.0)
+            .child(text(error.clone()).key("pr-comments-error")
+                .font(theme::SMALL).color(theme::danger()).w_full().wrap())
+            .child(quiet_button("pr-comments-retry", "Try again", move |s: &mut State| {
+                s.retry_pull(&retry);
+            })));
+        return section;
+    }
+    let Some(comments) = &pane.comments else {
+        if pane.loading {
+            section = section.child(text("Loading comments…").key("pr-comments-loading")
+                .font(theme::SMALL).color(theme::muted()).pt(4.0));
+        }
+        return section;
+    };
+    if comments.comments.is_empty() {
+        section = section.child(text("No comments yet.").key("pr-comments-empty")
+            .font(theme::SMALL).color(theme::muted()).pt(8.0).w_full().wrap());
+        return section;
+    }
+    for (index, comment) in comments.comments.iter().enumerate() {
+        section = section.child(pull_comment_row(
+            &format!("pr-comment-{index}-{}", comment.id), comment));
+    }
+    section
+}
+
+fn pull_comment_row(key: &str, comment: &PullCommentView) -> El {
+    let mut meta = row().key(format!("{key}-meta")).w_full().gap(8.0).center_y()
+        .child(text(comment.author.clone()).key(format!("{key}-author"))
+            .font(theme::YOU).color(theme::text()).shrink());
+    if let Some(at) = comment.created_at.as_deref()
+        .map(crate::state::hhmm)
+        .filter(|at| !at.trim().is_empty())
+    {
+        meta = meta.child(text(at).key(format!("{key}-time"))
+            .font(theme::SMALL).color(theme::muted()).shrink());
+    }
+    if comment.kind == PullCommentKind::Review {
+        let place = match (comment.path.as_deref(), comment.line) {
+            (Some(path), Some(line)) => format!("{path}:{line}"),
+            (Some(path), None) => path.to_string(),
+            _ => "Review comment".to_string(),
+        };
+        meta = meta.child(text(place).key(format!("{key}-path"))
+            .font(theme::CODE).color(theme::muted()).grow(1.0).min_w(0.0).truncate());
+        if let Some(resolved) = comment.resolved {
+            meta = meta.child(text(if resolved { "Resolved" } else { "Unresolved" })
+                .key(format!("{key}-resolved")).font(theme::SMALL).color(theme::muted()).shrink());
+        }
+    }
+    col().key(key.to_string()).w_full().pt(12.0).gap(3.0)
+        .child(meta)
+        .child(crate::parts::prose(&format!("{key}-body"), &comment.body))
+}
+
+fn pull_reply(pane: &PullPane, url: &str) -> El {
+    let edit_url = url.to_string();
+    let press_url = url.to_string();
+    let key_url = url.to_string();
+    let submit_url = url.to_string();
+    let ready = !pane.reply.text.trim().is_empty() && !pane.reply_sending;
+    let send = row().key("pr-reply-send").h(26.0).shrink().px(12.0).center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if ready { theme::accent() } else { theme::clear() })
+        .role("button").label_static("Post comment")
+        .focusable(true).tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.post_pull_comment(&press_url))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.post_pull_comment(&key_url);
+                true
+            } else { false }
+        })
+        .child(text("Post comment").key("pr-reply-send-label")
+            .font(theme::SMALL).color(if ready { theme::ground() } else { theme::muted() }));
+    let mut reply = col().key("pr-reply").w_full().pt(22.0).gap(6.0)
+        .child(text("REPLY").key("pr-reply-caption")
+            .font(theme::CAPTION).color(theme::muted()))
+        .child(text_input(&pane.reply, theme::BODY)
+            .key("pr-reply-field").label_static("Comment on the pull request")
+            .placeholder("Write a comment", theme::muted())
+            .color(theme::text())
+            .w_full().min_h(64.0).px(10.0).py(8.0)
+            .radius(theme::RADIUS_CONTROL).fill(theme::raised())
+            .on_edit_opt(move |s: &mut State| s.pull_mut(&edit_url).map(|pane| &mut pane.reply))
+            .on_submit(move |s: &mut State, _: &mut rune::Tx| s.post_pull_comment(&submit_url)))
+        .child(row().key("pr-reply-actions").w_full().justify_end().child(send));
+    if let Some(error) = &pane.reply_error {
+        reply = reply.child(text(error.clone()).key("pr-reply-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    }
+    reply
 }
 
 fn issue_list(s: &State) -> El {
@@ -1066,6 +1364,17 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
                 .child(text(status.label()).font(theme::SMALL).color(theme::text())));
         }
         body = body.child(menu);
+    }
+    if let Some(url) = issue.pull_request.clone() {
+        let press_url = url.clone();
+        let label = match crate::state::pull_number_of_url(&url) {
+            Some(number) => format!("Pull request #{number}"),
+            None => "Pull request".to_string(),
+        };
+        body = body.child(row().key("issues-detail-pull").w_full().pt(12.0)
+            .child(quiet_button("issue-pull-request", &label, move |s: &mut State| {
+                s.open_pull(&press_url);
+            })));
     }
     body = body.child(match issue.body() {
         Some(body) => crate::parts::prose("issues-detail-body", body).mt(24.0),
@@ -1244,6 +1553,19 @@ fn issue_page(s: &State, id: &str) -> El {
                     .wrap(),
                 ),
         );
+    let reading = if let Some(url) = issue.pull_request.clone() {
+        let press_url = url.clone();
+        let label = match crate::state::pull_number_of_url(&url) {
+            Some(number) => format!("Pull request #{number}"),
+            None => "Pull request".to_string(),
+        };
+        reading.child(row().key("issue-pull-request-row").w_full().pt(10.0)
+            .child(quiet_button("issue-pull-request", &label, move |s: &mut State| {
+                s.open_pull(&press_url);
+            })))
+    } else {
+        reading
+    };
     let reading = reading.child(
         col()
             .key("issue-prose")
@@ -2088,8 +2410,25 @@ fn landing_group(key: &str, id: &str, landing: &crate::state::LandingPaint) -> E
         group = group.child(text("Applied").key(format!("{key}-applied")).font(theme::SMALL).color(theme::muted()));
     }
     if let Some(line) = &landing.draft_line {
-        group = group.child(text(line.clone()).key(format!("{key}-draft-line"))
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        let mut draft_line = text(line.clone()).key(format!("{key}-draft-line"))
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap();
+        if let Some(url) = landing.pull_url.clone() {
+            let press = url.clone();
+            draft_line = draft_line
+                .role("button").label(format!("Open pull request {line}"))
+                .focusable(true).tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| s.open_pull(&press))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.open_pull(&url);
+                        true
+                    } else { false }
+                });
+        }
+        group = group.child(draft_line);
     }
     if let Some(overlap) = &landing.overlap {
         group = group.child(overlap_line(key, overlap));

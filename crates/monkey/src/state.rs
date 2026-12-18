@@ -92,6 +92,8 @@ pub struct IssueView {
     pub title: String,
     pub status: Status,
     pub body: String,
+    /// The linked pull request URL, when the issue carries one.
+    pub pull_request: Option<String>,
 }
 
 impl IssueView {
@@ -360,9 +362,422 @@ pub struct LandingPaint {
     pub draft: bool,
     pub applied: bool,
     pub draft_line: Option<String>,
+    /// The draft's URL when one exists, so the muted draft line can open the PR pane.
+    pub pull_url: Option<String>,
     pub overlap: Option<OverlapSentence>,
     pub apply_error: Option<String>,
     pub pull_error: Option<String>,
+}
+
+/// One pull request's overview, in the daemon's `POST /pulls/get` shape.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullOverviewView {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub draft: bool,
+    pub url: String,
+    pub base: String,
+    pub head: String,
+    pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub approvals: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub body: String,
+}
+
+impl PullOverviewView {
+    /// The state word the pane draws: a draft open pull request reads as `Draft`, anything
+    /// else is the daemon's own state word.
+    pub fn state_label(&self) -> String {
+        if self.draft && self.state == "open" {
+            return "Draft".to_string();
+        }
+        match self.state.as_str() {
+            "open" => "Open".to_string(),
+            "closed" => "Closed".to_string(),
+            "merged" => "Merged".to_string(),
+            "" => "State not reported".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// The check rollup's verdict, exactly the daemon's four words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullVerdict {
+    Passing,
+    Failing,
+    Pending,
+    None,
+}
+
+impl PullVerdict {
+    pub fn parse(value: &str) -> Option<PullVerdict> {
+        match value {
+            "passing" => Some(PullVerdict::Passing),
+            "failing" => Some(PullVerdict::Failing),
+            "pending" => Some(PullVerdict::Pending),
+            "none" => Some(PullVerdict::None),
+            _ => None,
+        }
+    }
+}
+
+/// One check run or commit status on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullCheckView {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub url: Option<String>,
+}
+
+impl PullCheckView {
+    /// The check's outcome as the wire names it: its conclusion when completed, else its
+    /// status. Nothing invented when both are empty.
+    pub fn detail(&self) -> String {
+        self.conclusion
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or_else(|| (!self.status.is_empty()).then_some(self.status.as_str()))
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+/// A pull request's checks, in the daemon's `POST /pulls/checks` shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullChecksView {
+    pub repo: String,
+    pub number: u64,
+    pub verdict: PullVerdict,
+    pub total: usize,
+    pub failing: Vec<PullCheckView>,
+    pub pending: Vec<PullCheckView>,
+}
+
+impl PullChecksView {
+    /// The one verdict row's words, derived from the daemon's verdict and its lists.
+    pub fn verdict_line(&self) -> String {
+        match self.verdict {
+            PullVerdict::Failing => format!(
+                "Failing · {} of {} {}",
+                self.failing.len(),
+                self.total,
+                if self.total == 1 { "check" } else { "checks" }
+            ),
+            PullVerdict::Pending => format!(
+                "Pending · {} of {} {}",
+                self.pending.len(),
+                self.total,
+                if self.total == 1 { "check" } else { "checks" }
+            ),
+            PullVerdict::Passing => format!(
+                "Passing · {} {}",
+                self.total,
+                if self.total == 1 { "check" } else { "checks" }
+            ),
+            PullVerdict::None => "No checks".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullCommentKind {
+    Issue,
+    Review,
+}
+
+/// One comment on a pull request: an issue comment or an inline review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCommentView {
+    pub id: String,
+    pub kind: PullCommentKind,
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<String>,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub resolved: Option<bool>,
+}
+
+/// A pull request's comments, in the daemon's `POST /pulls/comments` shape and order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCommentsView {
+    pub repo: String,
+    pub number: u64,
+    pub comments: Vec<PullCommentView>,
+}
+
+fn pull_field_error(what: &str, field: &str, expected: &str) -> String {
+    format!("{what} has no valid {field:?} ({expected})")
+}
+
+fn pull_string(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<String, String> {
+    map.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| pull_field_error(what, key, "string"))
+}
+
+fn pull_u64(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<u64, String> {
+    map.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| pull_field_error(what, key, "number"))
+}
+
+fn pull_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<bool, String> {
+    map.get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| pull_field_error(what, key, "boolean"))
+}
+
+fn pull_opt_string(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<String>, String> {
+    match map.get(key) {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        _ => Err(pull_field_error(what, key, "string or null")),
+    }
+}
+
+fn pull_opt_u64(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<u64>, String> {
+    match map.get(key) {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| pull_field_error(what, key, "number or null")),
+        None => Err(pull_field_error(what, key, "number or null")),
+    }
+}
+
+fn pull_opt_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        _ => Err(pull_field_error(what, key, "boolean or null")),
+    }
+}
+
+/// Reads `POST /pulls/get`'s answer into the window's typed overview.
+pub fn parse_pull_overview(value: &serde_json::Value) -> Result<PullOverviewView, String> {
+    let what = "pull request overview";
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what} is not an object"))?;
+    Ok(PullOverviewView {
+        repo: pull_string(map, "repo", what)?,
+        number: pull_u64(map, "number", what)?,
+        title: pull_string(map, "title", what)?,
+        state: pull_string(map, "state", what)?,
+        draft: pull_bool(map, "draft", what)?,
+        url: pull_string(map, "url", what)?,
+        base: pull_string(map, "base", what)?,
+        head: pull_string(map, "head", what)?,
+        mergeable: pull_opt_string(map, "mergeable", what)?,
+        review_decision: pull_opt_string(map, "review_decision", what)?,
+        approvals: pull_u64(map, "approvals", what)? as usize,
+        additions: pull_u64(map, "additions", what)?,
+        deletions: pull_u64(map, "deletions", what)?,
+        body: pull_string(map, "body", what)?,
+    })
+}
+
+fn parse_pull_check(value: &serde_json::Value, what: &str) -> Result<PullCheckView, String> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what} has a check that is not an object"))?;
+    Ok(PullCheckView {
+        name: pull_string(map, "name", what)?,
+        status: pull_string(map, "status", what)?,
+        conclusion: pull_opt_string(map, "conclusion", what)?,
+        url: pull_opt_string(map, "url", what)?,
+    })
+}
+
+fn parse_pull_checks_list(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> Result<Vec<PullCheckView>, String> {
+    let items = map
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| pull_field_error(what, key, "array"))?;
+    items
+        .iter()
+        .map(|item| parse_pull_check(item, what))
+        .collect()
+}
+
+/// Reads `POST /pulls/checks`'s answer into the window's typed rollup.
+pub fn parse_pull_checks(value: &serde_json::Value) -> Result<PullChecksView, String> {
+    let what = "pull request checks";
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what} is not an object"))?;
+    let verdict_text = pull_string(map, "verdict", what)?;
+    let verdict = PullVerdict::parse(&verdict_text)
+        .ok_or_else(|| format!("{what} carried an unknown verdict {verdict_text:?}"))?;
+    Ok(PullChecksView {
+        repo: pull_string(map, "repo", what)?,
+        number: pull_u64(map, "number", what)?,
+        verdict,
+        total: pull_u64(map, "total", what)? as usize,
+        failing: parse_pull_checks_list(map, "failing", what)?,
+        pending: parse_pull_checks_list(map, "pending", what)?,
+    })
+}
+
+/// Reads `POST /pulls/comments`'s answer into the window's typed comment list, keeping the
+/// daemon's newest-first order untouched.
+pub fn parse_pull_comments(value: &serde_json::Value) -> Result<PullCommentsView, String> {
+    let what = "pull request comments";
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what} is not an object"))?;
+    let repo = pull_string(map, "repo", what)?;
+    let number = pull_u64(map, "number", what)?;
+    let items = map
+        .get("comments")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| pull_field_error(what, "comments", "array"))?;
+    let mut comments = Vec::with_capacity(items.len());
+    for item in items {
+        let comment = item
+            .as_object()
+            .ok_or_else(|| format!("{what} has a comment that is not an object"))?;
+        let kind_text = pull_string(comment, "kind", what)?;
+        let kind = match kind_text.as_str() {
+            "issue" => PullCommentKind::Issue,
+            "review" => PullCommentKind::Review,
+            other => return Err(format!("{what} carried an unknown kind {other:?}")),
+        };
+        comments.push(PullCommentView {
+            id: pull_string(comment, "id", what)?,
+            kind,
+            author: pull_string(comment, "author", what)?,
+            body: pull_string(comment, "body", what)?,
+            created_at: pull_opt_string(comment, "created_at", what)?,
+            path: pull_opt_string(comment, "path", what)?,
+            line: pull_opt_u64(comment, "line", what)?,
+            resolved: pull_opt_bool(comment, "resolved", what)?,
+        });
+    }
+    Ok(PullCommentsView {
+        repo,
+        number,
+        comments,
+    })
+}
+
+/// One open pull request in the side pane, keyed by the URL it was opened from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PullPane {
+    pub url: String,
+    pub overview: Option<PullOverviewView>,
+    pub checks: Option<PullChecksView>,
+    pub comments: Option<PullCommentsView>,
+    pub overview_error: Option<String>,
+    pub checks_error: Option<String>,
+    pub comments_error: Option<String>,
+    pub loading: bool,
+    pub reply: rune::TextEdit,
+    pub reply_sending: bool,
+    pub reply_error: Option<String>,
+    pub editing: bool,
+    pub edit_title: rune::TextEdit,
+    pub edit_body: rune::TextEdit,
+    pub edit_saving: bool,
+    pub edit_error: Option<String>,
+}
+
+impl PullPane {
+    pub fn new(url: &str) -> PullPane {
+        PullPane {
+            url: url.to_string(),
+            overview: None,
+            checks: None,
+            comments: None,
+            overview_error: None,
+            checks_error: None,
+            comments_error: None,
+            loading: true,
+            reply: rune::TextEdit::default(),
+            reply_sending: false,
+            reply_error: None,
+            editing: false,
+            edit_title: rune::TextEdit::default(),
+            edit_body: rune::TextEdit::default(),
+            edit_saving: false,
+            edit_error: None,
+        }
+    }
+
+    /// The tab's visible word: `#N` when the overview or the URL names the number.
+    pub fn tab_title(&self) -> String {
+        let number = self
+            .overview
+            .as_ref()
+            .map(|overview| overview.number)
+            .or_else(|| pull_number_of_url(&self.url));
+        match number {
+            Some(number) => format!("#{number}"),
+            None => "Pull request".to_string(),
+        }
+    }
+
+    /// The tab's accessible name.
+    pub fn tab_name(&self) -> String {
+        match &self.overview {
+            Some(overview) => format!(
+                "Pull request #{} in {}",
+                overview.number, overview.repo
+            ),
+            None => format!("Pull request {}", self.tab_title()),
+        }
+    }
+}
+
+/// The pull request number a GitHub pull URL names, for display only. The daemon resolves the
+/// authoritative repo and number from the URL; the window never sends a guessed pair.
+pub fn pull_number_of_url(url: &str) -> Option<u64> {
+    let after = url.split("/pull/").nth(1)?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1011,6 +1426,31 @@ pub trait Backend: Send + Sync {
     fn dispatch_diff(&self, id: &str) -> Result<crate::dispatch_diff::DispatchDiff, String> {
         Err(format!("the diff route is unavailable for {id}"))
     }
+    /// `POST /pulls/get` with the pull request URL the window was handed.
+    fn pull_overview(&self, _url: &str) -> Result<PullOverviewView, String> {
+        Err("pull request reading is unavailable".into())
+    }
+    /// `POST /pulls/checks` with the same URL.
+    fn pull_checks(&self, _url: &str) -> Result<PullChecksView, String> {
+        Err("pull request checks are unavailable".into())
+    }
+    /// `POST /pulls/comments` with the same URL.
+    fn pull_comments(&self, _url: &str) -> Result<PullCommentsView, String> {
+        Err("pull request comments are unavailable".into())
+    }
+    /// `POST /pulls/comment`. The daemon's refusal is returned in its own words.
+    fn post_pull_comment(&self, _url: &str, _body: &str) -> Result<(), String> {
+        Err("commenting on a pull request is unavailable".into())
+    }
+    /// `POST /pulls/edit`. Edits only the title and/or body the person changed.
+    fn edit_pull(
+        &self,
+        _url: &str,
+        _title: Option<&str>,
+        _body: Option<&str>,
+    ) -> Result<PullOverviewView, String> {
+        Err("editing a pull request is unavailable".into())
+    }
 }
 
 /// What the tool route says: the output in full, or that the turn has settled and the store
@@ -1100,6 +1540,9 @@ enum Command {
     Land(String, LandingKind),
     /// Read a dispatch's changed files and diff once, off the poll thread.
     ReadDispatchDiff { id: String, requested: String },
+    LoadPull(String),
+    PostPullComment(String, String),
+    EditPull(String, Option<String>, Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1124,6 +1567,21 @@ pub enum Message {
         result: Box<Result<(crate::dispatch_diff::DispatchFiles, crate::dispatch_diff::DispatchDiff), String>>,
     },
     ProjectCreated(Result<String, String>),
+    PullLoaded {
+        url: String,
+        overview: Result<PullOverviewView, String>,
+        checks: Result<PullChecksView, String>,
+        comments: Result<PullCommentsView, String>,
+    },
+    PullCommented {
+        url: String,
+        posted: Result<(), String>,
+        comments: Option<Result<PullCommentsView, String>>,
+    },
+    PullEdited {
+        url: String,
+        result: Result<PullOverviewView, String>,
+    },
 }
 
 /// The daemon link: a worker thread, so a turn never blocks a frame.
@@ -1240,6 +1698,18 @@ impl Link {
             .is_ok()
     }
 
+    pub fn load_pull(&self, url: String) {
+        let _ = self.commands.send(Command::LoadPull(url));
+    }
+
+    pub fn post_pull_comment(&self, url: String, body: String) {
+        let _ = self.commands.send(Command::PostPullComment(url, body));
+    }
+
+    pub fn edit_pull(&self, url: String, title: Option<String>, body: Option<String>) {
+        let _ = self.commands.send(Command::EditPull(url, title, body));
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").pop_front()
@@ -1327,6 +1797,19 @@ impl Link {
                             commands_for_tasks.clone(),
                             Arc::clone(&avatar_failures),
                             offloaded,
+                        );
+                        None
+                    }
+                    Ok(
+                        pull @ (Command::LoadPull(_)
+                        | Command::PostPullComment(..)
+                        | Command::EditPull(..)),
+                    ) => {
+                        offload_pull(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            pull,
                         );
                         None
                     }
@@ -1453,6 +1936,55 @@ fn land_offload(
             kind,
             result: Box::new(result),
         });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+    });
+}
+
+/// Reads or writes one pull request beside the poll. The GitHub calls can be slow, and none
+/// of them changes the stored project, so the poll cadence is untouched.
+fn offload_pull(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    command: Command,
+) {
+    thread::spawn(move || {
+        let message = match command {
+            Command::LoadPull(url) => {
+                let overview = backend.pull_overview(&url);
+                let checks = backend.pull_checks(&url);
+                let comments = backend.pull_comments(&url);
+                Message::PullLoaded {
+                    url,
+                    overview,
+                    checks,
+                    comments,
+                }
+            }
+            Command::PostPullComment(url, body) => match backend.post_pull_comment(&url, &body) {
+                Ok(()) => {
+                    let comments = backend.pull_comments(&url);
+                    Message::PullCommented {
+                        url,
+                        posted: Ok(()),
+                        comments: Some(comments),
+                    }
+                }
+                Err(error) => Message::PullCommented {
+                    url,
+                    posted: Err(error),
+                    comments: None,
+                },
+            },
+            Command::EditPull(url, title, body) => {
+                let result = backend.edit_pull(&url, title.as_deref(), body.as_deref());
+                Message::PullEdited { url, result }
+            }
+            _ => return,
+        };
+        inbox.lock().expect("inbox lock").push_back(message);
         if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
             wake();
         }
@@ -2069,6 +2601,10 @@ pub struct State {
     pub diff_fixture: Option<crate::diff::DiffState>,
     /// The dispatch diff pane beside the conversation: one dispatch's branch read, or none.
     pub dispatch_diff: Option<crate::dispatch_diff::Pane>,
+    /// Pull request tabs opened from wire-linked references, in the order they opened.
+    pub pulls: Vec<PullPane>,
+    /// The pull request tab on screen in the side pane, when one is active.
+    pub active_pull: Option<String>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -2209,6 +2745,8 @@ impl State {
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
             dispatch_diff: None,
+            pulls: Vec::new(),
+            active_pull: None,
         }
     }
 
@@ -2237,6 +2775,8 @@ impl State {
         requested: String,
         ask: bool,
     ) -> bool {
+        self.issues_open = false;
+        self.status_menu = false;
         self.dispatch_diff = Some(crate::dispatch_diff::Pane::pending(id, &requested, path));
         if ask && !self.fixture {
             self.link.dispatch_diff(id.to_string(), requested);
@@ -2374,6 +2914,7 @@ impl State {
             draft: dispatch.pull.is_none(),
             applied: dispatch.applied,
             draft_line: dispatch.draft_line(),
+            pull_url: dispatch.pull.as_ref().map(|pull| pull.url.clone()),
             overlap,
             apply_error,
             pull_error: notice.and_then(|notice| notice.pull.clone()),
@@ -3553,10 +4094,222 @@ impl State {
 
     /// Opens one issue.
     pub fn open_issue(&mut self, id: &str) {
+        self.dispatch_diff = None;
+        self.active_pull = None;
         self.selected_issue = Some(id.to_string());
         self.last_issue = Some(id.to_string());
         self.issues_open = true;
         self.status_menu = false;
+    }
+
+    /// One open pull request pane by the URL it was opened from.
+    pub fn pull(&self, url: &str) -> Option<&PullPane> {
+        self.pulls.iter().find(|pane| pane.url == url)
+    }
+
+    pub fn pull_mut(&mut self, url: &str) -> Option<&mut PullPane> {
+        self.pulls.iter_mut().find(|pane| pane.url == url)
+    }
+
+    /// The pull request tab on screen, if the pane is showing one.
+    pub fn shown_pull(&self) -> Option<&PullPane> {
+        self.active_pull.as_deref().and_then(|url| self.pull(url))
+    }
+
+    /// Opens a pull request in the side pane, reading its overview, checks and comments.
+    pub fn open_pull(&mut self, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        let known = self.pulls.iter().any(|pane| pane.url == url);
+        if !known {
+            self.pulls.push(PullPane::new(url));
+        }
+        self.dispatch_diff = None;
+        self.active_pull = Some(url.to_string());
+        self.issues_open = true;
+        self.status_menu = false;
+        if !known {
+            self.read_pull(url);
+        }
+    }
+
+    /// Re-reads one open pull request from the daemon.
+    pub fn retry_pull(&mut self, url: &str) {
+        self.read_pull(url);
+    }
+
+    fn read_pull(&mut self, url: &str) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        pane.loading = true;
+        pane.overview_error = None;
+        pane.checks_error = None;
+        pane.comments_error = None;
+        self.link.load_pull(url.to_string());
+    }
+
+    /// Shows the issues list in the side pane.
+    pub fn show_issue_list(&mut self) {
+        self.active_pull = None;
+        self.selected_issue = None;
+        self.status_menu = false;
+    }
+
+    /// Shows one issue in the side pane.
+    pub fn show_issue(&mut self, id: &str) {
+        self.dispatch_diff = None;
+        self.active_pull = None;
+        self.selected_issue = Some(id.to_string());
+        self.last_issue = Some(id.to_string());
+        self.issues_open = true;
+        self.status_menu = false;
+    }
+
+    /// Shows one open pull request tab in the side pane.
+    pub fn show_pull(&mut self, url: &str) {
+        if self.pull(url).is_none() {
+            self.open_pull(url);
+            return;
+        }
+        self.dispatch_diff = None;
+        self.active_pull = Some(url.to_string());
+        self.issues_open = true;
+        self.status_menu = false;
+    }
+
+    /// Records one pull request read: whatever succeeded becomes typed data and whatever the
+    /// daemon refused keeps the daemon's own words.
+    pub fn record_pull_loaded(
+        &mut self,
+        url: &str,
+        overview: Result<PullOverviewView, String>,
+        checks: Result<PullChecksView, String>,
+        comments: Result<PullCommentsView, String>,
+    ) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        pane.loading = false;
+        match overview {
+            Ok(overview) => {
+                pane.overview = Some(overview);
+                pane.overview_error = None;
+            }
+            Err(error) => {
+                pane.overview = None;
+                pane.overview_error = Some(error);
+            }
+        }
+        match checks {
+            Ok(checks) => {
+                pane.checks = Some(checks);
+                pane.checks_error = None;
+            }
+            Err(error) => {
+                pane.checks = None;
+                pane.checks_error = Some(error);
+            }
+        }
+        match comments {
+            Ok(comments) => {
+                pane.comments = Some(comments);
+                pane.comments_error = None;
+            }
+            Err(error) => {
+                pane.comments = None;
+                pane.comments_error = Some(error);
+            }
+        }
+    }
+
+    pub fn record_pull_comment(
+        &mut self,
+        url: &str,
+        posted: Result<(), String>,
+        comments: Option<Result<PullCommentsView, String>>,
+    ) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        pane.reply_sending = false;
+        match posted {
+            Ok(()) => {
+                pane.reply = rune::TextEdit::default();
+                pane.reply_error = None;
+            }
+            Err(error) => {
+                pane.reply_error = Some(error);
+                return;
+            }
+        }
+        if let Some(result) = comments {
+            match result {
+                Ok(comments) => {
+                    pane.comments = Some(comments);
+                    pane.comments_error = None;
+                }
+                Err(error) => {
+                    pane.comments = None;
+                    pane.comments_error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub fn record_pull_edit(
+        &mut self,
+        url: &str,
+        result: Result<PullOverviewView, String>,
+    ) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        pane.edit_saving = false;
+        match result {
+            Ok(overview) => {
+                pane.edit_title = rune::TextEdit::new(overview.title.clone());
+                pane.edit_body = rune::TextEdit::new(overview.body.clone());
+                pane.overview = Some(overview);
+                pane.editing = false;
+                pane.edit_error = None;
+            }
+            Err(error) => pane.edit_error = Some(error),
+        }
+    }
+
+    /// Opens or closes the title and description editor for one pane.
+    pub fn toggle_pull_edit(&mut self, url: &str) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        if pane.editing {
+            pane.editing = false;
+            pane.edit_error = None;
+            return;
+        }
+        let Some(overview) = pane.overview.as_ref() else { return };
+        pane.edit_title = rune::TextEdit::new(overview.title.clone());
+        pane.edit_body = rune::TextEdit::new(overview.body.clone());
+        pane.editing = true;
+        pane.edit_error = None;
+    }
+
+    /// Sends the edited title and description through `POST /pulls/edit`.
+    pub fn save_pull_edit(&mut self, url: &str) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        if pane.edit_saving || pane.overview.is_none() {
+            return;
+        }
+        let title = pane.edit_title.text.clone();
+        let body = pane.edit_body.text.clone();
+        pane.edit_saving = true;
+        pane.edit_error = None;
+        self.link.edit_pull(url.to_string(), Some(title), Some(body));
+    }
+
+    /// Posts the reply in a pull request pane through `POST /pulls/comment`.
+    pub fn post_pull_comment(&mut self, url: &str) {
+        let Some(pane) = self.pull_mut(url) else { return };
+        if pane.reply_sending {
+            return;
+        }
+        let body = pane.reply.text.clone();
+        pane.reply_sending = true;
+        pane.reply_error = None;
+        self.link.post_pull_comment(url.to_string(), body);
     }
 
     /// Opens a bot: its conversation when it has one, its charter when it does not.
@@ -4062,6 +4815,27 @@ impl State {
             Some(Message::DispatchDiff { id, requested, result }) => {
                 self.record_dispatch_diff(&id, &requested, *result)
             }
+            Some(Message::PullLoaded {
+                url,
+                overview,
+                checks,
+                comments,
+            }) => {
+                self.record_pull_loaded(&url, overview, checks, comments);
+                true
+            }
+            Some(Message::PullCommented {
+                url,
+                posted,
+                comments,
+            }) => {
+                self.record_pull_comment(&url, posted, comments);
+                true
+            }
+            Some(Message::PullEdited { url, result }) => {
+                self.record_pull_edit(&url, result);
+                true
+            }
             None => expired,
         }
     }
@@ -4415,8 +5189,177 @@ mod tests {
             title: "Draw the parts".to_string(),
             status: Status::Todo,
             body: String::new(),
+            pull_request: None,
         };
         assert_eq!(issue.short_id(), "K000");
         assert_eq!(issue.body(), None);
+    }
+
+    #[test]
+    fn pull_overview_reads_every_wire_field_and_names_its_state() {
+        let value = serde_json::json!({
+            "repo": "charliemartin0/monkey",
+            "number": 84,
+            "title": "Add the pull request pane",
+            "state": "open",
+            "draft": true,
+            "url": "https://github.com/charliemartin0/monkey/pull/84",
+            "base": "main",
+            "head": "feat/pr-pane",
+            "mergeable": "mergeable",
+            "review_decision": null,
+            "approvals": 2,
+            "additions": 412,
+            "deletions": 37,
+            "body": "## Summary\n\nBody text."
+        });
+        let overview = parse_pull_overview(&value).expect("the overview parses");
+        assert_eq!(overview.repo, "charliemartin0/monkey");
+        assert_eq!(overview.number, 84);
+        assert_eq!(overview.title, "Add the pull request pane");
+        assert_eq!(overview.state, "open");
+        assert!(overview.draft);
+        assert_eq!(overview.url, "https://github.com/charliemartin0/monkey/pull/84");
+        assert_eq!(overview.base, "main");
+        assert_eq!(overview.head, "feat/pr-pane");
+        assert_eq!(overview.mergeable.as_deref(), Some("mergeable"));
+        assert!(overview.review_decision.is_none());
+        assert_eq!(overview.approvals, 2);
+        assert_eq!(overview.additions, 412);
+        assert_eq!(overview.deletions, 37);
+        assert_eq!(overview.body, "## Summary\n\nBody text.");
+        assert_eq!(overview.state_label(), "Draft", "a draft open pull request is Draft");
+
+        let mut open = overview.clone();
+        open.draft = false;
+        assert_eq!(open.state_label(), "Open");
+        open.state = "merged".into();
+        assert_eq!(open.state_label(), "Merged");
+        open.draft = true;
+        assert_eq!(open.state_label(), "Merged", "draft never hides a merged state");
+        open.state = "closed".into();
+        assert_eq!(open.state_label(), "Closed");
+        open.state = "queued".into();
+        assert_eq!(open.state_label(), "Queued", "an unknown word is only capitalised");
+    }
+
+    #[test]
+    fn pull_checks_parse_and_every_verdict_derives_its_line() {
+        let value = serde_json::json!({
+            "repo": "charliemartin0/monkey",
+            "number": 84,
+            "verdict": "failing",
+            "total": 4,
+            "failing": [
+                {"name": "test", "status": "completed", "conclusion": "failure", "url": "https://github.com/charliemartin0/monkey/runs/9"}
+            ],
+            "pending": [
+                {"name": "lint", "status": "in_progress", "conclusion": null, "url": null},
+                {"name": "ci/legacy", "status": "pending", "conclusion": null, "url": "https://ci.example/1"}
+            ]
+        });
+        let checks = parse_pull_checks(&value).expect("checks parse");
+        assert_eq!(checks.repo, "charliemartin0/monkey");
+        assert_eq!(checks.number, 84);
+        assert_eq!(checks.verdict, PullVerdict::Failing);
+        assert_eq!(checks.total, 4);
+        assert_eq!(checks.failing.len(), 1);
+        assert_eq!(checks.failing[0].name, "test");
+        assert_eq!(checks.failing[0].detail(), "failure");
+        assert_eq!(checks.failing[0].url.as_deref(), Some("https://github.com/charliemartin0/monkey/runs/9"));
+        assert_eq!(checks.pending.len(), 2);
+        assert_eq!(checks.pending[0].name, "lint");
+        assert_eq!(checks.pending[0].detail(), "in_progress");
+        assert!(checks.pending[0].conclusion.is_none());
+        assert_eq!(checks.pending[1].detail(), "pending");
+        assert_eq!(checks.verdict_line(), "Failing · 1 of 4 checks");
+
+        let mut other = checks.clone();
+        other.verdict = PullVerdict::Pending;
+        assert_eq!(other.verdict_line(), "Pending · 2 of 4 checks");
+        other.verdict = PullVerdict::Passing;
+        other.failing.clear();
+        other.pending.clear();
+        assert_eq!(other.verdict_line(), "Passing · 4 checks");
+        other.verdict = PullVerdict::None;
+        other.total = 0;
+        assert_eq!(other.verdict_line(), "No checks");
+        other.verdict = PullVerdict::Passing;
+        other.total = 1;
+        assert_eq!(other.verdict_line(), "Passing · 1 check");
+
+        for verdict in ["passing", "failing", "pending", "none"] {
+            assert!(PullVerdict::parse(verdict).is_some(), "{verdict} is a wire verdict");
+        }
+        assert!(PullVerdict::parse("green").is_none());
+    }
+
+    #[test]
+    fn pull_comments_keep_wire_order_and_optional_fields() {
+        let value = serde_json::json!({
+            "repo": "charliemartin0/monkey",
+            "number": 84,
+            "comments": [
+                {"id": "IC_2", "kind": "issue", "author": "grace", "body": "newest note", "created_at": "2026-12-17T12:00:00Z", "path": null, "line": null, "resolved": null},
+                {"id": "PRRC_1", "kind": "review", "author": "linus", "body": "inline note", "created_at": "2026-12-17T11:00:00Z", "path": "src/lib.rs", "line": 42, "resolved": false},
+                {"id": "PRRC_2", "kind": "review", "author": "ada", "body": "old note", "created_at": null, "path": "src/lib.rs", "line": 7, "resolved": true}
+            ]
+        });
+        let comments = parse_pull_comments(&value).expect("comments parse");
+        assert_eq!(comments.repo, "charliemartin0/monkey");
+        assert_eq!(comments.number, 84);
+        let bodies: Vec<&str> = comments.comments.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["newest note", "inline note", "old note"], "the daemon's order is kept");
+        assert_eq!(comments.comments[0].kind, PullCommentKind::Issue);
+        assert!(comments.comments[0].path.is_none());
+        assert!(comments.comments[0].line.is_none());
+        assert!(comments.comments[0].resolved.is_none());
+        assert_eq!(comments.comments[1].kind, PullCommentKind::Review);
+        assert_eq!(comments.comments[1].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(comments.comments[1].line, Some(42));
+        assert_eq!(comments.comments[1].resolved, Some(false));
+        assert!(comments.comments[2].created_at.is_none());
+        assert_eq!(comments.comments[2].resolved, Some(true));
+    }
+
+    #[test]
+    fn pull_wire_parsing_refuses_missing_or_unknown_fields() {
+        let overview = serde_json::json!({"repo":"a/b","number":1,"title":"T","state":"open","draft":false,"url":"https://github.com/a/b/pull/1","base":"main","head":"feat","mergeable":null,"review_decision":null,"approvals":0,"additions":0,"deletions":0,"body":""});
+        assert!(parse_pull_overview(&overview).is_ok());
+        let missing = serde_json::json!({"repo":"a/b","number":1,"state":"open","draft":false,"url":"https://github.com/a/b/pull/1","base":"main","head":"feat","mergeable":null,"review_decision":null,"approvals":0,"additions":0,"deletions":0,"body":""});
+        let error = parse_pull_overview(&missing).unwrap_err();
+        assert!(error.contains("title"), "{error}");
+        let mut wrong = overview.clone();
+        wrong["mergeable"] = serde_json::json!(7);
+        assert!(parse_pull_overview(&wrong).is_err());
+
+        let checks = serde_json::json!({"repo":"a/b","number":1,"verdict":"green","total":1,"failing":[],"pending":[]});
+        let error = parse_pull_checks(&checks).unwrap_err();
+        assert!(error.contains("verdict"), "{error}");
+        let bad_check = serde_json::json!({"repo":"a/b","number":1,"verdict":"failing","total":1,"failing":[{"name":"test"}],"pending":[]});
+        assert!(parse_pull_checks(&bad_check).is_err());
+
+        let comments = serde_json::json!({"repo":"a/b","number":1,"comments":[{"id":"1","kind":"thread","author":"a","body":"b","created_at":null,"path":null,"line":null,"resolved":null}]});
+        let error = parse_pull_comments(&comments).unwrap_err();
+        assert!(error.contains("kind"), "{error}");
+    }
+
+    #[test]
+    fn a_pull_tab_names_its_number_and_stays_within_the_url_it_was_opened_from() {
+        assert_eq!(pull_number_of_url("https://github.com/acme/demo/pull/12"), Some(12));
+        assert_eq!(pull_number_of_url("https://github.com/acme/demo/pull/12/files"), Some(12));
+        assert_eq!(pull_number_of_url("https://example.com/acme/demo/issues/12"), None);
+        let pane = PullPane::new("https://github.com/acme/demo/pull/12");
+        assert_eq!(pane.tab_title(), "#12");
+        assert_eq!(pane.tab_name(), "Pull request #12");
+        let mut loaded = pane.clone();
+        loaded.overview = Some(PullOverviewView {
+            repo: "acme/demo".into(),
+            number: 12,
+            ..PullOverviewView::default()
+        });
+        assert_eq!(loaded.tab_title(), "#12");
+        assert_eq!(loaded.tab_name(), "Pull request #12 in acme/demo");
+        assert_eq!(PullPane::new("https://example.com/x").tab_title(), "Pull request");
     }
 }
