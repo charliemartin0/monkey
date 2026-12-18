@@ -117,6 +117,164 @@ impl DispatchEngine {
     }
 }
 
+/// What a piece of dispatch evidence shows: before and after images for
+/// visual work, before and after diagrams for backend work, before and after
+/// proof for a bug fix, or a typed note the daemon writes when an artifact was
+/// absent or cut by a cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceKind {
+    ImageBefore,
+    ImageAfter,
+    DiagramBefore,
+    DiagramAfter,
+    ProofBefore,
+    ProofAfter,
+    Note,
+}
+
+impl EvidenceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceKind::ImageBefore => "image_before",
+            EvidenceKind::ImageAfter => "image_after",
+            EvidenceKind::DiagramBefore => "diagram_before",
+            EvidenceKind::DiagramAfter => "diagram_after",
+            EvidenceKind::ProofBefore => "proof_before",
+            EvidenceKind::ProofAfter => "proof_after",
+            EvidenceKind::Note => "note",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<EvidenceKind> {
+        match value.trim() {
+            "image_before" => Some(EvidenceKind::ImageBefore),
+            "image_after" => Some(EvidenceKind::ImageAfter),
+            "diagram_before" => Some(EvidenceKind::DiagramBefore),
+            "diagram_after" => Some(EvidenceKind::DiagramAfter),
+            "proof_before" => Some(EvidenceKind::ProofBefore),
+            "proof_after" => Some(EvidenceKind::ProofAfter),
+            "note" => Some(EvidenceKind::Note),
+            _ => None,
+        }
+    }
+
+    /// Image kinds name a file artifact; diagrams, proof and notes are inline.
+    pub fn is_image(self) -> bool {
+        matches!(self, EvidenceKind::ImageBefore | EvidenceKind::ImageAfter)
+    }
+}
+
+/// Where an evidence item's content lives: a relative file path inside the
+/// state root, or inline text for diagrams and proof excerpts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceContent {
+    File(String),
+    Text(String),
+}
+
+/// One piece of evidence attached to a dispatch's typed result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchEvidence {
+    kind: EvidenceKind,
+    label: String,
+    content: EvidenceContent,
+}
+
+impl DispatchEvidence {
+    pub fn new(
+        kind: EvidenceKind,
+        label: impl Into<String>,
+        content: EvidenceContent,
+    ) -> Result<DispatchEvidence, DomainError> {
+        let label = label.into().trim().to_string();
+        if label.is_empty() {
+            return Err(DomainError::invalid("a piece of evidence needs a label"));
+        }
+        match (&content, kind.is_image()) {
+            (EvidenceContent::File(_), false) => {
+                return Err(DomainError::invalid(format!(
+                    "{} evidence is inline text, not a file path",
+                    kind.as_str()
+                )));
+            }
+            (EvidenceContent::Text(_), true) => {
+                return Err(DomainError::invalid(format!(
+                    "{} evidence needs a file path",
+                    kind.as_str()
+                )));
+            }
+            _ => {}
+        }
+        let content = match content {
+            EvidenceContent::File(path) => {
+                let path = path.trim().to_string();
+                if !is_relative_path(&path) {
+                    return Err(DomainError::invalid(format!(
+                        "evidence path must stay inside the state root: {path:?}"
+                    )));
+                }
+                EvidenceContent::File(path)
+            }
+            EvidenceContent::Text(text) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return Err(DomainError::invalid("evidence text cannot be empty"));
+                }
+                EvidenceContent::Text(text)
+            }
+        };
+        Ok(DispatchEvidence {
+            kind,
+            label,
+            content,
+        })
+    }
+
+    /// A file artifact (image before or after), named relative to the worktree
+    /// until the daemon captures it into the state root.
+    pub fn file(
+        kind: EvidenceKind,
+        label: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Result<DispatchEvidence, DomainError> {
+        DispatchEvidence::new(kind, label, EvidenceContent::File(path.into()))
+    }
+
+    /// Inline diagram or proof text, or a typed daemon note.
+    pub fn text(
+        kind: EvidenceKind,
+        label: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<DispatchEvidence, DomainError> {
+        DispatchEvidence::new(kind, label, EvidenceContent::Text(text.into()))
+    }
+
+    pub fn kind(&self) -> EvidenceKind {
+        self.kind
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn content(&self) -> &EvidenceContent {
+        &self.content
+    }
+}
+
+/// A state-relative path with no traversal, root or empty component.
+fn is_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 /// What a settled dispatch yields: a record, not prose.
 ///
 /// The shape is this record's, not the engine's: the engine is handed the
@@ -128,6 +286,7 @@ pub struct DispatchResult {
     findings: Vec<String>,
     questions: Vec<String>,
     report: Option<String>,
+    evidence: Vec<DispatchEvidence>,
 }
 
 impl DispatchResult {
@@ -154,7 +313,18 @@ impl DispatchResult {
             report: report
                 .map(|report| report.trim().to_string())
                 .filter(|report| !report.is_empty()),
+            evidence: Vec::new(),
         })
+    }
+
+    /// Attaches the before/after evidence the result carries, if any.
+    pub fn with_evidence(mut self, evidence: Vec<DispatchEvidence>) -> DispatchResult {
+        self.evidence = evidence;
+        self
+    }
+
+    pub fn evidence(&self) -> &[DispatchEvidence] {
+        &self.evidence
     }
 
     pub fn summary(&self) -> &str {

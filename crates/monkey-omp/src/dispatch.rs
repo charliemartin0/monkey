@@ -24,7 +24,7 @@ use monkey_app::{
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
     EngineError,
 };
-use monkey_domain::DispatchResult;
+use monkey_domain::{DispatchEvidence, DispatchResult, EvidenceKind};
 use serde_json::{Value, json};
 
 use crate::codec::{self, Frame};
@@ -58,10 +58,34 @@ pub fn output_schema() -> Value {
             "report": {
                 "type": "string",
                 "description": "The path of a report you wrote in your worktree, if you wrote one."
-            }
+            },
+            "evidence": evidence_schema()
         },
         "required": ["summary"],
         "additionalProperties": false
+    })
+}
+
+/// The evidence list every engine's result may carry: before/after evidence
+/// for visual, backend and bug-fix work.
+pub fn evidence_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Optional before/after evidence. Images name a worktree-relative path under monkey-evidence/; diagrams and proof excerpts are inline.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["image_before", "image_after", "diagram_before", "diagram_after", "proof_before", "proof_after"]
+                },
+                "label": { "type": "string", "description": "A short caption for this piece of evidence." },
+                "path": { "type": "string", "description": "Worktree-relative path of an image artifact under monkey-evidence/ (image_before or image_after)." },
+                "content": { "type": "string", "description": "Inline mermaid diagram or proof excerpt (diagram_* or proof_*)." }
+            },
+            "required": ["kind", "label"],
+            "additionalProperties": false
+        }
     })
 }
 
@@ -72,6 +96,7 @@ pub fn parse_result(data: &Value) -> Result<DispatchResult, String> {
         .get("summary")
         .and_then(Value::as_str)
         .ok_or_else(|| "the agent yielded no summary".to_string())?;
+    let evidence = parse_evidence(data)?;
     DispatchResult::new(
         summary,
         strings(data, "changed"),
@@ -81,7 +106,66 @@ pub fn parse_result(data: &Value) -> Result<DispatchResult, String> {
             .and_then(Value::as_str)
             .map(str::to_string),
     )
+    .map(|result| result.with_evidence(evidence))
     .map_err(|error| error.to_string())
+}
+
+fn parse_evidence(data: &Value) -> Result<Vec<DispatchEvidence>, String> {
+    let Some(rows) = data.get("evidence") else {
+        return Ok(Vec::new());
+    };
+    if rows.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| "`evidence` must be a list".to_string())?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        let kind_name = row
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "an evidence item needs a kind".to_string())?;
+        let kind = EvidenceKind::parse(kind_name)
+            .filter(|kind| *kind != EvidenceKind::Note)
+            .ok_or_else(|| format!("unknown evidence kind {kind_name:?}"))?;
+        let label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        if kind.is_image() {
+            let path = row
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{} evidence needs a path", kind.as_str()))?;
+            let label = label.map(str::to_string).unwrap_or_else(|| {
+                path.rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(kind.as_str())
+                    .to_string()
+            });
+            evidence.push(
+                DispatchEvidence::file(kind, label, path).map_err(|error| error.to_string())?,
+            );
+        } else {
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{} evidence needs inline content", kind.as_str()))?;
+            if content.trim().is_empty() {
+                continue;
+            }
+            let label = label
+                .map(str::to_string)
+                .unwrap_or_else(|| kind.as_str().to_string());
+            evidence.push(
+                DispatchEvidence::text(kind, label, content).map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    Ok(evidence)
 }
 
 fn strings(data: &Value, field: &str) -> Vec<String> {
@@ -95,6 +179,18 @@ fn strings(data: &Value, field: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+/// How the child ships evidence, per work type. Absent evidence is not an error.
+const EVIDENCE_GUIDE: &str = "\
+# Evidence (when it applies)\n\
+Add evidence to the result's `evidence` list when the work calls for it; omit it otherwise. \
+Absent evidence is not an error.\n\
+- Visual/frontend change: write before and after PNGs under `monkey-evidence/` in your worktree \
+and list `image_before` and `image_after` items with their relative `path` and a short `label`.\n\
+- Backend/architecture change: list `diagram_before` and `diagram_after` items with inline \
+mermaid `content` and a short `label`.\n\
+- Bug fix: list `proof_before` (the failing input and what it did) and `proof_after` (the same \
+input and what it does now) items with inline `content` and a short `label`.";
 
 /// The harness system prompt: a throwaway session that must spend its one turn
 /// on a single `task` call and nothing else.
@@ -206,8 +302,10 @@ fn task_item(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>
          Call the `yield` tool once when the work is done, with an object that matches the output \
          schema: `summary` (what you did and found), `changed` (files you changed), `findings` \
          (what the person needs to know), `questions` (what only a person can decide; empty when \
-         there is none), and `report` (the path of a report you wrote, if any).",
-        request.dispatch.assignment()
+         there is none), `report` (the path of a report you wrote, if any), and optional \
+         `evidence` (see below).\n\n{}",
+        request.dispatch.assignment(),
+        EVIDENCE_GUIDE
     );
     json!({
         "context": context,
@@ -1060,11 +1158,15 @@ mod tests {
         let properties = schema["properties"].as_object().unwrap();
         let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
         names.sort_unstable();
-        let mut expected = ["summary", "changed", "findings", "questions", "report"];
+        let mut expected = ["summary", "changed", "findings", "questions", "report", "evidence"];
         expected.sort_unstable();
         assert_eq!(names, expected);
         assert_eq!(schema["required"], json!(["summary"]));
         assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(
+            schema["properties"]["evidence"]["items"]["properties"]["kind"]["enum"],
+            json!(["image_before", "image_after", "diagram_before", "diagram_after", "proof_before", "proof_after"])
+        );
 
         // The schema's own example fits the record: that is the test of both.
         let result = parse_result(&json!({
@@ -1082,6 +1184,48 @@ mod tests {
         assert_eq!(result.report(), Some("reports/crates.md"));
 
         assert!(parse_result(&json!({ "changed": [] })).is_err());
+    }
+
+    #[test]
+    fn evidence_is_parsed_and_traversal_is_refused() {
+        let result = parse_result(&json!({
+            "summary": "changed the flow",
+            "evidence": [
+                { "kind": "image_before", "label": "Before", "path": "monkey-evidence/before.png" },
+                { "kind": "diagram_after", "label": "After", "content": "flowchart LR\n  a --> b" },
+                { "kind": "proof_before", "label": "Failing input", "content": "input x -> error" }
+            ]
+        }))
+        .unwrap();
+        let evidence = result.evidence();
+        assert_eq!(evidence.len(), 3);
+        assert_eq!(evidence[0].kind(), EvidenceKind::ImageBefore);
+        assert_eq!(evidence[0].label(), "Before");
+        assert_eq!(
+            evidence[0].content(),
+            &monkey_domain::EvidenceContent::File("monkey-evidence/before.png".into())
+        );
+        assert_eq!(evidence[1].kind(), EvidenceKind::DiagramAfter);
+        assert_eq!(evidence[2].kind(), EvidenceKind::ProofBefore);
+
+        // No evidence is not an error.
+        assert!(
+            parse_result(&json!({ "summary": "plain" }))
+                .unwrap()
+                .evidence()
+                .is_empty()
+        );
+
+        // A traversal path, an unknown kind and a wrong content shape are refused.
+        for bad in [
+            json!({ "summary": "x", "evidence": [ { "kind": "image_before", "label": "x", "path": "../secret.png" } ] }),
+            json!({ "summary": "x", "evidence": [ { "kind": "selfie", "label": "x", "path": "a.png" } ] }),
+            json!({ "summary": "x", "evidence": [ { "kind": "image_after", "label": "x", "content": "not a path" } ] }),
+            json!({ "summary": "x", "evidence": [ { "kind": "diagram_before", "label": "x", "path": "a.png" } ] }),
+            json!({ "summary": "x", "evidence": "not a list" }),
+        ] {
+            assert!(parse_result(&bad).is_err(), "refused {bad}");
+        }
     }
 
     #[test]
@@ -1106,6 +1250,9 @@ mod tests {
             "the person's words reach the agent first: {assignment}"
         );
         assert!(assignment.contains("`yield`"));
+        assert!(assignment.contains("monkey-evidence/"), "{assignment}");
+        assert!(assignment.contains("diagram_before"), "{assignment}");
+        assert!(assignment.contains("proof_after"), "{assignment}");
         let context = item["context"].as_str().unwrap();
         assert!(context.contains("No one is present"));
         assert!(context.contains("Never merge."), "the rules ride along");
@@ -1246,6 +1393,45 @@ mod tests {
                 assert_eq!(result.summary(), "listed the crates");
                 assert_eq!(result.changed(), ["README.md"]);
                 assert_eq!(branch, None, "no delivery named a branch");
+            }
+            other => panic!("expected a settle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_yield_frame_carries_evidence_through_the_reader() {
+        let (frames, inbox) = feed();
+        let mut told = Told::default();
+        frames.event(
+            &json!({
+                "type": "subagent_event",
+                "payload": {
+                    "id": "d1",
+                    "event": {
+                        "type": "tool_execution_end",
+                        "toolName": "yield",
+                        "result": { "details": {
+                            "data": {
+                                "summary": "changed the flow",
+                                "evidence": [
+                                    {"kind": "diagram_before", "label": "Before", "content": "flowchart LR\n  a --> b"},
+                                    {"kind": "proof_after", "label": "After", "content": "input -> ok"}
+                                ]
+                            },
+                            "status": "success"
+                        } }
+                    }
+                }
+            }),
+            &mut told,
+        );
+        frames.event(&json!({ "type": "session_settled" }), &mut told);
+        match next(&inbox) {
+            DispatchEvent::Settled { result, .. } => {
+                let evidence = result.evidence();
+                assert_eq!(evidence.len(), 2);
+                assert_eq!(evidence[0].kind(), EvidenceKind::DiagramBefore);
+                assert_eq!(evidence[1].kind(), EvidenceKind::ProofAfter);
             }
             other => panic!("expected a settle, got {other:?}"),
         }

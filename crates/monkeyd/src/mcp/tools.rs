@@ -122,6 +122,19 @@ impl Args {
         Ok(value.to_string())
     }
 
+    /// An optional non-negative integer (an index into a list).
+    fn maybe_index(&self, name: &str) -> Result<Option<usize>, ToolFailure> {
+        match self.value.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(number)) => number.as_u64().map(|value| Some(value as usize)).ok_or_else(|| {
+                ToolFailure::Invalid(format!("\"{name}\" must be a non-negative integer"))
+            }),
+            Some(_) => Err(ToolFailure::Invalid(format!(
+                "\"{name}\" must be a non-negative integer"
+            ))),
+        }
+    }
+
     /// A required positive integer.
     fn uint(&self, name: &str) -> Result<u64, ToolFailure> {
         self.value
@@ -684,6 +697,62 @@ fn dispatches_diff(client: &mut Client, args: &Args) -> Result<Value, ToolFailur
     get(client, &format!("/dispatches/{dispatch}/diff"))
 }
 
+fn dispatches_evidence_schema() -> Value {
+    object(
+        json!({
+            "dispatch": string(DISPATCH),
+            "index": json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based evidence item index to read one artifact. Omit to list all evidence."
+            }),
+            "path": string("State-relative path of one file artifact (from the list or dispatches_get) to read. Cannot contain '..'."),
+        }),
+        &["dispatch"],
+    )
+}
+
+fn dispatches_evidence(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["dispatch", "index", "path"])?;
+    let dispatch = args.id("dispatch")?;
+    let index = args.maybe_index("index")?;
+    let path = args.maybe("path")?;
+    match (index, path) {
+        (None, None) => get(client, &format!("/dispatches/{dispatch}/evidence")),
+        (Some(index), None) => get(client, &format!("/dispatches/{dispatch}/evidence/{index}")),
+        (None, Some(path)) => {
+            if !safe_evidence_path(path) {
+                return Err(ToolFailure::Invalid(format!(
+                    "\"path\" must be a relative state path without '..': {path:?}"
+                )));
+            }
+            let listing = get(client, &format!("/dispatches/{dispatch}/evidence"))?;
+            let items = listing["evidence"].as_array().cloned().unwrap_or_default();
+            let found = items
+                .iter()
+                .position(|item| item["path"].as_str() == Some(path))
+                .ok_or_else(|| ToolFailure::Missing {
+                    kind: "evidence",
+                    message: format!("dispatch {dispatch} has no evidence artifact at {path}"),
+                })?;
+            get(client, &format!("/dispatches/{dispatch}/evidence/{found}"))
+        }
+        (Some(_), Some(_)) => Err(ToolFailure::Invalid(
+            "give either \"index\" or \"path\", not both".to_string(),
+        )),
+    }
+}
+
+fn safe_evidence_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 // --- asks -------------------------------------------------------------------
 
 fn asks_list_schema() -> Value {
@@ -1127,7 +1196,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "dispatches_get",
-        description: "Read one dispatch: its state, live progress (text and tools), typed result (summary, changed files, findings, questions, report path), branch, reason, cost, issue and pull request.",
+        description: "Read one dispatch: its state, live progress (text and tools), typed result (summary, changed files, findings, questions, report path, evidence), branch, reason, cost, issue and pull request.",
         schema: dispatches_get_schema,
         call: dispatches_get,
     },
@@ -1166,6 +1235,12 @@ pub static TOOLS: &[Tool] = &[
         description: "Read the unified diff of a dispatch's branch, capped at 512 KiB (the result says when it was truncated). Read-only.",
         schema: dispatches_diff_schema,
         call: dispatches_diff,
+    },
+    Tool {
+        name: "dispatches_evidence",
+        description: "Read a dispatch's evidence: list the before/after items (kind, label, size, path or content), or read one item by zero-based index or state-relative path. Read-only.",
+        schema: dispatches_evidence_schema,
+        call: dispatches_evidence,
     },
     Tool {
         name: "asks_list",
