@@ -36,7 +36,10 @@ ones: live, live-out, settled, ask, answered — the proposal ones: proposal,
 proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
 proposal-failed — the diff fixture scenes: diff-unified-fixture,
 diff-side-by-side-fixture, diff-context-expanded-fixture,
-diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture — and the
+diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture — the
+dispatch diff fixtures: dispatch-changes-fixture, dispatch-diff-unified-fixture,
+dispatch-diff-side-by-side-fixture, dispatch-diff-truncated-fixture,
+dispatch-diff-empty-fixture, dispatch-diff-error-fixture — and the
 pull request scenes: pr-detail-fixture, pr-reply-fixture,
 pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
 pr-issue-link-fixture.
@@ -144,6 +147,12 @@ const SCENES: &[Scene] = &[
     ("diff-whitespace-fixture", monkey::demo::diff_whitespace_fixture_scene),
     ("diff-empty-fixture", monkey::demo::diff_empty_fixture_scene),
     ("diff-states-fixture", monkey::demo::diff_states_fixture_scene),
+    ("dispatch-changes-fixture", monkey::demo::dispatch_changes_fixture_scene),
+    ("dispatch-diff-unified-fixture", monkey::demo::dispatch_diff_unified_fixture_scene),
+    ("dispatch-diff-side-by-side-fixture", monkey::demo::dispatch_diff_side_by_side_fixture_scene),
+    ("dispatch-diff-truncated-fixture", monkey::demo::dispatch_diff_truncated_fixture_scene),
+    ("dispatch-diff-empty-fixture", monkey::demo::dispatch_diff_empty_fixture_scene),
+    ("dispatch-diff-error-fixture", monkey::demo::dispatch_diff_error_fixture_scene),
     ("pr-detail-fixture", monkey::demo::pr_detail_fixture_scene),
     ("pr-reply-fixture", monkey::demo::pr_reply_fixture_scene),
     ("pr-reply-refused-fixture", monkey::demo::pr_reply_refused_fixture_scene),

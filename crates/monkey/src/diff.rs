@@ -1269,10 +1269,24 @@ impl DiffHost for DiffState {
 
 impl DiffHost for crate::state::State {
     fn diff(&self) -> &DiffState {
+        if let Some(diff) = self
+            .dispatch_diff
+            .as_ref()
+            .and_then(|pane| pane.diff.as_ref())
+        {
+            return diff;
+        }
         self.diff_fixture.as_ref().expect("the diff fixture route is active")
     }
 
     fn diff_mut(&mut self) -> &mut DiffState {
+        if let Some(diff) = self
+            .dispatch_diff
+            .as_mut()
+            .and_then(|pane| pane.diff.as_mut())
+        {
+            return diff;
+        }
         self.diff_fixture.as_mut().expect("the diff fixture route is active")
     }
 }
@@ -2124,7 +2138,7 @@ fn unified_line_row(
                 .color(code_color(line.kind))
                 .grow(1.0)
                 .min_w(0.0)
-                .wrap(),
+                .wrap_anywhere(),
         )
 }
 
@@ -2188,7 +2202,7 @@ fn split_cell(
             .color(line.map(|line| code_color(line.kind)).unwrap_or_else(theme::muted))
             .grow(1.0)
             .min_w(0.0)
-            .wrap(),
+            .wrap_anywhere(),
     )
 }
 

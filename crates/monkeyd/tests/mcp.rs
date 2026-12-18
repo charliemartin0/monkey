@@ -305,17 +305,33 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         "the dispatch to report progress",
         || mcp.call("dispatches_get", json!({ "dispatch": dispatch_id })),
         |value| {
-            value["progress"]["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read"))
+            value["state"] == "running"
+                && value["progress"]["text"] == "reading the notes"
+                && value["progress"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "read"))
         },
     );
     assert_eq!(running["state"], "running");
     assert_eq!(running["progress"]["text"], "reading the notes");
 
-    let live = mcp.call(
-        "bots_thread_live",
-        json!({ "bot": project_bot, "thread": bot_thread }),
+    let live = until(
+        "the live works to show the dispatch",
+        || {
+            mcp.call(
+                "bots_thread_live",
+                json!({ "bot": project_bot, "thread": bot_thread }),
+            )
+        },
+        |value| {
+            value["works"].as_array().is_some_and(|works| {
+                works.iter().any(|work| {
+                    work["work"] == dispatch_id
+                        && work["text"] == "reading the notes"
+                        && work["tools"][0]["name"] == "read"
+                })
+            })
+        },
     );
     let working = live["works"]
         .as_array()
