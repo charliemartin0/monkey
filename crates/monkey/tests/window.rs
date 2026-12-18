@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use monkey::state::{
     AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, CitationView,
-    ConversationDispatch, ConversationResult, DispatchView, EntryView, HomeView, IssueView, Link,
+    ConversationDispatch, ConversationResult, EntryView, HomeView, IssueView, Link,
     LiveReply, LiveToolView, Page, PartView,
     PlanGateView, PlanView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State,
     Status, ThreadBrief, ThreadLive, ThreadView, ToolOutput, TurnState,
@@ -38,6 +38,7 @@ impl Fake {
             snapshot: Mutex::new(Ok(Snapshot {
                 bots: Vec::new(),
                 home: Default::default(),
+                home_works: Vec::new(),
                 project_names: Vec::new(),
                 project: Some(ProjectView {
                     id: "p1".into(),
@@ -194,6 +195,7 @@ impl Fake {
                 root_catch_up: "the answer landed".to_string(),
                 root_updated: "14:31".to_string(),
                 needs_asks: vec!["ask-prop-1".to_string()],
+                proposals: Vec::new(),
                 changed_bots: vec![BotCatchUp {
                     bot: "c2".to_string(),
                     name: "reviewer".to_string(),
@@ -201,13 +203,16 @@ impl Fake {
                     catch_up: "read the log, found the backoff".to_string(),
                     updated_at: "14:12".to_string(),
                 }],
-                changed_dispatches: vec![DispatchView {
+                changed_dispatches: vec![ConversationDispatch {
                     id: "d1".to_string(),
                     bot: "c2".to_string(),
+                    thread: Some("t2".to_string()),
+                    project: "p1".to_string(),
                     assignment: "ground the backoff".to_string(),
                     state: "running".to_string(),
                     at: "14:26".to_string(),
                     cost: "$0.41".to_string(),
+                    ..ConversationDispatch::default()
                 }],
                 changed_plans: vec![PlanGateView {
                     project: "p1".to_string(),
@@ -259,6 +264,7 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
                 resolution: AskResolution::Open,
                 proposal: Some(ProposalView {
                     id: "prop-1".to_string(),
+                    ask: "ask-prop-1".to_string(),
                     name: "release-notes writer".to_string(),
                     charter: "Writes the release note from what landed. It reads the merged pull \
                               requests."
