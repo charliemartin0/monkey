@@ -2577,7 +2577,7 @@ impl ParentSlots {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParentAnswer {
     /// The parent answered in its own thread; no person-facing ask was filed.
-    Answered(Entry),
+    Answered(Box<Entry>),
     /// The parent could not answer (it asked back or its turn failed/timed
     /// out); one escalation ask is filed to the person with the attempt attached.
     Escalated { ask: Ask, reason: String },
@@ -2666,7 +2666,7 @@ pub fn answer_child_question(
             } else if turn.answer.role() == Role::Captain {
                 let answer = format!("answered: {}", turn.answer.text());
                 record_parent_outcome(store, clock, question, "parent-answered", &answer)?;
-                Ok(ParentAnswer::Answered(turn.answer))
+                Ok(ParentAnswer::Answered(Box::new(turn.answer)))
             } else {
                 let reason = turn.answer.text().trim().to_string();
                 let attempt = format!("the parent could not answer: {reason}");
