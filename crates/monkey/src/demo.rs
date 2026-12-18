@@ -8,8 +8,8 @@
 use std::sync::Mutex;
 
 use crate::state::{
-    Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, Cue, Cues,
-    DispatchView, EntryView, HomeView, IssueView, LiveToolView, LiveView, Page, PartView, PlanGateView, PlanView,
+    Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, ConversationDispatch, Cue, Cues,
+    EntryView, HomeView, IssueView, LiveToolView, LiveView, Page, PartView, PlanGateView, PlanView,
     CitationView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status,
     ThreadBrief, ThreadView, TurnState, WorkLive,
 };
@@ -112,6 +112,7 @@ pub fn snapshot() -> Snapshot {
                 .to_string(),
             root_updated: "14:31".to_string(),
             needs_asks: vec!["15f4503e91d50e6e".to_string()],
+            proposals: Vec::new(),
             changed_bots: vec![
                 BotCatchUp {
                     bot: "jo".to_string(),
@@ -128,13 +129,16 @@ pub fn snapshot() -> Snapshot {
                     updated_at: "11:48".to_string(),
                 },
             ],
-            changed_dispatches: vec![DispatchView {
+            changed_dispatches: vec![ConversationDispatch {
                 id: "d-1".to_string(),
                 bot: "quality-lead".to_string(),
+                thread: None,
+                project: "brk1".to_string(),
                 assignment: "Ground the retry backoff against the soak log".to_string(),
                 state: "running".to_string(),
                 at: "14:26".to_string(),
                 cost: "$0.41".to_string(),
+                ..ConversationDispatch::default()
             }],
             changed_plans: vec![PlanGateView {
                 project: "brk1".to_string(),
@@ -179,6 +183,7 @@ pub fn snapshot() -> Snapshot {
             projects: Vec::new(),
             suggestions: Vec::new(),
         },
+        home_works: Vec::new(),
         project_names: vec![(
             "brk1".to_string(),
             "Aleksandra Wiśniewska-Kowalczyk".to_string(),
@@ -960,6 +965,307 @@ pub fn home_dashboard_fixture_scene(state: &mut State) {
     state.rail_open = true;
 }
 
+/// The Home mission-control fixture: real wire-shaped asks, proposals, live `works[]`,
+/// settled and failed dispatch records, a project with issues, sessions and a down engine.
+/// Everything is typed data, not daemon state.
+pub fn home_mission_fixture_scene(state: &mut State) {
+    use crate::state::{
+        ConversationPull, ConversationResult, DispatchProgress, HomeIssue, HomeProject, HomeWork,
+        LiveToolView,
+    };
+    root_conversation(state);
+    state.page = Page::Home;
+    state.rail_open = false;
+    state.engine = crate::engine::EngineConfig::from_config(&serde_json::json!({
+        "kind": "omp",
+        "label": "omp",
+        "status": "error",
+        "detail": "omp 19.6.1 was not found on PATH",
+        "engines": []
+    }));
+    state.snapshot.project_names = vec![("brk1".to_string(), "monkey".to_string())];
+
+    let open_ask = AskView {
+        id: "mission-check".into(),
+        captain: "monkey".into(),
+        thread: "monkey-thread".into(),
+        question: "The linked check failed on the release branch. Investigate it?".into(),
+        detail: Some("checks / release · pnpm test".into()),
+        options: vec!["Investigate".into(), "Leave it".into()],
+        approval: false,
+        opened_at: "14:28".into(),
+        resolution: AskResolution::Open,
+        proposal: None,
+    };
+    let proposal = proposal_ask(citations()[..2].to_vec(), None);
+    let decided = AskView {
+        id: "mission-decided".into(),
+        captain: "monkey".into(),
+        thread: "monkey-thread".into(),
+        question: "Who should work on the follow-up issue?".into(),
+        detail: None,
+        options: vec!["Assign a bot".into(), "Leave it".into()],
+        approval: false,
+        opened_at: "14:12".into(),
+        resolution: AskResolution::Answered {
+            answer: "Leave it".into(),
+            at: "14:14".into(),
+        },
+        proposal: None,
+    };
+    let proposal_view = proposal.proposal.clone().expect("the proposal the ask carries");
+    state.snapshot.asks = vec![open_ask, proposal, decided];
+
+    let active_dispatch = ConversationDispatch {
+        id: "d-active".into(),
+        bot: "quality-lead".into(),
+        thread: Some("monkey-thread".into()),
+        project: "brk1".into(),
+        assignment: "Ground the retry backoff against the soak log".into(),
+        state: "running".into(),
+        at: "14:26".into(),
+        cost: "$0.41".into(),
+        progress: Some(DispatchProgress {
+            text: "Reading crates/queue/src/retry.rs and the worker.".into(),
+            tools: vec!["read".into(), "grep".into()],
+        }),
+        ..ConversationDispatch::default()
+    };
+    let settled_dispatch = ConversationDispatch {
+        id: "d-settled".into(),
+        bot: "quality-lead".into(),
+        thread: Some("monkey-thread".into()),
+        project: "brk1".into(),
+        assignment: "Review the queue worker before release.".into(),
+        state: "settled".into(),
+        at: "14:21".into(),
+        cost: "$0.37".into(),
+        result: Some(ConversationResult {
+            summary: "Reviewed the queue worker and updated the retry policy.".into(),
+            changed: vec![
+                "crates/queue/src/retry.rs".into(),
+                "crates/queue/src/worker.rs".into(),
+                "tests/retry.rs".into(),
+                "docs/retries.md".into(),
+                "README.md".into(),
+            ],
+            findings: vec![
+                "Retries now use bounded jitter.".into(),
+                "No messages were lost in the fixture.".into(),
+            ],
+            questions: vec!["Should staging use the same limit?".into()],
+            report: Some("The retry path was examined from ingestion through recovery.".into()),
+        }),
+        ..ConversationDispatch::default()
+    };
+    let failed_dispatch = ConversationDispatch {
+        id: "d-failed".into(),
+        bot: "py-lines".into(),
+        thread: None,
+        project: "brk1".into(),
+        assignment: "Count the diff lines for the release note.".into(),
+        state: "failed".into(),
+        at: "13:58".into(),
+        cost: "$0.08".into(),
+        reason: Some("The engine exited before the work began.".into()),
+        ..ConversationDispatch::default()
+    };
+    let landed_dispatch = ConversationDispatch {
+        id: "d-landed".into(),
+        bot: "quality-lead".into(),
+        thread: Some("monkey-thread".into()),
+        project: "brk1".into(),
+        assignment: "Summarize the soak run.".into(),
+        state: "settled".into(),
+        at: "12:10".into(),
+        cost: "$0.22".into(),
+        applied: true,
+        issue: Some("fixture-issue".into()),
+        pull: Some(ConversationPull {
+            url: "https://github.com/example/monkey/pull/7".into(),
+            number: 7,
+        }),
+        result: Some(ConversationResult {
+            summary: "Summarized the soak run and opened a draft.".into(),
+            ..ConversationResult::default()
+        }),
+        ..ConversationDispatch::default()
+    };
+
+    state.snapshot.home = HomeView {
+        root_bot: "monkey".into(),
+        root_catch_up: "Two asks are waiting, a dispatch is running, and one run failed to start.".into(),
+        root_updated: "14:31".into(),
+        needs_asks: vec!["mission-check".into(), "ask-prop-1".into()],
+        proposals: vec![proposal_view],
+        changed_bots: Vec::new(),
+        changed_dispatches: vec![
+            settled_dispatch,
+            active_dispatch.clone(),
+            failed_dispatch,
+            landed_dispatch,
+        ],
+        changed_plans: Vec::new(),
+        threads: vec![
+            ThreadBrief {
+                id: "monkey-thread".into(),
+                bot: "monkey".into(),
+                bot_kind: BotKind::Root,
+                project: None,
+                status: TurnState::Working,
+                open_asks: 2,
+                last_at: "14:31".into(),
+                last_text: "Two asks are waiting and a dispatch is running.".into(),
+            },
+            ThreadBrief {
+                id: "worst-thread".into(),
+                bot: "quality-lead".into(),
+                bot_kind: BotKind::Project,
+                project: Some("brk1".into()),
+                status: TurnState::Working,
+                open_asks: 0,
+                last_at: "14:29".into(),
+                last_text: "Reading the queue worker and retry policy.".into(),
+            },
+            ThreadBrief {
+                id: "py-thread".into(),
+                bot: "py-lines".into(),
+                bot_kind: BotKind::Specialist,
+                project: Some("brk1".into()),
+                status: TurnState::Idle,
+                open_asks: 0,
+                last_at: "11:48".into(),
+                last_text: "Parked at 04:12 — 12,401 lines grounded.".into(),
+            },
+        ],
+        projects: vec![HomeProject {
+            id: "brk1".into(),
+            name: "monkey".into(),
+            issues: vec![
+                HomeIssue {
+                    id: "fixture-issue".into(),
+                    title: "Fix the build".into(),
+                    status: "in_review".into(),
+                    assignee: Some("quality-lead".into()),
+                    dispatch_running: false,
+                    pull_request: Some("https://github.com/example/monkey/pull/42".into()),
+                },
+                HomeIssue {
+                    id: "fixture-retry".into(),
+                    title: "Bound the retry backoff".into(),
+                    status: "in_progress".into(),
+                    assignee: None,
+                    dispatch_running: true,
+                    pull_request: None,
+                },
+            ],
+        }],
+        suggestions: Vec::new(),
+    };
+    let turn_tools = vec![
+        LiveToolView {
+            call: "mission-turn-bash-1".into(),
+            name: "bash".into(),
+            summary: "cargo test -p queue".into(),
+            tail: vec!["test result: ok. 24 passed".into()],
+            lines: 12,
+            done: true,
+        },
+        LiveToolView {
+            call: "mission-turn-read-1".into(),
+            name: "read".into(),
+            summary: "crates/queue/src/retry.rs".into(),
+            tail: vec!["let limit = backoff_limit();".into()],
+            lines: 40,
+            done: false,
+        },
+    ];
+    state.snapshot.home_works = vec![
+        HomeWork {
+            thread: "worst-thread".into(),
+            bot: "quality-lead".into(),
+            project: Some("brk1".into()),
+            entry: "live-mission-turn".into(),
+            work: None,
+            thinking: "The soak log shows the retry backoff saturating at the second attempt, so the limit should stay where it is.".into(),
+            text: "Reading the queue worker and retry policy before I summarize the throughput run.".into(),
+            tools: turn_tools,
+            streaming: true,
+            settled: false,
+            steps: Some(4),
+            last_tool: Some("read".into()),
+            last_activity: Some("14:31".into()),
+            dispatch: None,
+        },
+        HomeWork {
+            thread: "monkey-thread".into(),
+            bot: "quality-lead".into(),
+            project: Some("brk1".into()),
+            entry: "live-mission-dispatch".into(),
+            work: Some("d-active".into()),
+            thinking: "Checking the retry paths in the worker.".into(),
+            text: "Reading crates/queue/src/retry.rs and the worker.".into(),
+            tools: vec![
+                LiveToolView {
+                    call: "mission-dispatch-read".into(),
+                    name: "read".into(),
+                    summary: "crates/queue/src/retry.rs".into(),
+                    tail: vec!["pub fn retry_limit() -> u8 { 3 }".into()],
+                    lines: 21,
+                    done: false,
+                },
+            ],
+            streaming: true,
+            settled: false,
+            steps: Some(2),
+            last_tool: Some("read".into()),
+            last_activity: Some("14:31".into()),
+            dispatch: Some(active_dispatch),
+        },
+    ];
+}
+
+/// The same dashboard with the bots rail open, for the paired rail renders.
+pub fn home_mission_open_scene(state: &mut State) {
+    home_mission_fixture_scene(state);
+    state.rail_open = true;
+}
+
+/// Home with nothing waiting, nothing running, nothing settled and the engine ready.
+pub fn home_mission_empty_fixture_scene(state: &mut State) {
+    root_conversation(state);
+    state.page = Page::Home;
+    state.rail_open = false;
+    state.engine = crate::engine::EngineConfig::from_config(&serde_json::json!({
+        "kind": "omp",
+        "label": "omp",
+        "status": "ok",
+        "detail": null,
+        "engines": []
+    }));
+    state.snapshot.home = HomeView {
+        root_bot: "monkey".into(),
+        root_catch_up: "Nothing has changed since you were last here.".into(),
+        root_updated: "14:31".into(),
+        needs_asks: Vec::new(),
+        proposals: Vec::new(),
+        changed_bots: Vec::new(),
+        changed_dispatches: Vec::new(),
+        changed_plans: Vec::new(),
+        threads: Vec::new(),
+        projects: Vec::new(),
+        suggestions: Vec::new(),
+    };
+    state.snapshot.asks.clear();
+    state.snapshot.home_works.clear();
+    state.snapshot.project_names.clear();
+}
+
+pub fn home_mission_empty_open_scene(state: &mut State) {
+    home_mission_empty_fixture_scene(state);
+    state.rail_open = true;
+}
+
 /// A dispatch filed by `monkeyd dispatch new`: the daemon holds it, and no turn of the
 /// conversation carries its id. It reads at the end of the thread, in the same language.
 fn cli_dispatch_scene(state: &mut State, status: &str) {
@@ -1011,7 +1317,9 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
         report: long.then(|| "The retry path was examined from ingestion through recovery. ".repeat(30)),
     });
     let dispatch = ConversationDispatch {
-        id: "dispatch-1".into(), bot: "quality-lead".into(), project: "brk1".into(),
+        id: "dispatch-1".into(), bot: "quality-lead".into(), thread: Some("monkey-thread".into()),
+        project: "brk1".into(), assignment: "Review the queue worker before release.".into(),
+        at: "14:26".into(), cost: "$0.41".into(),
         state: status.into(), result,
         branch: (status == "settled").then(|| "feat/queue-retry".into()),
         applied: false,
@@ -1562,7 +1870,11 @@ pub fn turns_scene(state: &mut State) {
     let dispatch = ConversationDispatch {
         id: "dispatch-turns".into(),
         bot: "jo".into(),
+        thread: Some("turns-thread".into()),
         project: "queue".into(),
+        assignment: "Review the queue worker and the retry limit.".into(),
+        at: "14:26".into(),
+        cost: "$0.41".into(),
         state: "settled".into(),
         branch: None,
         reason: None,
@@ -1630,6 +1942,7 @@ pub fn turns_scene(state: &mut State) {
         resolution: AskResolution::Open,
         proposal: Some(ProposalView {
             id: "prop-turns".into(),
+            ask: "ask-turns".into(),
             name: "release notes".into(),
             charter: "Writes the release note from what landed, not from what was planned.".into(),
             evidence: vec![CitationView {
@@ -1684,6 +1997,7 @@ pub fn groups_scene(state: &mut State) {
         resolution: AskResolution::Open,
         proposal: Some(ProposalView {
             id: "prop-groups".into(),
+            ask: "ask-groups".into(),
             name: "release notes".into(),
             charter: "Writes the release note from what landed, not from what was planned.".into(),
             evidence: vec![CitationView {
@@ -1801,6 +2115,7 @@ fn proposal_ask(
         resolution,
         proposal: Some(ProposalView {
             id: "prop-1".to_string(),
+            ask: "ask-prop-1".to_string(),
             name: "Release helper".to_string(),
             charter: PROPOSAL_CHARTER.to_string(),
             evidence,
