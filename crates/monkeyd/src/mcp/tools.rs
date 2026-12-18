@@ -4,7 +4,7 @@
 //! exactly one request to the daemon socket and returns its answer. No tool
 //! decides anything the daemon does not already decide.
 
-use monkey_domain::{DispatchState, IssueStatus};
+use monkey_domain::{DispatchState, IssuePriority, IssueStatus};
 use serde_json::{Map, Value, json};
 
 use crate::client::{Client, ClientError};
@@ -135,6 +135,48 @@ impl Args {
         }
     }
 
+    /// Whether the argument was supplied at all, including as `null`.
+    fn given(&self, name: &str) -> bool {
+        self.value.contains_key(name)
+    }
+
+    /// An optional array of strings; absent is `None`, null is an empty list.
+    fn strings(&self, name: &str) -> Result<Option<Vec<String>>, ToolFailure> {
+        match self.value.get(name) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(Vec::new())),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err(ToolFailure::Invalid(format!(
+                            "\"{name}\" must be an array of strings"
+                        )));
+                    };
+                    out.push(text.to_string());
+                }
+                Ok(Some(out))
+            }
+            Some(_) => Err(ToolFailure::Invalid(format!(
+                "\"{name}\" must be an array of strings or null"
+            ))),
+        }
+    }
+
+    /// A nullable string for an edit: absent is `None`, null or empty is
+    /// `Some(None)` (clear), a string is `Some(Some(text))`.
+    fn nullable(&self, name: &str) -> Result<Option<Option<&str>>, ToolFailure> {
+        match self.value.get(name) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(Value::String(text)) if text.trim().is_empty() => Ok(Some(None)),
+            Some(Value::String(text)) => Ok(Some(Some(text.as_str()))),
+            Some(_) => Err(ToolFailure::Invalid(format!(
+                "\"{name}\" must be a string or null"
+            ))),
+        }
+    }
+
     /// A required positive integer.
     fn uint(&self, name: &str) -> Result<u64, ToolFailure> {
         self.value
@@ -243,6 +285,12 @@ fn issues_file_schema() -> Value {
             "status": choice("Starting status; defaults to todo.", &["todo", "in_progress", "in_review", "done", "canceled"]),
             "bot": string("Bot that files the issue. Defaults to the project's own bot; the bot must be allowed to act in the project."),
             "external_ticket": string("An external ticket key to record on the issue, such as a Jira key."),
+            "priority": choice("Priority; omit or null for none.", &["urgent", "high", "medium", "low"]),
+            "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "Labels for the issue." }),
+            "assignee": string("Bot id to assign the issue to. It must be allowed to act in the project."),
+            "pull_request": string("Pull request URL to link to the issue."),
+            "dispatch": string("Dispatch id in the same project to link to the issue."),
+            "thread": string("Thread id to link to the issue."),
         }),
         &["project", "title"],
     )
@@ -256,6 +304,12 @@ fn issues_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
         "status",
         "bot",
         "external_ticket",
+        "priority",
+        "labels",
+        "assignee",
+        "pull_request",
+        "dispatch",
+        "thread",
     ])?;
     let project = args.id("project")?;
     let title = args.text("title")?;
@@ -274,22 +328,153 @@ fn issues_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
     if let Some(ticket) = args.maybe("external_ticket")? {
         body["external_ticket"] = json!(ticket);
     }
+    if let Some(priority) = args.maybe("priority")? {
+        let clean = priority.trim();
+        if clean.eq_ignore_ascii_case("none") {
+            body["priority"] = Value::Null;
+        } else {
+            let priority = IssuePriority::parse(clean)
+                .map_err(|error| ToolFailure::Invalid(format!("\"priority\": {error}")))?;
+            body["priority"] = json!(priority.as_str());
+        }
+    }
+    if let Some(labels) = args.strings("labels")? {
+        body["labels"] = json!(labels);
+    }
+    for name in ["assignee", "pull_request", "dispatch", "thread"] {
+        if let Some(value) = args.maybe(name)? {
+            body[name] = json!(value);
+        }
+    }
     post(client, &format!("/projects/{project}/issues"), body)
+}
+
+fn issues_update_schema() -> Value {
+    object(
+        json!({
+            "project": string(PROJECT),
+            "issue": string(ISSUE),
+            "title": string("New title; must not be empty."),
+            "description": string("New description."),
+            "status": choice("New status.", &["todo", "in_progress", "in_review", "done", "canceled"]),
+            "assignee": string("Bot id to assign; empty string or null clears it."),
+            "priority": choice("New priority; empty string or null clears it.", &["urgent", "high", "medium", "low", "none"]),
+            "labels": json!({ "type": "array", "items": { "type": "string" }, "description": "Replaces all labels; [] or null clears them." }),
+            "pull_request": string("Pull request URL to link; empty string or null clears it."),
+            "dispatch": string("Dispatch id in the same project to link; empty string or null clears it."),
+            "thread": string("Thread id to link; empty string or null clears it."),
+            "external_ticket": string("External ticket key; empty string or null clears it."),
+        }),
+        &["project", "issue"],
+    )
+}
+
+fn issues_update(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[
+        "project",
+        "issue",
+        "title",
+        "description",
+        "status",
+        "assignee",
+        "priority",
+        "labels",
+        "pull_request",
+        "dispatch",
+        "thread",
+        "external_ticket",
+    ])?;
+    let project = args.id("project")?;
+    let issue = args.id("issue")?;
+    let mut body = Map::new();
+    if args.given("title") {
+        body.insert("title".into(), json!(args.text("title")?));
+    }
+    if args.given("description") {
+        match args.value.get("description") {
+            Some(Value::Null) => {
+                body.insert("description".into(), json!(""));
+            }
+            Some(Value::String(text)) => {
+                body.insert("description".into(), json!(text));
+            }
+            _ => {
+                return Err(ToolFailure::Invalid(
+                    "\"description\" must be a string".to_string(),
+                ));
+            }
+        }
+    }
+    if let Some(change) = args.nullable("status")? {
+        let Some(status) = change else {
+            return Err(ToolFailure::Invalid(
+                "\"status\" cannot be cleared".to_string(),
+            ));
+        };
+        let status = IssueStatus::parse(status)
+            .map_err(|error| ToolFailure::Invalid(format!("\"status\": {error}")))?;
+        body.insert("status".into(), json!(status.as_str()));
+    }
+    if let Some(change) = args.nullable("priority")? {
+        match change {
+            Some(priority) if priority.trim().eq_ignore_ascii_case("none") => {
+                body.insert("priority".into(), Value::Null);
+            }
+            Some(priority) => {
+                let parsed = IssuePriority::parse(priority)
+                    .map_err(|error| ToolFailure::Invalid(format!("\"priority\": {error}")))?;
+                body.insert("priority".into(), json!(parsed.as_str()));
+            }
+            None => {
+                body.insert("priority".into(), Value::Null);
+            }
+        }
+    }
+    if let Some(labels) = args.strings("labels")? {
+        body.insert("labels".into(), json!(labels));
+    }
+    if let Some(change) = args.nullable("assignee")? {
+        body.insert(
+            "assignee".into(),
+            change.map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    for name in ["pull_request", "dispatch", "thread", "external_ticket"] {
+        if let Some(change) = args.nullable(name)? {
+            body.insert(
+                name.to_string(),
+                change.map(Value::from).unwrap_or(Value::Null),
+            );
+        }
+    }
+    post(
+        client,
+        &format!("/issues/{project}/{issue}/edit"),
+        Value::Object(body),
+    )
 }
 
 fn issues_list_schema() -> Value {
     object(
         json!({
-            "project": string(PROJECT),
+            "project": string("Project id. Omit to list issues across every project."),
+            "bot": string("Only issues filed by this bot id."),
             "status": choice("Only issues in this status.", &["todo", "in_progress", "in_review", "done", "canceled"]),
         }),
-        &["project"],
+        &[],
     )
 }
 
 fn issues_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
-    args.check(&["project", "status"])?;
-    let project = args.id("project")?;
+    args.check(&["project", "bot", "status"])?;
+    let project = match args.maybe("project")? {
+        Some(_) => Some(args.id("project")?),
+        None => None,
+    };
+    let bot = match args.maybe("bot")? {
+        Some(_) => Some(args.id("bot")?),
+        None => None,
+    };
     let wanted = match args.maybe("status")? {
         Some(status) => Some(
             IssueStatus::parse(status)
@@ -297,7 +482,13 @@ fn issues_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
         ),
         None => None,
     };
-    let mut listing = get(client, &format!("/projects/{project}/issues"))?;
+    let path = match (&project, &bot) {
+        (Some(project), Some(bot)) => format!("/projects/{project}/captains/{bot}/issues"),
+        (Some(project), None) => format!("/projects/{project}/issues"),
+        (None, Some(bot)) => format!("/bots/{bot}/issues"),
+        (None, None) => "/issues".to_string(),
+    };
+    let mut listing = get(client, &path)?;
     if let Some(wanted) = wanted {
         let kept: Vec<Value> = listing["issues"]
             .as_array()
@@ -1100,19 +1291,25 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "issues_file",
-        description: "File an issue in a project. The bot that files it must be allowed to act in the project; it defaults to the project's own bot. The assignee starts empty.",
+        description: "File an issue in a project with optional priority, labels, assignee and links (pull request URL, dispatch, thread). The bot that files it must be allowed to act in the project; it defaults to the project's own bot.",
         schema: issues_file_schema,
         call: issues_file,
     },
     Tool {
+        name: "issues_update",
+        description: "Edit an issue's title, description, status, assignee, priority, labels, external ticket, or its pull request, dispatch and thread links. Only named fields change; null or empty clears a nullable field.",
+        schema: issues_update_schema,
+        call: issues_update,
+    },
+    Tool {
         name: "issues_list",
-        description: "List a project's issues, oldest first, optionally only those in one status.",
+        description: "List issues, oldest first, in a project or across every project (each row carries project and qualified_id), optionally filtered by bot and status.",
         schema: issues_list_schema,
         call: issues_list,
     },
     Tool {
         name: "issues_get",
-        description: "Read one issue: its status, description, assignee, comments, linked pull request and open asks.",
+        description: "Read one issue: project, qualified_id, status, description, assignee, priority, labels, links, comments, open asks, and linked pulls (with verdict), dispatches and threads.",
         schema: issues_get_schema,
         call: issues_get,
     },
@@ -1196,7 +1393,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "dispatches_get",
-        description: "Read one dispatch: its state, live progress (text and tools), typed result (summary, changed files, findings, questions, report path, evidence), branch, reason, cost, issue and pull request.",
+        description: "Read one dispatch: its state, live progress (text and tools), typed result (summary, changed files, findings, questions, report path, evidence), branch, reason, cost, linked issue (issue and issue_qualified_id) and pull request.",
         schema: dispatches_get_schema,
         call: dispatches_get,
     },
@@ -1292,25 +1489,25 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pr_get",
-        description: "Read a GitHub pull request overview with this machine's gh login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body and url. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        description: "Read a GitHub pull request overview with this machine's gh login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body, url, and linked issues (id, project, qualified_id, title, status). Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
         schema: pr_get_schema,
         call: pr_get,
     },
     Tool {
         name: "pr_checks",
-        description: "Read a pull request's check rollup: verdict plus failing and pending checks (name, status, conclusion, url). Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        description: "Read a pull request's check rollup: verdict plus failing and pending checks (name, status, conclusion, url), and its linked issues. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
         schema: pr_checks_schema,
         call: pr_checks,
     },
     Tool {
         name: "pr_comments",
-        description: "List a pull request's issue and inline review comments, newest first, with path/line and resolved state for inline threads. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
+        description: "List a pull request's issue and inline review comments, newest first, with path/line and resolved state for inline threads, and its linked issues. Name it by repo + number or by url. Read-only; never merges, marks ready or approves.",
         schema: pr_comments_schema,
         call: pr_comments,
     },
     Tool {
         name: "pr_create",
-        description: "Open a draft pull request from a branch already on the remote through the machine's gh login. Always a draft: never merges, marks ready or approves. Optionally link the pull request URL onto an issue with project + issue.",
+        description: "Open a draft pull request from a branch already on the remote through the machine's gh login. Always a draft: never merges, marks ready or approves. Optionally link the pull request URL onto an issue with project + issue; the result carries linked_issue and issues.",
         schema: pr_create_schema,
         call: pr_create,
     },

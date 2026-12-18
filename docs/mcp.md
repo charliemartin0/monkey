@@ -88,9 +88,10 @@ plan.
 
 | tool | arguments | what it does |
 |---|---|---|
-| `issues_file` | `project*`, `title*`, `description`, `status` (`todo`\|`in_progress`\|`in_review`\|`done`\|`canceled`), `bot`, `external_ticket` | File an issue. `bot` defaults to the project's own bot and must be allowed to act in the project. The assignee starts empty. |
-| `issues_list` | `project*`, `status` | List a project's issues, oldest first, optionally filtered by status. |
-| `issues_get` | `project*`, `issue*` | Read one issue: status, description, assignee, comments, linked pull request, open asks. |
+| `issues_file` | `project*`, `title*`, `description`, `status` (`todo`\|`in_progress`\|`in_review`\|`done`\|`canceled`), `bot`, `external_ticket`, `priority` (`urgent`\|`high`\|`medium`\|`low`), `labels` (string array), `assignee`, `pull_request` (URL), `dispatch`, `thread` | File an issue. `bot` defaults to the project's own bot and must be allowed to act in the project. `assignee` must be allowed to act in the project; `dispatch` must belong to the same project; `thread` must exist. |
+| `issues_update` | `project*`, `issue*`, `title`, `description`, `status`, `assignee`, `priority` (`urgent`\|`high`\|`medium`\|`low`\|`none`), `labels` (string array), `pull_request`, `dispatch`, `thread`, `external_ticket` | Edit an issue in place. Only named fields change; null or an empty string clears a nullable field, and `[]` clears labels. A blank title, invalid priority/status, unknown link or foreign project's dispatch is refused without saving. |
+| `issues_list` | `project`, `bot`, `status` | List issues, oldest first, across every project when `project` is omitted, optionally filtered by bot and status. Each row carries `project` and `qualified_id` (`"<project>/<issue>"`). |
+| `issues_get` | `project*`, `issue*` | Read one issue: `project`, `qualified_id`, status, description, assignee, `priority`, `labels`, `pull_request`, explicit `dispatch`/`thread` links, `completed_at`, comments, open asks, and linked chips: `pulls[]` (url, repo, number, title, state, draft, checks verdict, readable/error), `dispatches[]` (id, issue, project, bot, thread, state, summary, pull, at), `threads[]` (id, bot, project, session, unread, unread_count). |
 | `issues_set_status` | `project*`, `issue*`, `status*` | Move an issue to `todo`, `in_progress`, `in_review`, `done` or `canceled`. |
 | `issues_assign` | `project*`, `issue*`, `bot*` | Assign an issue to a bot that may act in its project. Nothing else about the issue changes. |
 | `issues_link_pull` | `project*`, `issue*`, `url*` | Record a pull request URL on an issue (credentials in the URL are stripped). |
@@ -114,7 +115,7 @@ plan.
 | tool | arguments | what it does |
 |---|---|---|
 | `dispatches_file` | `bot*`, `project*`, `instruction*`, `thread`, `issue` | File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person; questions it yields become asks once it settles. If `issue` is given it is assigned to the executing bot and moved to `in_progress`. Returns the dispatch as it starts. |
-| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `pull`, `applied`. Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
+| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `issue_qualified_id`, `pull`, `applied`. Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
 | `dispatches_list` | `project`, `bot`, `thread`, `state` | List dispatches, newest first, filtered by any of the four. |
 | `dispatches_steer` | `dispatch*`, `text*` | Send a message to a running dispatch without stopping it. |
 | `dispatches_cancel` | `dispatch*`, `reason` | Cancel a dispatch, recording why. A cancelled dispatch cannot be landed. |
@@ -127,10 +128,10 @@ plan.
 
 | tool | arguments | what it does |
 |---|---|---|
-| `pr_get` | `repo` (owner/name) + `number`, **or** `url` | Read a pull request overview through the machine's `gh` login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body and url. Read-only. |
-| `pr_checks` | `repo` + `number`, **or** `url` | Read the check rollup: verdict (`passing`\|`failing`\|`pending`\|`none`), `total`, and failing/pending checks (name, status, conclusion, url). Read-only. |
-| `pr_comments` | `repo` + `number`, **or** `url` | List issue and inline review comments, newest first, with `kind`, author, body, created-at, path/line and resolved state for inline review threads. Read-only. |
-| `pr_create` | `repo*`, `title*`, `base*`, `head*`, `body`, `project` + `issue` | Open a draft pull request from a branch already on the remote. Always `--draft`; never merges, marks ready or approves. With both `project` and `issue`, the pull request URL is linked onto that issue after it opens. |
+| `pr_get` | `repo` (owner/name) + `number`, **or** `url` | Read a pull request overview through the machine's `gh` login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body, url, and `issues[]` (linked issues with `id`, `project`, `qualified_id`, `title`, `status`). Read-only. |
+| `pr_checks` | `repo` + `number`, **or** `url` | Read the check rollup: verdict (`passing`\|`failing`\|`pending`\|`none`), `total`, failing/pending checks (name, status, conclusion, url), and `issues[]`. Read-only. |
+| `pr_comments` | `repo` + `number`, **or** `url` | List issue and inline review comments, newest first, with `kind`, author, body, created-at, path/line and resolved state for inline review threads, and `issues[]`. Read-only. |
+| `pr_create` | `repo*`, `title*`, `base*`, `head*`, `body`, `project` + `issue` | Open a draft pull request from a branch already on the remote. Always `--draft`; never merges, marks ready or approves. With both `project` and `issue`, the pull request URL is linked onto that issue after it opens; the result carries `linked_issue` and `issues[]`. |
 | `pr_comment` | `repo` + `number` **or** `url`, `body*` | Post a comment on a pull request; returns its URL. Never merges, marks ready or approves. |
 | `pr_edit` | `repo` + `number` **or** `url`, `title` and/or `body` | Edit a pull request's title and/or body. Never merges, marks ready or approves. |
 

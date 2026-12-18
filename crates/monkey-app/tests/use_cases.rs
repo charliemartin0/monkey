@@ -15,7 +15,8 @@ use monkey_app::ports::{
 use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
-    AnnotationKind, Avatar, Bot, BotKind, Dispatch, DomainError, Gate, Id, Issue, IssueStatus,
+    AnnotationKind, Avatar, Bot, BotKind, Dispatch, DomainError, Gate, Id, Issue, IssuePriority,
+    IssueStatus,
     Plan,
     Project, Proposal, Routine, Thread, Timestamp,
 };
@@ -2973,6 +2974,141 @@ fn an_issue_is_filed_with_a_title_description_and_state() {
     )
     .unwrap();
     assert_eq!(stored.external_ticket(), Some("JIRA-9"));
+}
+
+#[test]
+fn an_issue_takes_priority_labels_assignee_and_links_then_clears_them() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = project.default_bot().clone();
+    let thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| named.bot == bot)
+        .unwrap()
+        .thread;
+    let dispatch_id = Id::parse("dispatch-one").unwrap();
+    let dispatch = Dispatch::start(
+        dispatch_id.clone(),
+        bot.clone(),
+        Some(thread.clone()),
+        Some(project.id().clone()),
+        "draw the table",
+        FixedClock.now(),
+    )
+    .unwrap();
+    store.save_dispatch(&dispatch).unwrap();
+
+    let mut new = use_cases::NewIssue::new("Enriched", "A body.");
+    new.priority = Some(IssuePriority::High);
+    new.labels = vec![" bug ".into(), "ui".into(), "bug".into(), "".into()];
+    new.assignee = Some(bot.to_string());
+    new.pull_request = Some("https://github.com/acme/demo/pull/7?token=ghp_secret".into());
+    new.dispatch = Some(dispatch_id.to_string());
+    new.thread = Some(thread.to_string());
+    let issue = use_cases::file_issue_with(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        bot.as_str(),
+        new,
+    )
+    .unwrap();
+    assert_eq!(issue.priority(), Some(IssuePriority::High));
+    assert_eq!(issue.labels(), ["bug", "ui"]);
+    assert_eq!(issue.assignee(), Some(&bot));
+    assert_eq!(
+        issue.pull_request(),
+        Some("https://github.com/acme/demo/pull/7")
+    );
+    assert_eq!(issue.dispatch(), Some(&dispatch_id));
+    assert_eq!(issue.thread(), Some(&thread));
+
+    let mut bad = use_cases::NewIssue::new("Bad link", "");
+    bad.dispatch = Some("missing-dispatch".into());
+    assert!(
+        use_cases::file_issue_with(
+            &store,
+            &FixedClock,
+            project.id().as_str(),
+            bot.as_str(),
+            bad,
+        )
+        .is_err(),
+        "an unknown dispatch is refused before anything is stored"
+    );
+    assert_eq!(use_cases::issues(&store, project.id().as_str()).unwrap().len(), 1);
+
+    let changes = use_cases::IssueChanges {
+        title: Some("Renamed".into()),
+        description: Some("New body.".into()),
+        priority: Some(None),
+        labels: Some(Vec::new()),
+        assignee: Some(None),
+        pull_request: Some(None),
+        dispatch: Some(None),
+        thread: Some(None),
+        ..Default::default()
+    };
+    let updated = use_cases::update_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        issue.id().as_str(),
+        &changes,
+    )
+    .unwrap();
+    assert_eq!(updated.title(), "Renamed");
+    assert_eq!(updated.description(), "New body.");
+    assert!(updated.priority().is_none());
+    assert!(updated.labels().is_empty());
+    assert!(updated.assignee().is_none());
+    assert!(updated.pull_request().is_none());
+    assert!(updated.dispatch().is_none());
+    assert!(updated.thread().is_none());
+    assert_eq!(
+        use_cases::issue(&store, project.id().as_str(), issue.id().as_str())
+            .unwrap()
+            .title(),
+        "Renamed"
+    );
+
+    let other = use_cases::create_project(&store, &FixedClock, "/home/otter/other").unwrap();
+    let other_issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        other.id().as_str(),
+        other.default_bot().as_str(),
+        "Elsewhere",
+        "",
+    )
+    .unwrap();
+    let all = use_cases::all_issues(&store).unwrap();
+    assert_eq!(all.len(), 2, "issues are enumerable across projects");
+    assert!(
+        all.iter()
+            .any(|(project, issue)| project == other.id() && issue.id() == other_issue.id())
+    );
+    let filed_by_other = use_cases::issues_for_bot(&store, other.default_bot().as_str()).unwrap();
+    assert_eq!(filed_by_other.len(), 1);
+    assert!(filed_by_other[0].1.id() == other_issue.id());
+
+    let wrong_project = use_cases::IssueChanges {
+        dispatch: Some(Some(dispatch_id.to_string())),
+        ..Default::default()
+    };
+    assert!(
+        use_cases::update_issue(
+            &store,
+            &FixedClock,
+            other.id().as_str(),
+            other_issue.id().as_str(),
+            &wrong_project,
+        )
+        .is_err(),
+        "a dispatch from another project cannot be linked"
+    );
 }
 
 #[test]

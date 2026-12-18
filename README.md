@@ -417,7 +417,8 @@ Register it with any MCP client that spawns stdio servers:
 }
 ```
 
-There are 41 tools grouped by noun: projects, issues, bots (threads, rules, live,
+There are 43 tools grouped by noun: projects, issues (file, update, list, get,
+status, assign, link a pull, comment), bots (threads, rules, live,
 say), dispatches (file, get, list, steer, cancel, land, files, diff), pull
 requests (get, checks, comments, create a draft, comment, edit), asks, routines,
 read-only plans, and `home_get`. External agents use them to exercise
@@ -456,9 +457,11 @@ the daemon creates 0700; there is no network listener and no authentication laye
 | `GET /projects/:id/live` | what is happening **now**, per thread and per bot |
 | `GET /asks`, `POST /asks/:ask/answer` | open asks, answer or decline in place |
 | `GET /projects/:id/asks`, `POST /projects/:id/asks/:ask/answer`, `GET /projects/:id/threads/:thread/asks`, `POST /projects/:id/threads/:thread/asks/:ask` | asks by project or thread, answered or declined |
-| `GET /projects/:id/issues`, `POST /projects/:id/issues`, `GET /projects/:id/issues/:issue` | issues |
-| `POST /projects/:id/issues/:issue/status`, `…/comments`, `…/pull`, `…/assign` | move status; add a bot comment; link a pull-request URL; assign to a bot |
-| `GET /projects/:id/captains/:bot/issues` | issues filed by one bot (legacy `captains` name) |
+| `GET /issues`, `GET /issues/:project/:issue` | every issue across projects (each with `project` and `qualified_id`); one issue with explicit project resolution |
+| `POST /issues/:project/:issue/status`, `…/edit`, `…/comments`, `…/pull`, `…/assign` | the cross-project issue actions: edit fields/links, move status, comment, link a PR, assign |
+| `GET /projects/:id/issues`, `POST /projects/:id/issues`, `GET /projects/:id/issues/:issue` | a project's issues (create accepts priority, labels, assignee and PR/dispatch/thread links) |
+| `POST /projects/:id/issues/:issue/status`, `…/edit`, `…/comments`, `…/pull`, `…/assign` | project aliases of the issue actions |
+| `GET /projects/:id/captains/:bot/issues`, `GET /bots/:bot/issues` | issues filed by one bot, in a project or across projects (legacy `captains` name) |
 | `GET /projects/:id/routines`, `POST /projects/:id/routines` | routines |
 | `GET /projects/:id/plans`, `POST …`; `GET …/:plan`; `POST …/:plan/versions`, `…/approve`, `…/annotations`; `GET …/:plan/annotations` | legacy plan record; the window renders no plan surface |
 | `POST /dispatches`, `GET /dispatches`, `GET /dispatches/:id` | background work: file one, list them, read one in full |

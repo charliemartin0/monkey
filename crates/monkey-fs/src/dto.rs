@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use monkey_app::{Cost, StoreError};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, AskResolution, Avatar, AvatarSource, Entry, Gate, Id, Issue,
-    IssueStatus, Part, Point, Project, Role, Series, SessionId, Timestamp,
+    IssuePriority, IssueStatus, Part, Point, Project, Role, Series, SessionId, Timestamp,
 };
 
 /// A project on disk, version 2: the bots that may act in it, default first.
@@ -901,6 +901,18 @@ pub struct IssueDto {
     /// stored on the dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
+    /// Priority word: urgent, high, medium or low. Absent on legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// A dispatch linked directly on the issue. The reverse of a dispatch's
+    /// own issue tie lives on the dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<String>,
+    /// A thread linked directly on the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     /// When the issue moved to Done. Absent on legacy files and on issues that
     /// did not complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -923,6 +935,10 @@ impl IssueDto {
             external: issue.external().map(str::to_string),
             external_ticket: None,
             pull_request: issue.pull_request().map(str::to_string),
+            priority: issue.priority().map(|priority| priority.as_str().to_string()),
+            labels: issue.labels().to_vec(),
+            dispatch: issue.dispatch().map(|dispatch| dispatch.to_string()),
+            thread: issue.thread().map(|thread| thread.to_string()),
             completed_at: issue.completed_at().map(stamp_to_string),
             comments: issue
                 .comments()
@@ -966,6 +982,18 @@ impl IssueDto {
         }
         if let Some(url) = &self.pull_request {
             issue.link_pull_request(url).map_err(invalid)?;
+        }
+        if let Some(priority) = &self.priority {
+            issue.set_priority(Some(
+                IssuePriority::parse(priority).map_err(invalid)?,
+            ));
+        }
+        issue.set_labels(self.labels.clone());
+        if let Some(dispatch) = &self.dispatch {
+            issue.set_dispatch(Some(Id::parse(dispatch.clone()).map_err(invalid)?));
+        }
+        if let Some(thread) = &self.thread {
+            issue.set_thread(Some(Id::parse(thread.clone()).map_err(invalid)?));
         }
         if let Some(at) = &self.completed_at {
             let at = stamp_from_string(at).ok_or_else(|| StoreError::Invalid {
