@@ -23,14 +23,16 @@ pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
 
 /// The palette's own keys. The palette is a modal, so it answers for itself: nothing behind it
 /// sees a keystroke.
-pub fn palette(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn palette(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
         Key::Escape => {
             state.close_palette();
             true
         }
         Key::Enter => {
-            state.run_palette();
+            if let Some(focus) = state.run_palette() {
+                tx.focus_when_shown(focus, true);
+            }
             true
         }
         Key::Down => {

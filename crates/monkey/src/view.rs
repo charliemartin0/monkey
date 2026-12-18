@@ -15,9 +15,9 @@ use rune::tok::motion;
 use rune::{Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{
-    AskView, CaptainView, EntryView, IssueView, Page, PartView, PullCheckView,
-    PullCommentKind, PullCommentView, PullOverviewView, PullPane, PullVerdict, State, Status,
-    ThreadView, TurnState, UpdateNotice,
+    AskView, CaptainView, EntryView, IssueCompose, IssueView, Page, PaletteAction, PartView,
+    PullCheckView, PullCommentKind, PullCommentView, PullOverviewView, PullPane, PullVerdict,
+    State, Status, ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -884,9 +884,29 @@ fn issues_pane(s: &State) -> El {
             "issues-list-tab",
             "Issues",
             "Issues".to_string(),
-            active_pull.is_none() && selected.is_none(),
+            active_pull.is_none() && selected.is_none() && s.issue_compose.is_none(),
             |s: &mut State| s.show_issue_list(),
         ));
+    if s.issue_compose.is_some() {
+        tabs = tabs.child(
+            row()
+                .key("issues-compose-tab")
+                .shrink()
+                .px(10.0)
+                .py(6.0)
+                .radius(theme::RADIUS_CONTROL)
+                .role("tab")
+                .label("File issue")
+                .checked(true)
+                .fill(theme::raised())
+                .child(
+                    text("File issue")
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .shrink(),
+                ),
+        );
+    }
     if let Some(issue) = open {
         let id = issue.id.clone();
         tabs = tabs.child(issue_tab(
@@ -916,7 +936,9 @@ fn issues_pane(s: &State) -> El {
                 .font(theme::SMALL).color(theme::muted()).max_w(140.0)
                 .min_w(0.0).shrink().truncate());
     }
-    let body = if let Some(pane) = s.shown_pull() {
+    let body = if let Some(compose) = &s.issue_compose {
+        issue_compose_view(s, compose)
+    } else if let Some(pane) = s.shown_pull() {
         pull_detail(pane)
     } else if let Some(issue) = selected {
         issue_detail(s, issue)
@@ -928,6 +950,130 @@ fn issues_pane(s: &State) -> El {
         .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
         .child(tabs)
         .child(body)
+}
+
+/// The issue compose in the pane: a title and description prefilled from the conversation,
+/// filing through the project's issue route. A refusal keeps the form and its words.
+fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
+    let project_name = s.project_name(&compose.project);
+    let mut form = col()
+        .key("issue-compose")
+        .w_full()
+        .px(14.0)
+        .pt(20.0)
+        .pb(24.0)
+        .gap(12.0)
+        .child(
+            col()
+                .key("issue-compose-heading-group")
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text("File issue")
+                        .key("issue-compose-heading")
+                        .font(theme::HEADING)
+                        .color(theme::text())
+                        .w_full(),
+                )
+                .child(
+                    text(format!("in {project_name}"))
+                        .key("issue-compose-project")
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w_full(),
+                ),
+        )
+        .child(
+            col()
+                .key("issue-compose-title-group")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Title")
+                        .key("issue-compose-title-caption")
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                )
+                .child(
+                    text_input(&compose.title, theme::BODY)
+                        .key("issue-compose-title")
+                        .label_static("Issue title")
+                        .single_line()
+                        .w_full()
+                        .h(36.0)
+                        .color(theme::text())
+                        .placeholder("What needs doing", theme::muted())
+                        .border_sides(
+                            [0.0, 0.0, 1.0, 0.0],
+                            if compose.title.focused {
+                                theme::accent()
+                            } else {
+                                theme::line()
+                            },
+                        )
+                        .on_edit_opt(|s: &mut State| s.issue_compose_title_mut()),
+                ),
+        )
+        .child(
+            col()
+                .key("issue-compose-body-group")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Description")
+                        .key("issue-compose-body-caption")
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                )
+                .child(
+                    text_input(&compose.body, theme::BODY)
+                        .key("issue-compose-body")
+                        .label_static("Description")
+                        .w_full()
+                        .min_h(96.0)
+                        .color(theme::text())
+                        .placeholder("Add context", theme::muted())
+                        .border_sides(
+                            [0.0, 0.0, 1.0, 0.0],
+                            if compose.body.focused {
+                                theme::accent()
+                            } else {
+                                theme::line()
+                            },
+                        )
+                        .on_edit_opt(|s: &mut State| s.issue_compose_body_mut()),
+                ),
+        );
+    if let Some(error) = &compose.error {
+        form = form.child(
+            text(error.clone())
+                .key("issue-compose-error")
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        );
+    }
+    form = form.child(
+        row()
+            .key("issue-compose-actions")
+            .w_full()
+            .pt(4.0)
+            .gap(8.0)
+            .center_y()
+            .child(quiet_button("issue-compose-submit", "File issue", |s: &mut State| {
+                s.submit_issue_compose();
+            }))
+            .child(quiet_button("issue-compose-cancel", "Cancel", |s: &mut State| {
+                s.cancel_issue_compose();
+            })),
+    );
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(form)
 }
 
 /// One tab in the pane's strip: the list, or the issue that was opened from it. The selected
@@ -3182,6 +3328,132 @@ fn live_meta(s: &State) -> Option<El> {
     )
 }
 
+/// The composer's quiet suggestion lists: the two slash verbs while the command word is
+/// typed, or the bots the `@` fragment matches. No card, no fill, no entry motion — the list
+/// sits directly above the field it belongs to, and picking one either completes the command
+/// or opens that bot's conversation with the mention in the draft.
+fn composer_suggestions(s: &State) -> Option<El> {
+    let slash = s.slash_suggestions();
+    let mentions = s.mention_suggestions();
+    if slash.is_empty() && mentions.is_empty() {
+        return None;
+    }
+    let mut list = col()
+        .key("composer-suggestions")
+        .w(theme::MEASURE)
+        .shrink()
+        .gap(2.0);
+    if !slash.is_empty() {
+        let mut rows = col().key("slash-suggestions").w_full().gap(2.0);
+        for (index, (name, hint)) in slash.into_iter().enumerate() {
+            let name_for_press = name.to_string();
+            let name_for_key = name.to_string();
+            let label = format!("{name} — {hint}");
+            rows = rows.child(
+                row()
+                    .key(format!("slash-suggestion-{index}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(theme::RADIUS_CONTROL)
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .tab_always(true)
+                    .hover_fill(theme::raised())
+                    .focus_fill(theme::raised())
+                    .focus_ring(1.0, 2.0, theme::accent())
+                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.complete_slash(&name_for_press);
+                        tx.focus_when_shown("draft", true);
+                    })
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.complete_slash(&name_for_key);
+                            tx.focus_when_shown("draft", true);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(
+                        text(name.to_string())
+                            .key(format!("slash-suggestion-{index}-name"))
+                            .font(theme::LABEL)
+                            .color(theme::text())
+                            .shrink(),
+                    )
+                    .child(
+                        text(hint.to_string())
+                            .key(format!("slash-suggestion-{index}-hint"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+        list = list.child(rows);
+    }
+    if !mentions.is_empty() {
+        let mut rows = col().key("mention-suggestions").w_full().gap(2.0);
+        for (index, suggestion) in mentions.into_iter().enumerate() {
+            let id_for_press = suggestion.id.clone();
+            let name_for_press = suggestion.name.clone();
+            let id_for_key = suggestion.id;
+            let name_for_key = suggestion.name.clone();
+            let shown = format!("@{}", suggestion.name);
+            rows = rows.child(
+                row()
+                    .key(format!("mention-suggestion-{index}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(theme::RADIUS_CONTROL)
+                    .role("button")
+                    .label(format!("Mention {}", suggestion.name))
+                    .focusable(true)
+                    .tab_always(true)
+                    .hover_fill(theme::raised())
+                    .focus_fill(theme::raised())
+                    .focus_ring(1.0, 2.0, theme::accent())
+                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.pick_mention(&id_for_press, &name_for_press);
+                        tx.focus_when_shown("draft", true);
+                    })
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.pick_mention(&id_for_key, &name_for_key);
+                            tx.focus_when_shown("draft", true);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(
+                        text(shown)
+                            .key(format!("mention-suggestion-{index}-name"))
+                            .font(theme::LABEL)
+                            .color(theme::text())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+        list = list.child(rows);
+    }
+    Some(list)
+}
+
 /// The composer: a field on the raised step, the width of the reading column and centred on
 /// it, with the send control inside its right edge. No border, no box — it belongs to the
 /// column, and under it runs the one meta line the engine's own state earns.
@@ -3243,6 +3515,7 @@ fn composer(s: &State) -> El {
         .shrink()
         .gap(8.0)
         .children(strips)
+        .children(composer_suggestions(s))
         .child(field_row)
         .children(live_meta(s));
     let mut content = content;
@@ -4616,11 +4889,15 @@ fn palette(s: &State) -> El {
     let Some(palette) = &s.palette else {
         return col();
     };
-    let items = palette.items(&s.snapshot.captains, s.places());
-    // The first captain, when the places are also showing: a breath before it, so the
-    // destinations read as their own group and Settings is the first thing the eye finds.
-    let first_talk = items.iter().position(|command| command.is_talk());
-    let grouped = first_talk.is_some_and(|at| at > 0);
+    let projects = s.palette_projects();
+    let items = palette.items(&s.snapshot.captains, &projects, s.places());
+    // The destinations start after the two window controls, and the actions after a breath
+    // of their own, so Settings and the sidebar toggle lead and the two prefilled flows read
+    // as their own group.
+    let first_home = items
+        .iter()
+        .position(|command| command.action == PaletteAction::Home);
+    let first_action = items.iter().position(|command| command.is_action());
     let mut card = col()
         .key("palette")
         .w(520.0)
@@ -4643,7 +4920,12 @@ fn palette(s: &State) -> El {
                 .px(10.0)
                 .py(8.0)
                 .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-                .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|palette| &mut palette.query)),
+                .on_edit_opt(|s: &mut State| s.palette_query_edit())
+                .on_input_change(|s: &mut State, _: &mut rune::Tx| {
+                    if let Some(palette) = &mut s.palette {
+                        palette.selected = 0;
+                    }
+                }),
         );
 
     if items.is_empty() {
@@ -4668,13 +4950,15 @@ fn palette(s: &State) -> El {
             .radius(theme::RADIUS_CONTROL)
             .fill(if selected { theme::selected() } else { theme::clear() })
             .hover_fill(theme::raised())
-            .on_press(move |s: &mut State| {
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
                 if let Some(palette) = &mut s.palette {
                     palette.selected = index;
                 }
-                s.run_palette();
+                if let Some(focus) = s.run_palette() {
+                    tx.focus_when_shown(focus, true);
+                }
             });
-        if grouped && first_talk == Some(index) {
+        if (first_home == Some(index) && index > 0) || first_action == Some(index) {
             item = item.mt(10.0);
         }
         if selected {
@@ -4692,7 +4976,9 @@ fn palette(s: &State) -> El {
                     .key(format!("palette-item-{index}-label"))
                     .font(theme::BODY)
                     .color(theme::text())
-                    .grow(1.0),
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
             .child(
                 text(if selected { "Enter" } else { "" })
