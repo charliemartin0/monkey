@@ -4158,6 +4158,146 @@ pub fn issue_cross_project_detail_fixture_scene(state: &mut State) {
     state.last_issue = Some("billing/01m9other001".into());
 }
 
+/// FIXTURE DATA: the issues list with every metadata shape the wire can carry: priority plus a
+/// readable checks-passing PR pill and assignee, an urgent row with an unreadable PR pill, a
+/// labeled row, a done row, a canceled row and a legacy row with no metadata at all. All five
+/// groups start open so the row set reads together.
+pub fn issues_rows_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    name_fixture_projects(state);
+    state.issues_open = true;
+    state.issue_pin = None;
+    state.selected_issue = None;
+    state.last_issue = None;
+    state.closed_issue_groups.clear();
+    state.issue_assignee_filter = None;
+    state.issue_assignee_menu_open = false;
+    state.issue_search = rune::TextEdit::default();
+    state.snapshot.issues = vec![
+        IssueView {
+            id: "01m9rws0001".into(),
+            project: "brk1".into(),
+            qualified_id: "brk1/01m9rws0001".into(),
+            captain: "quality-lead".into(),
+            title: "Bound the retry backoff on the dead-letter path".into(),
+            status: Status::InReview,
+            body: "The worker retries without a cap; bound it and document the ceiling.".into(),
+            priority: Some(crate::state::IssuePriority::High),
+            labels: vec!["bug".into(), "retry".into()],
+            assignee: Some("quality-lead".into()),
+            pulls: vec![crate::state::IssuePullChip {
+                url: FIXTURE_PULL_URL.into(),
+                repo: Some("charliemartin0/monkey".into()),
+                number: Some(84),
+                title: Some("Add the pull request pane beside the conversation".into()),
+                state: Some("open".into()),
+                draft: Some(false),
+                verdict: Some(crate::state::PullVerdict::Passing),
+                readable: true,
+                error: None,
+            }],
+            ..Default::default()
+        },
+        IssueView {
+            id: "01m9rws0002".into(),
+            project: "brk1".into(),
+            qualified_id: "brk1/01m9rws0002".into(),
+            captain: "quality-lead".into(),
+            title: "Reconcile the nightly sweep after a failed charge".into(),
+            status: Status::InProgress,
+            priority: Some(crate::state::IssuePriority::Urgent),
+            labels: vec!["nightly".into()],
+            assignee: Some("jo".into()),
+            pulls: vec![crate::state::IssuePullChip {
+                url: "https://github.com/acme/private/pull/9".into(),
+                repo: Some("acme/private".into()),
+                number: Some(9),
+                title: None,
+                state: None,
+                draft: None,
+                verdict: None,
+                readable: false,
+                error: Some("gh is not logged in; run `gh auth login` on this machine".into()),
+            }],
+            ..Default::default()
+        },
+        IssueView {
+            id: "01m9rws0003".into(),
+            project: "billing".into(),
+            qualified_id: "billing/01m9rws0003".into(),
+            captain: "quality-lead".into(),
+            title: "Retry the invoice settlement after a failed charge".into(),
+            status: Status::InReview,
+            priority: Some(crate::state::IssuePriority::Low),
+            labels: vec!["billing".into()],
+            assignee: Some("quality-lead".into()),
+            ..Default::default()
+        },
+        IssueView {
+            id: "01m9rws0004".into(),
+            project: "brk1".into(),
+            qualified_id: "brk1/01m9rws0004".into(),
+            captain: "quality-lead".into(),
+            title: "Ship the dead-letter runbook".into(),
+            status: Status::Done,
+            priority: Some(crate::state::IssuePriority::Medium),
+            labels: vec!["docs".into()],
+            assignee: Some("py-lines".into()),
+            ..Default::default()
+        },
+        IssueView {
+            id: "01m9rws0005".into(),
+            project: "brk1".into(),
+            qualified_id: "brk1/01m9rws0005".into(),
+            captain: "quality-lead".into(),
+            title: "Superseded by the new sweep worker".into(),
+            status: Status::Canceled,
+            ..Default::default()
+        },
+        IssueView {
+            id: "01m9leg0006".into(),
+            captain: "quality-lead".into(),
+            title: "S".into(),
+            status: Status::Todo,
+            ..Default::default()
+        },
+    ];
+}
+
+/// FIXTURE DATA: the row set narrowed by both the bot-assignee filter and the local search.
+pub fn issues_filtered_fixture_scene(state: &mut State) {
+    issues_rows_fixture_scene(state);
+    state.issue_assignee_filter = Some("quality-lead".into());
+    state.issue_search = rune::TextEdit::new("retry");
+}
+
+/// FIXTURE DATA: the bot-assignee filter popover open over the row set, All bots current.
+pub fn issues_bot_menu_fixture_scene(state: &mut State) {
+    issues_rows_fixture_scene(state);
+    state.issue_assignee_filter = None;
+    state.issue_assignee_menu_open = true;
+}
+
+/// FIXTURE DATA: the row set with no row matching a search, so the no-match card shows.
+pub fn issues_no_match_fixture_scene(state: &mut State) {
+    issues_rows_fixture_scene(state);
+    state.issue_search = rune::TextEdit::new("no-such-issue");
+}
+
+/// FIXTURE DATA: the pane with no issues at all, so the honest empty card shows.
+pub fn issues_empty_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    name_fixture_projects(state);
+    state.issues_open = true;
+    state.issue_pin = None;
+    state.selected_issue = None;
+    state.last_issue = None;
+    state.issue_assignee_filter = None;
+    state.issue_assignee_menu_open = false;
+    state.issue_search = rune::TextEdit::default();
+    state.snapshot.issues.clear();
+}
+
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.
 #[derive(Default)]
 pub struct DemoBackend {

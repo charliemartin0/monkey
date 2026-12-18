@@ -32,6 +32,7 @@ fn theme_exposes_the_capy_dark_ladder() {
     assert!(starts_with(theme::warning(), "#e8c547"));
     assert!(starts_with(theme::danger(), "#e5534b"));
     assert!(starts_with(theme::info(), "#4aa3f5"));
+    assert!(starts_with(theme::purple(), "#b392f0"));
     assert!(starts_with(theme::diff_added(), "#212721"));
     assert!(starts_with(theme::diff_number(), "#6a737d"));
     assert!(starts_with(theme::syntax_teal(), "#5ab7ae"));

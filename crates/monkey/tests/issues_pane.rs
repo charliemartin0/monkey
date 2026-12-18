@@ -302,7 +302,19 @@ fn the_list_comes_back_to_where_it_was_scrolled() {
     let scrolled = element(&runtime, "issues-list").scrolled[1];
     assert!(scrolled > 0.0, "the wheel moves the list: {scrolled}");
 
-    click(&mut runtime, "issues-row-01m9brk0001");
+    let viewport = element(&runtime, "issues-list-scroll").rect;
+    let visible_row = runtime
+        .elements()
+        .into_iter()
+        .find(|element| {
+            !element.exiting
+                && element.key.as_deref().is_some_and(|key| key.starts_with("issues-row-"))
+                && element.rect[1] >= viewport[1]
+                && element.rect[1] + element.rect[3] <= viewport[1] + viewport[3]
+        })
+        .and_then(|element| element.key)
+        .expect("a two-line row sits in the scrolled viewport");
+    click(&mut runtime, &visible_row);
     click(&mut runtime, "issues-list-tab");
     let after_detail = element(&runtime, "issues-list").scrolled[1];
     assert!((after_detail - scrolled).abs() < 1.0,

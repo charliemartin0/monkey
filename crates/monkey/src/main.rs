@@ -56,7 +56,9 @@ route-dispatch-fixture, route-degraded-fixture, settings-route-fixture — and t
 attention scenes: attention-rail-fixture, attention-threads-fixture,
 attention-ask-fixture, attention-proposal-fixture — and the issues scenes:
 issue-compose-enriched-fixture, issue-detail-chips-fixture, pr-issues-fixture,
-issues-cross-project-fixture, issue-cross-project-detail-fixture — and the
+issues-cross-project-fixture, issue-cross-project-detail-fixture, issues-rows-fixture,
+issues-filtered-fixture, issues-bot-menu-fixture, issues-no-match-fixture,
+issues-empty-fixture — and the
 composer scenes: composer-attachments-fixture, composer-attach-field-fixture,
 composer-reply-fixture, composer-sent-fixture, composer-refusal-fixture.
 
@@ -214,6 +216,11 @@ const SCENES: &[Scene] = &[
     ("pr-issues-fixture", monkey::demo::pr_issues_fixture_scene),
     ("issues-cross-project-fixture", monkey::demo::issues_cross_project_fixture_scene),
     ("issue-cross-project-detail-fixture", monkey::demo::issue_cross_project_detail_fixture_scene),
+    ("issues-rows-fixture", monkey::demo::issues_rows_fixture_scene),
+    ("issues-filtered-fixture", monkey::demo::issues_filtered_fixture_scene),
+    ("issues-bot-menu-fixture", monkey::demo::issues_bot_menu_fixture_scene),
+    ("issues-no-match-fixture", monkey::demo::issues_no_match_fixture_scene),
+    ("issues-empty-fixture", monkey::demo::issues_empty_fixture_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {
