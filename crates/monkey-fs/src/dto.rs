@@ -222,6 +222,36 @@ pub struct RouteRecordDto {
     pub degraded: Option<String>,
 }
 
+impl RouteRecordDto {
+    pub fn from_domain(route: &monkey_domain::RouteRecord) -> RouteRecordDto {
+        RouteRecordDto {
+            model: route.model().map(str::to_string),
+            reason: route.reason().to_string(),
+            backend: route.backend().as_str().to_string(),
+            degraded: route.degraded().map(str::to_string),
+        }
+    }
+
+    pub fn to_domain(&self, what: &'static str) -> Result<monkey_domain::RouteRecord, StoreError> {
+        let backend = monkey_domain::RouteBackend::parse(&self.backend).ok_or_else(|| {
+            StoreError::Invalid {
+                what,
+                why: format!("unknown route backend {:?}", self.backend),
+            }
+        })?;
+        monkey_domain::RouteRecord::new(
+            self.model.clone(),
+            self.reason.clone(),
+            backend,
+            self.degraded.clone(),
+        )
+        .map_err(|error| StoreError::Invalid {
+            what,
+            why: error.to_string(),
+        })
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -553,6 +583,10 @@ pub struct EntryDto {
     /// ordinary entries and on rows written before entries carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_result: Option<DispatchResultDto>,
+    /// How routing chose this turn's model. Absent on rows written before
+    /// routing recorded decisions, and when routing is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteRecordDto>,
 }
 
 /// One part of an entry on disk. The tag is the part's kind.
@@ -823,6 +857,7 @@ impl EntryDto {
             work: entry.work().map(|work| work.to_string()),
             work_state: entry.work_state().map(str::to_string),
             dispatch_result: entry.dispatch_result().map(DispatchResultDto::from_domain),
+            route: entry.route().map(RouteRecordDto::from_domain),
         }
     }
 
@@ -849,12 +884,17 @@ impl EntryDto {
             Some(result) => Some(result.to_domain()?),
             None => None,
         };
+        let route = match &self.route {
+            Some(route) => Some(route.to_domain("transcript entry")?),
+            None => None,
+        };
         Entry::from_parts(id, at, role, parts)
             .map(|entry| {
                 entry
                     .with_work(work)
                     .with_work_state(self.work_state.clone())
                     .with_dispatch_result(result)
+                    .with_route(route)
             })
             .map_err(invalid_entry)
     }

@@ -148,6 +148,10 @@ pub struct SessionRequest<'a> {
     /// The bot's rules as the system message, and the conversation so far. The
     /// engine keeps its own history; the rules are the host's.
     pub prompt: &'a Prompt,
+    /// The routed model for this session open, when routing chose one. None
+    /// leaves the configured engine model in place. A session already alive
+    /// for this thread keeps the model it was opened with.
+    pub model: Option<&'a str>,
 }
 
 /// The agent engine behind the port. `[engine] kind` selects it; omp is the

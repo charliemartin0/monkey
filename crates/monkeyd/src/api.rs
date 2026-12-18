@@ -175,6 +175,14 @@ impl Api {
             | ("POST", ["config", "engine", "settings"]) => {
                 Ok(crate::onboarding::save_engine_settings(self, &request.body))
             }
+            ("GET", ["config", "route"]) => Ok(crate::onboarding::route_view(self)),
+            ("POST", ["bootstrap", "route", "settings"])
+            | ("POST", ["config", "route", "settings"]) => {
+                Ok(crate::onboarding::save_route_settings(self, &request.body))
+            }
+            ("POST", ["route", "preview"]) => {
+                Ok(crate::onboarding::route_preview(self, &request.body))
+            }
             ("POST", ["bootstrap", "image"]) | ("POST", ["config", "image"]) => Ok(
                 crate::onboarding::save_endpoint(self, "image", &request.body),
             ),
@@ -419,11 +427,13 @@ impl Api {
             }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
-                let turn = use_cases::take_turn_live(
+                let routing = self.dispatches.session_routing();
+                let turn = use_cases::take_turn_live_routed(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
                     &self.live,
+                    &routing,
                     bot,
                     thread,
                     &text,
@@ -509,11 +519,13 @@ impl Api {
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
                 let bot = self.owner_in(id, thread)?;
-                let turn = use_cases::take_turn_live(
+                let routing = self.dispatches.session_routing();
+                let turn = use_cases::take_turn_live_routed(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
                     &self.live,
+                    &routing,
                     bot.as_str(),
                     thread,
                     &text,
@@ -1391,12 +1403,7 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
             "url": pull.url(),
             "number": pull.number(),
         })),
-        "route": dispatch.route().map(|route| json!({
-            "model": route.model(),
-            "reason": route.reason(),
-            "backend": route.backend().as_str(),
-            "degraded": route.degraded(),
-        })),
+        "route": dispatch.route().map(route_json),
     })
 }
 
@@ -1586,6 +1593,15 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
     })
 }
 
+fn route_json(route: &monkey_domain::RouteRecord) -> Value {
+    json!({
+        "model": route.model(),
+        "reason": route.reason(),
+        "backend": route.backend().as_str(),
+        "degraded": route.degraded(),
+    })
+}
+
 fn entry_json(entry: &Entry) -> Value {
     json!({
         "work": entry.work().map(|id| id.as_str()),
@@ -1594,6 +1610,7 @@ fn entry_json(entry: &Entry) -> Value {
             "summary": result.summary(), "changed": result.changed(), "findings": result.findings(),
             "questions": result.questions(), "report": result.report()
         })),
+        "route": entry.route().map(route_json),
         "id": entry.id().as_str(),
         "at": stamp_to_string(entry.at()),
         "role": match entry.role() {

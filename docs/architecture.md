@@ -123,7 +123,7 @@ The rule is layering, not preference:
   update check and the mark. It depends on `monkey-app` for shared view-side types,
   but does not write to the store or drive the engine.
 
-### Model routing (slice 1)
+### Model routing (slices 1 and 2)
 
 Routing is opt-in and model-only: `[route]` in `<state>/config.toml` is read with
 `enabled = false` by default, `mode = "subscription"` by default and
@@ -134,7 +134,8 @@ engine kinds and makes no Jev HTTP call (that is slice 5); `mode = "priced"` and
 their slices land.
 
 - **Ports and rules (`monkey-app`).** `route.rs` declares `QuotaProvider`
-  (`read_quotas -> Budget { usage_pct, renews_at, limit, source }`), `BudgetError`
+  (`read_quotas -> Budget { usage_pct, renews_at, limit, source, fetched_at }`),
+  `BudgetError`
   (`Unreachable`, `Refused`, `Malformed`, `KeyUnavailable`, `Config`) and `Router`
   (`RouteRequest` -> `RouteDecision { model, reason, backend, degraded }`). The
   deterministic `RulesRouter` uses the user-supplied `[[route.models]]` entries
@@ -163,15 +164,42 @@ their slices land.
   dispatch JSON carries `"route": { model, reason, backend, degraded }` (or
   `null` when routing was off). Adapters read the chosen model from the
   dispatch via `DispatchRequest::model_override()`; `None` leaves the configured
-  model in place.
+  model in place. On a thread turn, `use_cases::route_thread_session` routes the
+  session (re)open with the thread's last recorded entry route as `previous`:
+  an eligible previous model is kept (`sticky_kept`), and when it is no longer
+  eligible the rules reroute with `reroute_previous_ineligible` in the reason.
+  The routed model travels in `SessionRequest.model` to a newly opened engine
+  session (omp, Claude Code, Codex and Grok Build honor it; a live session keeps
+  its model). The decision is attached to the turn's answer or interrupted
+  entry, persisted in the transcript DTO and exposed as `"route"` on thread
+  entries (absent on old entries).
 - **Config and wire.** `[route]` and `[route.subscription]` are preserved when
   other config writers rewrite `config.toml`. `GET /config` carries the settings
   in the #88 settings style (`route.enabled`, `mode`, `backend`, `modes`,
   `backends`, `reserve_pct`, `spend_down_hours`, `allow_overage`, `models`,
   `subscription { provider, quota_base_url, key_file, key: present|missing,
-  refresh_secs }`). Slice 1 has **no write route** for `[route]`: the person
-  enables or edits routing by editing `<state>/config.toml`. No key is echoed.
-  The design and later slices are in [plans/jev-routing.md](../plans/jev-routing.md).
+  refresh_secs }`). `POST /config/route/settings` (alias
+  `POST /bootstrap/route/settings`) saves `enabled`, `mode`, `backend`,
+  `reserve_pct` (0–100), `spend_down_hours` (0–8760), `allow_overage` and
+  `models` with the #88 rules (`null` clears to the default, absent keeps); it
+  returns the updated config view and refuses with a typed 400
+  `{ section: "route", field, reason }` naming `unknown_mode`, `unknown_backend`,
+  `invalid_reserve_pct`, `invalid_spend_down_hours`, `invalid_model_entry`,
+  `jev_backend_not_available`, `priced_without_models` or
+  `backend_not_implemented` (enabling `backend = "jev"` is refused until slice
+  5), and 409 `active_turn` while work runs. `GET /config/route` is the explicit
+  quota view: `{ config_version: 1, route, quota: { state, budget, reason } }`
+  where `state` is `ok` or a typed error (`unreachable`, `refused`, `malformed`,
+  `key_unavailable`, `config`) and `budget` is
+  `{ usage_pct, renews_at, limit, source, fetched_at }`; `GET /config` never reads
+  the quota endpoint. `POST /route/preview` takes
+  `{ work?, instruction?, context_tokens?, engine_kind? }` (`work` is `dispatch`
+  or `conversation_turn`) and returns `enabled`, `work`, `engine_kind`, `target`
+  (`model` or `engine_default`), `model`, `reason`, `backend`, `degraded`, the
+  `candidates` list with `eligible`/`chosen`/`notes`, `budget` and a typed
+  `budget_error { code, reason }`; it is read-only and calls the quota provider
+  only for rules mode. No key is echoed. The design and later slices are in
+  [plans/jev-routing.md](../plans/jev-routing.md).
 
 ### A vocabulary note
 
@@ -538,7 +566,7 @@ The daemon creates the root mode 0700 and the socket mode 0600.
 
 ```text
 <state>/
-  config.toml                 [model], [engine] and optional [image]; never a key
+  config.toml                 [model], [engine], optional [route] and [image]; never a key
   model.key                   the model credential, mode 0600 by default
   image.key                   the optional image endpoint's credential, mode 0600
   monkey.sock                 the daemon's unix socket, mode 0600

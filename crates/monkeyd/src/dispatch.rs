@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use monkey_app::use_cases::{RoutePreview, SessionRouting};
 use monkey_app::{
-    Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCapabilities, EngineError, EngineKind, Live,
-    ProjectStore, RoutePolicy, Router, RulesRouter, StoreError, UseCaseError, use_cases,
+    Budget, BudgetError, Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCapabilities,
+    EngineError, EngineKind, Live, ProjectStore, QuotaProvider, RoutePolicy, Router, RulesRouter,
+    StoreError, UseCaseError, WorkClass, use_cases,
 };
 use monkey_domain::{Dispatch, Id};
 use monkey_fs::FsStore;
@@ -158,6 +160,50 @@ impl Dispatches {
             quota,
             router: Arc::new(RulesRouter),
         }
+    }
+
+    /// The routing inputs session opens and route previews share: the fresh
+    /// [route] policy, the rules router, the quota adapter and the configured
+    /// engine's capabilities.
+    pub fn session_routing(&self) -> SessionRouting {
+        SessionRouting {
+            policy: self.route_policy(),
+            router: Arc::clone(&self.router),
+            quota: Arc::clone(&self.quota) as Arc<dyn QuotaProvider>,
+            capabilities: self.engine_capabilities(),
+        }
+    }
+
+    /// One explicit quota read for the quota view; never called implicitly by
+    /// /config.
+    pub fn read_quota(&self) -> Result<Budget, BudgetError> {
+        self.quota.read_quotas()
+    }
+
+    pub fn configured_engine_kind(&self) -> EngineKind {
+        crate::config::EngineConfig::load(self.store.root())
+            .ok()
+            .flatten()
+            .map(|engine| engine.kind)
+            .unwrap_or(EngineKind::Omp)
+    }
+
+    pub fn route_preview(
+        &self,
+        work: WorkClass,
+        instruction: &str,
+        context_tokens: Option<u32>,
+        engine_kind: EngineKind,
+    ) -> RoutePreview {
+        let routing = self.session_routing();
+        use_cases::preview_route(
+            &routing,
+            &*self.clock,
+            work,
+            instruction,
+            context_tokens,
+            engine_kind,
+        )
     }
 
     fn route_policy(&self) -> RoutePolicy {

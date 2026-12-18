@@ -240,9 +240,10 @@ impl Engine for OmpEngine {
                 "no folder to work in: the engine needs a state root or a project".to_string(),
             ));
         }
+        let prepared = with_model(&self.prepared, request.model);
         let session = Arc::new(OmpSession::new(
             Arc::clone(&self.config),
-            self.prepared.clone(),
+            prepared,
             root,
             key.clone(),
             request.prompt.system.clone(),
@@ -260,6 +261,24 @@ impl Engine for OmpEngine {
 /// The folder a session works in: the project's first root.
 fn project_root(roots: &[String]) -> Option<PathBuf> {
     roots.iter().map(PathBuf::from).find(|root| root.is_dir())
+}
+
+/// Replaces the configured `--model` value with a routed one for one new
+/// session. An absent or blank override leaves the prepared line untouched.
+fn with_model(prepared: &Prepared, model: Option<&str>) -> Prepared {
+    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+        return prepared.clone();
+    };
+    let mut prepared = prepared.clone();
+    if let Some(at) = prepared.args.iter().position(|arg| arg == "--model")
+        && let Some(slot) = prepared.args.get_mut(at + 1)
+    {
+        *slot = model.to_string();
+    } else {
+        prepared.args.push("--model".to_string());
+        prepared.args.push(model.to_string());
+    }
+    prepared
 }
 
 /// Reads the key file (refusing a file other users can read), finds the

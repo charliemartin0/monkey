@@ -1,10 +1,11 @@
 # Jev compatibility and model routing
 
-Status: **design and research, 2026-12-18**, with **slice 1 implemented** on
-2026-12-18 (Synthetic quota provider, subscription rules on dispatch, opt-in
-`[route]` read and dispatch `RouteRecord`). No window change (`crates/monkey`),
-no Jev HTTP call yet. The reference snapshot beside this file is
-`plans/jev-routing.reference.json`.
+Status: **design and research, 2026-12-18**, with **slices 1 and 2
+implemented** on 2026-12-18 (Synthetic quota provider, subscription rules on
+dispatch and session open, opt-in `[route]` read and write, `RouteRecord` on
+dispatches and thread entries, quota view and route preview). No window change
+(`crates/monkey`), no Jev HTTP call yet. The reference snapshot beside this file
+is `plans/jev-routing.reference.json`.
 
 Charlie's directive (2026-12-18): “integrate Jev compatibility directly into
 Monkey. OMP supports Jev for routing etc but I think it's a bit weak so we should
@@ -1113,7 +1114,7 @@ warnings` green. No merge/ready without Charlie.
 | Slice | Scope (rough) | Crates / surfaces | Exit criteria |
 | --- | --- | --- | --- |
 | **1. Quota + subscription rules on dispatch (small)** — **built** | `Budget`/quota port and `SyntheticQuota` adapter (GET `/v2/quotas`, engine key 0600, tolerant documented-shape parser, cache/stale/unknown); deterministic rules module for `subscription` mode within configured engine; apply model override to the dispatch spawn (`--model`/agent model); `RouteRecord` on `Dispatch` (domain, DTO, API JSON); minimal `[route]` config (`enabled`, `mode`, subscription settings) and key reuse; tests with local HTTP fixture (no live key) for quota normalization, rules policy, failure → `LeaveToEngineDefault` with reason | `monkey-domain`, `monkey-app`, `monkey-fs`, `monkey-omp`, `monkeyd` | A dispatch in subscription mode chooses and records a subscription-aware model and reason; exhausted/unknown quota degrades safely; no secrets in logs/argv; dispatch route visible in API JSON |
-| **2. Session routing, config wire, preview** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
+| **2. Session routing, config wire, preview** — **built** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
 | **3. Priced mode + snapshots** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
 | **4. Engine-kind selection** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
 | **5. Jev backend** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
@@ -1132,6 +1133,27 @@ rather than keeping a stale snapshot; stale snapshots, `POST
 kind selection and Jev remain for later slices. `[route]` is edited in
 `config.toml` in slice 1 (no write route yet); its default mode is
 `subscription`.
+
+Slice 2 status (2026-12-18): thread session (re)opens route with
+`WorkClass::ConversationTurn`, carry the last recorded entry `RouteRecord` as the
+sticky previous target (`sticky_kept` while it remains eligible; a reroute when
+it is no longer eligible records `reroute_previous_ineligible`), pass the chosen
+model through `SessionRequest` to new engine sessions, and attach the decision
+to the turn's answer/interrupted entry (`EntryDto.route`, backward-compatible,
+exposed as `"route"` on thread entries). `POST /config/route/settings` saves the
+subscription rules settings with #88 semantics (`None` keeps, `null` clears) and
+typed refusals (`unknown_mode`, `unknown_backend`, `invalid_reserve_pct`,
+`invalid_spend_down_hours`, `invalid_model_entry`, `jev_backend_not_available`,
+`priced_without_models`, `backend_not_implemented`); enabling `backend = "jev"`
+stays refused until slice 5. `GET /config/route` is the explicit quota view
+(`{ usage_pct, renews_at, limit, source, fetched_at }` with typed
+`ok`/`unreachable`/`refused`/`malformed`/`key_unavailable`/`config` states);
+`GET /config` never calls the quota endpoint. `POST /route/preview` returns the
+rules decision (`target`/`model`/`reason`/`backend`/`degraded`), every configured
+candidate with eligibility, chosen flag and notes, and the budget read or typed
+budget error. Config does not declare `[route.jev]` settings or key storage yet;
+that lands with the Jev backend in slice 5, alongside priced mode, snapshots and
+engine-kind selection.
 ---
 
 ## 5. Out of scope for v1

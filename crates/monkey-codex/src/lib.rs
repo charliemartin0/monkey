@@ -192,11 +192,18 @@ impl Engine for CodexEngine {
                 "no folder to work in: the engine needs a state root or a project".to_string(),
             ));
         }
+        let model = request
+            .model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.model.clone());
         let session = Arc::new(CodexSession::new(
             Arc::clone(&self.config),
             root,
             session_key(&key),
             request.prompt.system.clone(),
+            model,
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -223,6 +230,7 @@ struct SessionState {
 /// resumed by the thread id Codex assigned on the first turn.
 pub struct CodexSession {
     config: Arc<CodexConfig>,
+    model: String,
     project_dir: PathBuf,
     marker: PathBuf,
     system: Mutex<String>,
@@ -246,6 +254,7 @@ impl CodexSession {
         project_dir: PathBuf,
         key: String,
         system: String,
+        model: String,
     ) -> CodexSession {
         let (outbox, inbox) = mpsc::channel();
         let marker = config
@@ -258,6 +267,7 @@ impl CodexSession {
             .filter(|text| !text.is_empty());
         CodexSession {
             config,
+            model,
             project_dir,
             marker,
             system: Mutex::new(system),
@@ -349,7 +359,7 @@ impl Session for CodexSession {
             .lock()
             .expect("thread id lock poisoned")
             .clone();
-        let mut args = base_args(&self.config.model);
+        let mut args = base_args(&self.model);
         if let Some(thread) = &resume {
             args.push("resume".to_string());
             args.push(thread.clone());

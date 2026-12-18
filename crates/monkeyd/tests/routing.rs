@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use common::Daemon;
 use monkey_app::ports::{
-    DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, Session,
-    SessionRequest,
+    DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, EngineEvent,
+    Session, SessionRequest,
 };
 use monkey_app::{Budget, BudgetError, Clock, ProjectStore, QuotaProvider, use_cases};
 use monkey_domain::{DispatchResult, Timestamp};
@@ -652,6 +652,7 @@ fn quota_adapter_sends_bearer_auth_and_caches_for_the_ttl() {
             renews_at: Some(Timestamp::from_millis(4_070_908_800_000)),
             limit: Some(100.0),
             source: "synthetic".to_string(),
+            fetched_at: Some(Timestamp::from_millis(1_700_000_000_000)),
         }
     );
     let requests = server.requests();
@@ -757,3 +758,703 @@ fn parser_tolerates_newer_and_unknown_shapes() {
         Err(BudgetError::Malformed)
     );
 }
+
+fn write_config_with_models(state: &Path, quota_base_url: &str, enabled: bool, models: &str) {
+    fs::create_dir_all(state).unwrap();
+    let text = format!(
+        r#"[model]
+base_url = "http://127.0.0.1:9/v1"
+model = "mock-model"
+
+[engine]
+kind = "omp"
+model = "synthetic/default-model"
+
+[route]
+enabled = {enabled}
+mode = "subscription"
+backend = "rules"
+reserve_pct = 10.0
+spend_down_hours = 24.0
+allow_overage = false
+
+{models}
+
+[route.subscription]
+provider = "synthetic"
+quota_base_url = "{quota_base_url}"
+key_file = "model.key"
+refresh_secs = 0
+"#
+    );
+    fs::write(state.join("config.toml"), text).unwrap();
+}
+
+const STRONG_MODEL: &str = r#"[[route.models]]
+model = "synthetic/strong-model"
+strength = 10.0
+burn = 2.0
+subscription_eligible = true
+context_tokens = 512000
+
+[[route.models]]
+model = "synthetic/cheap-model"
+strength = 1.0
+burn = 0.5
+subscription_eligible = true
+context_tokens = 512000"#;
+
+const ONLY_CHEAP_MODEL: &str = r#"[[route.models]]
+model = "synthetic/cheap-model"
+strength = 1.0
+burn = 0.5
+subscription_eligible = true
+context_tokens = 512000"#;
+
+struct ReplySession {
+    events: Mutex<Vec<EngineEvent>>,
+}
+
+impl Session for ReplySession {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        let mut events = self.events.lock().unwrap();
+        events.push(EngineEvent::Text {
+            id: "reply-1".to_string(),
+            text: "routed answer".to_string(),
+        });
+        events.push(EngineEvent::Settled);
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        Ok(self.events.lock().unwrap().pop())
+    }
+
+    fn answer(&self, _ask: &monkey_domain::Id, _value: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &monkey_domain::Id) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<monkey_app::Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+struct CapturingEngine {
+    models: Mutex<Vec<Option<String>>>,
+}
+
+impl Engine for CapturingEngine {
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        self.models
+            .lock()
+            .unwrap()
+            .push(request.model.map(str::to_string));
+        Ok(Arc::new(ReplySession {
+            events: Mutex::new(Vec::new()),
+        }))
+    }
+}
+
+struct TurnFixture {
+    api: Arc<Api>,
+    state: PathBuf,
+    bot: String,
+    thread: String,
+    engine: Arc<CapturingEngine>,
+}
+
+fn turn_fixture(tmp: &TempDir, quota_url: &str, enabled: bool) -> TurnFixture {
+    let state = tmp.path().join("state");
+    write_config(&state, quota_url, enabled, 0);
+    write_key(&state, SECRET_KEY);
+    let store = Arc::new(FsStore::open(&state).unwrap());
+    let folder = tmp.path().join("work");
+    fs::create_dir_all(&folder).unwrap();
+    let project =
+        use_cases::create_project(&*store, &SystemClock, folder.to_str().unwrap()).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let dispatches = Arc::new(Dispatches::new(Arc::clone(&store), Arc::clone(&clock), None));
+    let live = Arc::new(monkey_app::Live::new());
+    dispatches.bind_live(Arc::clone(&live));
+    let engine = Arc::new(CapturingEngine {
+        models: Mutex::new(Vec::new()),
+    });
+    let api = Arc::new(Api {
+        store,
+        engine: Arc::clone(&engine) as Arc<dyn Engine>,
+        omp: None,
+        binding: None,
+        clock,
+        live,
+        dispatches,
+        image: Arc::new(monkeyd::Images::new(state.clone())),
+        github: Arc::new(monkeyd::github::GhCli::new()),
+    });
+    let bot = project.default_bot().to_string();
+    let (status, thread) = call(
+        &api,
+        "POST",
+        &format!("/bots/{bot}/threads"),
+        &json!({"project": project.id().as_str()}).to_string(),
+    );
+    assert_eq!(status, 201, "{thread}");
+    TurnFixture {
+        api,
+        state,
+        bot,
+        thread: thread["id"].as_str().unwrap().to_string(),
+        engine,
+    }
+}
+
+fn post_message(fixture: &TurnFixture, text: &str) -> Value {
+    let (status, turn) = call(
+        &fixture.api,
+        "POST",
+        &format!("/bots/{}/threads/{}/messages", fixture.bot, fixture.thread),
+        &json!({"text": text}).to_string(),
+    );
+    assert_eq!(status, 201, "{turn}");
+    turn
+}
+
+#[test]
+fn route_preview_explains_rules_decision_candidates_and_budget() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    let fixture = fixture(&tmp, server.url(), true);
+    server.set_response(200, &documented(20));
+
+    let preview = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({
+                "work": "dispatch",
+                "instruction": "Fix the failing pagination test",
+                "context_tokens": 18000,
+                "engine_kind": "omp"
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert_eq!(preview["enabled"], true);
+    assert_eq!(preview["work"], "dispatch");
+    assert_eq!(preview["engine_kind"], "omp");
+    assert_eq!(preview["target"], "model");
+    assert_eq!(preview["model"], "synthetic/strong-model");
+    assert_eq!(preview["backend"], "rules");
+    assert!(preview["degraded"].is_null());
+    assert!(
+        preview["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("prefer_subscription"),
+        "{preview}"
+    );
+    let candidates = preview["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0]["model"], "synthetic/strong-model");
+    assert_eq!(candidates[0]["eligible"], true);
+    assert_eq!(candidates[0]["chosen"], true);
+    assert_eq!(candidates[0]["strength"], 10.0);
+    assert_eq!(candidates[0]["burn"], 2.0);
+    assert!(
+        candidates[0]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == "chosen: prefer_subscription")
+    );
+    assert_eq!(candidates[1]["model"], "synthetic/cheap-model");
+    assert_eq!(candidates[1]["eligible"], true);
+    assert_eq!(candidates[1]["chosen"], false);
+    assert!(
+        candidates[1]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == "eligible")
+    );
+    assert_eq!(preview["budget"]["usage_pct"], 20.0);
+    assert_eq!(preview["budget"]["limit"], 100.0);
+    assert_eq!(preview["budget"]["source"], "synthetic");
+    assert_eq!(
+        preview["budget"]["renews_at"],
+        "2099-01-01T00:00:00.000Z"
+    );
+    assert!(preview["budget"]["fetched_at"].is_string());
+    assert!(preview["budget_error"].is_null());
+    assert_eq!(server.request_count(), 1, "preview reads the fake quota server");
+    assert_eq!(
+        server.requests()[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer test-secret-key-not-real-12345")
+    );
+    println!("EVIDENCE preview = {preview}");
+
+    // A context hint over every candidate's limit explains the ineligibility.
+    let too_large = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({
+                "work": "conversation_turn",
+                "instruction": "summarise the whole repo",
+                "context_tokens": 600000
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert_eq!(too_large["target"], "engine_default");
+    assert!(too_large["model"].is_null());
+    assert_eq!(too_large["degraded"], "no_eligible_candidate");
+    assert!(
+        too_large["candidates"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("context_too_large:"))
+    );
+
+    // Exhausted quota degrades to the engine default and says why.
+    server.set_response(200, &documented(100));
+    let exhausted = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({"work": "dispatch", "instruction": "fix tests"}).to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert_eq!(exhausted["target"], "engine_default");
+    assert_eq!(exhausted["degraded"], "quota_exhausted");
+    assert!(
+        exhausted["candidates"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == "not_chosen: quota_exhausted")
+    );
+
+    // A refused quota read is a typed budget error and never leaks the key.
+    server.set_response(401, "{\"error\":\"bad key\"}");
+    let refused = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({"work": "dispatch", "instruction": "fix tests"}).to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert!(refused["budget"].is_null());
+    assert_eq!(refused["budget_error"]["code"], "refused");
+    assert_eq!(refused["degraded"], "quota_unavailable");
+    assert!(!refused.to_string().contains(SECRET_KEY));
+}
+
+#[test]
+fn quota_view_reports_budget_and_typed_error_states_without_leaking_auth() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let server = QuotaServer::start();
+    write_config(&state, server.url(), true, 0);
+    let missing = tmp.path().join("no-such-omp");
+    let daemon = Daemon::start_with_env(&state, &[("MONKEY_OMP", missing.into_os_string())]);
+    let client = daemon.client();
+    write_key(&state, SECRET_KEY);
+
+    let config = client.get("/config").unwrap();
+    assert!(config["route"].is_object());
+    assert!(config["route"]["quota"].is_null());
+    assert!(config["quota"].is_null());
+    assert_eq!(server.request_count(), 0, "/config never calls the quota endpoint");
+
+    server.set_response(200, &documented(25));
+    let view = client.get("/config/route").unwrap();
+    assert_eq!(view["config_version"], 1);
+    assert_eq!(view["route"]["enabled"], true);
+    assert_eq!(view["quota"]["state"], "ok");
+    assert!(view["quota"]["reason"].is_null());
+    assert_eq!(view["quota"]["budget"]["usage_pct"], 25.0);
+    assert_eq!(view["quota"]["budget"]["limit"], 100.0);
+    assert_eq!(view["quota"]["budget"]["source"], "synthetic");
+    assert_eq!(
+        view["quota"]["budget"]["renews_at"],
+        "2099-01-01T00:00:00.000Z"
+    );
+    assert!(view["quota"]["budget"]["fetched_at"].is_string());
+    assert_eq!(server.request_count(), 1);
+
+    server.set_response(401, "{\"error\":\"bad key\"}");
+    let refused = client.get("/config/route").unwrap();
+    assert_eq!(refused["quota"]["state"], "refused");
+    assert!(refused["quota"]["budget"].is_null());
+    assert!(
+        refused["quota"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("quota endpoint refused")
+    );
+    assert!(!refused.to_string().contains(SECRET_KEY));
+
+    server.set_response(200, "not json");
+    let malformed = client.get("/config/route").unwrap();
+    assert_eq!(malformed["quota"]["state"], "malformed");
+    assert!(malformed["quota"]["budget"].is_null());
+
+    server.set_response(200, &documented(25));
+    fs::remove_file(state.join("model.key")).unwrap();
+    let before = server.request_count();
+    let missing_key = client.get("/config/route").unwrap();
+    assert_eq!(missing_key["quota"]["state"], "key_unavailable");
+    assert!(
+        missing_key["quota"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    assert_eq!(server.request_count(), before, "a missing key makes no request");
+    write_key(&state, SECRET_KEY);
+
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    write_config(&state, &dead_url, true, 0);
+    let unreachable = client.get("/config/route").unwrap();
+    assert_eq!(unreachable["quota"]["state"], "unreachable");
+    assert!(unreachable["quota"]["budget"].is_null());
+    assert!(
+        unreachable["quota"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("quota endpoint unreachable")
+    );
+    assert!(!unreachable.to_string().contains(SECRET_KEY));
+
+    let log = daemon.log();
+    assert!(!log.contains(SECRET_KEY), "daemon log leaked the key");
+    daemon.stop();
+}
+
+fn post_raw(state: &Path, path: &str, body: &Value) -> (u16, Value) {
+    let socket = monkeyd::client::socket_for(state);
+    let (status, text) =
+        monkeyd::http::request(&socket, "POST", path, Some(&body.to_string())).unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[test]
+fn config_route_settings_validates_persists_and_names_each_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let server = QuotaServer::start();
+    write_config(&state, server.url(), false, 0);
+    let missing = tmp.path().join("no-such-omp");
+    let daemon = Daemon::start_with_env(&state, &[("MONKEY_OMP", missing.into_os_string())]);
+    let client = daemon.client();
+    write_key(&state, SECRET_KEY);
+
+    let (status, accepted) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({
+            "enabled": true,
+            "mode": "subscription",
+            "backend": "rules",
+            "reserve_pct": 15.5,
+            "spend_down_hours": 12,
+            "allow_overage": true
+        }),
+    );
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["route"]["enabled"], true);
+    assert_eq!(accepted["route"]["reserve_pct"], 15.5);
+    assert_eq!(accepted["route"]["spend_down_hours"], 12.0);
+    assert_eq!(accepted["route"]["allow_overage"], true);
+    let persisted = client.get("/config").unwrap();
+    assert_eq!(persisted["route"]["enabled"], true);
+    assert_eq!(persisted["route"]["reserve_pct"], 15.5);
+    assert_eq!(persisted["route"]["spend_down_hours"], 12.0);
+    assert_eq!(persisted["route"]["allow_overage"], true);
+    assert_eq!(persisted["route"]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(persisted["route"]["subscription"]["provider"], "synthetic");
+    assert_eq!(persisted["route"]["subscription"]["quota_base_url"], server.url());
+    assert!(persisted["engine"].is_object(), "engine section survived");
+
+    let (status, models_set) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({
+            "models": [
+                {
+                    "model": "synthetic/only-model",
+                    "strength": 5.0,
+                    "burn": 1.0,
+                    "subscription_eligible": true,
+                    "context_tokens": 128000
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 200, "{models_set}");
+    assert_eq!(models_set["route"]["models"].as_array().unwrap().len(), 1);
+    assert_eq!(models_set["route"]["models"][0]["model"], "synthetic/only-model");
+    assert_eq!(models_set["route"]["models"][0]["context_tokens"], 128000);
+
+    let (status, cleared) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({
+            "enabled": null,
+            "mode": null,
+            "backend": null,
+            "reserve_pct": null,
+            "spend_down_hours": null,
+            "allow_overage": null,
+            "models": null
+        }),
+    );
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(cleared["route"]["enabled"], false);
+    assert_eq!(cleared["route"]["mode"], "subscription");
+    assert_eq!(cleared["route"]["backend"], "rules");
+    assert_eq!(cleared["route"]["reserve_pct"], 10.0);
+    assert_eq!(cleared["route"]["spend_down_hours"], 24.0);
+    assert_eq!(cleared["route"]["allow_overage"], false);
+    assert_eq!(cleared["route"]["models"].as_array().unwrap().len(), 0);
+    assert_eq!(cleared["route"]["subscription"]["provider"], "synthetic");
+
+    let refusals = [
+        (json!({"mode": "turbo"}), "mode", "unknown_mode"),
+        (json!({"mode": 7}), "mode", "unknown_mode"),
+        (json!({"backend": "nope"}), "backend", "unknown_backend"),
+        (json!({"backend": "jev"}), "backend", "jev_backend_not_available"),
+        (
+            json!({"enabled": true, "backend": "jev"}),
+            "backend",
+            "backend_not_implemented",
+        ),
+        (json!({"reserve_pct": 101}), "reserve_pct", "invalid_reserve_pct"),
+        (json!({"reserve_pct": -1}), "reserve_pct", "invalid_reserve_pct"),
+        (json!({"reserve_pct": "ten"}), "reserve_pct", "invalid_reserve_pct"),
+        (
+            json!({"spend_down_hours": -1}),
+            "spend_down_hours",
+            "invalid_spend_down_hours",
+        ),
+        (
+            json!({"spend_down_hours": 9000}),
+            "spend_down_hours",
+            "invalid_spend_down_hours",
+        ),
+        (
+            json!({"models": [{"model": "", "strength": 1, "burn": 1}]}),
+            "models",
+            "invalid_model_entry",
+        ),
+        (
+            json!({"models": [{"model": "x", "strength": 1}]}),
+            "models",
+            "invalid_model_entry",
+        ),
+        (
+            json!({"models": [{"model": "x", "strength": 1, "burn": -1}]}),
+            "models",
+            "invalid_model_entry",
+        ),
+        (
+            json!({"models": [{"model": "x", "strength": 1, "burn": 1, "extra": 2}]}),
+            "models",
+            "invalid_model_entry",
+        ),
+        (json!({"models": "not-a-list"}), "models", "invalid_model_entry"),
+        (json!({"mode": "priced"}), "models", "priced_without_models"),
+        (json!({"unknown_field": 1}), "body", "invalid_fields"),
+    ];
+    for (body, field, reason) in &refusals {
+        let (status, value) = post_raw(&state, "/config/route/settings", body);
+        assert_eq!(status, 400, "{body} -> {value}");
+        assert_eq!(value["section"], "route", "{body} -> {value}");
+        assert_eq!(value["field"], *field, "{body} -> {value}");
+        assert_eq!(value["reason"], *reason, "{body} -> {value}");
+    }
+    let unchanged = client.get("/config").unwrap();
+    assert_eq!(unchanged["route"]["enabled"], false);
+    assert_eq!(unchanged["route"]["backend"], "rules");
+    assert_eq!(unchanged["route"]["models"].as_array().unwrap().len(), 0);
+
+    // A manually edited backend=jev still refuses enabling with a typed error.
+    let config_path = state.join("config.toml");
+    let mut text = fs::read_to_string(&config_path).unwrap();
+    if text.contains("backend = \"rules\"") {
+        text = text.replace("backend = \"rules\"", "backend = \"jev\"");
+    } else {
+        text = text.replace(
+            "[route.subscription]",
+            "[route]\nbackend = \"jev\"\n\n[route.subscription]",
+        );
+    }
+    assert!(text.contains("backend = \"jev\""), "{text}");
+    fs::write(&config_path, text).unwrap();
+    let (status, still_disabled) = post_raw(&state, "/config/route/settings", &json!({}));
+    assert_eq!(status, 200, "{still_disabled}");
+    assert_eq!(still_disabled["route"]["backend"], "jev");
+    let (status, refused) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({"enabled": true}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["field"], "backend");
+    assert_eq!(refused["reason"], "backend_not_implemented");
+    daemon.stop();
+}
+
+#[test]
+fn thread_turns_route_with_stickiness_and_reroute_when_previous_ineligible() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    let fixture = turn_fixture(&tmp, server.url(), true);
+    server.set_response(200, &documented(20));
+
+    let first = post_message(&fixture, "hello there");
+    let first_answer = &first["entries"][1];
+    assert_eq!(first["entries"][0]["route"], Value::Null);
+    assert_eq!(first_answer["route"]["model"], "synthetic/strong-model");
+    assert_eq!(first_answer["route"]["backend"], "rules");
+    assert!(first_answer["route"]["degraded"].is_null());
+    assert!(
+        first_answer["route"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("prefer_subscription"),
+        "{first_answer}"
+    );
+    assert_eq!(
+        fixture.engine.models.lock().unwrap()[0].as_deref(),
+        Some("synthetic/strong-model"),
+        "the routed model reaches the session open"
+    );
+
+    // Usage near the reserve would flip a fresh decision to the cheap model,
+    // but the reopened session sticks to its eligible previous model.
+    server.set_response(200, &documented(95));
+    let sticky = post_message(&fixture, "follow up");
+    let sticky_answer = &sticky["entries"][1];
+    assert_eq!(sticky_answer["route"]["model"], "synthetic/strong-model");
+    assert!(
+        sticky_answer["route"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("sticky_kept:"),
+        "{sticky_answer}"
+    );
+    assert_eq!(
+        fixture.engine.models.lock().unwrap()[1].as_deref(),
+        Some("synthetic/strong-model")
+    );
+
+    // Removing the previous model from the candidates reroutes with a reason.
+    write_config_with_models(&fixture.state, server.url(), true, ONLY_CHEAP_MODEL);
+    server.set_response(200, &documented(20));
+    let rerouted = post_message(&fixture, "another turn");
+    let rerouted_answer = &rerouted["entries"][1];
+    assert_eq!(rerouted_answer["route"]["model"], "synthetic/cheap-model");
+    assert!(rerouted_answer["route"]["degraded"].is_null());
+    assert!(
+        rerouted_answer["route"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("reroute_previous_ineligible:"),
+        "{rerouted_answer}"
+    );
+    assert!(
+        rerouted_answer["route"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic/strong-model"),
+        "{rerouted_answer}"
+    );
+    assert_eq!(
+        fixture.engine.models.lock().unwrap()[2].as_deref(),
+        Some("synthetic/cheap-model")
+    );
+
+    // Exhausted quota degrades to the engine default with the reason recorded.
+    server.set_response(200, &documented(100));
+    let exhausted = post_message(&fixture, "one more");
+    let exhausted_answer = &exhausted["entries"][1];
+    assert!(exhausted_answer["route"]["model"].is_null());
+    assert_eq!(exhausted_answer["route"]["degraded"], "quota_exhausted");
+    assert_eq!(fixture.engine.models.lock().unwrap()[3], None);
+
+    // Disabled routing is a no-op: no quota call, no record, no model override.
+    write_config_with_models(&fixture.state, server.url(), false, STRONG_MODEL);
+    let before = server.request_count();
+    let disabled = post_message(&fixture, "disabled turn");
+    let disabled_answer = &disabled["entries"][1];
+    assert!(disabled_answer["route"].is_null(), "{disabled_answer}");
+    assert_eq!(server.request_count(), before);
+    assert_eq!(fixture.engine.models.lock().unwrap()[4], None);
+
+    // The per-turn route records survive a store reload and thread reads.
+    let (status, thread) = call(
+        &fixture.api,
+        "GET",
+        &format!("/bots/{}/threads/{}", fixture.bot, fixture.thread),
+        "",
+    );
+    assert_eq!(status, 200, "{thread}");
+    let entries = thread["entries"].as_array().unwrap();
+    let routed_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| !entry["route"].is_null())
+        .collect();
+    assert_eq!(routed_entries.len(), 4, "{thread}");
+    assert_eq!(routed_entries[0]["route"]["model"], "synthetic/strong-model");
+    assert_eq!(routed_entries[2]["route"]["model"], "synthetic/cheap-model");
+    let reopened = FsStore::open(&fixture.state).unwrap();
+    let stored = reopened
+        .thread(
+            &monkey_domain::Id::parse(fixture.bot.clone()).unwrap(),
+            &monkey_domain::Id::parse(fixture.thread.clone()).unwrap(),
+        )
+        .unwrap();
+    let first_route = stored
+        .entries()
+        .iter()
+        .find_map(|entry| entry.route())
+        .unwrap();
+    assert_eq!(first_route.model(), Some("synthetic/strong-model"));
+    assert_eq!(first_route.backend().as_str(), "rules");
+    println!("EVIDENCE first turn route = {}", first_answer["route"]);
+    println!("EVIDENCE sticky route = {}", sticky_answer["route"]);
+    println!("EVIDENCE reroute route = {}", rerouted_answer["route"]);
+}
+
