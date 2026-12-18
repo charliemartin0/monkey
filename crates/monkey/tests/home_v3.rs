@@ -393,9 +393,9 @@ fn home_reads_each_visible_linked_pr_once_and_caches_it() {
 fn linked_pull_verdicts_map_to_the_pr_panes_words_and_glyphs() {
     let mut pulls = BTreeMap::new();
     let rows = [
-        (PULL_FOURTH, "done-0004", 4, PullVerdict::Passing, 0, "Passing · 4 checks", theme::text()),
+        (PULL_FOURTH, "done-0004", 4, PullVerdict::Passing, 0, "Passing · 4 checks", theme::success()),
         (FIXTURE_PULL_URL, "done-0001", 1, PullVerdict::Failing, 1, "Failing · 1 of 6 checks", theme::danger()),
-        (PULL_THIRD, "done-0003", 3, PullVerdict::Pending, 2, "Pending · 2 of 3 checks", theme::text()),
+        (PULL_THIRD, "done-0003", 3, PullVerdict::Pending, 2, "Pending · 2 of 3 checks", theme::warning()),
         (FIXTURE_SECOND_PULL_URL, "done-0002", 2, PullVerdict::None, 0, "No checks", theme::muted()),
     ];
     let mut completed = Vec::new();
@@ -504,7 +504,7 @@ fn pull_refusals_keep_the_daemons_words_and_never_loop() {
     runtime.frame(0.0);
     let error = element(&runtime, "home-completed-done-0001-pr-error");
     assert_eq!(error.text.as_deref(), Some(refusal));
-    assert!(ink(&runtime, "home-completed-done-0001-pr-error").starts_with("#e5484d"));
+    assert!(ink(&runtime, "home-completed-done-0001-pr-error").starts_with(&theme::danger().hex()[..7]));
     assert_eq!(
         element(&runtime, "home-completed-done-0002-pr-state").text.as_deref(),
         Some("Open"),
@@ -512,7 +512,7 @@ fn pull_refusals_keep_the_daemons_words_and_never_loop() {
     );
     let checks_error = element(&runtime, "home-completed-done-0002-pr-checks-error");
     assert_eq!(checks_error.text.as_deref(), Some("checks read refused: HTTP 403"));
-    assert!(ink(&runtime, "home-completed-done-0002-pr-checks-error").starts_with("#e5484d"));
+    assert!(ink(&runtime, "home-completed-done-0002-pr-checks-error").starts_with(&theme::danger().hex()[..7]));
 }
 
 #[test]

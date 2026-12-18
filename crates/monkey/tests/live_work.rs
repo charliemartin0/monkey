@@ -58,7 +58,7 @@ fn settle(runtime: &mut Runtime<State>) {
 
 /// The model's thinking starts collapsed to a quiet muted hint that there is thinking — its
 /// word count, never the thought text. Expanding shows muted lead prose above the answer; the
-/// answer stays cream and body-sized, so the two never read as one voice.
+/// answer stays text ink and body-sized, so the two never read as one voice.
 #[test]
 fn thinking_reads_as_thinking_and_never_as_the_answer() {
     let mut runtime = scene(demo::thinking_fixture_scene);
@@ -94,7 +94,7 @@ fn thinking_reads_as_thinking_and_never_as_the_answer() {
     );
 
     let answer = element(&runtime, "part-live-answer-0");
-    assert_eq!(answer.text_color, Some(theme::text()), "the answer is cream");
+    assert_eq!(answer.text_color, Some(theme::text()), "the answer is text ink");
     assert_eq!(answer.text_style.as_ref().expect("type").size, 14.0, "body size");
     assert!(
         thinking.rect[1] + thinking.rect[3] <= answer.rect[1],

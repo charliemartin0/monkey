@@ -186,10 +186,10 @@ fn turn_rhythm_separates_by_air_and_identity_not_a_container() {
             .unwrap_or_default()
     };
     assert_eq!(text_of("entry-person-author").as_deref(), Some("You"));
-    assert!(ink("entry-person-author").to_lowercase().starts_with("#fff5dc"), "You is cream");
-    assert!(ink("entry-turn-author").to_lowercase().starts_with("#a29d8f"), "the bot stays muted");
-    assert!(ink("part-person-0").to_lowercase().starts_with("#fff5dc"));
-    assert!(ink("part-turn-0").to_lowercase().starts_with("#fff5dc"), "both bodies are cream");
+    assert!(ink("entry-person-author").to_lowercase().starts_with(&theme::text().hex()[..7]), "You is text ink");
+    assert!(ink("entry-turn-author").to_lowercase().starts_with(&theme::muted().hex()[..7]), "the bot stays muted");
+    assert!(ink("part-person-0").to_lowercase().starts_with(&theme::text().hex()[..7]));
+    assert!(ink("part-turn-0").to_lowercase().starts_with(&theme::text().hex()[..7]), "both bodies are text ink");
     assert_eq!(rect(&runtime, "part-person-0")[0], rect(&runtime, "part-turn-0")[0], "one left edge");
     assert_eq!(rect(&runtime, "entry-person-author")[0], rect(&runtime, "entry-turn-sigil")[0], "the sigil starts where You starts");
     assert!(runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-person-sigil")));
@@ -225,7 +225,7 @@ fn ink(runtime: &Runtime<State>, key: &str) -> String {
     element(runtime, key).text_color.map(|color| color.hex()).unwrap_or_default()
 }
 
-/// The two actions, same weight, no fill, no banana, under the settled groups.
+/// The two actions, same weight, no fill, no accent, under the settled groups.
 #[test]
 fn a_settled_result_offers_apply_and_open_draft() {
     let runtime = scene(demo::dispatch_actions_scene);
@@ -244,8 +244,8 @@ fn a_settled_result_offers_apply_and_open_draft() {
     }
     for key in ["part-turn-1-apply-label", "part-turn-1-draft-label"] {
         let color = ink(&runtime, key).to_lowercase();
-        assert!(color.starts_with("#a29d8f"), "{key} is muted, not banana: {color}");
-        assert!(!color.starts_with("#f7ca45"), "{key} is not banana");
+        assert!(color.starts_with(&theme::muted().hex()[..7]), "{key} is muted, not accent: {color}");
+        assert!(!color.starts_with(&theme::accent().hex()[..7]), "{key} is not accent");
     }
     let apply = rect(&runtime, "part-turn-1-apply");
     let draft = rect(&runtime, "part-turn-1-draft");
@@ -276,7 +276,7 @@ fn applied_only_replaces_the_apply_action_with_a_muted_line() {
     assert!(verbs.contains(&"Open draft".to_string()));
     let line = element(&runtime, "part-turn-1-applied");
     assert_eq!(line.text.as_deref(), Some("Applied"));
-    assert!(ink(&runtime, "part-turn-1-applied").to_lowercase().starts_with("#a29d8f"));
+    assert!(ink(&runtime, "part-turn-1-applied").to_lowercase().starts_with(&theme::muted().hex()[..7]));
     assert_eq!(line.fill.a, 0.0);
 }
 
@@ -290,7 +290,7 @@ fn a_draft_names_the_issue_and_the_number_not_the_url() {
     let verbs = labels(&runtime);
     assert!(verbs.contains(&"Apply".to_string()));
     assert!(!verbs.iter().any(|label| label == "Open draft"), "{verbs:?}");
-    assert!(ink(&runtime, "part-turn-1-draft-line").to_lowercase().starts_with("#a29d8f"));
+    assert!(ink(&runtime, "part-turn-1-draft-line").to_lowercase().starts_with(&theme::muted().hex()[..7]));
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn a_refused_apply_names_two_paths_with_danger_on_the_list_only() {
     assert_eq!(text.matches(sentence).count(), 1, "one sentence, not two: {text}");
     let overlap = element(&runtime, "part-turn-1-overlap");
     assert_eq!(overlap.text.as_deref(), Some(sentence));
-    assert!(ink(&runtime, "part-turn-1-overlap").to_lowercase().starts_with("#a29d8f"),
+    assert!(ink(&runtime, "part-turn-1-overlap").to_lowercase().starts_with(&theme::muted().hex()[..7]),
         "the sentence itself stays muted");
     let split = monkey::state::overlap_sentence(sentence).expect("the daemon's sentence");
     assert_eq!(&split.text[split.paths_at..], "src/retry.rs, docs/retries.md");
@@ -332,7 +332,7 @@ fn a_refused_pull_names_the_daemon_error_and_the_action_is_the_retry() {
     let runtime = scene(demo::dispatch_pull_refused_scene);
     let text = shown(&runtime);
     assert!(text.contains("cannot push feat/queue: permission denied"), "{text}");
-    assert!(ink(&runtime, "part-turn-1-pull-refused").to_lowercase().starts_with("#a29d8f"));
+    assert!(ink(&runtime, "part-turn-1-pull-refused").to_lowercase().starts_with(&theme::muted().hex()[..7]));
     let verbs = labels(&runtime);
     assert!(verbs.contains(&"Open draft".to_string()), "{verbs:?}");
     assert!(verbs.contains(&"Apply".to_string()));
@@ -378,7 +378,7 @@ fn a_settled_result_with_no_branch_still_shows_the_actions_and_the_refusal() {
     let text = shown(&runtime);
     assert!(text.contains("settled without a branch, so there is nothing to apply"), "{text}");
     assert!(labels(&runtime).contains(&"Apply".to_string()), "the action is the retry");
-    assert!(ink(&runtime, "part-turn-1-apply-refused").to_lowercase().starts_with("#a29d8f"));
+    assert!(ink(&runtime, "part-turn-1-apply-refused").to_lowercase().starts_with(&theme::muted().hex()[..7]));
     let dispatch = runtime.state.snapshot.captains.iter().flat_map(|captain| &captain.threads)
         .find_map(|thread| thread.live.dispatches.get("dispatch-1")).expect("the dispatch");
     assert!(!dispatch.applied);

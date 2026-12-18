@@ -85,8 +85,8 @@ fn main() {
         poll: Some(poll),
         scenes: SCENES,
         on_key: Some(on_key),
-        // Capy's face, which is on this machine.
-        families: ("Noto Sans", "Adwaita Mono"),
+        // Inter is bundled with Rune; code keeps the window's mono slot.
+        families: ("Inter", "Adwaita Mono"),
         ..AppSpec::new("Monkey", (1080.0, 720.0), init, monkey::view::view)
     });
 }

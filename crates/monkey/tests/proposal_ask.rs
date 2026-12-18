@@ -38,7 +38,7 @@ fn element(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("{key} is drawn"))
 }
 
-/// An open proposal: the draft's name is the headline in cream, the charter reads under it,
+/// An open proposal: the draft's name is the headline in text ink, the charter reads under it,
 /// the citations carry their own source, and the two verbs use the ask's own language.
 #[test]
 fn an_open_proposal_names_the_bot_and_shows_its_citations() {
@@ -47,9 +47,9 @@ fn an_open_proposal_names_the_bot_and_shows_its_citations() {
 
     let name = element(&runtime, "proposal-prop-1-name");
     assert_eq!(name.text.as_deref(), Some("Release helper"));
-    assert_eq!(name.text_color, Some(theme::text()), "the headline is cream");
+    assert_eq!(name.text_color, Some(theme::text()), "the headline is text ink");
     let style = name.text_style.clone().expect("type");
-    assert_eq!(style.size, 15.0, "a step above the ask's body");
+    assert_eq!(style.size, theme::HEADING.size, "a step above the ask's body");
     assert!(
         !text.contains("Create a bot:"),
         "the ask's title is never the headline: {text}"
@@ -84,7 +84,7 @@ fn an_open_proposal_names_the_bot_and_shows_its_citations() {
     assert_eq!(
         element(&runtime, "proposal-prop-1-accept-label").text_color,
         Some(theme::text()),
-        "with a cream label"
+        "with a text-ink label"
     );
     assert_eq!(
         element(&runtime, "proposal-prop-1-decline").fill.a,

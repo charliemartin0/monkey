@@ -1,5 +1,5 @@
 //! Home's Inbox cards, headless at 1x: each ask kind is a structured card — who/when header,
-//! title and body, options footer — with one banana primary action, keyboard reachable
+//! title and body, options footer — with one accent primary action, keyboard reachable
 //! controls, a quiet settled card on decision, and a collapse that folds rather than jumps.
 
 use std::sync::{Arc, Mutex};
@@ -285,9 +285,9 @@ fn a_home_proposal_card_folds_evidence_to_three_and_opens_from_one_count() {
 fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline() {
     let mut runtime = cards_scene();
     let card = element(&runtime, "proposal-prop-1");
-    assert_eq!(card.fill, theme::ground(), "the card sits on the graphite ground");
-    assert_eq!(card.border_color, Some(theme::line()), "bounded by the one hairline");
-    assert_eq!(card.radius, theme::RADIUS_CONTROL);
+    assert_eq!(card.fill, theme::ground(), "the card sits on the ground");
+    assert_eq!(card.border_color, Some(theme::border()), "bounded by the card outline");
+    assert_eq!(card.radius, theme::RADIUS_CARD);
 
     assert_eq!(
         element(&runtime, "proposal-prop-1-bot").text.as_deref(),
@@ -305,7 +305,7 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
     assert_eq!(name.text.as_deref(), Some("Release helper"));
     assert_eq!(name.text_color, Some(theme::text()));
     let style = name.text_style.clone().expect("type");
-    assert_eq!((style.size, style.weight), (15.0, 600.0));
+    assert_eq!((style.size, style.weight), (theme::HEADING.size, theme::HEADING.weight));
     assert!(shown(&runtime).contains("Writes the release note from what landed"));
     assert!(shown(&runtime).contains("Wrote Friday's release note by hand from the merge log."));
     assert!(drawn(&runtime, "proposal-prop-1-evidence-0"));
@@ -320,11 +320,11 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
     let accept = element(&runtime, "proposal-prop-1-accept");
     assert_eq!(accept.role, "button");
     assert!(accept.focusable, "Accept is keyboard reachable");
-    assert_eq!(accept.fill, theme::accent(), "Accept is the banana primary");
+    assert_eq!(accept.fill, theme::accent(), "Accept is the accent primary");
     assert_eq!(
         element(&runtime, "proposal-prop-1-accept-label").text_color,
-        Some(theme::ground()),
-        "banana fill carries graphite ink"
+        Some(theme::on_accent()),
+        "an accent fill carries the white label"
     );
     assert_eq!(
         element(&runtime, "proposal-prop-1-decline").fill.a,
@@ -367,7 +367,7 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
     let mut runtime = cards_scene();
     let card = element(&runtime, "ask-mission-check");
     assert_eq!(card.fill, theme::ground());
-    assert_eq!(card.border_color, Some(theme::line()));
+    assert_eq!(card.border_color, Some(theme::border()));
     assert_eq!(
         element(&runtime, "ask-mission-check-bot").text.as_deref(),
         Some("Monkey")
@@ -396,7 +396,7 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
     assert_eq!(first.fill, theme::accent(), "the first option is the primary action");
     assert_eq!(
         element(&runtime, "ask-mission-check-opt-0-label").text_color,
-        Some(theme::ground())
+        Some(theme::on_accent())
     );
     let second = element(&runtime, "ask-mission-check-opt-1");
     assert_eq!(second.label.as_deref(), Some("Leave it"));
@@ -452,7 +452,7 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
     let mut runtime = cards_scene();
     let card = element(&runtime, "ask-mission-free");
     assert_eq!(card.fill, theme::ground());
-    assert_eq!(card.border_color, Some(theme::line()));
+    assert_eq!(card.border_color, Some(theme::border()));
     assert_eq!(
         element(&runtime, "ask-mission-free-bot").text.as_deref(),
         Some("Performance Reviews Quarterly Insights"),
@@ -476,7 +476,7 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
     assert_eq!(submit.fill, theme::accent(), "Answer is the one primary action");
     assert_eq!(
         element(&runtime, "ask-mission-free-submit-label").text_color,
-        Some(theme::ground())
+        Some(theme::on_accent())
     );
     assert_eq!(element(&runtime, "ask-mission-free-decline").fill.a, 0.0);
 
@@ -551,7 +551,7 @@ fn a_decided_card_is_muted_compact_and_not_clickable() {
     let mut runtime = cards_scene();
     let card = element(&runtime, "ask-mission-decided");
     assert_eq!(card.fill, theme::ground());
-    assert_eq!(card.border_color, Some(theme::line()));
+    assert_eq!(card.border_color, Some(theme::border()));
     assert!(!card.focusable && card.role != "button");
     assert_eq!(
         element(&runtime, "ask-mission-decided-bot").text.as_deref(),

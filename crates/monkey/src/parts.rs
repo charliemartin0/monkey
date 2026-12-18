@@ -7,7 +7,6 @@
 //! never asterisks on the page.
 
 use rune::{Align, El, LineCap, PillStyle, Shape, Span, canvas_with, col, row, text};
-use rune::tok::motion;
 
 use crate::markdown::{self, DocBlock, Run};
 use crate::mermaid;
@@ -182,7 +181,7 @@ fn tool_block(
         .key(format!("{key}-lines"))
         .w_full()
         .fill(theme::raised())
-        .radius(8.0)
+        .radius(theme::RADIUS_CONTROL)
         .py(10.0)
         .px(14.0)
         .gap(2.0);
@@ -252,15 +251,15 @@ fn inline_code_pill(ink: rune::Color) -> PillStyle {
     PillStyle::new()
         .bg(theme::raised())
         .fg(ink)
-        .ring(theme::line(), 1.0)
-        .radius(4.0)
+        .ring(theme::border(), 1.0)
+        .radius(theme::RADIUS_SM)
         .pad_x(4.0)
         .margin_x(2.0)
 }
 
-/// The selection highlight: banana at a light step, so cream ink stays readable on it.
+/// The selection highlight: a light accent wash, so text ink stays readable on it.
 fn selection_fill() -> rune::Color {
-    theme::accent().alpha(0.28)
+    theme::selection()
 }
 
 /// Runs as one wrapped text element: inline code gets a mono span and a pill chip, bold and
@@ -354,7 +353,7 @@ fn table(key: &str, columns: &[String], rows: &[Vec<String>]) -> El {
                         .color(if index == 0 {
                             theme::text()
                         } else {
-                            theme::text().alpha(0.85)
+                            theme::muted()
                         })
                         .px(if index == 0 { 0.0 } else { 12.0 })
                         .truncate_middle()
@@ -471,7 +470,7 @@ fn graph(key: &str, title: &str, series: &[SeriesView]) -> El {
     if series.len() > 1 {
         chart = chart.child(legend);
     }
-    chart.motion(motion::SNAPPY)
+    chart.motion(theme::SPRING_FAST)
 }
 
 /// The range a graph draws in: zero or the smallest value under it, and a round top above the
@@ -530,9 +529,9 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
     let mut shape = Shape::new();
     for step in 0..3 {
         let y = 2.0 + (floor - 2.0) * step as f32 / 2.0;
-        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::muted().alpha(0.10));
+        shape = shape.line([0.0, y], [width, y], 1.0, LineCap::Butt, theme::line());
     }
-    shape = shape.rect([0.0, floor, width, 1.0], theme::muted().alpha(0.28));
+    shape = shape.rect([0.0, floor, width, 1.0], theme::border());
 
     if series.len() == 1 {
         let points = &series[0].points;
@@ -542,7 +541,7 @@ fn plot_shape(size: [f32; 2], series: &[SeriesView], low: f64, high: f64) -> Sha
         for (index, (_, value)) in points.iter().enumerate() {
             let x = index as f32 * slot + (slot - bar) * 0.5;
             let y = y_of(*value);
-            shape = shape.rect([x, y, bar, (floor - y).max(1.0)], theme::text().alpha(0.35));
+            shape = shape.rect([x, y, bar, (floor - y).max(1.0)], theme::muted_2());
         }
         return shape;
     }
@@ -568,7 +567,7 @@ fn series_colour(index: usize) -> rune::Color {
     match index {
         0 => theme::text(),
         1 => theme::muted(),
-        _ => theme::text().alpha(0.5),
+        _ => theme::muted_2(),
     }
 }
 
@@ -820,7 +819,7 @@ fn item_view(
 }
 
 /// Fenced code on the raised step, its language named above the lines in muted caps, the code
-/// itself in mono cream. The lines share one selection so a drag copies them as written.
+/// itself in mono text ink. The lines share one selection so a drag copies them as written.
 fn code_block(key: &str, language: &str, lines: &[String], reveal: Option<f32>) -> El {
     let labeled = !language.is_empty();
     let mut block = col()
@@ -830,7 +829,7 @@ fn code_block(key: &str, language: &str, lines: &[String], reveal: Option<f32>) 
         .py(10.0)
         .px(14.0)
         .fill(theme::raised())
-        .radius(8.0)
+        .radius(theme::RADIUS_CONTROL)
         .selection_group(true);
     if labeled {
         block = block.child(fading(
@@ -936,7 +935,7 @@ fn table_markdown(
 }
 
 /// A plain excerpt of proof text on the window's code surface — the same raised block,
-/// mono cream lines and shared selection a fenced code block uses, with no language label.
+/// mono text ink lines and shared selection a fenced code block uses, with no language label.
 pub(crate) fn code_excerpt(key: &str, content: &str) -> El {
     let lines: Vec<String> = content.lines().map(str::to_string).collect();
     let lines = if lines.is_empty() { vec![String::new()] } else { lines };
@@ -979,7 +978,7 @@ pub(crate) fn diagram(key: &str, source: &str, top: f32) -> El {
                 .truncate_middle(),
         );
     }
-    spaced(surface.motion(motion::SNAPPY), top)
+    spaced(surface.motion(theme::SPRING_FAST), top)
 }
 
 fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
@@ -993,14 +992,14 @@ fn arrows(lines: &[([f32; 2], [f32; 2])], boxes: &[mermaid::Placed]) -> Shape {
         shape = shape.line([x + w, y], [x + w, y + h], 1.0, LineCap::Butt, theme::line());
     }
     for (from, to) in lines {
-        shape = shape.line(*from, *to, 1.2, LineCap::Round, theme::muted().alpha(0.5));
+        shape = shape.line(*from, *to, 1.2, LineCap::Round, theme::muted_2());
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
         let length = (dx * dx + dy * dy).sqrt().max(0.01);
         let (ux, uy) = (dx / length, dy / length);
         let back = [to[0] - ux * 6.0, to[1] - uy * 6.0];
         let left = [back[0] - uy * 3.0, back[1] + ux * 3.0];
         let right = [back[0] + uy * 3.0, back[1] - ux * 3.0];
-        shape = shape.fill(vec![*to, left, right], theme::muted().alpha(0.5));
+        shape = shape.fill(vec![*to, left, right], theme::muted_2());
     }
     shape
 }
@@ -1013,7 +1012,7 @@ fn preformatted(key: &str, source: &str, reason: &str, top: f32) -> El {
         .py(10.0)
         .px(14.0)
         .fill(theme::raised())
-        .radius(8.0)
+        .radius(theme::RADIUS_CONTROL)
         .selection_group(true)
         .children(source.lines().enumerate().map(|(index, line)| {
             text(line.to_string())

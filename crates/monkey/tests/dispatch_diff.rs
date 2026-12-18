@@ -260,7 +260,7 @@ fn view_changes_opens_all_files_and_the_reused_viewer_selects_and_toggles() {
     assert_eq!(pane.diff.as_ref().unwrap().selected_file(), Some(1));
     assert!(drawn(&runtime, "df-1-header"));
     assert!(!drawn(&runtime, "df-0-header"));
-    assert!(shown(&runtime, "df-1-h0-u3-text").contains("quiet cream wash"));
+    assert!(shown(&runtime, "df-1-h0-u3-text").contains("green-tinted diff surface"));
 
     click(&mut runtime, "diff-mode-side-by-side");
     assert_eq!(

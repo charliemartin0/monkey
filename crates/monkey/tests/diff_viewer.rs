@@ -223,7 +223,7 @@ fn file_list_selects_one_file_and_returns_to_all() {
     assert_eq!(runtime.state.diff_fixture.as_ref().unwrap().selected_file(), Some(1));
     assert!(drawn(&runtime, "df-1-header"));
     assert!(!drawn(&runtime, "df-0-header"));
-    assert_eq!(shown(&runtime, "df-1-h0-u3-text"), "/// Additions use a quiet cream wash.");
+    assert_eq!(shown(&runtime, "df-1-h0-u3-text"), "/// Additions use the green-tinted diff surface.");
     click(&mut runtime, "diff-file-all");
     assert_eq!(runtime.state.diff_fixture.as_ref().unwrap().selected_file(), None);
     assert!(drawn(&runtime, "df-0-header"));

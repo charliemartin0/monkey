@@ -80,7 +80,7 @@ fn main() {
             ("omp-missing", omp_missing), ("omp-incompatible", omp_incompatible),
             ("omp-timeout", omp_timeout), ("omp-error", omp_error),
         ],
-        families: ("Noto Sans", "Adwaita Mono"),
+        families: ("Inter", "Adwaita Mono"),
         ..AppSpec::new("Monkey setup fixtures", (1080.0, 720.0), init, monkey::onboarding::view)
     });
 }
