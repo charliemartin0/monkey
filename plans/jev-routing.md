@@ -1,11 +1,13 @@
 # Jev compatibility and model routing
 
-Status: **design and research, 2026-12-18**, with **slices 1 and 2
+Status: **design and research, 2026-12-18**, with **slices 1, 2 and 3
 implemented** on 2026-12-18 (Synthetic quota provider, subscription rules on
-dispatch and session open, opt-in `[route]` read and write, `RouteRecord` on
-dispatches and thread entries, quota view and route preview). No window change
-(`crates/monkey`), no Jev HTTP call yet. The reference snapshot beside this file
-is `plans/jev-routing.reference.json`.
+dispatch and session open, priced mode over embedded ability/price snapshots,
+opt-in `[route]` read and write, `RouteRecord` on dispatches and thread entries,
+quota view and route preview). No window change (`crates/monkey`), no Jev HTTP
+call yet. The reference snapshot beside this file is
+`plans/jev-routing.reference.json`; runtime snapshots live in
+`crates/monkey-app/data/`.
 
 Charlie's directive (2026-12-18): “integrate Jev compatibility directly into
 Monkey. OMP supports Jev for routing etc but I think it's a bit weak so we should
@@ -422,21 +424,22 @@ cost and 3.5× wall time). That supports per-(model, harness) ability entries.
   variance above), 9 Synthetic price rows, and explicit provenance fields
   (`source_url`, `index_version`, `fetched_at`, extraction method, caveats).
   Missing values remain `null`.
-- At implementation time the runtime snapshot lives in-repo, e.g.
-  `crates/monkey-app/data/abilities.json` (compile-time embedded via
-  `include_str!`, parsed as pure data in `monkey-app`; no runtime network or
-  filesystem dependency). Prices live beside it as a separately versioned
-  snapshot and/or user overrides.
+- Runtime snapshots live in-repo at `crates/monkey-app/data/abilities.json` and
+  `crates/monkey-app/data/synthetic-prices.json` (compile-time embedded via
+  `include_str!`, parsed as pure data in `monkey-app/data.rs`; no runtime
+  network or filesystem dependency). Configuration overrides live in
+  `[route.models]` (`ability`) and `[[route.price_overrides]]`.
 - Every snapshot file carries provenance and a `snapshot_version`
   (e.g. `aa-coding-agents-2026-12-18`); tests assert required provenance fields,
   schema validity, and that rows did not appear without a source. The version is
   reported on `GET /config`.
-- Refresh procedure: a documented manual script (later slice, e.g.
-  `scripts/refresh-abilities.py`) fetches the page, extracts the same embedded
-  JSON deterministically, emits sorted pretty JSON with provenance, and is run
-  by a person who reviews the diff before committing. No daemon/startup fetch,
+- Refresh procedure: `scripts/refresh-abilities.py` is an offline, manual
+  refresh tool. A person saves the source page/JSON locally, runs the script on
+  that saved file, reviews the diff, and commits; the script makes no network
+  calls, emits sorted pretty JSON with provenance stamps, and leaves the
+  committed snapshot unchanged when extraction fails. No daemon/startup fetch,
   no telemetry, no silent updates. If extraction breaks, the committed snapshot
-  remains the truth and the refresh procedure says so.
+  remains the truth.
 
 ### 2.4 Synthetic: subscription, prices and quotas
 
@@ -1083,21 +1086,25 @@ context_tokens = 512000
 - `plans/jev-routing.reference.json` in this PR is the design reference: exact
   fetched rows with provenance, status marked reference-only. It is not loaded by
   the daemon.
-- Runtime snapshots (later slice) are checked-in JSON under e.g.
+- Runtime snapshots are checked-in JSON at
   `crates/monkey-app/data/abilities.json` and
   `crates/monkey-app/data/synthetic-prices.json` (embedded with `include_str!`
-  in `monkey-app`, pure parse). Each has `schema`, `snapshot_version`,
-  `provenance {source_url, index_version, fetched_at, extraction, caveats}`,
-  and rows; tests assert required provenance and that no numeric value is
-  hand-added without source. The versions appear in `/config` and every
-  `RouteRecord`.
-- Refresh procedure: documented manual script (later slice,
-  `scripts/refresh-abilities.py`) fetches the AA page, extracts entries from the
-  embedded Flight payload deterministically, writes sorted JSON with updated
-  `fetched_at`/version; a person reviews the diff and commits. For Synthetic
-  prices, refresh from `/pricing/models` + `/docs/api/models` similarly. If a
-  fetch fails or yields unexpected structure, stop and leave the snapshot
-  unchanged. No runtime scraping, no auto-update, no telemetry.
+  in `monkey-app`, pure parse in `data.rs`). Each has `schema`,
+  `snapshot_version`, `provenance {source_url, index_version, fetched_at,
+  extraction, caveats}`, and rows where every row carries its own
+  `source_url` and `fetched_at`; tests assert required provenance, reference
+  parity (no invented numeric values), and that no numeric value is hand-added
+  without source. The versions appear in `/config` (`route.abilities` and
+  `route.prices`) and every `RouteRecord`.
+- Refresh procedure: documented manual script
+  `scripts/refresh-abilities.py` works offline from files a person saves:
+  `abilities --from-page saved.html`, `prices --from-json saved.json`, and
+  `check` for provenance validation. It extracts AA entries from the embedded
+  Flight payload deterministically, stamps provenance, writes sorted JSON with
+  updated `fetched_at`/version; a person reviews the diff and commits. If
+  extraction fails or yields unexpected structure, it stops and leaves the
+  snapshot unchanged. No runtime scraping, no auto-update, no network in tests,
+  no telemetry.
 - Lookup rules: exact `(harness, model, effort?)` match first; harness map only
   for exact known equivalences (`claude-code` → ClaudeCode, `codex` → Codex,
   `grok-build` → GrokBuild); `Pi` is not mapped to `omp`; unmapped/missing models
@@ -1115,7 +1122,7 @@ warnings` green. No merge/ready without Charlie.
 | --- | --- | --- | --- |
 | **1. Quota + subscription rules on dispatch (small)** — **built** | `Budget`/quota port and `SyntheticQuota` adapter (GET `/v2/quotas`, engine key 0600, tolerant documented-shape parser, cache/stale/unknown); deterministic rules module for `subscription` mode within configured engine; apply model override to the dispatch spawn (`--model`/agent model); `RouteRecord` on `Dispatch` (domain, DTO, API JSON); minimal `[route]` config (`enabled`, `mode`, subscription settings) and key reuse; tests with local HTTP fixture (no live key) for quota normalization, rules policy, failure → `LeaveToEngineDefault` with reason | `monkey-domain`, `monkey-app`, `monkey-fs`, `monkey-omp`, `monkeyd` | A dispatch in subscription mode chooses and records a subscription-aware model and reason; exhausted/unknown quota degrades safely; no secrets in logs/argv; dispatch route visible in API JSON |
 | **2. Session routing, config wire, preview** — **built** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
-| **3. Priced mode + snapshots** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
+| **3. Priced mode + snapshots** — **built** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
 | **4. Engine-kind selection** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
 | **5. Jev backend** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
 | **6. Window/Home reason display (separate Frontend handoff)** | Read `route` from dispatch/thread/config/preview; show “why this model” in dispatch detail/Home and route settings controls if Frontend picks it up | `crates/monkey` (window owner, not this slice) | No product rule in the window; renders daemon-provided route fields |
@@ -1152,8 +1159,38 @@ stays refused until slice 5. `GET /config/route` is the explicit quota view
 rules decision (`target`/`model`/`reason`/`backend`/`degraded`), every configured
 candidate with eligibility, chosen flag and notes, and the budget read or typed
 budget error. Config does not declare `[route.jev]` settings or key storage yet;
-that lands with the Jev backend in slice 5, alongside priced mode, snapshots and
-engine-kind selection.
+that lands with the Jev backend in slice 5, alongside engine-kind selection.
+
+Slice 3 status (2026-12-18): priced mode is built in `monkey-app` (`route.rs`,
+`data.rs`). The runtime snapshots are embedded from
+`crates/monkey-app/data/abilities.json` (`aa-coding-agents-2026-12-18`, 14 AA
+rows with explicit reviewed model map and harness map where `omp` is unmeasured)
+and `crates/monkey-app/data/synthetic-prices.json` (`synthetic-prices-2026-12-18`,
+9 Synthetic price rows with base `(model, "*")` rows plus the `syn:`/`infinite:`
+aliases). Every row carries `source_url` and `fetched_at`; provenance tests
+reject missing provenance and assert parity with the reviewed reference values.
+The priced scorer keys effective price rows by `(model, engine kind)`: user
+overrides in `[[route.price_overrides]]` win over snapshot rows (exact engine
+kind then base), snapshot harness rows win over base rows, and a model missing
+ability or price data is excluded with a preview note unless `[[route.models]]
+ability` or a price override supplies the number. Expected cost is input tokens
++ output reserve (cached fraction 0; unknown context compares normalized per-Mtok
+input + output and records `context_unknown`); the scorer picks the lowest
+expected cost meeting the ability floor (`[route] ability_floor`, else 0.35
+dispatch / 0.45 conversation turn), ties by higher ability, lower wall time,
+then model id. `POST /route/preview` exposes priced candidate columns
+(`ability`, `ability_source`, `wall_time_sec`, `expected_cost_usd`,
+`input_usd_per_mtok`, `cached_input_usd_per_mtok`, `output_usd_per_mtok`,
+`price_source`) and `abilities_version`/`prices_version`; priced preview and
+dispatch ignore quota and make no HTTP request. `GET /config` reports
+`route.abilities`/`route.prices` snapshot metadata, `ability_floor`,
+`price_overrides`, and per-model `ability`; `POST /config/route/settings` saves
+`ability_floor` and `price_overrides` with typed refusals
+(`invalid_ability_floor`, `invalid_price_entry`) and keeps `priced_without_models`.
+`RouteRecord` (domain, DTO, dispatch/thread JSON) carries
+`abilities_version` and `prices_version`. `scripts/refresh-abilities.py` is the
+offline manual refresh tool (`abilities`, `prices`, `check`) and makes no
+network calls. Engine-kind selection and Jev remain for later slices.
 ---
 
 ## 5. Out of scope for v1
@@ -1220,8 +1257,8 @@ engine-kind selection.
    plus candidate/quota features to TypeSafe is acceptable under Monkey's local
    rules. Also where priced harness-discount rows for Anthropic (Claude Code vs
    omp) should come from: user config overrides in v1, or a curated snapshot the
-   crew maintains. Recommendation: user overrides + only Synthetic rows
-   snapshotted, never invented.
+   crew maintains. Recommendation (implemented in slice 3): user overrides in
+   `[[route.price_overrides]]` + only Synthetic rows snapshotted, never invented.
 
 ---
 

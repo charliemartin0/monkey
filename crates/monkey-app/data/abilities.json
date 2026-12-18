@@ -1,0 +1,431 @@
+{
+  "abilities": [
+    {
+      "coding_agent_index": 0.584719045291626,
+      "effort": "Xhigh, Default Fallback",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.491775252525253,
+        "swe-atlas-qna": 0.620967741935484,
+        "terminal-bench-v4": 0.641414141414142
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Claude Code",
+      "harness_slug": "claude-code",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.943108968415709,
+        "cache_tokens_per_task": 9066543.3726784,
+        "cost_usd_per_task": 15.469299652229711,
+        "input_tokens_per_task": 9546982.57687086,
+        "output_tokens_per_task": 207420.532964049,
+        "reward": 0.584719045291626,
+        "steps_per_task": 94.6521125230803,
+        "total_tokens_per_task": 9754403.10983491,
+        "wall_time_sec_per_task": 3195.41341818725
+      },
+      "model": "Claude Fable 5.2",
+      "model_creator": "anthropic",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.530418705875964,
+      "effort": "Medium, Default Fallback",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.358199747474747,
+        "swe-atlas-qna": 0.637096774193548,
+        "terminal-bench-v4": 0.595959595959596
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Claude Code",
+      "harness_slug": "claude-code",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.924614934120701,
+        "cache_tokens_per_task": 1760094.68496796,
+        "cost_usd_per_task": 2.89038509425835,
+        "input_tokens_per_task": 1869785.5177175,
+        "output_tokens_per_task": 33096.7228603237,
+        "reward": 0.530418705875964,
+        "steps_per_task": 25.6528185076572,
+        "total_tokens_per_task": 1902882.24057782,
+        "wall_time_sec_per_task": 907.758754398827
+      },
+      "model": "Claude Fable 5.2",
+      "model_creator": "anthropic",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.581586322906484,
+      "effort": "Max, Default Fallback",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.439692171717172,
+        "swe-atlas-qna": 0.658602150537634,
+        "terminal-bench-v4": 0.646464646464646
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Claude Code",
+      "harness_slug": "claude-code",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.952412808962046,
+        "cache_tokens_per_task": 14950377.9483002,
+        "cost_usd_per_task": 12.613182516098568,
+        "input_tokens_per_task": 15574999.5446671,
+        "output_tokens_per_task": 310266.115347019,
+        "reward": 0.581586322906484,
+        "steps_per_task": 159.107716954491,
+        "total_tokens_per_task": 15885265.6600141,
+        "wall_time_sec_per_task": 3919.20593746606
+      },
+      "model": "Claude Opus 5.5",
+      "model_creator": "anthropic",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.563314945150429,
+      "effort": "Max, Default Fallback",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.390906060606061,
+        "swe-atlas-qna": 0.64247311827957,
+        "terminal-bench-v4": 0.656565656565656
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Claude Code",
+      "harness_slug": "claude-code",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.951764740084977,
+        "cache_tokens_per_task": 24752277.7875122,
+        "cost_usd_per_task": 11.39857189877927,
+        "input_tokens_per_task": 25811986.1442245,
+        "output_tokens_per_task": 553838.663408276,
+        "reward": 0.563314945150429,
+        "steps_per_task": 249.40720375801,
+        "total_tokens_per_task": 26365824.8076328,
+        "wall_time_sec_per_task": 5207.27759492777
+      },
+      "model": "Claude Sonnet 5.5",
+      "model_creator": "anthropic",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.389472928206799,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.187724747474747,
+        "swe-atlas-qna": 0.556451612903226,
+        "terminal-bench-v4": 0.424242424242424
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Claude Code",
+      "harness_slug": "claude-code",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.950000000000002,
+        "cache_tokens_per_task": 13829495.5842973,
+        "cost_usd_per_task": 0.5847214803437868,
+        "input_tokens_per_task": 14557363.7729445,
+        "output_tokens_per_task": 202102.480666884,
+        "reward": 0.389472928206799,
+        "steps_per_task": 170.329124579125,
+        "total_tokens_per_task": 14759466.2536114,
+        "wall_time_sec_per_task": 4068.26429382535
+      },
+      "model": "GLM-5.3-Flash",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.552875931356577,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.445936363636364,
+        "swe-atlas-qna": 0.551075268817204,
+        "terminal-bench-v4": 0.661616161616162
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Codex",
+      "harness_slug": "codex",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.971,
+        "cache_tokens_per_task": 6351119.4960699,
+        "cost_usd_per_task": 6.19719049464992,
+        "input_tokens_per_task": 6540802.77659105,
+        "output_tokens_per_task": 36582.1370535961,
+        "reward": 0.552875931356577,
+        "steps_per_task": 90.1862713153036,
+        "total_tokens_per_task": 6577384.91364464,
+        "wall_time_sec_per_task": 1360.29265045617
+      },
+      "model": "GPT-6.3 Astra",
+      "model_creator": "openai",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.486171442923862,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.415340656565656,
+        "swe-atlas-qna": 0.462365591397849,
+        "terminal-bench-v4": 0.580808080808081
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Codex",
+      "harness_slug": "codex",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.946447684658443,
+        "cache_tokens_per_task": 4078419.65201192,
+        "cost_usd_per_task": 1.2157296114476108,
+        "input_tokens_per_task": 4214507.11250483,
+        "output_tokens_per_task": 40414.6318512999,
+        "reward": 0.486171442923862,
+        "steps_per_task": 45.1365808623873,
+        "total_tokens_per_task": 4254921.74435613,
+        "wall_time_sec_per_task": 1051.376479092
+      },
+      "model": "GPT-6.2 Sol",
+      "model_creator": "openai",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.277823055827088,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.151243686868687,
+        "swe-atlas-qna": 0.46505376344086,
+        "terminal-bench-v4": 0.217171717171717
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Codex",
+      "harness_slug": "codex",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.893878325686598,
+        "cache_tokens_per_task": 16424934.8208971,
+        "cost_usd_per_task": 0.5920991393153732,
+        "input_tokens_per_task": 17935178.9070001,
+        "output_tokens_per_task": 52318.6785869447,
+        "reward": 0.277823055827088,
+        "steps_per_task": 133.907570326925,
+        "total_tokens_per_task": 17987497.5855871,
+        "wall_time_sec_per_task": 5505.00950279678
+      },
+      "model": "GLM-5.3-Flash",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.416396947974367,
+      "effort": "Xhigh",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.296926262626263,
+        "swe-atlas-qna": 0.629032258064516,
+        "terminal-bench-v4": 0.323232323232323
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Grok Build",
+      "harness_slug": "grok-build",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.953059170554515,
+        "cache_tokens_per_task": 16463717.1334854,
+        "cost_usd_per_task": 15.3499017442707,
+        "input_tokens_per_task": 16945444.9250027,
+        "output_tokens_per_task": 121673.904067557,
+        "reward": 0.416396947974367,
+        "steps_per_task": 174.243021613989,
+        "total_tokens_per_task": 17067118.8290703,
+        "wall_time_sec_per_task": 2197.9586924351
+      },
+      "model": "Grok 4.7",
+      "model_creator": "xai",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.354287699576409,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.165013636363636,
+        "swe-atlas-qna": 0.564516129032258,
+        "terminal-bench-v4": 0.333333333333333
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Grok Build",
+      "harness_slug": "grok-build",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.909529769091543,
+        "cache_tokens_per_task": 15120927.3031389,
+        "cost_usd_per_task": 0.5886568752202975,
+        "input_tokens_per_task": 16338893.7389486,
+        "output_tokens_per_task": 116160.597371565,
+        "reward": 0.354287699576409,
+        "steps_per_task": 142.597453024872,
+        "total_tokens_per_task": 16455398.4154448,
+        "wall_time_sec_per_task": 7134.62292731074
+      },
+      "model": "GLM-5.3-Flash",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.489892345497991,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.294864393939394,
+        "swe-atlas-qna": 0.634408602150538,
+        "terminal-bench-v4": 0.54040404040404
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "DeepSeek Harness",
+      "harness_slug": "deepseek-harness",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.971124062115633,
+        "cache_tokens_per_task": 15137709.0509395,
+        "cost_usd_per_task": 0.4341931151733205,
+        "input_tokens_per_task": 15565813.0064082,
+        "output_tokens_per_task": 130742.786439665,
+        "reward": 0.489892345497991,
+        "steps_per_task": 78.657651786684,
+        "total_tokens_per_task": 15696555.7928478,
+        "wall_time_sec_per_task": 1162.73635673944
+      },
+      "model": "DeepSeek V4.1 Flash 1214",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.385302460084718,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.19305303030303,
+        "swe-atlas-qna": 0.553763440860215,
+        "terminal-bench-v4": 0.409090909090909
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Opencode",
+      "harness_slug": "opencode",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.950000000000002,
+        "cache_tokens_per_task": 16192739.4425356,
+        "cost_usd_per_task": 0.6006969859793404,
+        "input_tokens_per_task": 17044988.8868795,
+        "output_tokens_per_task": 116218.514146845,
+        "reward": 0.385302460084718,
+        "steps_per_task": 116.899587270555,
+        "total_tokens_per_task": 17161207.4010264,
+        "wall_time_sec_per_task": 4355.29985024981
+      },
+      "model": "GLM-5.3-Flash",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.486380305745628,
+      "effort": null,
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.220219444444444,
+        "swe-atlas-qna": 0.567204301075269,
+        "terminal-bench-v4": 0.671717171717172
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Kimi Code CLI",
+      "harness_slug": "kimi-code-cli",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.957713979738909,
+        "cache_tokens_per_task": 8619520.70902574,
+        "cost_usd_per_task": 2.9446441852492624,
+        "input_tokens_per_task": 8846012.7354187,
+        "output_tokens_per_task": 47446.8927174976,
+        "reward": 0.486380305745628,
+        "steps_per_task": 185.224937547518,
+        "total_tokens_per_task": 8893459.6281362,
+        "wall_time_sec_per_task": 2508.52910999783
+      },
+      "model": "Kimi K3.1 Pro",
+      "model_creator": "artificialanalysis",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    },
+    {
+      "coding_agent_index": 0.25893788421853,
+      "effort": "Max",
+      "eval_rewards": {
+        "frontiercode-v2.0": 0.240889898989899,
+        "swe-atlas-qna": 0.384408602150538,
+        "terminal-bench-v4": 0.151515151515152
+      },
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "harness": "Codex",
+      "harness_slug": "codex",
+      "is_router": false,
+      "mean": {
+        "cache_hit_rate": 0.956896317905761,
+        "cache_tokens_per_task": 9807376.31326708,
+        "cost_usd_per_task": 0.19217143913196935,
+        "input_tokens_per_task": 10041071.3380852,
+        "output_tokens_per_task": 100302.334908222,
+        "reward": 0.258937884218529,
+        "steps_per_task": 88.8330618008037,
+        "total_tokens_per_task": 10141373.6729934,
+        "wall_time_sec_per_task": 1411.62542041382
+      },
+      "model": "GPT-6 Luna",
+      "model_creator": "openai",
+      "source_url": "https://artificialanalysis.ai/agents/coding-agents",
+      "unavailable_at_fetch": false
+    }
+  ],
+  "provenance": {
+    "availability": "No public API; the page labels the charts \"No publicly available API\". The values below were read from the page HTML embedded Next.js Flight payload (self.__next_f.push chunks), selecting objects with agentSlug, indexScore and mean fields.",
+    "caveats": [
+      "Snapshot only: refresh deliberately and review the diff.",
+      "Values can change as the page updates; missing fields stay null, never estimated.",
+      "Rows are a small illustrative subset of the 91 entries on the page."
+    ],
+    "cost_basis": "mean.costUsd on this page is average pay-per-token API cost per task (USD), not a subscription plan price.",
+    "extraction": "No public API; the page labels the charts \"No publicly available API\". The values below were read from the page HTML embedded Next.js Flight payload (self.__next_f.push chunks), selecting objects with agentSlug, indexScore and mean fields.",
+    "fetched_at": "2026-12-18T08:54:00Z",
+    "harness_map_for_monkey": {
+      "claude-code": "claude-code",
+      "codex": "codex",
+      "grok-build": "grok-build",
+      "omp": null
+    },
+    "harness_note": "Artificial Analysis measures harness/model/effort variants. It has no row for omp at this fetch; Pi is a separate harness and must not be mapped to omp.",
+    "index_components": [
+      "FrontierCode-AA 2.0 (132 tasks)",
+      "Terminal-Bench 4.1 (66 tasks)",
+      "SWE-Atlas-QnA-AA (124 tasks)"
+    ],
+    "index_version": "Artificial Analysis Coding Agent Index v2.1",
+    "model_map_for_monkey": {
+      "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214": "DeepSeek V4.1 Flash 1214",
+      "hf:moonshotai/Kimi-K3.1-Pro": "Kimi K3.1 Pro",
+      "hf:zai-org/GLM-5.3-Flash": "GLM-5.3-Flash"
+    },
+    "model_map_provenance": "Explicit reviewed mapping from Synthetic hf: model ids to Artificial Analysis display names in this snapshot; unmapped model ids have unknown ability and are never fuzzy matched.",
+    "source_title": "Artificial Analysis Coding Agent Benchmarks",
+    "source_url": "https://artificialanalysis.ai/agents/coding-agents"
+  },
+  "schema": 1,
+  "snapshot_version": "aa-coding-agents-2026-12-18",
+  "status": "runtime abilities snapshot embedded by monkey-app; refresh deliberately with scripts/refresh-abilities.py and review the diff"
+}

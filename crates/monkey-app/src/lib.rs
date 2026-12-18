@@ -2,6 +2,7 @@
 //! `monkey-domain`; this crate only decides what happens, in what order.
 
 pub mod avatar;
+pub mod data;
 pub mod live;
 pub mod ports;
 pub mod prompt;
@@ -15,10 +16,17 @@ pub mod use_cases;
 pub use avatar::{AVATAR_BRIEF, AvatarGeneration, avatar_prompt, generate_avatar};
 pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
 pub use monkey_domain::{RouteBackend, RouteRecord};
+pub use data::{
+    ABILITIES_JSON, AbilityRow, AbilityTable, EffectivePrice, PriceAlias, PriceOrigin,
+    PriceOverride, PriceRates, PriceRow, PriceTable, SYNTHETIC_PRICES_JSON, SnapshotMeta,
+    Snapshots, parse_snapshots, snapshot_versions, snapshots,
+};
 pub use route::{
-    Budget, BudgetError, CandidateAssessment, DEFAULT_RESERVE_PCT, DEFAULT_SPEND_DOWN_HOURS,
-    ModelCandidate, QuotaProvider, RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router,
-    RulesEvaluation, RulesRouter, WorkClass, assess_candidates, evaluate_rules, route_by_rules,
+    Budget, BudgetError, CandidateAssessment, DEFAULT_DISPATCH_ABILITY_FLOOR, DEFAULT_RESERVE_PCT,
+    DEFAULT_SPEND_DOWN_HOURS, DEFAULT_TURN_ABILITY_FLOOR, ModelCandidate, QuotaProvider,
+    RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, RulesEvaluation, RulesRouter,
+    WorkClass, assess_candidates, assess_priced_candidates, effective_ability_floor,
+    evaluate_rules, expected_cost_usd, route_by_rules,
 };
 pub use ports::{
     AskDraft, AskKind, BotRules, CatchUp, ChangedPath, CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead,

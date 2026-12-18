@@ -1,0 +1,259 @@
+{
+  "aliases": [
+    {
+      "alias": "syn:large:text",
+      "category": "Large text model",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "resolves_to": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "source_url": "https://synthetic.new/pricing/models"
+    },
+    {
+      "alias": "syn:small:text",
+      "category": "Small text model",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "resolves_to": "hf:zai-org/GLM-4.7-Flash",
+      "source_url": "https://synthetic.new/pricing/models"
+    },
+    {
+      "alias": "syn:large:vision",
+      "category": "Large vision model",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "resolves_to": "hf:moonshotai/Kimi-K3.1-Pro",
+      "source_url": "https://synthetic.new/pricing/models"
+    },
+    {
+      "alias": "syn:small:vision",
+      "category": "Small vision model",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "resolves_to": "hf:thinkingmachines/Inkling-2-Mini",
+      "source_url": "https://synthetic.new/pricing/models"
+    },
+    {
+      "alias": "infinite:small:vision",
+      "category": "Infinite mode (does not count against rate limit; currently DeepSeek V4.1 Flash only)",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "resolves_to": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "source_url": "https://synthetic.new/pricing/models"
+    }
+  ],
+  "model_prices": [
+    {
+      "billing_route": "usage",
+      "context_tokens": 512000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:Amazon-FMR/Ergo",
+      "pricing_page_name": "Amazon-FMR/Ergo Beta",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.01,
+        "input": 0.5,
+        "output": 2.2
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.03,
+        "input": 1.0,
+        "output": 3.0
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 512000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "pricing_page_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.003,
+        "input": 0.06,
+        "output": 0.3
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.03,
+        "input": 0.6,
+        "output": 1.2
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 512000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:moonshotai/Kimi-K3.1-Pro",
+      "pricing_page_name": "moonshotai/Kimi-K3.1-Pro",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.07,
+        "input": 0.75,
+        "output": 6.0
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.2,
+        "input": 2.0,
+        "output": 10.0
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 128000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:openai/gpt-oss-120b",
+      "pricing_page_name": "openai/gpt-oss-120b",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.003,
+        "input": 0.01,
+        "output": 0.05
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.02,
+        "input": 0.1,
+        "output": 0.1
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 256000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:Qwen/Qwen3.8-27B",
+      "pricing_page_name": "Qwen/Qwen3.8-27B",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.05,
+        "input": 0.23,
+        "output": 1.1
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.09,
+        "input": 0.45,
+        "output": 2.2
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 1000000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:thinkingmachines/Inkling-2-Mini",
+      "pricing_page_name": "thinkingmachines/Inkling-2-Mini Beta",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.006,
+        "input": 0.02,
+        "output": 0.15
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.02,
+        "input": 0.08,
+        "output": 0.4
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 192000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:zai-org/GLM-4.7-Flash",
+      "pricing_page_name": "zai-org/GLM-4.7-Flash",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.003,
+        "input": 0.01,
+        "output": 0.05
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.02,
+        "input": 0.1,
+        "output": 0.5
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 512000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:zai-org/GLM-5.3",
+      "pricing_page_name": "zai-org/GLM-5.3 Beta",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.07,
+        "input": 0.4,
+        "output": 2.2
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.26,
+        "input": 1.4,
+        "output": 4.4
+      }
+    },
+    {
+      "billing_route": "usage",
+      "context_tokens": 512000,
+      "currency": "USD",
+      "engine_kind": "*",
+      "fetched_at": "2026-12-18T08:54:00Z",
+      "included_in_subscription": true,
+      "model_id": "hf:zai-org/GLM-5.3-Flash",
+      "pricing_page_name": "zai-org/GLM-5.3-Flash",
+      "provider": "synthetic",
+      "source_url": "https://synthetic.new/pricing/models",
+      "subscription_discounted_usd_per_mtok": {
+        "cached_input": 0.02,
+        "input": 0.1,
+        "output": 0.25
+      },
+      "usage_usd_per_mtok": {
+        "cached_input": 0.04,
+        "input": 0.15,
+        "output": 0.5
+      }
+    }
+  ],
+  "provenance": {
+    "caveats": [
+      "The subscription discounted rate is the rate at which a token draws from the weekly subscription credit limit.",
+      "Pricing page does not list Anthropic or other provider-harness rows; harness-specific discounts stay config/price-table data, never invented here.",
+      "Synthetic warns that pinned hf: model names can rotate to 404; syn: aliases resolve server-side."
+    ],
+    "extraction": "Model rows and aliases copied from the reviewed pricing-page/api-docs snapshot; rates are USD per million tokens.",
+    "fetched_at": "2026-12-18T08:54:00Z",
+    "normalization": "docs/api/models writes models with an hf: prefix and gives context lengths; pricing/models lists rates as USD per million tokens (usage-based price first, subscription discounted rate second). Model ids are normalized to the hf: form.",
+    "source_url": "https://synthetic.new/pricing/models",
+    "source_urls": [
+      "https://synthetic.new/pricing/models",
+      "https://synthetic.new/rate-limits",
+      "https://dev.synthetic.new/docs/api/models",
+      "https://dev.synthetic.new/docs/synthetic/quotas"
+    ]
+  },
+  "schema": 1,
+  "snapshot_version": "synthetic-prices-2026-12-18",
+  "status": "runtime Synthetic price snapshot embedded by monkey-app; base (model, *) rows only, refresh deliberately with scripts/refresh-abilities.py and review the diff"
+}
