@@ -280,6 +280,7 @@ fn an_issue_body_uses_the_markdown_renderer() {
         title: "Retry budget on the dead-letter path".into(),
         status: Status::InProgress,
         body: body.into(),
+        pull_request: None,
     });
     state.selected_issue = Some("01m9brk9001".into());
     state.last_issue = Some("01m9brk9001".into());
