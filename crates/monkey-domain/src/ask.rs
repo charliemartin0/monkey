@@ -46,6 +46,8 @@ pub struct Ask {
     detail: Option<String>,
     options: Vec<String>,
     resolution: AskResolution,
+    answered_at: Option<Timestamp>,
+    declined_at: Option<Timestamp>,
 }
 
 impl Ask {
@@ -70,6 +72,8 @@ impl Ask {
             detail: detail.filter(|detail| !detail.trim().is_empty()),
             options,
             resolution: AskResolution::Open,
+            answered_at: None,
+            declined_at: None,
         })
     }
 
@@ -85,6 +89,25 @@ impl Ask {
         let mut ask = Ask::new(id, at, title, detail, options)?;
         ask.resolution = resolution;
         Ok(ask)
+    }
+
+    /// Carries decision times read from storage. An ask is answered or declined,
+    /// never both; a time on the wrong resolution is dropped, and old rows with
+    /// no recorded time keep `None`.
+    pub fn with_decision(
+        mut self,
+        answered_at: Option<Timestamp>,
+        declined_at: Option<Timestamp>,
+    ) -> Ask {
+        self.answered_at = match self.resolution {
+            AskResolution::Answered(_) => answered_at,
+            _ => None,
+        };
+        self.declined_at = match self.resolution {
+            AskResolution::Declined => declined_at,
+            _ => None,
+        };
+        self
     }
 
     pub fn id(&self) -> &Id {
@@ -111,8 +134,20 @@ impl Ask {
         &self.resolution
     }
 
+    /// When the person answered, if it was answered after Monkey recorded
+    /// decision times. Old rows keep `None`.
+    pub fn answered_at(&self) -> Option<Timestamp> {
+        self.answered_at
+    }
+
+    /// When the person declined, if it was declined after Monkey recorded
+    /// decision times. Old rows keep `None`.
+    pub fn declined_at(&self) -> Option<Timestamp> {
+        self.declined_at
+    }
+
     /// Answers an open ask. An offer list makes its own options the only answers.
-    pub fn answer(&mut self, value: impl Into<String>) -> Result<(), DomainError> {
+    pub fn answer(&mut self, value: impl Into<String>, at: Timestamp) -> Result<(), DomainError> {
         if !self.resolution.is_open() {
             return Err(DomainError::invalid(format!("ask {} is closed", self.id)));
         }
@@ -127,15 +162,19 @@ impl Ask {
             )));
         }
         self.resolution = AskResolution::Answered(value);
+        self.answered_at = Some(at);
+        self.declined_at = None;
         Ok(())
     }
 
     /// Turns the ask down: the engine does not run what it asked about.
-    pub fn decline(&mut self) -> Result<(), DomainError> {
+    pub fn decline(&mut self, at: Timestamp) -> Result<(), DomainError> {
         if !self.resolution.is_open() {
             return Err(DomainError::invalid(format!("ask {} is closed", self.id)));
         }
         self.resolution = AskResolution::Declined;
+        self.declined_at = Some(at);
+        self.answered_at = None;
         Ok(())
     }
 }
@@ -163,20 +202,24 @@ mod tests {
     fn an_ask_starts_open_and_takes_only_what_it_offered() {
         let mut ask = question();
         assert!(ask.resolution().is_open());
-        assert!(ask.answer("Maybe").is_err(), "not an offered answer");
-        ask.answer("main").unwrap();
+        assert_eq!(ask.answered_at(), None);
+        assert_eq!(ask.declined_at(), None);
+        assert!(ask.answer("Maybe", Timestamp::from_millis(2)).is_err(), "not an offered answer");
+        ask.answer("main", Timestamp::from_millis(6)).unwrap();
         assert_eq!(ask.resolution().answer(), Some("main"));
-        assert!(ask.answer("release").is_err(), "an answered ask is closed");
+        assert_eq!(ask.answered_at(), Some(Timestamp::from_millis(6)));
+        assert_eq!(ask.declined_at(), None);
+        assert!(ask.answer("release", Timestamp::from_millis(7)).is_err(), "an answered ask is closed");
     }
 
     #[test]
     fn a_question_with_no_options_takes_free_text() {
         let mut ask = Ask::new(id("a3"), Timestamp::from_millis(1), "Name it", None, vec![])
             .unwrap();
-        ask.answer("  anything  ").unwrap();
+        ask.answer("  anything  ", Timestamp::from_millis(2)).unwrap();
         assert_eq!(ask.resolution().answer(), Some("anything"));
         let mut closed = ask.clone();
-        assert!(closed.answer(" ").is_err());
+        assert!(closed.answer(" ", Timestamp::from_millis(3)).is_err());
         assert!(
             Ask::new(id("a2"), Timestamp::from_millis(1), "  ", None, vec![]).is_err(),
             "an ask needs a title"
@@ -186,8 +229,38 @@ mod tests {
     #[test]
     fn an_ask_can_be_declined_once() {
         let mut ask = question();
-        ask.decline().unwrap();
+        ask.decline(Timestamp::from_millis(9)).unwrap();
         assert_eq!(ask.resolution(), &AskResolution::Declined);
-        assert!(ask.decline().is_err());
+        assert_eq!(ask.declined_at(), Some(Timestamp::from_millis(9)));
+        assert_eq!(ask.answered_at(), None);
+        assert!(ask.decline(Timestamp::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn restored_decision_times_only_attach_to_their_own_resolution() {
+        let answered = Ask::restore(
+            id("a4"),
+            Timestamp::from_millis(1),
+            "Which branch?",
+            None,
+            vec!["main".into()],
+            AskResolution::Answered("main".into()),
+        )
+        .unwrap()
+        .with_decision(Some(Timestamp::from_millis(5)), Some(Timestamp::from_millis(6)));
+        assert_eq!(answered.answered_at(), Some(Timestamp::from_millis(5)));
+        assert_eq!(answered.declined_at(), None);
+        let declined = Ask::restore(
+            id("a5"),
+            Timestamp::from_millis(1),
+            "Which branch?",
+            None,
+            vec!["main".into()],
+            AskResolution::Declined,
+        )
+        .unwrap()
+        .with_decision(Some(Timestamp::from_millis(5)), Some(Timestamp::from_millis(6)));
+        assert_eq!(declined.answered_at(), None);
+        assert_eq!(declined.declined_at(), Some(Timestamp::from_millis(6)));
     }
 }

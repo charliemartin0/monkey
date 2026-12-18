@@ -1061,7 +1061,7 @@ fn an_ask_and_its_answer_read_back_after_reopening() {
         vec!["main".into(), "release".into()],
     )
     .unwrap();
-    ask.answer("main").unwrap();
+    ask.answer("main", FixedClock.now()).unwrap();
     store.save_ask(&made.bot, &made.thread, &ask).unwrap();
     drop(store);
 
@@ -1070,6 +1070,8 @@ fn an_ask_and_its_answer_read_back_after_reopening() {
     assert_eq!(asks.len(), 1);
     assert_eq!(asks[0].title(), "Which branch?");
     assert_eq!(asks[0].resolution().answer(), Some("main"));
+    assert_eq!(asks[0].answered_at(), Some(FixedClock.now()));
+    assert_eq!(asks[0].declined_at(), None);
     assert_eq!(
         reopened.ask(&made.bot, &made.thread, &id("a1")).unwrap().id(),
         &id("a1")
@@ -1499,4 +1501,153 @@ fn a_late_frame_cannot_walk_back_a_cancel() {
     let kept = store.dispatch(&id).unwrap();
     assert_eq!(kept.state(), monkey_domain::DispatchState::Cancelled);
     assert_eq!(kept.reason(), Some("the person stopped it"));
+}
+
+#[test]
+fn unread_state_survives_reopening_and_a_legacy_thread_reads_quiet() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "unread");
+
+    let first = Entry::new(id("e1"), FixedClock.now(), Role::Captain, "first answer").unwrap();
+    store.append_entry(&made.bot, &made.thread, &first).unwrap();
+    let unread = store.thread_unread(&made.bot, &made.thread).unwrap();
+    assert_eq!(unread.seen, Some(0));
+    assert_eq!(unread.unread_count, 1);
+    assert!(unread.is_unread());
+
+    use_cases::mark_thread_seen(
+        &store,
+        made.bot.as_str(),
+        made.thread.as_str(),
+        Some(first.id().as_str()),
+    )
+    .unwrap();
+    drop(store);
+
+    let reopened = FsStore::open(&root).unwrap();
+    let thread = reopened.thread(&made.bot, &made.thread).unwrap();
+    assert_eq!(thread.seen(), Some(1));
+    assert_eq!(thread.unread_count(), 0);
+    let second = Entry::new(id("e2"), FixedClock.now(), Role::Captain, "second answer").unwrap();
+    reopened.append_entry(&made.bot, &made.thread, &second).unwrap();
+    let unread = reopened.thread_unread(&made.bot, &made.thread).unwrap();
+    assert_eq!(unread.seen, Some(1));
+    assert_eq!(unread.unread_count, 1);
+
+    // A thread file written before seen state existed has no cursor at all.
+    let manifest = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("thread.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let stripped: String = text
+        .lines()
+        .filter(|line| !line.starts_with("seen ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&manifest, format!("{stripped}\n")).unwrap();
+    drop(reopened);
+
+    let legacy = FsStore::open(&root).unwrap();
+    let old = legacy.thread(&made.bot, &made.thread).unwrap();
+    assert_eq!(old.seen(), None);
+    assert_eq!(old.unread_count(), 0, "existing entries count as seen");
+    let third = Entry::new(id("e3"), FixedClock.now(), Role::Captain, "after upgrade").unwrap();
+    legacy.append_entry(&made.bot, &made.thread, &third).unwrap();
+    let unread = legacy.thread_unread(&made.bot, &made.thread).unwrap();
+    assert_eq!(unread.seen, Some(2), "the old history is the baseline");
+    assert_eq!(unread.unread_count, 1);
+}
+
+#[test]
+fn old_ask_files_without_decision_times_load_with_nulls() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "old-ask");
+    let asks = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("asks");
+    fs::create_dir_all(&asks).unwrap();
+    fs::write(
+        asks.join("old-ask.toml"),
+        format!(
+            "id = \"old-ask\"\nthread = \"{}\"\nat = \"2026-12-15T16:42:15.064Z\"\n\
+             title = \"Which branch?\"\noptions = [\"main\"]\nresolution = \"answered\"\n\
+             answer = \"main\"\n",
+            made.thread
+        ),
+    )
+    .unwrap();
+    let ask = store
+        .ask(&made.bot, &made.thread, &id("old-ask"))
+        .unwrap();
+    assert_eq!(ask.resolution().answer(), Some("main"));
+    assert_eq!(ask.answered_at(), None);
+    assert_eq!(ask.declined_at(), None);
+}
+
+#[test]
+fn a_proposal_keeps_its_bot_and_time_and_old_files_backfill_the_bot() {
+    use monkey_domain::{Evidence, EvidenceSource, Proposal};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "proposal");
+    let evidence = |n: u64| {
+        Evidence::new(
+            EvidenceSource::Dispatch(id(&format!("d{n}"))),
+            Timestamp::from_millis(1_700_000_000_000 + n),
+            format!("row {n}"),
+        )
+        .unwrap()
+    };
+    let proposal = Proposal::start(
+        id("p1"),
+        "release",
+        vec![evidence(1), evidence(2)],
+        "Prepare releases.",
+        id("a1"),
+    )
+    .unwrap()
+    .with_name("Release helper")
+    .unwrap()
+    .with_proposer(made.bot.clone())
+    .with_created(Timestamp::from_millis(1_700_000_001_000));
+    store.save_proposal(&made.bot, &proposal).unwrap();
+    drop(store);
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.proposals(&made.bot).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].proposer(), Some(&made.bot));
+    assert_eq!(
+        stored[0].created(),
+        Some(Timestamp::from_millis(1_700_000_001_000))
+    );
+
+    let path = root
+        .join("bots")
+        .join(made.bot.as_str())
+        .join("proposals")
+        .join("p1.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let old: String = text
+        .lines()
+        .filter(|line| !line.starts_with("bot =") && !line.starts_with("created ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, format!("{old}\n")).unwrap();
+    drop(reopened);
+
+    let legacy = FsStore::open(&root).unwrap();
+    let stored = legacy.proposals(&made.bot).unwrap();
+    assert_eq!(stored[0].proposer(), Some(&made.bot), "backfilled from its folder");
+    assert_eq!(stored[0].created(), None);
 }

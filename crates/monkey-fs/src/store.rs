@@ -41,7 +41,8 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use monkey_app::{
-    BotRules, CatchUp, Cost, ProjectStore, Root, RosterThread, StoreError, ThreadRef, Tunables,
+    BotRules, CatchUp, Cost, ProjectStore, Root, RosterThread, StoreError, ThreadRef, ThreadUnread,
+    Tunables,
 };
 use monkey_domain::{
     Ask, Avatar, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine,
@@ -370,6 +371,7 @@ impl FsStore {
                             id: thread_id.to_string(),
                             session: thread.session(),
                             bot: id.to_string(),
+                            seen: None,
                         },
                     )?;
                     let transcript = thread_dir.join("transcript.jsonl");
@@ -676,10 +678,36 @@ impl ProjectStore for FsStore {
         let session = dto::session_from(&file.session)?;
         let entries = read_entries(&dir.join("transcript.jsonl"))?;
         let project = self.project_of(&dir);
-        Ok(Thread::restore(thread.clone(), owner, project, session, entries))
+        Ok(Thread::restore(thread.clone(), owner, project, session, entries).with_seen(file.seen))
+    }
+
+    fn thread_unread(&self, bot: &Id, thread: &Id) -> Result<ThreadUnread, StoreError> {
+        let dir = self.thread_dir(bot, thread)?;
+        let manifest = dir.join("thread.toml");
+        let file: ThreadFile = read_toml(&manifest)?;
+        let owner = Id::parse(file.bot.clone()).map_err(|error| StoreError::Invalid {
+            what: "thread.toml",
+            why: error.to_string(),
+        })?;
+        if &owner != bot {
+            return Err(StoreError::NotFound {
+                kind: "thread",
+                id: thread.to_string(),
+            });
+        }
+        let entries = count_entries(&dir.join("transcript.jsonl"))?;
+        let unread_count = match file.seen {
+            Some(seen) => entries.saturating_sub(seen.min(entries)),
+            None => 0,
+        };
+        Ok(ThreadUnread {
+            seen: file.seen,
+            unread_count,
+        })
     }
 
     fn save_thread(&self, thread: &Thread) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
         let dir = match thread.project() {
             Some(project) => {
                 let holder = self.project_dir(project);
@@ -703,6 +731,7 @@ impl ProjectStore for FsStore {
                 id: thread.id().to_string(),
                 session: thread.session_id().to_string(),
                 bot: thread.bot().to_string(),
+                seen: thread.seen(),
             },
         )?;
         let transcript = dir.join("transcript.jsonl");
@@ -728,9 +757,32 @@ impl ProjectStore for FsStore {
         Ok(roster)
     }
 
-    fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError> {
-        let path = self.thread_dir(bot, thread)?.join("transcript.jsonl");
+    fn save_thread_seen(&self, bot: &Id, thread: &Id, seen: usize) -> Result<(), StoreError> {
+        let dir = self.thread_dir(bot, thread)?;
+        let manifest = dir.join("thread.toml");
         let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let mut file: ThreadFile = read_toml(&manifest)?;
+        let owner = Id::parse(file.bot.clone()).map_err(|error| StoreError::Invalid {
+            what: "thread.toml",
+            why: error.to_string(),
+        })?;
+        if &owner != bot {
+            return Err(StoreError::NotFound {
+                kind: "thread",
+                id: thread.to_string(),
+            });
+        }
+        let entries = count_entries(&dir.join("transcript.jsonl"))?;
+        let through = seen.min(entries);
+        file.seen = Some(file.seen.unwrap_or(0).max(through));
+        write_toml(&manifest, &file)
+    }
+
+    fn append_entry(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<(), StoreError> {
+        let dir = self.thread_dir(bot, thread)?;
+        let path = dir.join("transcript.jsonl");
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        baseline_seen(&dir, &path)?;
         let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
             StoreError::Invalid {
                 what: "transcript",
@@ -747,11 +799,13 @@ impl ProjectStore for FsStore {
     }
 
     fn append_entry_once(&self, bot: &Id, thread: &Id, entry: &Entry) -> Result<bool, StoreError> {
-        let path = self.thread_dir(bot, thread)?.join("transcript.jsonl");
+        let dir = self.thread_dir(bot, thread)?;
+        let path = dir.join("transcript.jsonl");
         let _guard = self.write_lock.lock().expect("store lock poisoned");
         if read_entries(&path)?.iter().any(|known| known.id() == entry.id()) {
             return Ok(false);
         }
+        baseline_seen(&dir, &path)?;
         let line = serde_json::to_string(&EntryDto::from_domain(entry)).map_err(|error| {
             StoreError::Invalid {
                 what: "transcript",
@@ -1086,7 +1140,14 @@ impl ProjectStore for FsStore {
                 continue;
             }
             let dto: ProposalDto = read_toml(&path)?;
-            out.push(dto.to_domain()?);
+            let proposal = dto.to_domain()?;
+            // Old proposal files wrote no proposing bot; the folder that holds
+            // the proposal is the bot that raised it.
+            let proposal = match proposal.proposer() {
+                Some(_) => proposal,
+                None => proposal.with_proposer(bot.clone()),
+            };
+            out.push(proposal);
         }
         out.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(out)
@@ -1233,6 +1294,27 @@ fn thread_files(dir: &Path) -> Result<Vec<(Id, Id)>, StoreError> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// A thread file written before seen state existed has no cursor. Count its
+/// existing entries as seen right before the first new one lands, so old
+/// history stays quiet while what is said after the upgrade is unread.
+fn baseline_seen(dir: &Path, transcript: &Path) -> Result<(), StoreError> {
+    let manifest = dir.join("thread.toml");
+    let mut file: ThreadFile = read_toml(&manifest)?;
+    if file.seen.is_some() {
+        return Ok(());
+    }
+    file.seen = Some(count_entries(transcript)?);
+    write_toml(&manifest, &file)
+}
+
+/// Counts journal entries without parsing them: every entry is one JSON line.
+fn count_entries(path: &Path) -> Result<usize, StoreError> {
+    let Some(text) = read_text(path)? else {
+        return Ok(0);
+    };
+    Ok(text.lines().filter(|line| !line.trim().is_empty()).count())
 }
 
 fn read_entries(path: &Path) -> Result<Vec<Entry>, StoreError> {

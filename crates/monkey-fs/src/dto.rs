@@ -158,6 +158,10 @@ pub struct ThreadFile {
     pub id: String,
     pub session: String,
     pub bot: String,
+    /// The journal cursor: how many entries the person has seen. Absent on
+    /// files written before seen state was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<usize>,
 }
 
 /// A dispatch on disk: one engine `task` item, its typed result and the engine's
@@ -471,6 +475,13 @@ pub struct ProposalDto {
     pub state: String,
     #[serde(default)]
     pub evidence: Vec<EvidenceDto>,
+    /// The bot that raised the proposal. Absent on old files; the store
+    /// backfills it from the folder that holds the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    /// When the proposal was raised. Absent on old files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
 }
 
 /// One row of evidence. Exactly one source is named.
@@ -567,6 +578,8 @@ impl ProposalDto {
                 .iter()
                 .map(EvidenceDto::from_domain)
                 .collect(),
+            bot: proposal.proposer().map(|bot| bot.to_string()),
+            created: proposal.created().map(stamp_to_string),
         }
     }
 
@@ -595,8 +608,22 @@ impl ProposalDto {
             state,
         )
         .map_err(invalid)?;
-        match &self.name {
-            Some(name) => proposal.with_name(name).map_err(invalid),
+        let proposal = match &self.name {
+            Some(name) => proposal.with_name(name).map_err(invalid)?,
+            None => proposal,
+        };
+        let proposal = match &self.bot {
+            Some(bot) => proposal.with_proposer(Id::parse(bot.clone()).map_err(invalid)?),
+            None => proposal,
+        };
+        match &self.created {
+            Some(created) => {
+                let at = stamp_from_string(created).ok_or_else(|| StoreError::Invalid {
+                    what: "proposal",
+                    why: format!("unknown time {created:?}"),
+                })?;
+                Ok(proposal.with_created(at))
+            }
             None => Ok(proposal),
         }
     }
@@ -617,6 +644,12 @@ pub struct AskDto {
     pub resolution: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// When the ask was answered. Absent on old decided rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+    /// When the ask was declined. Absent on old decided rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_at: Option<String>,
 }
 
 impl AskDto {
@@ -630,6 +663,8 @@ impl AskDto {
             options: ask.options().to_vec(),
             resolution: ask.resolution().as_str().to_string(),
             answer: ask.resolution().answer().map(str::to_string),
+            answered_at: ask.answered_at().map(stamp_to_string),
+            declined_at: ask.declined_at().map(stamp_to_string),
         }
     }
 
@@ -654,6 +689,14 @@ impl AskDto {
                 });
             }
         };
+        let parse_time = |value: &str| -> Result<Timestamp, StoreError> {
+            stamp_from_string(value).ok_or_else(|| StoreError::Invalid {
+                what: "ask",
+                why: format!("unknown time {value:?}"),
+            })
+        };
+        let answered_at = self.answered_at.as_deref().map(parse_time).transpose()?;
+        let declined_at = self.declined_at.as_deref().map(parse_time).transpose()?;
         Ask::restore(
             id,
             at,
@@ -662,6 +705,7 @@ impl AskDto {
             self.options.clone(),
             resolution,
         )
+        .map(|ask| ask.with_decision(answered_at, declined_at))
         .map_err(invalid)
     }
 }

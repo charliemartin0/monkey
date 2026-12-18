@@ -212,6 +212,19 @@ impl ProjectStore for MemoryStore {
         Ok(())
     }
 
+    fn save_thread_seen(&self, bot: &Id, thread: &Id, seen: usize) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().unwrap();
+        let stored = threads
+            .iter_mut()
+            .find(|known| known.id() == thread && known.bot() == bot)
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "thread",
+                id: thread.to_string(),
+            })?;
+        stored.advance_seen(seen);
+        Ok(())
+    }
+
     fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError> {
         Ok(self
             .threads
@@ -1664,6 +1677,7 @@ fn a_question_ask_is_stored_answered_and_the_turn_goes_on() {
     let answered = use_cases::answer_ask(
         &*store,
         &*engine,
+        &FixedClock,
         &bot_id,
         &thread_id,
         ask.id().as_str(),
@@ -1671,6 +1685,8 @@ fn a_question_ask_is_stored_answered_and_the_turn_goes_on() {
     )
     .unwrap();
     assert_eq!(answered.resolution().answer(), Some("main"));
+    assert_eq!(answered.answered_at(), Some(FixedClock.now()));
+    assert_eq!(answered.declined_at(), None);
 
     let turn = turn.join().unwrap().unwrap();
     assert_eq!(turn.asks.len(), 1);
@@ -1707,12 +1723,21 @@ fn an_ask_can_be_declined() {
     store
         .save_ask(&bot_of(&project), &thread_of(&store, &project), &ask)
         .unwrap();
-    let declined =
-        use_cases::decline_ask(&*store, &*engine, &bot_id, &thread_id, "a1").unwrap();
+    let declined = use_cases::decline_ask(
+        &*store,
+        &*engine,
+        &FixedClock,
+        &bot_id,
+        &thread_id,
+        "a1",
+    )
+    .unwrap();
     assert_eq!(
         declined.resolution(),
         &monkey_domain::AskResolution::Declined
     );
+    assert_eq!(declined.declined_at(), Some(FixedClock.now()));
+    assert_eq!(declined.answered_at(), None);
     assert!(*engine.script.declined.lock().unwrap());
 }
 
@@ -2063,7 +2088,7 @@ fn a_project_lists_its_open_asks_before_the_ones_already_answered() {
         vec!["main".to_string(), "release".to_string()],
     )
     .unwrap();
-    answered.answer("main").unwrap();
+    answered.answer("main", FixedClock.now()).unwrap();
     store.save_ask(&bot_of(&project), thread_id, &answered).unwrap();
     let open = monkey_domain::Ask::new(
         Id::parse("a2").unwrap(),
@@ -2113,7 +2138,7 @@ fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
             vec!["ok".to_string()],
         )
         .unwrap();
-        ask.answer("ok").unwrap();
+        ask.answer("ok", FixedClock.now()).unwrap();
         store.save_ask(&bot_of(&project), thread_id, &ask).unwrap();
     }
 
@@ -4385,6 +4410,7 @@ fn a_parent_turn_that_asks_back_escalates_with_the_question_and_attempt() {
     let answered = use_cases::answer_ask(
         &store,
         &engine,
+        &FixedClock,
         root.as_str(),
         root_thread.as_str(),
         ask.id().as_str(),

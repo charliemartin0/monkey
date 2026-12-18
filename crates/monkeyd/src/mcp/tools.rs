@@ -1148,7 +1148,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "bots_get",
-        description: "Read one bot with its threads, rules and dispatches.",
+        description: "Read one bot with its threads (each with unread state), rules and dispatches.",
         schema: bots_get_schema,
         call: bots_get,
     },
@@ -1160,7 +1160,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "bots_threads",
-        description: "List a bot's threads with the project each runs in and their engine session ids.",
+        description: "List a bot's threads with the project each runs in, their engine session ids and unread state (unread, unread_count).",
         schema: bots_threads_schema,
         call: bots_threads,
     },
@@ -1172,7 +1172,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "bots_thread_get",
-        description: "Read a bot's thread: its entries (including dispatch journal entries), asks, cost and dispatches.",
+        description: "Read a bot's thread: its entries (including dispatch journal entries), unread state, asks with answered_at/declined_at, cost and dispatches.",
         schema: bots_thread_get_schema,
         call: bots_thread_get,
     },
@@ -1244,7 +1244,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "asks_list",
-        description: "List every ask still waiting on the person, across all bots and threads, with the bot, project and thread each lives in and any bot proposal it carries.",
+        description: "List every ask still waiting on the person, across all bots and threads, with the bot, project and thread each lives in, any bot proposal it carries (with bot and created_at), and answered_at/declined_at (null while open).",
         schema: asks_list_schema,
         call: asks_list,
     },
@@ -1328,7 +1328,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "home_get",
-        description: "Read home: what needs the person (open asks and bot proposals), what changed (bots, dispatches, plans), and every thread with its status.",
+        description: "Read home: what needs the person (open asks with decision times, bot proposals with proposing bot and created_at), what changed (bots, dispatches, plans), and every thread with its status, unread and unread_count.",
         schema: home_get_schema,
         call: home_get,
     },

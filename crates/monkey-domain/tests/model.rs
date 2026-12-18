@@ -65,7 +65,12 @@ fn a_thread_belongs_to_exactly_one_bot_and_may_name_a_project() {
         session('1'),
         Vec::new(),
     );
-    assert_eq!(restored, thread, "a thread read back is the thread written");
+    assert_eq!(restored.seen(), None, "a thread file without a cursor reads none");
+    assert_eq!(
+        restored.with_seen(Some(0)),
+        thread,
+        "a thread read back with its cursor is the thread written"
+    );
 
     let rootless = Thread::start(id("t2"), id("b9"), None, session('2'));
     assert_eq!(rootless.project(), None, "the root bot's thread has no folder");

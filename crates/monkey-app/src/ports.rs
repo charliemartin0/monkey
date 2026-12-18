@@ -592,6 +592,23 @@ pub struct ThreadRef {
     pub project: Option<Id>,
 }
 
+/// What one thread has not been read past: the journal cursor and how many
+/// entries have landed after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreadUnread {
+    /// How many trailing entries the person has seen; `None` when the thread
+    /// predates seen state and its existing entries count as seen.
+    pub seen: Option<usize>,
+    /// Entries appended after the cursor.
+    pub unread_count: usize,
+}
+
+impl ThreadUnread {
+    pub fn is_unread(&self) -> bool {
+        self.unread_count > 0
+    }
+}
+
 /// Persistence: bots with their threads and catch-ups, projects with the bots
 /// that may act in them, plans with their markup.
 pub trait ProjectStore: Send + Sync {
@@ -630,9 +647,26 @@ pub trait ProjectStore: Send + Sync {
     fn threads(&self) -> Result<Vec<ThreadRef>, StoreError>;
     /// One thread with its whole transcript.
     fn thread(&self, bot: &Id, thread: &Id) -> Result<Thread, StoreError>;
+    /// How much of a thread the person has not seen. The default reads the
+    /// whole transcript; persistent stores may count the journal directly.
+    fn thread_unread(&self, bot: &Id, thread: &Id) -> Result<ThreadUnread, StoreError> {
+        let found = self.thread(bot, thread)?;
+        Ok(ThreadUnread {
+            seen: found.seen(),
+            unread_count: found.unread_count(),
+        })
+    }
     /// Writes a thread's own record, so a new thread exists on disk before
     /// anything is said in it.
     fn save_thread(&self, thread: &Thread) -> Result<(), StoreError>;
+    /// Advances a thread's seen cursor to at least `seen` entries without
+    /// rewriting its transcript or other record fields. The cursor never moves
+    /// backwards.
+    fn save_thread_seen(&self, bot: &Id, thread: &Id, seen: usize) -> Result<(), StoreError> {
+        let mut found = self.thread(bot, thread)?;
+        found.advance_seen(seen);
+        self.save_thread(&found)
+    }
     /// Every bot and thread a project has, without any transcript. The live read
     /// polls this, so it stays cheap however long the conversation got.
     fn roster(&self, project: &Id) -> Result<Vec<RosterThread>, StoreError>;

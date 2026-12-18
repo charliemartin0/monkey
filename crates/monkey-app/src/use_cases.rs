@@ -20,7 +20,7 @@ use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
     EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore, RosterEntry,
-    SessionRequest, StoreError, ThreadRef, UseCaseError,
+    SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
 };
 use crate::data::snapshots;
 use crate::jev::{JevTrace, SystemOne, evaluate_with_jev};
@@ -314,7 +314,9 @@ pub fn file_bot_proposal(
     }
     let ask_id = new_id(clock)?;
     let proposal = Proposal::start(new_id(clock)?, pattern, evidence, charter, ask_id.clone())?
-        .with_name(name)?;
+        .with_name(name)?
+        .with_proposer(root.id().clone())
+        .with_created(clock.now());
     let detail = format!(
         "{}\n\nEvidence:\n{}",
         proposal.charter(),
@@ -350,6 +352,7 @@ fn decide_proposal(
     thread: &Id,
     ask: &Id,
     accept: bool,
+    at: Timestamp,
 ) -> Result<Option<Ask>, UseCaseError> {
     let _guard = PROPOSAL_DECISION.lock().expect("proposal lock poisoned");
     let Some(mut proposal) = store
@@ -416,9 +419,9 @@ fn decide_proposal(
     }
     if stored.resolution().is_open() {
         if accept {
-            stored.answer("Accept")?;
+            stored.answer("Accept", at)?;
         } else {
-            stored.decline()?;
+            stored.decline(at)?;
         }
         store.save_ask(bot, thread, &stored)?;
     }
@@ -435,6 +438,27 @@ pub fn threads(store: &dyn ProjectStore) -> Result<Vec<Thread>, UseCaseError> {
 
 pub fn thread(store: &dyn ProjectStore, bot: &str, thread: &str) -> Result<Thread, UseCaseError> {
     Ok(store.thread(&Id::parse(bot)?, &Id::parse(thread)?)?)
+}
+
+/// Moves a thread's seen cursor through `entry` (the last entry the window has
+/// shown) or through the whole journal when none is named. The cursor only
+/// moves forward and is persisted, so it survives a daemon restart.
+pub fn mark_thread_seen(
+    store: &dyn ProjectStore,
+    bot: &str,
+    thread: &str,
+    entry: Option<&str>,
+) -> Result<Thread, UseCaseError> {
+    let bot_id = Id::parse(bot)?;
+    let thread_id = Id::parse(thread)?;
+    let entry = match entry {
+        Some(entry) if !entry.trim().is_empty() => Some(Id::parse(entry.trim())?),
+        _ => None,
+    };
+    let mut found = store.thread(&bot_id, &thread_id)?;
+    found.mark_seen(entry.as_ref())?;
+    store.save_thread_seen(&bot_id, &thread_id, found.seen().unwrap_or(0))?;
+    Ok(found)
 }
 
 /// Opens a new thread for a bot, in a project folder when it is about one.
@@ -650,7 +674,17 @@ fn drive_turn(
     let message = Entry::new(new_id(clock)?, started, mode.role(), text)?;
     store.append_entry(&id, &thread, &message)?;
 
-    let thread = store.thread(&id, &thread)?;
+    let mut thread = store.thread(&id, &thread)?;
+    // Saying something in a thread means the person has seen it through their
+    // own message; what the bot writes afterwards is what counts as unread.
+    if mode.role() == Role::Person {
+        thread.mark_seen(Some(message.id()))?;
+        store.save_thread_seen(
+            &id,
+            &thread.id().clone(),
+            thread.seen().unwrap_or(0),
+        )?;
+    }
     let project = match thread.project() {
         Some(project) => Some(store.project(project)?),
         None => None,
@@ -969,6 +1003,7 @@ pub fn reconcile_interrupted(
 pub fn answer_ask(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
+    clock: &dyn Clock,
     bot: &str,
     thread: &str,
     ask: &str,
@@ -978,7 +1013,8 @@ pub fn answer_ask(
     let thread_id = Id::parse(thread)?;
     let ask_id = Id::parse(ask)?;
     if value == "Accept"
-        && let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, true)?
+        && let Some(decided) =
+            decide_proposal(store, &bot_id, &thread_id, &ask_id, true, clock.now())?
     {
         return Ok(decided);
     }
@@ -994,7 +1030,7 @@ pub fn answer_ask(
         .into());
     }
     let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
-    stored.answer(value)?;
+    stored.answer(value, clock.now())?;
     let value = stored
         .resolution()
         .answer()
@@ -1012,6 +1048,7 @@ pub fn answer_ask(
 pub fn decline_ask(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
+    clock: &dyn Clock,
     bot: &str,
     thread: &str,
     ask: &str,
@@ -1019,11 +1056,13 @@ pub fn decline_ask(
     let bot_id = Id::parse(bot)?;
     let thread_id = Id::parse(thread)?;
     let ask_id = Id::parse(ask)?;
-    if let Some(decided) = decide_proposal(store, &bot_id, &thread_id, &ask_id, false)? {
+    if let Some(decided) =
+        decide_proposal(store, &bot_id, &thread_id, &ask_id, false, clock.now())?
+    {
         return Ok(decided);
     }
     let mut stored = store.ask(&bot_id, &thread_id, &ask_id)?;
-    stored.decline()?;
+    stored.decline(clock.now())?;
     if !is_status_ask(&stored) {
         let session = session_for(store, engine, &store.bot(&bot_id)?, &thread_id)?;
         session.decline(stored.id())?;
@@ -1208,6 +1247,8 @@ pub struct LiveThread {
     pub status: Activity,
     /// Asks this thread is blocked on.
     pub open_asks: usize,
+    /// Entries landed since the person last saw the thread.
+    pub unread: ThreadUnread,
     pub view: LiveView,
     pub works: Vec<LiveView>,
 }
@@ -1246,6 +1287,7 @@ pub fn live_project(
             .iter()
             .filter(|ask| ask.resolution().is_open())
             .count();
+        let unread = store.thread_unread(&entry.bot, &entry.thread)?;
         let view = live.view(&entry.bot, &entry.thread);
         let status = crate::live::activity(&view, open_asks);
         match bots.iter_mut().find(|known| known.bot == entry.bot) {
@@ -1265,6 +1307,7 @@ pub fn live_project(
             thread: entry.thread,
             status,
             open_asks,
+            unread,
             view,
         });
     }
@@ -1289,12 +1332,17 @@ pub fn live_thread(
         .filter(|ask| ask.resolution().is_open())
         .count();
     let view = live.view(found.bot(), found.id());
+    let unread = ThreadUnread {
+        seen: found.seen(),
+        unread_count: found.unread_count(),
+    };
     Ok(LiveThread {
         works: live.views(found.bot(), found.id()),
         bot: found.bot().clone(),
         thread: found.id().clone(),
         status: crate::live::activity(&view, open_asks),
         open_asks,
+        unread,
         view,
     })
 }
@@ -3671,6 +3719,8 @@ pub struct HomeThread {
     pub project: Option<Id>,
     pub status: Activity,
     pub open_asks: usize,
+    /// Entries landed since the person last saw the thread.
+    pub unread: ThreadUnread,
     /// The newest entry: when, who, and its first line.
     pub last: Option<(Timestamp, Role, String)>,
 }
@@ -3943,6 +3993,7 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
             .filter(|ask| ask.resolution().is_open())
             .count();
         let status = live::activity(&live.view(&named.bot, &named.thread), open_asks);
+        let unread = store.thread_unread(&named.bot, &named.thread)?;
         let last = None;
         rows.push(HomeThread {
             bot: named.bot,
@@ -3951,6 +4002,7 @@ pub fn home(store: &dyn ProjectStore, live: &Live) -> Result<Home, UseCaseError>
             thread: named.thread,
             status,
             open_asks,
+            unread,
             last,
         });
     }
