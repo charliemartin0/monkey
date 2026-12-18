@@ -246,6 +246,102 @@ fn dispatch_progress_is_in_handing_thread_live_and_home() {
 }
 
 #[test]
+fn an_mcp_dispatch_without_a_handing_thread_mirrors_its_question_to_the_root_thread_once() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = fixture
+        .api
+        .store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let root_thread = fixture
+        .api
+        .store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| named.bot == *root.id())
+        .unwrap()
+        .thread;
+    let dispatch = filed(&fixture.api, &fixture, "inspect and ask");
+    assert!(dispatch["thread"].is_null(), "{dispatch}");
+    let id = dispatch["id"].as_str().unwrap().to_string();
+    fixture.dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new(
+            "finished",
+            vec![],
+            vec![],
+            vec!["Which branch do pull requests target?".into()],
+            None,
+        )
+        .unwrap(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    until_dispatch(&fixture.api, &id, |d| d["state"] == "settled");
+
+    let root_bot = monkey_domain::Id::parse(root.id().as_str()).unwrap();
+    let root_id = monkey_domain::Id::parse(root_thread.as_str()).unwrap();
+    let work = monkey_domain::Id::parse(&id).unwrap();
+    let parent = fixture.api.store.thread(&root_bot, &root_id).unwrap();
+    let reports: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(&work))
+        .collect();
+    assert_eq!(reports.len(), 1, "one mirrored parent report");
+    assert_eq!(reports[0].role(), monkey_domain::Role::Routine);
+    assert_eq!(reports[0].work_state(), Some("settled"));
+    assert!(reports[0].dispatch_result().is_some());
+    let questions = use_cases::pending_child_questions(&*fixture.api.store).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].parent_bot, root_bot);
+    assert_eq!(questions[0].parent_thread, root_id);
+    assert_eq!(questions[0].origin_bot, monkey_domain::Id::parse(&fixture.bot).unwrap());
+    assert_eq!(questions[0].dispatch.as_ref(), Some(&work));
+
+    use_cases::reconcile_dispatch_journals(&*fixture.api.store, &SystemClock).unwrap();
+    use_cases::reconcile_dispatch_journals(&*fixture.api.store, &SystemClock).unwrap();
+    let parent = fixture.api.store.thread(&root_bot, &root_id).unwrap();
+    assert_eq!(
+        parent
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(&work))
+            .count(),
+        1
+    );
+    assert_eq!(
+        use_cases::pending_child_questions(&*fixture.api.store).unwrap().len(),
+        1,
+        "reconciliation never duplicates the report or its question"
+    );
+
+    let quiet = filed(&fixture.api, &fixture, "inspect only");
+    let quiet_id = quiet["id"].as_str().unwrap().to_string();
+    fixture.dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new("done", vec![], vec![], vec![], None).unwrap(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    until_dispatch(&fixture.api, &quiet_id, |d| d["state"] == "settled");
+    let quiet_work = monkey_domain::Id::parse(&quiet_id).unwrap();
+    let parent = fixture.api.store.thread(&root_bot, &root_id).unwrap();
+    assert!(
+        parent
+            .entries()
+            .iter()
+            .all(|entry| entry.work() != Some(&quiet_work)),
+        "a routine result with no question is not mirrored"
+    );
+}
+
+#[test]
 fn executing_thread_streams_work_and_journals_without_reasoning() {
     let tmp = TempDir::new().unwrap();
     let fixture = fixture(&tmp, true);
