@@ -119,6 +119,7 @@ impl Fake {
                         title: "Draw the parts".into(),
                         status: Status::InProgress,
                         body: "A table, a graph and a report.".into(),
+                        pull_request: None,
                     },
                     IssueView {
                         id: "01m9scn0002".into(),
@@ -126,6 +127,7 @@ impl Fake {
                         title: "A rail of captains".into(),
                         status: Status::Todo,
                         body: String::new(),
+                        pull_request: None,
                     },
                 ],
             })),
@@ -1118,6 +1120,7 @@ fn a_rail_of_thirty_filings_keeps_its_row_heights_and_scrolls() {
                     _ => Status::Done,
                 },
                 body: String::new(),
+                pull_request: None,
             });
         }
     }
