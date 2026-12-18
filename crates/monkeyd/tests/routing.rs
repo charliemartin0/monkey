@@ -327,6 +327,16 @@ struct Fixture {
 fn fixture(tmp: &TempDir, quota_url: &str, enabled: bool) -> Fixture {
     let state = tmp.path().join("state");
     write_config(&state, quota_url, enabled, 0);
+    fixture_at(tmp, state)
+}
+
+fn priced_fixture(tmp: &TempDir, quota_url: &str) -> Fixture {
+    let state = tmp.path().join("state");
+    write_priced_config(&state, quota_url);
+    fixture_at(tmp, state)
+}
+
+fn fixture_at(tmp: &TempDir, state: PathBuf) -> Fixture {
     write_key(&state, SECRET_KEY);
     let store = Arc::new(FsStore::open(&state).unwrap());
     let folder = tmp.path().join("work");
@@ -427,6 +437,34 @@ fn config_route_section_is_exposed_in_the_88_settings_style() {
     assert_eq!(route["backend"], "rules");
     assert_eq!(route["modes"], json!(["subscription", "priced"]));
     assert_eq!(route["backends"], json!(["rules", "jev"]));
+    assert_eq!(route["abilities"]["snapshot_version"], "aa-coding-agents-2026-12-18");
+    assert_eq!(
+        route["abilities"]["source"],
+        "https://artificialanalysis.ai/agents/coding-agents"
+    );
+    assert_eq!(
+        route["abilities"]["index_version"],
+        "Artificial Analysis Coding Agent Index v2.1"
+    );
+    assert!(
+        route["abilities"]["fetched_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-18")
+    );
+    assert_eq!(
+        route["prices"]["snapshot_version"],
+        "synthetic-prices-2026-12-18"
+    );
+    assert_eq!(route["prices"]["source"], "https://synthetic.new/pricing/models");
+    assert!(
+        route["prices"]["fetched_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-18")
+    );
+    assert_eq!(route["ability_floor"], Value::Null);
+    assert_eq!(route["price_overrides"].as_array().unwrap().len(), 0);
     assert_eq!(route["reserve_pct"], 10.0);
     assert_eq!(route["spend_down_hours"], 24.0);
     assert_eq!(route["allow_overage"], false);
@@ -437,6 +475,7 @@ fn config_route_section_is_exposed_in_the_88_settings_style() {
     assert_eq!(models[0]["burn"], 2.0);
     assert_eq!(models[0]["subscription_eligible"], true);
     assert_eq!(models[0]["context_tokens"], 512000);
+    assert_eq!(models[0]["ability"], Value::Null);
     assert_eq!(models[1]["model"], "synthetic/cheap-model");
     assert_eq!(route["subscription"]["provider"], "synthetic");
     assert_eq!(route["subscription"]["quota_base_url"], server.url());
@@ -466,6 +505,8 @@ fn route_flips_with_usage_and_disabled_is_a_noop() {
     let low_route = low["route"].clone();
     assert_eq!(low_route["model"], "synthetic/strong-model");
     assert_eq!(low_route["backend"], "rules");
+    assert_eq!(low_route["abilities_version"], "aa-coding-agents-2026-12-18");
+    assert_eq!(low_route["prices_version"], "synthetic-prices-2026-12-18");
     assert!(low_route["degraded"].is_null());
     assert!(
         low_route["reason"]
@@ -493,6 +534,14 @@ fn route_flips_with_usage_and_disabled_is_a_noop() {
     assert_eq!(
         stored.route().map(|route| route.reason()),
         low_route["reason"].as_str()
+    );
+    assert_eq!(
+        stored.route().and_then(|route| route.abilities_version()),
+        Some("aa-coding-agents-2026-12-18")
+    );
+    assert_eq!(
+        stored.route().and_then(|route| route.prices_version()),
+        Some("synthetic-prices-2026-12-18")
     );
 
     server.set_response(200, &documented(95));
@@ -810,6 +859,142 @@ strength = 1.0
 burn = 0.5
 subscription_eligible = true
 context_tokens = 512000"#;
+
+fn write_priced_config(state: &Path, quota_url: &str) {
+    fs::create_dir_all(state).unwrap();
+    let text = format!(
+        r#"[model]
+base_url = "http://127.0.0.1:9/v1"
+model = "mock-model"
+
+[engine]
+kind = "claude-code"
+model = "synthetic/default-model"
+
+[route]
+enabled = true
+mode = "priced"
+backend = "rules"
+reserve_pct = 10.0
+spend_down_hours = 24.0
+allow_overage = false
+ability_floor = 0.38
+
+[[route.models]]
+model = "synthetic/hf:zai-org/GLM-5.3-Flash"
+strength = 5.0
+burn = 1.0
+subscription_eligible = true
+context_tokens = 512000
+
+[[route.models]]
+model = "anthropic/claude-sonnet-5.5"
+strength = 8.0
+burn = 2.0
+subscription_eligible = false
+context_tokens = 200000
+ability = 0.56
+
+[[route.models]]
+model = "other/model"
+strength = 4.0
+burn = 1.0
+subscription_eligible = false
+context_tokens = 200000
+ability = 0.50
+
+[[route.models]]
+model = "cheap/below-floor"
+strength = 1.0
+burn = 0.1
+subscription_eligible = false
+context_tokens = 200000
+ability = 0.20
+
+[[route.models]]
+model = "missing/price"
+strength = 9.0
+burn = 2.0
+subscription_eligible = false
+context_tokens = 200000
+ability = 0.90
+
+[[route.models]]
+model = "missing/ability"
+strength = 5.0
+burn = 1.0
+subscription_eligible = false
+context_tokens = 200000
+
+[[route.price_overrides]]
+model = "hf:zai-org/GLM-5.3-Flash"
+engine_kind = "*"
+input_usd_per_mtok = 0.9
+cached_input_usd_per_mtok = 0.1
+output_usd_per_mtok = 2.0
+context_tokens = 512000
+currency = "USD"
+billing_route = "usage"
+
+[[route.price_overrides]]
+model = "anthropic/claude-sonnet-5.5"
+engine_kind = "*"
+input_usd_per_mtok = 4.0
+cached_input_usd_per_mtok = 0.4
+output_usd_per_mtok = 8.0
+context_tokens = 200000
+currency = "USD"
+billing_route = "usage"
+
+[[route.price_overrides]]
+model = "anthropic/claude-sonnet-5.5"
+engine_kind = "claude-code"
+input_usd_per_mtok = 0.5
+cached_input_usd_per_mtok = 0.05
+output_usd_per_mtok = 1.0
+context_tokens = 200000
+currency = "USD"
+billing_route = "usage"
+
+[[route.price_overrides]]
+model = "other/model"
+engine_kind = "*"
+input_usd_per_mtok = 1.0
+cached_input_usd_per_mtok = 0.1
+output_usd_per_mtok = 2.0
+context_tokens = 200000
+currency = "USD"
+billing_route = "usage"
+
+[[route.price_overrides]]
+model = "cheap/below-floor"
+engine_kind = "*"
+input_usd_per_mtok = 0.01
+cached_input_usd_per_mtok = 0.001
+output_usd_per_mtok = 0.01
+context_tokens = 200000
+currency = "USD"
+billing_route = "usage"
+
+[[route.price_overrides]]
+model = "missing/ability"
+engine_kind = "*"
+input_usd_per_mtok = 0.01
+cached_input_usd_per_mtok = 0.001
+output_usd_per_mtok = 0.01
+context_tokens = 200000
+currency = "USD"
+billing_route = "usage"
+
+[route.subscription]
+provider = "synthetic"
+quota_base_url = "{quota_url}"
+key_file = "model.key"
+refresh_secs = 0
+"#
+    );
+    fs::write(state.join("config.toml"), text).unwrap();
+}
 
 struct ReplySession {
     events: Mutex<Vec<EngineEvent>>,
@@ -1457,4 +1642,322 @@ fn thread_turns_route_with_stickiness_and_reroute_when_previous_ineligible() {
     println!("EVIDENCE sticky route = {}", sticky_answer["route"]);
     println!("EVIDENCE reroute route = {}", rerouted_answer["route"]);
 }
+
+#[test]
+fn priced_preview_shows_cost_columns_harness_rows_overrides_and_exclusions() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    let fixture = priced_fixture(&tmp, server.url());
+    let before = server.request_count();
+
+    let preview = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({
+                "work": "dispatch",
+                "instruction": "Fix the failing pagination test",
+                "context_tokens": 18000,
+                "engine_kind": "claude-code"
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert_eq!(preview["enabled"], true);
+    assert_eq!(preview["engine_kind"], "claude-code");
+    assert_eq!(preview["target"], "model");
+    assert_eq!(preview["model"], "anthropic/claude-sonnet-5.5");
+    assert!(preview["degraded"].is_null());
+    assert!(
+        preview["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("priced_lowest_cost:"),
+        "{preview}"
+    );
+    assert_eq!(preview["abilities_version"], "aa-coding-agents-2026-12-18");
+    assert_eq!(preview["prices_version"], "synthetic-prices-2026-12-18");
+    assert!(preview["budget"].is_null());
+    assert!(preview["budget_error"].is_null());
+    assert_eq!(
+        server.request_count(),
+        before,
+        "priced preview ignores quota and makes no HTTP request"
+    );
+    let candidates = preview["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 6);
+
+    let glm = &candidates[0];
+    assert_eq!(glm["model"], "synthetic/hf:zai-org/GLM-5.3-Flash");
+    assert_eq!(glm["eligible"], true);
+    assert_eq!(glm["chosen"], false);
+    assert!((glm["ability"].as_f64().unwrap() - 0.389472928206799).abs() < 1e-12);
+    assert_eq!(glm["ability_source"], "snapshot:claude-code");
+    assert_eq!(glm["price_source"], "override:base");
+    assert_eq!(glm["input_usd_per_mtok"], 0.9);
+    assert_eq!(glm["cached_input_usd_per_mtok"], 0.1);
+    assert_eq!(glm["output_usd_per_mtok"], 2.0);
+    let glm_expected = 18000.0 * 0.9 / 1_000_000.0 + 8192.0 * 2.0 / 1_000_000.0;
+    assert!((glm["expected_cost_usd"].as_f64().unwrap() - glm_expected).abs() < 1e-12);
+
+    let anthropic = &candidates[1];
+    assert_eq!(anthropic["model"], "anthropic/claude-sonnet-5.5");
+    assert_eq!(anthropic["eligible"], true);
+    assert_eq!(anthropic["chosen"], true);
+    assert_eq!(anthropic["ability"], 0.56);
+    assert_eq!(anthropic["ability_source"], "override");
+    assert_eq!(anthropic["price_source"], "override:claude-code");
+    assert_eq!(anthropic["input_usd_per_mtok"], 0.5);
+    assert_eq!(anthropic["cached_input_usd_per_mtok"], 0.05);
+    assert_eq!(anthropic["output_usd_per_mtok"], 1.0);
+    let expected = 18000.0 * 0.5 / 1_000_000.0 + 8192.0 * 1.0 / 1_000_000.0;
+    assert!(
+        (anthropic["expected_cost_usd"].as_f64().unwrap() - expected).abs() < 1e-12,
+        "{anthropic}"
+    );
+    assert!(
+        anthropic["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == &Value::String("chosen: priced_lowest_cost".to_string()))
+    );
+
+    let other = &candidates[2];
+    assert_eq!(other["model"], "other/model");
+    assert_eq!(other["eligible"], true);
+    assert_eq!(other["chosen"], false);
+    assert_eq!(other["price_source"], "override:base");
+    let other_expected = 18000.0 * 1.0 / 1_000_000.0 + 8192.0 * 2.0 / 1_000_000.0;
+    assert!((other["expected_cost_usd"].as_f64().unwrap() - other_expected).abs() < 1e-12);
+
+    let below = &candidates[3];
+    assert_eq!(below["eligible"], false);
+    assert!(
+        below["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("ability_below_floor:"))
+    );
+    let no_price = &candidates[4];
+    assert_eq!(no_price["eligible"], false);
+    assert_eq!(no_price["ability"], 0.9);
+    assert_eq!(no_price["price_source"], Value::Null);
+    assert_eq!(no_price["expected_cost_usd"], Value::Null);
+    assert_eq!(no_price["input_usd_per_mtok"], Value::Null);
+    assert!(
+        no_price["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("price_unknown:"))
+    );
+    let no_ability = &candidates[5];
+    assert_eq!(no_ability["eligible"], false);
+    assert_eq!(no_ability["ability"], Value::Null);
+    assert_eq!(no_ability["ability_source"], "unknown");
+    assert_eq!(no_ability["input_usd_per_mtok"], 0.01);
+    assert!(no_ability["expected_cost_usd"].is_number());
+    assert!(
+        no_ability["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("ability_unknown:"))
+    );
+    println!("EVIDENCE priced preview = {preview}");
+
+    let on_omp = {
+        let (status, value) = call(
+            &fixture.api,
+            "POST",
+            "/route/preview",
+            &json!({
+                "work": "dispatch",
+                "instruction": "Fix the failing pagination test",
+                "context_tokens": 18000,
+                "engine_kind": "omp"
+            })
+            .to_string(),
+        );
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    assert_eq!(on_omp["model"], "other/model");
+    assert_eq!(on_omp["candidates"][1]["price_source"], "override:base");
+    assert_eq!(on_omp["candidates"][1]["input_usd_per_mtok"], 4.0);
+    assert_eq!(on_omp["candidates"][0]["eligible"], false);
+    assert!(
+        on_omp["candidates"][0]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("ability_unknown:"))
+    );
+    assert_eq!(server.request_count(), before);
+}
+
+#[test]
+fn priced_dispatch_records_route_snapshot_versions_and_never_reads_quota() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    let fixture = priced_fixture(&tmp, server.url());
+    let before = server.request_count();
+
+    let dispatch = post_dispatch(&fixture);
+    let route = dispatch["route"].clone();
+    assert_eq!(route["model"], "anthropic/claude-sonnet-5.5");
+    assert_eq!(route["backend"], "rules");
+    assert_eq!(route["abilities_version"], "aa-coding-agents-2026-12-18");
+    assert_eq!(route["prices_version"], "synthetic-prices-2026-12-18");
+    assert!(
+        route["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("priced_lowest_cost:"),
+        "{route}"
+    );
+    let id = dispatch["id"].as_str().unwrap().to_string();
+    let settled = wait_terminal(&fixture.api, &id);
+    assert_eq!(settled["route"], route);
+    assert_eq!(
+        fixture.dispatcher.captured.lock().unwrap()[0].model.as_deref(),
+        Some("anthropic/claude-sonnet-5.5")
+    );
+    assert_eq!(
+        server.request_count(),
+        before,
+        "priced dispatch ignores quota and makes no HTTP request"
+    );
+    let reopened = FsStore::open(&fixture.state).unwrap();
+    let stored = reopened
+        .dispatch(&monkey_domain::Id::parse(id).unwrap())
+        .unwrap();
+    let stored_route = stored.route().expect("route persisted on dispatch");
+    assert_eq!(stored_route.model(), Some("anthropic/claude-sonnet-5.5"));
+    assert_eq!(
+        stored_route.abilities_version(),
+        Some("aa-coding-agents-2026-12-18")
+    );
+    assert_eq!(
+        stored_route.prices_version(),
+        Some("synthetic-prices-2026-12-18")
+    );
+    println!("EVIDENCE priced dispatch route = {route}");
+}
+
+#[test]
+fn config_route_settings_saves_priced_overrides_and_ability_floor() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let server = QuotaServer::start();
+    write_config(&state, server.url(), false, 0);
+    let missing = tmp.path().join("no-such-omp");
+    let daemon = Daemon::start_with_env(&state, &[("MONKEY_OMP", missing.into_os_string())]);
+    let client = daemon.client();
+    write_key(&state, SECRET_KEY);
+
+    let (status, saved) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({
+            "enabled": true,
+            "mode": "priced",
+            "models": [
+                {
+                    "model": "anthropic/claude-sonnet-5.5",
+                    "strength": 8.0,
+                    "burn": 2.0,
+                    "subscription_eligible": false,
+                    "context_tokens": 200000,
+                    "ability": 0.56
+                }
+            ],
+            "ability_floor": 0.38,
+            "price_overrides": [
+                {
+                    "model": "anthropic/claude-sonnet-5.5",
+                    "engine_kind": "claude-code",
+                    "input_usd_per_mtok": 0.5,
+                    "cached_input_usd_per_mtok": 0.05,
+                    "output_usd_per_mtok": 1.0,
+                    "context_tokens": 200000,
+                    "currency": "USD",
+                    "billing_route": "usage"
+                }
+            ]
+        }),
+    );
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["route"]["mode"], "priced");
+    assert_eq!(saved["route"]["ability_floor"], 0.38);
+    assert_eq!(saved["route"]["models"][0]["ability"], 0.56);
+    assert_eq!(saved["route"]["price_overrides"][0]["model"], "anthropic/claude-sonnet-5.5");
+    assert_eq!(saved["route"]["price_overrides"][0]["engine_kind"], "claude-code");
+    assert_eq!(saved["route"]["price_overrides"][0]["input_usd_per_mtok"], 0.5);
+    let persisted = client.get("/config").unwrap();
+    assert_eq!(persisted["route"]["mode"], "priced");
+    assert_eq!(persisted["route"]["ability_floor"], 0.38);
+    assert_eq!(persisted["route"]["models"][0]["ability"], 0.56);
+    assert_eq!(
+        persisted["route"]["price_overrides"][0]["output_usd_per_mtok"],
+        1.0
+    );
+    assert_eq!(
+        persisted["route"]["abilities"]["snapshot_version"],
+        "aa-coding-agents-2026-12-18"
+    );
+    assert_eq!(
+        persisted["route"]["prices"]["snapshot_version"],
+        "synthetic-prices-2026-12-18"
+    );
+
+    let refusals = [
+        (json!({"ability_floor": 1.5}), "ability_floor", "invalid_ability_floor"),
+        (json!({"ability_floor": -0.1}), "ability_floor", "invalid_ability_floor"),
+        (
+            json!({"price_overrides": [{"model": "x", "input_usd_per_mtok": 1, "cached_input_usd_per_mtok": 0.1}]}),
+            "price_overrides",
+            "invalid_price_entry",
+        ),
+        (
+            json!({"price_overrides": [{"model": "x", "engine_kind": "pi", "input_usd_per_mtok": 1, "cached_input_usd_per_mtok": 0.1, "output_usd_per_mtok": 2}]}),
+            "price_overrides",
+            "invalid_price_entry",
+        ),
+        (
+            json!({"price_overrides": [{"model": "x", "engine_kind": "omp", "input_usd_per_mtok": 1, "cached_input_usd_per_mtok": 0.1, "output_usd_per_mtok": 2, "billing_route": "weird"}]}),
+            "price_overrides",
+            "invalid_price_entry",
+        ),
+        (
+            json!({"models": [{"model": "x", "strength": 1, "burn": 1, "ability": 2}]}),
+            "models",
+            "invalid_model_entry",
+        ),
+    ];
+    for (body, field, reason) in &refusals {
+        let (status, value) = post_raw(&state, "/config/route/settings", body);
+        assert_eq!(status, 400, "{body} -> {value}");
+        assert_eq!(value["section"], "route", "{body} -> {value}");
+        assert_eq!(value["field"], *field, "{body} -> {value}");
+        assert_eq!(value["reason"], *reason, "{body} -> {value}");
+    }
+
+    let (status, cleared) = post_raw(
+        &state,
+        "/config/route/settings",
+        &json!({"ability_floor": null, "price_overrides": null}),
+    );
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(cleared["route"]["ability_floor"], Value::Null);
+    assert_eq!(cleared["route"]["price_overrides"].as_array().unwrap().len(), 0);
+    assert_eq!(cleared["route"]["mode"], "priced");
+    daemon.stop();
+}
+
 

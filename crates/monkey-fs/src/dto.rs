@@ -220,6 +220,10 @@ pub struct RouteRecordDto {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prices_version: Option<String>,
 }
 
 impl RouteRecordDto {
@@ -229,6 +233,8 @@ impl RouteRecordDto {
             reason: route.reason().to_string(),
             backend: route.backend().as_str().to_string(),
             degraded: route.degraded().map(str::to_string),
+            abilities_version: route.abilities_version().map(str::to_string),
+            prices_version: route.prices_version().map(str::to_string),
         }
     }
 
@@ -239,7 +245,7 @@ impl RouteRecordDto {
                 why: format!("unknown route backend {:?}", self.backend),
             }
         })?;
-        monkey_domain::RouteRecord::new(
+        let record = monkey_domain::RouteRecord::new(
             self.model.clone(),
             self.reason.clone(),
             backend,
@@ -248,6 +254,16 @@ impl RouteRecordDto {
         .map_err(|error| StoreError::Invalid {
             what,
             why: error.to_string(),
+        })?;
+        Ok(match (
+            &self.abilities_version,
+            &self.prices_version,
+        ) {
+            (None, None) => record,
+            (abilities, prices) => record.with_snapshot_versions(
+                abilities.clone().unwrap_or_default(),
+                prices.clone().unwrap_or_default(),
+            ),
         })
     }
 }

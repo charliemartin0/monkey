@@ -35,6 +35,8 @@ pub struct RouteRecord {
     reason: String,
     backend: RouteBackend,
     degraded: Option<String>,
+    abilities_version: Option<String>,
+    prices_version: Option<String>,
 }
 
 impl RouteRecord {
@@ -66,7 +68,26 @@ impl RouteRecord {
             reason,
             backend,
             degraded,
+            abilities_version: None,
+            prices_version: None,
         })
+    }
+
+    /// Records which embedded ability and price snapshots the decision used.
+    pub fn with_snapshot_versions(
+        mut self,
+        abilities_version: impl Into<String>,
+        prices_version: impl Into<String>,
+    ) -> RouteRecord {
+        let abilities = abilities_version.into().trim().to_string();
+        let prices = prices_version.into().trim().to_string();
+        if !abilities.is_empty() {
+            self.abilities_version = Some(abilities);
+        }
+        if !prices.is_empty() {
+            self.prices_version = Some(prices);
+        }
+        self
     }
 
     pub fn model(&self) -> Option<&str> {
@@ -83,6 +104,14 @@ impl RouteRecord {
 
     pub fn degraded(&self) -> Option<&str> {
         self.degraded.as_deref()
+    }
+
+    pub fn abilities_version(&self) -> Option<&str> {
+        self.abilities_version.as_deref()
+    }
+
+    pub fn prices_version(&self) -> Option<&str> {
+        self.prices_version.as_deref()
     }
 }
 
@@ -105,6 +134,20 @@ mod tests {
         assert_eq!(record.reason(), "prefer_subscription");
         assert_eq!(record.backend().as_str(), "rules");
         assert_eq!(record.degraded(), None);
+        assert_eq!(record.abilities_version(), None);
+        assert_eq!(record.prices_version(), None);
+        let with_snapshots = record.with_snapshot_versions(
+            " aa-coding-agents-2026-12-18 ",
+            " synthetic-prices-2026-12-18 ",
+        );
+        assert_eq!(
+            with_snapshots.abilities_version(),
+            Some("aa-coding-agents-2026-12-18")
+        );
+        assert_eq!(
+            with_snapshots.prices_version(),
+            Some("synthetic-prices-2026-12-18")
+        );
         assert_eq!(RouteBackend::parse("rules"), Some(RouteBackend::Rules));
         assert_eq!(RouteBackend::parse("nope"), None);
     }
