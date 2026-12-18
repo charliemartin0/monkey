@@ -362,6 +362,38 @@ fn engine_entries(
     (Value::Array(entries), selected_entry)
 }
 
+/// The `[route]` settings view, read from `config.toml` in the #88 settings
+/// style. Slice 1 has no write route: editing config.toml is how routing is
+/// enabled. The key is reported only as present/missing, never echoed.
+fn route_json(root: &Path, config: &toml::Value) -> Value {
+    let route = crate::config::RouteConfig::from_value(root, config);
+    let key_present = key(&route.subscription.key_file).is_ok();
+    json!({
+        "enabled": route.enabled,
+        "mode": route.mode,
+        "backend": route.backend,
+        "modes": ["subscription", "priced"],
+        "backends": ["rules", "jev"],
+        "reserve_pct": route.reserve_pct,
+        "spend_down_hours": route.spend_down_hours,
+        "allow_overage": route.allow_overage,
+        "models": route.models.iter().map(|model| json!({
+            "model": model.model,
+            "strength": model.strength,
+            "burn": model.burn,
+            "subscription_eligible": model.subscription_eligible,
+            "context_tokens": model.context_tokens,
+        })).collect::<Vec<_>>(),
+        "subscription": {
+            "provider": route.subscription.provider,
+            "quota_base_url": route.subscription.quota_base_url,
+            "key_file": route.subscription.key_file,
+            "key": if key_present { "present" } else { "missing" },
+            "refresh_secs": route.subscription.refresh_secs,
+        },
+    })
+}
+
 pub fn config(api: &Api) -> Response {
     let root = api.store.root();
     let config = match load(root) {
@@ -508,7 +540,8 @@ pub fn config(api: &Api) -> Response {
             "operator_only":{"overlay":str_at(&config,"engine","overlay").is_some()}},
         "image": {"model":str_at(&config,"image","model"), "base_url":safe_base_url(&config,"image"),
             "key":key_view(&image_key), "set":image_set, "skipped":image_skipped,
-            "probed":config.get("image").and_then(|v|v.get("probed")).and_then(toml::Value::as_bool).unwrap_or(false)}
+            "probed":config.get("image").and_then(|v|v.get("probed")).and_then(toml::Value::as_bool).unwrap_or(false)},
+        "route": route_json(root, &config)
     }))
 }
 

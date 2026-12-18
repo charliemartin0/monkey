@@ -214,7 +214,8 @@ impl Run {
 
         let prompt = prompt_file(&dispatch_prompt(request, issue))?;
         let prompt_path = prompt.path().to_string_lossy().to_string();
-        let mut args = base_args(&config.model);
+        let model = request.model_override().unwrap_or(config.model.as_str());
+        let mut args = base_args(model);
         args.push("--prompt-file".to_string());
         args.push(prompt_path);
         let mut command = Command::new(&config.bin);

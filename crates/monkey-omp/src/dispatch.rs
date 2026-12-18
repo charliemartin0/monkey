@@ -289,7 +289,7 @@ impl Run {
             running: Mutex::new(None),
             requests: AtomicU64::new(0),
         };
-        let mut command = run.command(&root);
+        let mut command = run.command(&root, request.model_override());
         command
             .arg("--session-id")
             .arg(&session)
@@ -363,8 +363,9 @@ impl Run {
         Ok(run)
     }
 
-    fn command(&self, root: &Path) -> Command {
+    fn command(&self, root: &Path, model: Option<&str>) -> Command {
         let mut args = self.prepared.args.clone();
+        apply_model_override(&mut args, model);
         // A dispatch runs headless: no person can answer a question, and a
         // permission request is auto-approved by the reader. Keep the approval
         // mode yolo so nothing asks; replace rather than adding a second flag.
@@ -432,6 +433,22 @@ impl Run {
             .as_ref()
             .and_then(|running| running.stderr.lock().ok().map(|tail| tail.clone()))
             .unwrap_or_default()
+    }
+}
+
+/// Replaces the harness `--model` value with a routed model, appending one when
+/// the prepared args did not carry it. `None` leaves the configured model alone.
+fn apply_model_override(args: &mut Vec<String>, model: Option<&str>) {
+    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+        return;
+    };
+    if let Some(at) = args.iter().position(|arg| arg == "--model")
+        && let Some(value) = args.get_mut(at + 1)
+    {
+        *value = model.to_string();
+    } else {
+        args.push("--model".to_string());
+        args.push(model.to_string());
     }
 }
 
@@ -1317,4 +1334,20 @@ mod tests {
             other => panic!("expected a failure, got {other:?}"),
         }
     }
+    #[test]
+    fn a_routed_model_replaces_or_adds_the_harness_model_argument() {
+        let mut args = vec!["--model".to_string(), "configured/model".to_string()];
+        apply_model_override(&mut args, Some("routed/model"));
+        assert_eq!(args, vec!["--model", "routed/model"]);
+
+        let mut args = vec!["--mode".to_string(), "rpc".to_string()];
+        apply_model_override(&mut args, Some(" routed/model "));
+        assert_eq!(args, vec!["--mode", "rpc", "--model", "routed/model"]);
+
+        apply_model_override(&mut args, None);
+        assert_eq!(args.len(), 4, "no override keeps the prepared args");
+        apply_model_override(&mut args, Some("  "));
+        assert_eq!(args.len(), 4, "a blank override is no override");
+    }
+
 }

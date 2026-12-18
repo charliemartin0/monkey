@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes what Monkey is made of and how the pieces fit. It is
-checked against `main` on 2026-12-17. Where a piece is planned rather than built,
+checked against `main` on 2026-12-18. Where a piece is planned rather than built,
 it says so.
 
 ## The shape
@@ -52,8 +52,9 @@ The rule is layering, not preference:
   first); `Thread` with ordered `Entry` values and `Part` values (`Text`, `Table`,
   `Graph`, `Report`, `Tool`); `Issue`, `IssueStatus` and `IssueComment`;
   `Ask` and `AskResolution`; `Plan`, `PlanVersion`, `Annotation`, `Gate`;
-  `Routine`; `Dispatch`, `DispatchState`, `DispatchEngine`, `DispatchResult` and
-  `DispatchPull`; `Proposal` with its evidence floor and state; `Avatar`;
+  `Routine`; `Dispatch`, `DispatchState`, `DispatchEngine`, `DispatchResult`,
+  `DispatchPull` and an optional `RouteRecord` (`model`, `reason`, `backend`,
+  `degraded`) with `RouteBackend`; `Proposal` with its evidence floor and state; `Avatar`;
   `ReleaseVersion`; and `Id`, `SessionId` and `Timestamp`. Its only dependency is
   `thiserror`. It has no serde, no filesystem, no clock, no HTTP and no process
   types.
@@ -61,7 +62,9 @@ The rule is layering, not preference:
   projects, bots and proposals; threads and turns; asks; issues; dispatches and
   their lifecycle; plans (legacy); routines; home; pull polling. `ports.rs`
   declares `Clock`, `Model`, `Image`, `ProjectStore`, `Engine`, `Session`,
-  `Dispatcher`, `DispatchRun`, `PullReader`, `Landing` and `GitHub`. `prompt.rs` assembles
+  `Dispatcher`, `DispatchRun`, `PullReader`, `Landing` and `GitHub`, plus the
+  routing ports `QuotaProvider` and `Router` in `route.rs` with the pure
+  deterministic `RulesRouter` and subscription-first rules. `prompt.rs` assembles
   the system message and conversation from fresh rules; `live.rs` folds engine
   events into an in-memory live projection; `tail.rs` bounds streaming and tool
   output; `pulls.rs` turns pull snapshots into asks; `prs.rs` holds the pull
@@ -83,7 +86,9 @@ The rule is layering, not preference:
   an idle supervisor, and bot-to-agent projection. `codec.rs` decodes the RPC
   frames and reassembles chunked frames; `project.rs` maps omp frames to
   `EngineEvent`s; `dispatch.rs` implements `Dispatcher` as one headless `task` item
-  in a worktree. It holds the daemon's process laws (model pinning, agent directory,
+  in a worktree and replaces the harness `--model` argument when a dispatch
+  carries a routed model (the Claude Code, Codex and Grok Build dispatchers do
+  the same with their own `--model` argument). It holds the daemon's process laws (model pinning, agent directory,
   0600 key, no extensions, telemetry and memory off, providers disabled) but no
   product rule.
 - **`monkeyd`** — the composition root. `server.rs` binds the socket, starts the
@@ -92,8 +97,9 @@ The rule is layering, not preference:
   calls and JSON responses. `http.rs` is a deliberately small HTTP/1.1 codec over
   a unix socket. `engine.rs` chooses and binds the engine (`OmpEngine`, or the
   plain `ModelEngine` when there is no `[engine]`), enforces the omp version pin,
-  and supplies the host-tool handler. `config.rs`, `model.rs`, `image.rs` and
-  `onboarding.rs` handle configuration and endpoint clients. `landing.rs` implements
+  and supplies the host-tool handler. `config.rs`, `model.rs`, `image.rs`, `quota.rs` and
+  `onboarding.rs` handle configuration and endpoint clients; `quota.rs` holds the
+  `SyntheticQuota` adapter. `landing.rs` implements
   `Landing` with `git` and `gh`. `pulls.rs` implements `PullReader` with `gh pr
   view`. `github.rs` implements `GitHub` with `gh pr view/create/comment/edit` and
   `gh api` (issue comments plus GraphQL review threads for resolved state): it
@@ -116,6 +122,56 @@ The rule is layering, not preference:
   `avatars.rs`, `github.rs`, `release.rs` and `sigil.rs` cover portraits, the
   update check and the mark. It depends on `monkey-app` for shared view-side types,
   but does not write to the store or drive the engine.
+
+### Model routing (slice 1)
+
+Routing is opt-in and model-only: `[route]` in `<state>/config.toml` is read with
+`enabled = false` by default, `mode = "subscription"` by default and
+`backend = "rules"`. When disabled nothing changes: no quota request, no route
+record, and the configured engine/model are left alone. Slice 1 does not switch
+engine kinds and makes no Jev HTTP call (that is slice 5); `mode = "priced"` and
+`backend = "jev"` degrade to the engine default with a recorded reason until
+their slices land.
+
+- **Ports and rules (`monkey-app`).** `route.rs` declares `QuotaProvider`
+  (`read_quotas -> Budget { usage_pct, renews_at, limit, source }`), `BudgetError`
+  (`Unreachable`, `Refused`, `Malformed`, `KeyUnavailable`, `Config`) and `Router`
+  (`RouteRequest` -> `RouteDecision { model, reason, backend, degraded }`). The
+  deterministic `RulesRouter` uses the user-supplied `[[route.models]]` entries
+  (model, strength, burn, subscription eligibility, optional context limit): it
+  filters by engine capability, context fit and subscription eligibility; prefers
+  subscription-eligible models above `reserve_pct`; spends the allowance down on
+  the strongest eligible model, labelling the near-renewal case
+  `spend_down_before_renewal` within `spend_down_hours`; switches to the
+  lowest-burn eligible model at or below the reserve; and degrades to the engine
+  default (`quota_unknown`, `quota_unavailable`, `quota_exhausted`,
+  `no_eligible_candidate`, unsupported mode/backend) instead of inventing a
+  percentage, ability, price or overage.
+- **Quota adapter (`monkeyd/quota.rs`).** `SyntheticQuota` sends
+  `GET <quota_base_url>/v2/quotas` with the engine key from the existing 0600 key
+  file in an `Authorization: Bearer` header (never in argv, logs or errors),
+  default timeout 5 s, default cache TTL 60 s (`refresh_secs`; 0 disables the
+  cache). Its parser accepts the documented
+  `subscription { limit, requests, renewsAt }` shape and newer weekly-lane fields
+  (`planWeeklyLimit`/`weeklyTokenLimit`, `percentRemaining`, `nextRegenAt`, ...)
+  at the root or under `data`, ignores unknown fields, and leaves unusable
+  numbers `None` rather than 0%. A read failure degrades that dispatch to no
+  budget (a typed error class) and never fails the dispatch.
+- **Recording and spawn.** `use_cases::route_dispatch` runs when routing is
+  enabled, before the engine spawns, and persists a `RouteRecord` on the
+  dispatch (`dispatches/<id>.toml`; old files without one still load). The
+  dispatch JSON carries `"route": { model, reason, backend, degraded }` (or
+  `null` when routing was off). Adapters read the chosen model from the
+  dispatch via `DispatchRequest::model_override()`; `None` leaves the configured
+  model in place.
+- **Config and wire.** `[route]` and `[route.subscription]` are preserved when
+  other config writers rewrite `config.toml`. `GET /config` carries the settings
+  in the #88 settings style (`route.enabled`, `mode`, `backend`, `modes`,
+  `backends`, `reserve_pct`, `spend_down_hours`, `allow_overage`, `models`,
+  `subscription { provider, quota_base_url, key_file, key: present|missing,
+  refresh_secs }`). Slice 1 has **no write route** for `[route]`: the person
+  enables or edits routing by editing `<state>/config.toml`. No key is echoed.
+  The design and later slices are in [plans/jev-routing.md](../plans/jev-routing.md).
 
 ### A vocabulary note
 

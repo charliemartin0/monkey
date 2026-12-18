@@ -1,7 +1,9 @@
 # Jev compatibility and model routing
 
-Status: **design and research, 2026-12-18**. No implementation in this PR and no
-change to the window (`crates/monkey`). The reference snapshot beside this file is
+Status: **design and research, 2026-12-18**, with **slice 1 implemented** on
+2026-12-18 (Synthetic quota provider, subscription rules on dispatch, opt-in
+`[route]` read and dispatch `RouteRecord`). No window change (`crates/monkey`),
+no Jev HTTP call yet. The reference snapshot beside this file is
 `plans/jev-routing.reference.json`.
 
 Charlie's directive (2026-12-18): “integrate Jev compatibility directly into
@@ -965,7 +967,7 @@ shape.
 ```toml
 [route]
 enabled = false                 # opt-in initial default; when false, configured engine/model unchanged
-mode = "priced"                 # "subscription" | "priced"
+mode = "subscription"           # "subscription" | "priced"
 backend = "rules"               # "rules" | "jev"
 reserve_pct = 10                # subscription mode tail reserve
 spend_down_hours = 24           # subscription spend-down horizon before renewsAt
@@ -984,6 +986,15 @@ provider = "synthetic"
 quota_base_url = "https://api.synthetic.new"
 key_file = "model.key"          # defaults to the engine key; 0600 enforced
 refresh_secs = 60
+
+# Slice 1: user-supplied model preferences for the rules backend. No ability or
+# price defaults are invented; a model without both strength and burn is ignored.
+[[route.models]]
+model = "synthetic/hf:zai-org/GLM-5.3"
+strength = 10.0                 # higher = stronger; spend-down preference
+burn = 0.40                     # lower = cheaper draw on the weekly allowance
+subscription_eligible = true
+context_tokens = 512000
 ```
 
 - Keys are never written through settings JSON or echoed back; the config wire
@@ -996,7 +1007,7 @@ refresh_secs = 60
 ```json
 "route": {
   "enabled": false,
-  "mode": "priced",
+  "mode": "subscription",
   "backend": "rules",
   "modes": ["subscription", "priced"],
   "backends": ["rules", "jev"],
@@ -1039,6 +1050,7 @@ refresh_secs = 60
 }
 ```
 
+- In slice 1 `GET /config` reads the `[route]` section; there is no write route yet, so the person enables routing by editing `config.toml`.
 - Saving routing settings follows #88 semantics:
   `POST /config/route/settings` (and `/bootstrap/route/settings` if onboarding
   ever needs it) accepts fields with the same `None = keep`, `Some(None) = clear`,
@@ -1100,13 +1112,26 @@ warnings` green. No merge/ready without Charlie.
 
 | Slice | Scope (rough) | Crates / surfaces | Exit criteria |
 | --- | --- | --- | --- |
-| **1. Quota + subscription rules on dispatch (small)** | `Budget`/quota port and `SyntheticQuota` adapter (GET `/v2/quotas`, engine key 0600, tolerant documented-shape parser, cache/stale/unknown); deterministic rules module for `subscription` mode within configured engine; apply model override to the dispatch spawn (`--model`/agent model); `RouteRecord` on `Dispatch` (domain, DTO, API JSON); minimal `[route]` config (`enabled`, `mode`, subscription settings) and key reuse; tests with local HTTP fixture (no live key) for quota normalization, rules policy, failure → `LeaveToEngineDefault` with reason | `monkey-domain`, `monkey-app`, `monkey-fs`, `monkey-omp`, `monkeyd` | A dispatch in subscription mode chooses and records a subscription-aware model and reason; exhausted/unknown quota degrades safely; no secrets in logs/argv; dispatch route visible in API JSON |
+| **1. Quota + subscription rules on dispatch (small)** — **built** | `Budget`/quota port and `SyntheticQuota` adapter (GET `/v2/quotas`, engine key 0600, tolerant documented-shape parser, cache/stale/unknown); deterministic rules module for `subscription` mode within configured engine; apply model override to the dispatch spawn (`--model`/agent model); `RouteRecord` on `Dispatch` (domain, DTO, API JSON); minimal `[route]` config (`enabled`, `mode`, subscription settings) and key reuse; tests with local HTTP fixture (no live key) for quota normalization, rules policy, failure → `LeaveToEngineDefault` with reason | `monkey-domain`, `monkey-app`, `monkey-fs`, `monkey-omp`, `monkeyd` | A dispatch in subscription mode chooses and records a subscription-aware model and reason; exhausted/unknown quota degrades safely; no secrets in logs/argv; dispatch route visible in API JSON |
 | **2. Session routing, config wire, preview** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
 | **3. Priced mode + snapshots** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
 | **4. Engine-kind selection** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
 | **5. Jev backend** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
 | **6. Window/Home reason display (separate Frontend handoff)** | Read `route` from dispatch/thread/config/preview; show “why this model” in dispatch detail/Home and route settings controls if Frontend picks it up | `crates/monkey` (window owner, not this slice) | No product rule in the window; renders daemon-provided route fields |
 
+
+Slice 1 status (2026-12-18): the quota port (`QuotaProvider`, `Budget
+{usage_pct, renews_at, limit, source}`, typed `BudgetError`), `SyntheticQuota`
+adapter with 0600 engine-key auth, tolerant parser and `refresh_secs` cache
+(default 60 s), deterministic subscription rules over user-supplied
+`[[route.models]]` (strength, burn, subscription eligibility, context), opt-in
+`[route]` config read, `RouteRecord` on `Dispatch`/DTO/dispatch JSON and model
+override on dispatch spawns are built. Slice 1 degrades failures to no-budget
+rather than keeping a stale snapshot; stale snapshots, `POST
+/config/route/settings`, `POST /route/preview`, priced mode, snapshots, engine
+kind selection and Jev remain for later slices. `[route]` is edited in
+`config.toml` in slice 1 (no write route yet); its default mode is
+`subscription`.
 ---
 
 ## 5. Out of scope for v1

@@ -12,10 +12,13 @@ use std::thread;
 use std::time::Duration;
 
 use monkey_app::{
-    Clock, DispatchEvent, DispatchRun, Dispatcher, EngineError, Live, ProjectStore, StoreError, UseCaseError, use_cases,
+    Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCapabilities, EngineError, EngineKind, Live,
+    ProjectStore, RoutePolicy, Router, RulesRouter, StoreError, UseCaseError, use_cases,
 };
 use monkey_domain::{Dispatch, Id};
 use monkey_fs::FsStore;
+
+use crate::quota::SyntheticQuota;
 
 pub struct Dispatches {
     store: Arc<FsStore>,
@@ -26,6 +29,8 @@ pub struct Dispatches {
     live: Mutex<Option<Arc<Live>>>,
     locations: Mutex<HashMap<String, (Id, Id)>>,
     journal_start: Mutex<()>,
+    quota: Arc<SyntheticQuota>,
+    router: Arc<dyn Router>,
 }
 
 struct ObservedRun<'a> {
@@ -140,6 +145,7 @@ impl Dispatches {
         clock: Arc<dyn Clock>,
         dispatcher: Option<Arc<dyn Dispatcher>>,
     ) -> Dispatches {
+        let quota = Arc::new(SyntheticQuota::new(store.root().to_path_buf(), Arc::clone(&clock)));
         Dispatches {
             store,
             clock,
@@ -149,7 +155,38 @@ impl Dispatches {
             live: Mutex::new(None),
             locations: Mutex::new(HashMap::new()),
             journal_start: Mutex::new(()),
+            quota,
+            router: Arc::new(RulesRouter),
         }
+    }
+
+    fn route_policy(&self) -> RoutePolicy {
+        crate::config::RouteConfig::load(self.store.root())
+            .map(|config| config.policy())
+            .unwrap_or_default()
+    }
+
+    fn engine_capabilities(&self) -> EngineCapabilities {
+        crate::config::EngineConfig::load(self.store.root())
+            .ok()
+            .flatten()
+            .map(|engine| EngineCapabilities::for_kind(engine.kind))
+            .unwrap_or_else(|| EngineCapabilities::for_kind(EngineKind::Omp))
+    }
+
+    fn route(&self, dispatch: &mut Dispatch) -> Result<(), UseCaseError> {
+        let policy = self.route_policy();
+        if !policy.enabled {
+            return Ok(());
+        }
+        let routing = use_cases::DispatchRouting {
+            clock: &*self.clock,
+            router: &*self.router,
+            policy: &policy,
+            quota: &*self.quota,
+            capabilities: self.engine_capabilities(),
+        };
+        use_cases::route_dispatch(&*self.store, dispatch, &routing)
     }
 
     pub fn bind_live(&self, live: Arc<Live>) {
@@ -205,7 +242,7 @@ impl Dispatches {
                 "no engine configured for dispatch".to_string(),
             ))
         })?;
-        let dispatch = use_cases::file_dispatch_linked(
+        let mut dispatch = use_cases::file_dispatch_linked(
             &*self.store,
             &*self.clock,
             bot,
@@ -214,6 +251,7 @@ impl Dispatches {
             Some(thread),
             issue,
         )?;
+        self.route(&mut dispatch)?;
         let this = Arc::clone(self);
         let filed = dispatch.clone();
         self.starting.fetch_add(1, Ordering::SeqCst);
@@ -289,27 +327,17 @@ impl Dispatches {
                 "no engine: write [engine] model in config.toml to dispatch work".to_string(),
             ))
         })?;
-        let created = match issue {
-            Some(issue) => use_cases::create_linked_dispatch(
-                &*self.store,
-                &*self.clock,
-                dispatcher.as_ref(),
-                bot,
-                project,
-                instruction,
-                thread,
-                issue,
-            )?,
-            None => use_cases::create_dispatch(
-                &*self.store,
-                &*self.clock,
-                dispatcher.as_ref(),
-                bot,
-                project,
-                instruction,
-                thread,
-            )?,
-        };
+        let mut filed = use_cases::file_dispatch_linked(
+            &*self.store,
+            &*self.clock,
+            bot,
+            project,
+            instruction,
+            thread,
+            issue,
+        )?;
+        self.route(&mut filed)?;
+        let created = use_cases::launch_dispatch(&*self.store, dispatcher.as_ref(), filed)?;
         let Some(run) = created.run else {
             if let Err(error) = self.begin_journal(&created.dispatch) {
                 eprintln!("monkeyd: cannot journal dispatch {}: {error}", created.dispatch.id());

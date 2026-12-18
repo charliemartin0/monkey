@@ -32,7 +32,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use monkey_app::{EngineKind, ModelError};
+use monkey_app::{
+    EngineKind, ModelCandidate, ModelError, RouteBackend, RouteMode, RoutePolicy,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +81,7 @@ pub enum ConfigError {
 
 /// What reading a key file can go wrong with, before it is told in the words of
 /// whichever endpoint the key belongs to.
-enum KeyProblem {
+pub(crate) enum KeyProblem {
     Missing,
     Insecure(u32),
     Empty,
@@ -299,6 +301,241 @@ impl EngineConfig {
     }
 }
 
+/// One model in `[[route.models]]`: user-supplied preference inputs for the
+/// deterministic rules. Monkey ships no default strength or burn numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteModelConfig {
+    pub model: String,
+    pub strength: f64,
+    pub burn: f64,
+    pub subscription_eligible: bool,
+    pub context_tokens: Option<u32>,
+}
+
+/// `[route.subscription]`: where quota reads go and how often they refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionConfig {
+    pub provider: String,
+    pub quota_base_url: String,
+    pub key_file: PathBuf,
+    pub refresh_secs: u64,
+}
+
+/// The `[route]` section of `config.toml`: opt-in, enabled only when the file
+/// says `enabled = true`. Settings are edited in the file in slice 1; no write
+/// route exists yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub backend: String,
+    pub reserve_pct: f32,
+    pub spend_down_hours: f32,
+    pub allow_overage: bool,
+    pub models: Vec<RouteModelConfig>,
+    pub subscription: SubscriptionConfig,
+    pub default_model: Option<String>,
+}
+
+impl RouteConfig {
+    fn default_for(state_root: &Path) -> RouteConfig {
+        RouteConfig {
+            enabled: false,
+            mode: "subscription".to_string(),
+            backend: "rules".to_string(),
+            reserve_pct: monkey_app::DEFAULT_RESERVE_PCT,
+            spend_down_hours: monkey_app::DEFAULT_SPEND_DOWN_HOURS,
+            allow_overage: false,
+            models: Vec::new(),
+            subscription: SubscriptionConfig {
+                provider: "synthetic".to_string(),
+                quota_base_url: "https://api.synthetic.new".to_string(),
+                key_file: state_root.join("model.key"),
+                refresh_secs: 60,
+            },
+            default_model: None,
+        }
+    }
+
+    /// Reads `[route]` from `config.toml`, tolerantly: absent sections take the
+    /// opt-in defaults and unknown fields are ignored.
+    pub fn load(state_root: &Path) -> Result<RouteConfig, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RouteConfig::default_for(state_root));
+            }
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let value: toml::Value = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(RouteConfig::from_value(state_root, &value))
+    }
+
+    pub fn from_value(state_root: &Path, value: &toml::Value) -> RouteConfig {
+        let mut config = RouteConfig::default_for(state_root);
+        config.default_model = str_at(value, "engine", "model")
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .or_else(|| {
+                str_at(value, "model", "model")
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+            })
+            .map(str::to_string);
+        let Some(route) = value.get("route").and_then(toml::Value::as_table) else {
+            return config;
+        };
+        if let Some(enabled) = route.get("enabled").and_then(toml::Value::as_bool) {
+            config.enabled = enabled;
+        }
+        if let Some(mode) = route
+            .get("mode")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            config.mode = mode.to_string();
+        }
+        if let Some(backend) = route
+            .get("backend")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|backend| !backend.is_empty())
+        {
+            config.backend = backend.to_string();
+        }
+        if let Some(reserve) = route.get("reserve_pct").and_then(number) {
+            config.reserve_pct = reserve as f32;
+        }
+        if let Some(hours) = route.get("spend_down_hours").and_then(number) {
+            config.spend_down_hours = hours as f32;
+        }
+        if let Some(overage) = route.get("allow_overage").and_then(toml::Value::as_bool) {
+            config.allow_overage = overage;
+        }
+        if let Some(models) = route.get("models").and_then(toml::Value::as_array) {
+            for entry in models {
+                let Some(table) = entry.as_table() else {
+                    continue;
+                };
+                let Some(model) = table
+                    .get("model")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                else {
+                    continue;
+                };
+                let Some(strength) = table.get("strength").and_then(number) else {
+                    continue;
+                };
+                let Some(burn) = table.get("burn").and_then(number) else {
+                    continue;
+                };
+                if !strength.is_finite() || !burn.is_finite() || burn < 0.0 {
+                    continue;
+                }
+                let subscription_eligible = table
+                    .get("subscription_eligible")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(true);
+                let context_tokens = table
+                    .get("context_tokens")
+                    .and_then(|value| value.as_integer())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0);
+                config.models.push(RouteModelConfig {
+                    model: model.to_string(),
+                    strength,
+                    burn,
+                    subscription_eligible,
+                    context_tokens,
+                });
+            }
+        }
+        if let Some(subscription) = route.get("subscription").and_then(toml::Value::as_table) {
+            if let Some(provider) = subscription
+                .get("provider")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+            {
+                config.subscription.provider = provider.to_string();
+            }
+            if let Some(base) = subscription
+                .get("quota_base_url")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .map(|base| base.trim_end_matches('/'))
+                .filter(|base| !base.is_empty())
+            {
+                config.subscription.quota_base_url = base.to_string();
+            }
+            if let Some(relative) = subscription
+                .get("key_file")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|relative| !relative.is_empty())
+            {
+                config.subscription.key_file = resolve(state_root, relative);
+            } else if let Some(relative) = str_at(value, "engine", "key_file")
+                .or_else(|| str_at(value, "model", "key_file"))
+                .map(str::trim)
+                .filter(|relative| !relative.is_empty())
+            {
+                config.subscription.key_file = resolve(state_root, relative);
+            }
+            if let Some(refresh) = subscription
+                .get("refresh_secs")
+                .and_then(toml::Value::as_integer)
+                .and_then(|value| u64::try_from(value).ok())
+            {
+                config.subscription.refresh_secs = refresh;
+            }
+        }
+        config
+    }
+
+    /// The app-side policy; unknown modes/backends degrade in the use case
+    /// rather than silently running a backend the build does not implement.
+    pub fn policy(&self) -> RoutePolicy {
+        RoutePolicy {
+            enabled: self.enabled,
+            mode: RouteMode::parse(&self.mode).unwrap_or(RouteMode::Priced),
+            backend: RouteBackend::parse(&self.backend).unwrap_or(RouteBackend::Jev),
+            reserve_pct: self.reserve_pct,
+            spend_down_hours: self.spend_down_hours,
+            allow_overage: self.allow_overage,
+            models: self
+                .models
+                .iter()
+                .map(|model| ModelCandidate {
+                    model: model.model.clone(),
+                    strength: model.strength,
+                    burn: model.burn,
+                    subscription_eligible: model.subscription_eligible,
+                    context_tokens: model.context_tokens,
+                })
+                .collect(),
+            default_model: self.default_model.clone(),
+        }
+    }
+}
+
+fn str_at<'a>(config: &'a toml::Value, section: &str, field: &str) -> Option<&'a str> {
+    config.get(section)?.get(field)?.as_str()
+}
+
+fn number(value: &toml::Value) -> Option<f64> {
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|integer| integer as f64))
+}
+
 fn resolve(state_root: &Path, relative: &str) -> PathBuf {
     let relative = PathBuf::from(relative);
     if relative.is_absolute() {
@@ -310,7 +547,7 @@ fn resolve(state_root: &Path, relative: &str) -> PathBuf {
 
 /// Reads a key file, refusing one other users can read. The problem is named
 /// generically here; each endpoint says it in its own words.
-fn read_key_at(path: &Path) -> Result<String, KeyProblem> {
+pub(crate) fn read_key_at(path: &Path) -> Result<String, KeyProblem> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -344,6 +581,9 @@ struct ConfigFile {
     image: Option<ImageSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     engine: Option<EngineSection>,
+    /// Kept verbatim so writing another section never drops `[route]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -405,14 +645,18 @@ pub fn save_config(
     let existing = fs::read_to_string(&path)
         .ok()
         .and_then(|text| toml::from_str::<ConfigFile>(&text).ok());
+    let image = existing.as_ref().and_then(|file| file.image.clone());
+    let route = existing.as_ref().and_then(|file| file.route.clone());
+    let engine = existing.and_then(|file| file.engine);
     let file = ConfigFile {
         model: ModelSection {
             base_url: base_url.trim().to_string(),
             model: model.trim().to_string(),
             key_file: key_file.map(str::to_string),
         },
-        image: existing.as_ref().and_then(|file| file.image.clone()),
-        engine: existing.and_then(|file| file.engine),
+        image,
+        engine,
+        route,
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -917,4 +1161,51 @@ mod tests {
             "synthetic/a-model"
         );
     }
+    #[test]
+    fn writing_other_sections_never_drops_the_route_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("config.toml"),
+            r#"[model]
+base_url = "http://127.0.0.1:9/v1"
+model = "mock-model"
+
+[route]
+enabled = true
+mode = "subscription"
+backend = "rules"
+reserve_pct = 15.0
+spend_down_hours = 12.0
+
+[[route.models]]
+model = "synthetic/strong"
+strength = 10.0
+burn = 2.0
+
+[route.subscription]
+provider = "synthetic"
+quota_base_url = "http://127.0.0.1:8080"
+refresh_secs = 0
+"#,
+        )
+        .unwrap();
+        let route = RouteConfig::load(root).unwrap();
+        assert!(route.enabled);
+        assert_eq!(route.models.len(), 1);
+        assert_eq!(route.models[0].model, "synthetic/strong");
+        assert_eq!(route.reserve_pct, 15.0);
+        assert_eq!(route.subscription.refresh_secs, 0);
+
+        save_engine(root, "synthetic/next", None, None, None).unwrap();
+        save_config(root, "http://127.0.0.1:9/v1", "next-model", None).unwrap();
+        save_image(root, "http://127.0.0.1:9/v1", "image-model", None).unwrap();
+        let route = RouteConfig::load(root).unwrap();
+        assert!(route.enabled, "[route] survived other section writes");
+        assert_eq!(route.models.len(), 1);
+        assert_eq!(route.models[0].burn, 2.0);
+        assert_eq!(route.subscription.quota_base_url, "http://127.0.0.1:8080");
+        assert_eq!(route.default_model.as_deref(), Some("synthetic/next"));
+    }
+
 }
