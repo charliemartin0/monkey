@@ -80,9 +80,9 @@ plan.
 
 | tool | arguments | what it does |
 |---|---|---|
-| `projects_list` | — | List every project with its bots, threads and folder roots. |
+| `projects_list` | — | List every project with its bots, threads (each with `unread` and `unread_count`) and folder roots. |
 | `projects_create` | `folder` (absolute path) **or** `repo` (`owner/name`), exactly one | Create a project from a local folder or by cloning a GitHub repository with the machine's `gh` login into `~/Projects`. Its own bot and thread are created with it. Fails if the folder overlaps an existing project or the destination exists. |
-| `projects_get` | `project*` | Read one project: name, roots, creation time, bots and their threads. |
+| `projects_get` | `project*` | Read one project: name, roots, creation time, bots and their threads (each with `unread` and `unread_count`). |
 
 ### issues
 
@@ -101,11 +101,11 @@ plan.
 | tool | arguments | what it does |
 |---|---|---|
 | `bots_list` | — | List every bot: root, each project's own, specialists; kind and catch-up line. |
-| `bots_get` | `bot*` | Read one bot with its threads, rules and dispatches. |
+| `bots_get` | `bot*` | Read one bot with its threads (each with `unread` and `unread_count`), rules and dispatches. |
 | `bots_rules` | `bot*`, `project` | Read the rules a turn is built from: scene, AGENTS.md, charter, rules, crew notes, project AGENTS.md files. |
-| `bots_threads` | `bot*` | List a bot's threads with the project each runs in and their session ids. |
+| `bots_threads` | `bot*` | List a bot's threads with the project each runs in, their session ids and unread state (`unread`, `unread_count`). |
 | `bots_threads_start` | `bot*`, `project` | Start a new thread for a bot, optionally in a project; returns its id and session id. |
-| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), asks, cost, dispatches. |
+| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), unread state, asks (with `answered_at`/`declined_at`), cost, dispatches. |
 | `bots_thread_live` | `bot*`, `thread*` | Read what is happening right now: the live view and the `works` in flight with their progress. |
 | `bots_say` | `bot*`, `thread*`, `text*` | Say something to a bot in its thread; returns when the turn settles, with entries, asks and cost. Drives the engine directly and can take minutes. |
 
@@ -140,7 +140,7 @@ No tool merges, marks a pull request ready, approves, or force-pushes: those sta
 
 | tool | arguments | what it does |
 |---|---|---|
-| `asks_list` | — | List every open ask across all bots and threads, with the bot, project and thread each lives in and any bot proposal it carries. |
+| `asks_list` | — | List every open ask across all bots and threads, with the bot, project and thread each lives in, any bot proposal it carries (with `bot` and `created_at`), and `answered_at`/`declined_at` (null while open). |
 | `asks_answer` | `ask*`, `answer*` | Answer an ask in place. For a bot-proposal ask the answer is `Accept` (which creates the bot) or `Decline`. |
 | `asks_decline` | `ask*` | Decline an ask, or turn down a bot proposal. |
 
@@ -163,7 +163,7 @@ No tool merges, marks a pull request ready, approves, or force-pushes: those sta
 
 | tool | arguments | what it does |
 |---|---|---|
-| `home_get` | — | Read the payload an agent needs to know what needs attention: `needs` (open asks, bot proposals), `changed` (bots, dispatches, plans), `projects` with their issues, `suggestions`, and every thread with its status. |
+| `home_get` | — | Read the payload an agent needs to know what needs attention: `needs` (open asks with `answered_at`/`declined_at`, bot proposals with `bot` and `created_at`), `changed` (bots, dispatches, plans), `projects` with their issues, `suggestions`, and every thread with its `status`, `unread` and `unread_count`. |
 
 ## Worked example
 
@@ -280,6 +280,7 @@ route the API lacked (`issues_assign`). Routes with no tool, and why:
 | `GET|POST|DELETE /bots/:id/avatar`, `POST /bots` | Avatar bytes and generation are a window concern; a bot is created through its proposal ask, accepted with `asks_answer` (`Accept`). |
 | `POST /bots/:id/agents` | Writes a bot's AGENTS.md. |
 | `GET /projects/:id/threads/:t`, `POST .../messages`, `GET /projects/:id/live`, `GET /projects/:id/asks` | Project-scoped aliases of `bots_thread_get`, `bots_say`, `bots_thread_live` and `asks_list`. |
+| `POST /bots/:id/threads/:t/seen`, `POST /projects/:id/threads/:t/seen` | Marks a thread seen from the window; an external agent only reads `unread`/`unread_count`. |
 | `GET .../tools/:call` | A live tool call's output is carried by `bots_thread_live`; settled output is an entry in `bots_thread_get`. |
 | `POST /projects/:id/plans*` | Plans are retired as a user surface; reads only. |
 

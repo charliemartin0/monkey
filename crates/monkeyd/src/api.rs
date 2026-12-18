@@ -395,6 +395,8 @@ impl Api {
                         "id": thread.id().as_str(),
                         "project": thread.project().map(|project| project.as_str()),
                         "session": thread.session_id().as_str(),
+                        "unread": thread.is_unread(),
+                        "unread_count": thread.unread_count(),
                     })).collect::<Vec<_>>(),
                 })))
             }
@@ -414,8 +416,21 @@ impl Api {
                         "bot": thread.bot().as_str(),
                         "project": thread.project().map(|project| project.as_str()),
                         "session": thread.session_id().as_str(),
+                        "unread": false,
+                        "unread_count": 0,
                     }),
                 ))
+            }
+            ("POST", ["bots", bot, "threads", thread, "seen"]) => {
+                let bot = use_cases::bot(self.store(), bot)?;
+                let entry = seen_entry(&request.body)?;
+                let found = use_cases::mark_thread_seen(
+                    self.store(),
+                    bot.id().as_str(),
+                    thread,
+                    entry.as_deref(),
+                )?;
+                Ok(Response::ok(&seen_json(&found)))
             }
             ("GET", ["bots", bot, "threads", thread]) => {
                 let bot = use_cases::bot(self.store(), bot)?;
@@ -427,6 +442,8 @@ impl Api {
                     "bot": found.bot().as_str(),
                     "project": found.project().map(|project| project.as_str()),
                     "session": found.session_id().as_str(),
+                    "unread": found.is_unread(),
+                    "unread_count": found.unread_count(),
                     "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
                     "cost": use_cases::cost(self.store(), bot.id().as_str(), thread)?
                         .map(cost_json),
@@ -536,9 +553,22 @@ impl Api {
                 Ok(Response::ok(&json!({
                     "entries": found.entries().iter().map(entry_json).collect::<Vec<_>>(),
                     "session": found.session_id().as_str(),
+                    "unread": found.is_unread(),
+                    "unread_count": found.unread_count(),
                     "cost": use_cases::cost(self.store(), bot.as_str(), thread)?.map(cost_json),
                     "asks": asks.iter().map(ask_json).collect::<Vec<_>>(),
                 })))
+            }
+            ("POST", ["projects", id, "threads", thread, "seen"]) => {
+                let bot = self.owner_in(id, thread)?;
+                let entry = seen_entry(&request.body)?;
+                let found = use_cases::mark_thread_seen(
+                    self.store(),
+                    bot.as_str(),
+                    thread,
+                    entry.as_deref(),
+                )?;
+                Ok(Response::ok(&seen_json(&found)))
             }
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
                 let text = field(&request.body, "text")?;
@@ -951,13 +981,21 @@ impl Api {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            use_cases::decline_ask(self.store(), &*self.engine, bot, thread, ask)?
+            use_cases::decline_ask(self.store(), &*self.engine, &*self.clock, bot, thread, ask)?
         } else {
             let answer = value
                 .get("answer")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("body must include \"answer\" or \"decline\""))?;
-            use_cases::answer_ask(self.store(), &*self.engine, bot, thread, ask, answer)?
+            use_cases::answer_ask(
+                self.store(),
+                &*self.engine,
+                &*self.clock,
+                bot,
+                thread,
+                ask,
+                answer,
+            )?
         };
         let proposals = self.store().proposals(&Id::parse(bot)?)?;
         if let Some(proposal) = proposals.iter().find(|proposal| {
@@ -1303,7 +1341,36 @@ fn thread_json(thread: &Thread) -> Value {
         "bot": thread.bot().as_str(),
         "project": thread.project().map(|project| project.as_str()),
         "session": thread.session_id().as_str(),
+        "unread": thread.is_unread(),
+        "unread_count": thread.unread_count(),
         "entries": thread.entries().iter().map(entry_json).collect::<Vec<_>>(),
+    })
+}
+
+/// The body a seen mark accepts: empty, or an object naming the last entry the
+/// window has shown.
+fn seen_entry(body: &str) -> Result<Option<String>, UseCaseError> {
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(body).map_err(|_| invalid("body must be JSON"))?;
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(map) => match map.get("entry") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(entry)) => Ok(Some(entry.clone())),
+            Some(_) => Err(invalid("\"entry\" must be a string")),
+        },
+        _ => Err(invalid("body must be a JSON object")),
+    }
+}
+
+fn seen_json(thread: &Thread) -> Value {
+    json!({
+        "id": thread.id().as_str(),
+        "seen": thread.seen(),
+        "unread": thread.is_unread(),
+        "unread_count": thread.unread_count(),
     })
 }
 
@@ -1332,6 +1399,8 @@ fn ask_json(ask: &Ask) -> Value {
         "options": ask.options(),
         "resolution": ask.resolution().as_str(),
         "answer": ask.resolution().answer(),
+        "answered_at": ask.answered_at().map(stamp_to_string),
+        "declined_at": ask.declined_at().map(stamp_to_string),
     })
 }
 
@@ -1374,6 +1443,8 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
         "charter_draft": proposal.charter(),
         "ask": proposal.ask().as_str(),
         "state": proposal.state().as_str(),
+        "bot": proposal.proposer().map(|bot| bot.as_str()),
+        "created_at": proposal.created().map(stamp_to_string),
         "evidence": proposal
             .evidence()
             .iter()
@@ -1692,6 +1763,8 @@ fn home_json(home: &use_cases::Home, state_root: &std::path::Path) -> Value {
                 "project": thread.project.as_ref().map(|project| project.as_str()),
                 "status": thread.status.as_str(),
                 "open_asks": thread.open_asks,
+                "unread": thread.unread.is_unread(),
+                "unread_count": thread.unread.unread_count,
                 "last": thread.last.as_ref().map(|(at, role, text)| json!({
                     "at": stamp_to_string(*at),
                     "role": match role {
@@ -1737,6 +1810,8 @@ fn live_thread_json(thread: &use_cases::LiveThread) -> Value {
         "bot": thread.bot.as_str(),
         "status": thread.status.as_str(),
         "open_asks": thread.open_asks,
+        "unread": thread.unread.is_unread(),
+        "unread_count": thread.unread.unread_count,
         "live": live_view_json(&thread.view),
         "works": thread.works.iter().map(live_view_json).collect::<Vec<_>>(),
     })

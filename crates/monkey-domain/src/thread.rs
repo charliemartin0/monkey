@@ -315,6 +315,10 @@ pub struct Thread {
     project: Option<Id>,
     session: SessionId,
     entries: Vec<Entry>,
+    /// How many trailing entries the person has seen: a journal cursor. `None`
+    /// is a thread read from storage before seen state was recorded; its
+    /// existing entries count as seen.
+    seen: Option<usize>,
 }
 
 impl Thread {
@@ -325,6 +329,7 @@ impl Thread {
             project,
             session,
             entries: Vec::new(),
+            seen: Some(0),
         }
     }
 
@@ -343,6 +348,7 @@ impl Thread {
             project,
             session,
             entries,
+            seen: None,
         }
     }
 
@@ -372,5 +378,132 @@ impl Thread {
     /// Adds one entry to the thread it belongs to.
     pub fn record(&mut self, entry: Entry) {
         self.entries.push(entry);
+    }
+
+    /// The journal cursor: how many entries the person has seen, when known.
+    pub fn seen(&self) -> Option<usize> {
+        self.seen
+    }
+
+    /// Rebuilds the cursor read from storage. A cursor past the journal is
+    /// clamped to what the thread holds.
+    pub fn with_seen(mut self, seen: Option<usize>) -> Thread {
+        self.seen = seen.map(|seen| seen.min(self.entries.len()));
+        self
+    }
+
+    /// How many entries have landed since the person last saw this thread.
+    pub fn unread_count(&self) -> usize {
+        match self.seen {
+            Some(seen) => self.entries.len().saturating_sub(seen),
+            None => 0,
+        }
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.unread_count() > 0
+    }
+
+    /// Moves the journal cursor through the named entry, or through the whole
+    /// journal when none is named. The cursor never moves backwards.
+    pub fn mark_seen(&mut self, entry: Option<&Id>) -> Result<(), DomainError> {
+        let through = match entry {
+            Some(entry) => self
+                .entries
+                .iter()
+                .position(|known| known.id() == entry)
+                .map(|index| index + 1)
+                .ok_or_else(|| {
+                    DomainError::invalid(format!("entry {entry} is not in this thread"))
+                })?,
+            None => self.entries.len(),
+        };
+        self.advance_seen(through);
+        Ok(())
+    }
+
+    /// Advances the cursor to at least `seen` entries, clamped to the journal
+    /// and never moving backwards.
+    pub fn advance_seen(&mut self, seen: usize) {
+        let seen = seen.min(self.entries.len());
+        self.seen = Some(self.seen.unwrap_or(0).max(seen));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread_with_entries() -> (Thread, Id, Id) {
+        let bot = Id::parse("bot1").unwrap();
+        let mut thread = Thread::start(
+            Id::parse("t1").unwrap(),
+            bot,
+            None,
+            SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e431").unwrap(),
+        );
+        let first = Entry::new(
+            Id::parse("e1").unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            "hello",
+        )
+        .unwrap();
+        let second = Entry::new(
+            Id::parse("e2").unwrap(),
+            Timestamp::from_millis(2),
+            Role::Captain,
+            "hi",
+        )
+        .unwrap();
+        let first_id = first.id().clone();
+        let second_id = second.id().clone();
+        thread.record(first);
+        thread.record(second);
+        (thread, first_id, second_id)
+    }
+
+    #[test]
+    fn a_new_thread_reads_every_entry_as_unread() {
+        let (thread, _, second) = thread_with_entries();
+        assert_eq!(thread.seen(), Some(0));
+        assert_eq!(thread.unread_count(), 2);
+        assert!(thread.is_unread());
+        let mut thread = thread;
+        thread.mark_seen(Some(&second)).unwrap();
+        assert_eq!(thread.seen(), Some(2));
+        assert_eq!(thread.unread_count(), 0);
+        assert!(!thread.is_unread());
+    }
+
+    #[test]
+    fn the_cursor_stops_at_a_named_entry_and_never_moves_back() {
+        let (mut thread, first, _) = thread_with_entries();
+        thread.mark_seen(Some(&first)).unwrap();
+        assert_eq!(thread.seen(), Some(1));
+        assert_eq!(thread.unread_count(), 1);
+        thread.mark_seen(None).unwrap();
+        assert_eq!(thread.seen(), Some(2));
+        thread.mark_seen(Some(&first)).unwrap();
+        assert_eq!(thread.seen(), Some(2), "an old mark does not unread entries");
+        let stray = Id::parse("nope").unwrap();
+        assert!(thread.mark_seen(Some(&stray)).is_err());
+    }
+
+    #[test]
+    fn a_restored_thread_without_a_cursor_reads_none_unread() {
+        let (thread, _, _) = thread_with_entries();
+        let restored = Thread::restore(
+            thread.id().clone(),
+            thread.bot().clone(),
+            None,
+            thread.session_id().clone(),
+            thread.entries().to_vec(),
+        );
+        assert_eq!(restored.seen(), None);
+        assert_eq!(restored.unread_count(), 0);
+        assert!(!restored.is_unread());
+        assert_eq!(restored.clone().with_seen(Some(99)).seen(), Some(2));
+        assert_eq!(restored.with_seen(Some(1)).unread_count(), 1);
     }
 }

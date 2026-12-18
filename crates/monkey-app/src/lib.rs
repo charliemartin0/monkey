@@ -45,5 +45,5 @@ pub use ports::{
     OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck, PullChecks, PullComment,
     PullCommentItem, PullComments, PullError, PullOverview, PullReader, PullSnapshot, PullView, Root,
     RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef,
-    Tunables, UseCaseError,
+    ThreadUnread, Tunables, UseCaseError,
 };

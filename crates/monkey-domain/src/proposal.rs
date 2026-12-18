@@ -83,6 +83,8 @@ pub struct Proposal {
     name: String,
     ask: Id,
     state: ProposalState,
+    proposer: Option<Id>,
+    created: Option<Timestamp>,
 }
 
 impl Proposal {
@@ -116,6 +118,8 @@ impl Proposal {
             charter,
             ask,
             state: ProposalState::Open,
+            proposer: None,
+            created: None,
         })
     }
 
@@ -174,6 +178,28 @@ impl Proposal {
 
     pub fn state(&self) -> ProposalState {
         self.state
+    }
+
+    /// The bot that raised the proposal. Old proposal files get the bot whose
+    /// folder holds them.
+    pub fn proposer(&self) -> Option<&Id> {
+        self.proposer.as_ref()
+    }
+
+    pub fn with_proposer(mut self, bot: Id) -> Proposal {
+        self.proposer = Some(bot);
+        self
+    }
+
+    /// When the proposal was raised. `None` for rows written before proposals
+    /// carried a creation time.
+    pub fn created(&self) -> Option<Timestamp> {
+        self.created
+    }
+
+    pub fn with_created(mut self, at: Timestamp) -> Proposal {
+        self.created = Some(at);
+        self
     }
 
     pub fn resolve(&mut self, state: ProposalState) -> Result<(), DomainError> {
