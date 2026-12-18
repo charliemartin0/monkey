@@ -449,3 +449,121 @@ fn a_missing_binary_is_a_typed_unavailable_start() {
         "{error:?}"
     );
 }
+
+#[test]
+fn evidence_is_carried_from_the_result_and_traversal_is_refused() {
+    use monkey_domain::{EvidenceContent, EvidenceKind};
+
+    let repo_dir = TempDir::new().unwrap();
+    repo(&repo_dir.path().join("project"));
+    let project_dir = repo_dir.path().join("project");
+    let typed = json!({
+        "summary": "Updated the view",
+        "evidence": [
+            {"kind": "image_before", "label": "Before", "path": "monkey-evidence/before.png"},
+            {"kind": "diagram_after", "label": "After", "content": "flowchart LR\n  a --> b"},
+            {"kind": "proof_before", "label": "Failing input", "content": "x -> error"}
+        ]
+    });
+    let result_text = typed.to_string();
+    let fake = FakeClaude::new(json!({
+        "exit_after_turn": true,
+        "turns": [{
+            "touch": "monkey-evidence/before.png",
+            "touch_content": "png-before",
+            "events": [
+                init_event(),
+                {"type": "result", "subtype": "success", "is_error": false,
+                 "result": result_text,
+                 "structured_output": typed,
+                 "session_id": "11111111-1111-4111-8111-111111111111", "total_cost_usd": 0.01}
+            ]
+        }]
+    }));
+    let state = TempDir::new().unwrap();
+    let (run, _bot, _project, _dispatch) = start(&fake, state.path(), &project_dir);
+    let events = collect(run.as_ref());
+    let settled = events
+        .iter()
+        .find_map(|event| match event {
+            DispatchEvent::Settled { result, branch, .. } => {
+                Some((result.clone(), branch.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Settled: {events:?}"));
+    let (result, branch) = settled;
+    let evidence = result.evidence();
+    assert_eq!(evidence.len(), 3);
+    assert_eq!(evidence[0].kind(), EvidenceKind::ImageBefore);
+    assert_eq!(evidence[0].label(), "Before");
+    assert_eq!(
+        evidence[0].content(),
+        &EvidenceContent::File("monkey-evidence/before.png".into())
+    );
+    assert_eq!(evidence[1].kind(), EvidenceKind::DiagramAfter);
+    assert_eq!(evidence[2].kind(), EvidenceKind::ProofBefore);
+    let branch = branch.expect("branch");
+    assert_eq!(
+        git(&project_dir, &["show", &format!("{branch}:monkey-evidence/before.png")]),
+        "png-before"
+    );
+    let invocation = fake
+        .records()
+        .into_iter()
+        .find(|record| record.get("cwd").is_some())
+        .unwrap();
+    let schema = invocation["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let schema_arg = schema
+        .windows(2)
+        .find(|pair| pair[0] == "--json-schema")
+        .map(|pair| pair[1])
+        .unwrap();
+    assert!(schema_arg.contains("image_before"), "{schema_arg}");
+    assert!(schema_arg.contains("diagram_after"), "{schema_arg}");
+    let prompt = fake
+        .records()
+        .into_iter()
+        .find(|record| record.get("stdin").is_some())
+        .unwrap();
+    let text = prompt["stdin"]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("monkey-evidence/"), "{text}");
+    assert!(text.contains("diagram_before"), "{text}");
+    assert!(text.contains("proof_after"), "{text}");
+
+    let bad_typed = json!({
+        "summary": "x",
+        "evidence": [{"kind": "image_before", "label": "x", "path": "../secret.png"}]
+    });
+    let bad_text = bad_typed.to_string();
+    let bad = FakeClaude::new(json!({
+        "exit_after_turn": true,
+        "turns": [{
+            "events": [
+                init_event(),
+                {"type": "result", "subtype": "success", "is_error": false,
+                 "result": bad_text, "structured_output": bad_typed,
+                 "session_id": "11111111-1111-4111-8111-111111111111"}
+            ]
+        }]
+    }));
+    let repo2 = TempDir::new().unwrap();
+    repo(&repo2.path().join("project"));
+    let project2 = repo2.path().join("project");
+    let state2 = TempDir::new().unwrap();
+    let (run, _bot, _project, _dispatch) = start(&bad, state2.path(), &project2);
+    let events = collect(run.as_ref());
+    match events.last() {
+        Some(DispatchEvent::Failed { reason }) => {
+            assert!(reason.contains("state root"), "{reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}

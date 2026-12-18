@@ -267,7 +267,7 @@ are tested against fake CLI scripts over stdio, not against real vendor binaries
 **Decision.** External agents — Capy or any MCP client — drive Monkey through its
 tools, not by describing what Monkey would do. `monkeyd mcp` is the stdio Model
 Context Protocol server for that: a thin typed adapter over the same daemon socket
-the CLI talks to, with 41 tools by noun (projects, issues, bots, dispatches, pull
+the CLI talks to, with 42 tools by noun (projects, issues, bots, dispatches, pull
 requests, asks, routines, read-only plans, home). The point is real workflows exercised end to
 end: create or open a project, file an issue, dispatch it, follow its progress, read
 the typed result and the journal in the bot's thread, review files and diff, and
@@ -316,7 +316,7 @@ Built and verified against `main`:
   worktrees on `monkey/dispatch-<id>` with the terminal result contract and
   changed+report fallback, git-derived `changed`, and report artifacts. Tested
   against fake CLI scripts, not a live vendor binary; omp remains the default.
-- `monkeyd mcp`: stdio MCP server with 41 typed tools over the daemon socket
+- `monkeyd mcp`: stdio MCP server with 42 typed tools over the daemon socket
   (projects, issues, bots, dispatches, pull requests, asks, routines, read-only plans, home), no
   state/port/token, typed errors including `daemon_not_running`, and honest
   withholdings for config, lifecycle, bot creation, `AGENTS.md` and plan writes.

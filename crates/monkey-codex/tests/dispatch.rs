@@ -400,3 +400,96 @@ fn steering_is_a_typed_refusal_and_cancel_stops_the_worker() {
     }
     assert!(cancelled, "cancel arrives through next()");
 }
+
+#[test]
+fn evidence_is_carried_from_the_result_and_traversal_is_refused() {
+    use monkey_domain::{EvidenceContent, EvidenceKind};
+
+    let repo_dir = TempDir::new().unwrap();
+    repo(&repo_dir.path().join("project"));
+    let project_dir = repo_dir.path().join("project");
+    let typed = json!({
+        "summary": "Updated the view",
+        "evidence": [
+            {"kind": "image_before", "label": "Before", "path": "monkey-evidence/before.png"},
+            {"kind": "diagram_after", "label": "After", "content": "flowchart LR\n  a --> b"},
+            {"kind": "proof_before", "label": "Failing input", "content": "x -> error"}
+        ]
+    });
+    let result_json = typed.to_string();
+    let fake = FakeCodex::new(json!({
+        "runs": [{
+            "touch": "monkey-evidence/before.png",
+            "touch_content": "png-before",
+            "events": [
+                {"type":"thread.started","thread_id":THREAD_ID},
+                {"type":"turn.started"},
+                {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text": result_json}},
+                {"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":50}}
+            ]
+        }]
+    }));
+    let state = TempDir::new().unwrap();
+    let (run, _bot, _project, _dispatch) = start(&fake, state.path(), &project_dir);
+    let events = collect(run.as_ref());
+    let settled = events
+        .iter()
+        .find_map(|event| match event {
+            DispatchEvent::Settled { result, branch, .. } => {
+                Some((result.clone(), branch.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Settled: {events:?}"));
+    let (result, branch) = settled;
+    let evidence = result.evidence();
+    assert_eq!(evidence.len(), 3);
+    assert_eq!(evidence[0].kind(), EvidenceKind::ImageBefore);
+    assert_eq!(
+        evidence[0].content(),
+        &EvidenceContent::File("monkey-evidence/before.png".into())
+    );
+    assert_eq!(evidence[1].kind(), EvidenceKind::DiagramAfter);
+    assert_eq!(evidence[2].kind(), EvidenceKind::ProofBefore);
+    let branch = branch.expect("branch");
+    assert_eq!(
+        git(&project_dir, &["show", &format!("{branch}:monkey-evidence/before.png")]),
+        "png-before"
+    );
+    let invocation = fake.invocations().into_iter().next().unwrap();
+    let schema = invocation["schema"].as_str().unwrap();
+    assert!(schema.contains("image_before"), "{schema}");
+    assert!(schema.contains("proof_after"), "{schema}");
+    let prompt = invocation["stdin"].as_str().unwrap();
+    assert!(prompt.contains("monkey-evidence/"), "{prompt}");
+    assert!(prompt.contains("diagram_before"), "{prompt}");
+    assert!(prompt.contains("proof_after"), "{prompt}");
+
+    let bad_typed = json!({
+        "summary": "x",
+        "evidence": [{"kind": "image_before", "label": "x", "path": "../secret.png"}]
+    });
+    let bad_text = bad_typed.to_string();
+    let bad = FakeCodex::new(json!({
+        "runs": [{
+            "events": [
+                {"type":"thread.started","thread_id":THREAD_ID},
+                {"type":"turn.started"},
+                {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text": bad_text}},
+                {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+            ]
+        }]
+    }));
+    let repo2 = TempDir::new().unwrap();
+    repo(&repo2.path().join("project"));
+    let project2 = repo2.path().join("project");
+    let state2 = TempDir::new().unwrap();
+    let (run, _bot, _project, _dispatch) = start(&bad, state2.path(), &project2);
+    let events = collect(run.as_ref());
+    match events.last() {
+        Some(DispatchEvent::Failed { reason }) => {
+            assert!(reason.contains("state root"), "{reason}");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
