@@ -114,7 +114,7 @@ plan.
 
 | tool | arguments | what it does |
 |---|---|---|
-| `dispatches_file` | `bot*`, `project*`, `instruction*`, `thread`, `issue` | File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person; questions it yields become asks once it settles. If `issue` is given it is assigned to the executing bot and moved to `in_progress`. Returns the dispatch as it starts. |
+| `dispatches_file` | `bot*`, `project*`, `instruction*`, `thread`, `issue` | File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person: questions in its typed result report through the handing thread when `thread` is given; without one the daemon mirrors the settled report into the parent bot's thread, the parent answers first, and only a question the parent cannot answer escalates to the person as an ask. If `issue` is given it is assigned to the executing bot and moved to `in_progress`. Returns the dispatch as it starts. |
 | `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `issue_qualified_id`, `pull`, `applied`. Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
 | `dispatches_list` | `project`, `bot`, `thread`, `state` | List dispatches, newest first, filtered by any of the four. |
 | `dispatches_steer` | `dispatch*`, `text*` | Send a message to a running dispatch without stopping it. |
@@ -249,8 +249,8 @@ the JSON object inside the line) and the next line is the response.
    ```
 
 8. **Open an ask and answer it.** A bot opens an ask (for example a bot
-   proposal from the root bot's thread, or a question a dispatch yielded that
-   became an ask in the bot's thread). An external agent can also open one on
+   proposal from the root bot's thread, or a dispatch question the parent could
+   not answer that escalated as an ask in the root thread). An external agent can also open one on
    the person's behalf by saying something in a bot's thread; here is the
    proposal path:
 
