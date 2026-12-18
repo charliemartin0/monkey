@@ -2427,9 +2427,79 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
     }
 }
 
-/// The command palette, open over the conversation.
+/// The command palette, open over the conversation with the Home entry selected.
 pub fn palette_scene(state: &mut State) {
     state.open_palette();
+    let projects = state.palette_projects();
+    let selected = state
+        .palette
+        .as_ref()
+        .and_then(|palette| {
+            palette
+                .items(&state.snapshot.captains, &projects, state.places())
+                .iter()
+                .position(|command| command.label == "Home")
+        });
+    if let (Some(selected), Some(palette)) = (selected, state.palette.as_mut()) {
+        palette.selected = selected;
+    }
+}
+
+/// The slash suggestion list while the command word is typed in a project conversation.
+pub fn slash_suggestions_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "worst-thread".to_string();
+    state.rail_open = false;
+    state.issues_open = false;
+    state.draft = rune::TextEdit::new("/");
+}
+
+/// The mention suggestion list while the person types `@` in a conversation.
+pub fn mention_suggestions_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "worst-thread".to_string();
+    state.rail_open = false;
+    state.issues_open = false;
+    state.draft = rune::TextEdit::new("@");
+}
+
+/// The typed refusal a `/dispatch` gets in a conversation with no project: the words sit in
+/// the composer and the draft is preserved, nothing sent.
+pub fn dispatch_refusal_scene(state: &mut State) {
+    state.page = Page::Thread;
+    state.thread = "monkey-thread".to_string();
+    state.rail_open = false;
+    state.issues_open = false;
+    let thread = ThreadView {
+        id: "monkey-thread".into(),
+        title: "Review the queue worker before release".into(),
+        entries: vec![
+            EntryView {
+                id: "person".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text(
+                    "Review the queue worker before release.".into(),
+                )],
+            },
+            EntryView {
+                id: "turn".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text(
+                    "The retry loop has no ceiling yet; a project dispatch can tighten it."
+                        .into(),
+                )],
+            },
+        ],
+        live: LiveView::default(),
+    };
+    state.snapshot.captains.push(CaptainView {
+        id: "monkey".into(),
+        name: "monkey".into(),
+        turn: TurnState::Idle,
+        threads: vec![thread],
+    });
+    state.draft = rune::TextEdit::new("/dispatch tighten the retry backoff");
+    state.submit();
 }
 
 

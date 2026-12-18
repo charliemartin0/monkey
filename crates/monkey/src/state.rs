@@ -1328,7 +1328,11 @@ pub enum PaletteAction {
     Settings,
     ToggleRail,
     TogglePlan,
+    Home,
     Talk(String),
+    Issues(String),
+    FileIssue(String),
+    Dispatch(String),
 }
 
 /// One row of the palette.
@@ -1342,6 +1346,11 @@ impl PaletteCommand {
     /// A captain, rather than one of the window's own places.
     pub fn is_talk(&self) -> bool {
         matches!(self.action, PaletteAction::Talk(_))
+    }
+
+    /// One of the two prefilled actions: file an issue, or start a dispatch.
+    pub fn is_action(&self) -> bool {
+        matches!(self.action, PaletteAction::FileIssue(_) | PaletteAction::Dispatch(_))
     }
 }
 
@@ -1373,8 +1382,13 @@ impl Places {
     }
 }
 
-/// The palette's commands: the window's places, then a captain each, in arrival order.
-pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
+/// The palette's commands: the window's places, then a captain each in arrival order, then
+/// each project's navigation and the two prefilled actions.
+pub fn commands(
+    captains: &[CaptainView],
+    projects: &[(String, String)],
+    places: Places,
+) -> Vec<PaletteCommand> {
     let mut commands = vec![
         PaletteCommand {
             action: PaletteAction::Settings,
@@ -1384,19 +1398,40 @@ pub fn commands(captains: &[CaptainView], places: Places) -> Vec<PaletteCommand>
             action: PaletteAction::ToggleRail,
             label: places.rail_label(),
         },
+        PaletteCommand {
+            action: PaletteAction::Home,
+            label: "Home".to_string(),
+        },
     ];
     commands.extend(captains.iter().map(|captain| PaletteCommand {
         action: PaletteAction::Talk(captain.id.clone()),
         label: format!("Talk to {}", captain.name),
+    }));
+    commands.extend(projects.iter().map(|(id, name)| PaletteCommand {
+        action: PaletteAction::Issues(id.clone()),
+        label: format!("Issues in {name}"),
+    }));
+    commands.extend(projects.iter().map(|(id, name)| PaletteCommand {
+        action: PaletteAction::FileIssue(id.clone()),
+        label: format!("File issue in {name}"),
+    }));
+    commands.extend(projects.iter().map(|(id, name)| PaletteCommand {
+        action: PaletteAction::Dispatch(id.clone()),
+        label: format!("Dispatch in {name}"),
     }));
     commands
 }
 
 /// The commands whose label holds what was typed, in palette order. A command that is not
 /// matched is not in the list.
-pub fn matching(query: &str, captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
+pub fn matching(
+    query: &str,
+    captains: &[CaptainView],
+    projects: &[(String, String)],
+    places: Places,
+) -> Vec<PaletteCommand> {
     let query = query.trim().to_lowercase();
-    commands(captains, places)
+    commands(captains, projects, places)
         .into_iter()
         .filter(|command| query.is_empty() || command.label.to_lowercase().contains(&query))
         .collect()
@@ -1418,9 +1453,86 @@ impl Palette {
     }
 
     /// The rows to draw, and which of them is selected after the query changed.
-    pub fn items(&self, captains: &[CaptainView], places: Places) -> Vec<PaletteCommand> {
-        matching(&self.query.text, captains, places)
+    pub fn items(
+        &self,
+        captains: &[CaptainView],
+        projects: &[(String, String)],
+        places: Places,
+    ) -> Vec<PaletteCommand> {
+        matching(&self.query.text, captains, projects, places)
     }
+}
+
+/// The bot the composer is addressing, with the conversation and project it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerTarget {
+    pub bot: String,
+    pub name: String,
+    pub thread: Option<String>,
+    pub project: Option<String>,
+}
+
+/// The issue compose a palette action opens: a small form in the issues pane, prefilled
+/// from the conversation that asked for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueCompose {
+    pub project: String,
+    pub bot: Option<String>,
+    pub title: TextEdit,
+    pub body: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// The one quiet suggestion list for slash commands: exactly these two verbs, filtered as
+/// the command word is typed.
+pub const SLASH_COMMANDS: [(&str, &str); 2] = [
+    ("/dispatch", "send a dispatch to this bot"),
+    ("/issue", "file an issue with this bot"),
+];
+
+/// The slash suggestions for the current draft. Only a draft that starts with a command
+/// word and has not yet moved on to its arguments offers a list; anything else is literal.
+pub fn slash_suggestions(text: &str) -> Vec<(&'static str, &'static str)> {
+    let trimmed = text.trim_start();
+    let Some(token) = trimmed.split_whitespace().next() else {
+        return Vec::new();
+    };
+    if !token.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let typed = token.to_lowercase();
+    SLASH_COMMANDS
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(&typed))
+        .collect()
+}
+
+/// One bot a mention can address. The window only offers names from the bots read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionSuggestion {
+    pub id: String,
+    pub name: String,
+}
+
+/// The fragment after an active `@`, when the person is still typing that mention: the last
+/// `@` at the start of the text or after whitespace, with no whitespace after it.
+pub fn active_mention(text: &str) -> Option<&str> {
+    let at = text.rfind('@')?;
+    if at > 0 && !text[..at].chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let fragment = &text[at + 1..];
+    (!fragment.chars().any(char::is_whitespace)).then_some(fragment)
+}
+
+/// Replaces the active mention fragment with `@name`, leaving the rest of the draft as it was.
+pub fn insert_mention(text: &str, name: &str) -> String {
+    let Some(at) = text.rfind('@') else {
+        return format!("{text}@{name} ");
+    };
+    let before = &text[..at];
+    format!("{before}@{name} ")
 }
 
 /// Everything the window needs from the daemon.
@@ -1445,6 +1557,26 @@ pub trait Backend: Send + Sync {
     }
     fn create_project(&self, _repo: Option<&str>, _folder: Option<&str>) -> Result<String, String> {
         Err("Adding a project is unavailable".into())
+    }
+    /// `POST /dispatches`: one piece of background work for a bot in a project.
+    fn dispatch(
+        &self,
+        _bot: &str,
+        _project: &str,
+        _instruction: &str,
+        _thread: Option<&str>,
+    ) -> Result<(), String> {
+        Err("Dispatching is unavailable".into())
+    }
+    /// `POST /projects/:id/issues`: file an issue through the project's route.
+    fn file_issue(
+        &self,
+        _project: &str,
+        _bot: Option<&str>,
+        _title: &str,
+        _description: &str,
+    ) -> Result<IssueView, String> {
+        Err("Filing an issue is unavailable".into())
     }
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
@@ -1692,9 +1824,31 @@ impl Snapshot {
 }
 
 enum Command {
-    Send(String),
+    Send {
+        text: String,
+        restore: (String, String),
+    },
     CreateProject(Option<String>, Option<String>),
-    SendToBot(String, Option<String>, String),
+    SendToBot {
+        bot: String,
+        thread: Option<String>,
+        text: String,
+        restore: (String, String),
+    },
+    Dispatch {
+        bot: String,
+        project: String,
+        instruction: String,
+        thread: Option<String>,
+        restore: (String, String),
+    },
+    FileIssue {
+        project: String,
+        bot: Option<String>,
+        title: String,
+        description: String,
+        restore: Option<(String, String)>,
+    },
     Refresh,
     SetStatus(String, String),
     AnswerAsk(String, Option<String>, bool),
@@ -1716,9 +1870,25 @@ pub enum Message {
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
-    Failed { error: String, of_command: bool, ask: Option<String> },
+    Failed {
+        error: String,
+        of_command: bool,
+        ask: Option<String>,
+        restore: Option<(String, String)>,
+    },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
+    /// A slash dispatch the person asked for, answered in the daemon's own words.
+    DispatchFiled {
+        result: Result<(), String>,
+        restore: (String, String),
+    },
+    /// An issue filed from the compose or a slash command. The route's issue is the answer.
+    IssueFiled {
+        project: String,
+        result: Result<IssueView, String>,
+        restore: Option<(String, String)>,
+    },
     /// A landing the person asked for. The dispatch is the answer; nothing is polled.
     Landed {
         id: String,
@@ -1815,16 +1985,65 @@ impl Link {
         let _ = self.commands.send(Command::Refresh);
     }
 
-    pub fn send(&self, text: String) {
-        let _ = self.commands.send(Command::Send(text));
+    pub fn send(&self, text: String, restore: (String, String)) {
+        let _ = self.commands.send(Command::Send { text, restore });
     }
 
     pub fn create_project(&self, repo: Option<String>, folder: Option<String>) {
         let _ = self.commands.send(Command::CreateProject(repo, folder));
     }
 
-    pub fn send_to_bot(&self, bot: String, thread: Option<String>, text: String) {
-        let _ = self.commands.send(Command::SendToBot(bot, thread, text));
+    pub fn send_to_bot(
+        &self,
+        bot: String,
+        thread: Option<String>,
+        text: String,
+        restore: (String, String),
+    ) {
+        let _ = self.commands.send(Command::SendToBot {
+            bot,
+            thread,
+            text,
+            restore,
+        });
+    }
+
+    /// Sends one slash dispatch. The restore pair is where its draft waits if the daemon
+    /// refuses, so a failure never loses what the person wrote.
+    pub fn dispatch(
+        &self,
+        bot: String,
+        project: String,
+        instruction: String,
+        thread: Option<String>,
+        restore: (String, String),
+    ) {
+        let _ = self.commands.send(Command::Dispatch {
+            bot,
+            project,
+            instruction,
+            thread,
+            restore,
+        });
+    }
+
+    /// Files one issue through the project's route. A slash command passes its draft to
+    /// restore on refusal; the compose form keeps its own draft in state.
+    pub fn file_issue(
+        &self,
+        project: String,
+        bot: Option<String>,
+        title: String,
+        description: String,
+        restore: Option<(String, String)>,
+    ) {
+        let _ = self.commands.send(Command::FileIssue {
+            project,
+            bot,
+            title,
+            description,
+            restore,
+        });
     }
 
     pub fn set_status(&self, issue: String, status: String) {
@@ -1944,9 +2163,11 @@ impl Link {
                         None
                     }
                     Ok(
-                        offloaded @ (Command::Send(_)
+                        offloaded @ (Command::Send { .. }
                         | Command::CreateProject(..)
-                        | Command::SendToBot(..)
+                        | Command::SendToBot { .. }
+                        | Command::Dispatch { .. }
+                        | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
                         | Command::ToolOutput(_)
                         | Command::BotToolOutput(..)
@@ -2191,10 +2412,59 @@ fn offload(
             let _ = commands.send(Command::Refresh);
             return;
         }
+        if let Command::Dispatch {
+            bot,
+            project,
+            instruction,
+            thread,
+            restore,
+        } = &command
+        {
+            let result = backend.dispatch(bot, project, instruction, thread.as_deref());
+            inbox.lock().expect("inbox lock").push_back(Message::DispatchFiled {
+                result,
+                restore: restore.clone(),
+            });
+            if let Some(waker) = wake.lock().expect("wake lock").as_ref() { waker(); }
+            let _ = commands.send(Command::Refresh);
+            return;
+        }
+        if let Command::FileIssue {
+            project,
+            bot,
+            title,
+            description,
+            restore,
+        } = &command
+        {
+            let result = backend.file_issue(project, bot.as_deref(), title, description);
+            inbox.lock().expect("inbox lock").push_back(Message::IssueFiled {
+                project: project.clone(),
+                result,
+                restore: restore.clone(),
+            });
+            if let Some(waker) = wake.lock().expect("wake lock").as_ref() { waker(); }
+            let _ = commands.send(Command::Refresh);
+            return;
+        }
         let mut failed_ask = None;
+        let mut restore = None;
         let result = match command {
-            Command::Send(text) => backend.send(&text).map(|()| None),
-            Command::SendToBot(bot, thread, text) => backend.send_to_bot(&bot, thread.as_deref(), &text).map(|()| None),
+            Command::Send { text, restore: where_to } => {
+                restore = Some(where_to);
+                backend.send(&text).map(|()| None)
+            }
+            Command::SendToBot {
+                bot,
+                thread,
+                text,
+                restore: where_to,
+            } => {
+                restore = Some(where_to);
+                backend
+                    .send_to_bot(&bot, thread.as_deref(), &text)
+                    .map(|()| None)
+            }
             Command::AnswerAsk(ask, answer, decline) => {
                 let result = backend.answer_ask(&ask, answer.as_deref(), decline);
                 if result.is_err() {
@@ -2216,6 +2486,7 @@ fn offload(
                 error,
                 of_command: true,
                 ask: failed_ask,
+                restore,
             }),
         };
         if let Some(message) = message {
@@ -2239,6 +2510,7 @@ fn branch(
             error,
             of_command: true,
             ask: None,
+            restore: None,
         }),
     }
 }
@@ -2424,6 +2696,7 @@ fn read(backend: &dyn Backend) -> Option<Message> {
             error,
             of_command: false,
             ask: None,
+            restore: None,
         },
     })
 }
@@ -2777,6 +3050,8 @@ pub struct State {
     pub setup_from: Option<(Page, String)>,
     /// The palette, when it is open over the page.
     pub palette: Option<Palette>,
+    /// The issue compose, when the issues pane is filing a new issue.
+    pub issue_compose: Option<IssueCompose>,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
     /// The thread on screen, and the captains whose threads are showing in the rail.
@@ -2972,6 +3247,7 @@ impl State {
             engine_settings: crate::engine_settings::Editor::default(),
             setup_from: None,
             palette: None,
+            issue_compose: None,
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
@@ -5185,10 +5461,18 @@ impl State {
                 };
                 changed || had_error || expired || diff_changed
             }
-            Some(Message::Failed { error, of_command, ask }) => {
+            Some(Message::Failed {
+                error,
+                of_command,
+                ask,
+                restore,
+            }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
                 if of_command {
                     self.awaiting_root_thread = false;
+                }
+                if let Some((key, text)) = restore {
+                    self.restore_draft(&key, text);
                 }
                 if let Some(ask) = ask {
                     self.ask_failures.insert(ask, error.clone());
@@ -5196,6 +5480,58 @@ impl State {
                 self.error = Some(error);
                 self.error_of_command = of_command;
                 changed || expired
+            }
+            Some(Message::DispatchFiled { result, restore }) => {
+                if let Err(error) = result {
+                    self.restore_draft(&restore.0, restore.1);
+                    self.error = Some(error);
+                    self.error_of_command = true;
+                }
+                true
+            }
+            Some(Message::IssueFiled {
+                project,
+                result,
+                restore,
+            }) => {
+                match result {
+                    Ok(issue) => {
+                        self.issue_compose = None;
+                        let here = self
+                            .snapshot
+                            .project
+                            .as_ref()
+                            .is_none_or(|current| current.id == project);
+                        if here {
+                            if let Some(existing) = self
+                                .snapshot
+                                .issues
+                                .iter_mut()
+                                .find(|known| known.id == issue.id)
+                            {
+                                *existing = issue.clone();
+                            } else {
+                                self.snapshot.issues.push(issue.clone());
+                            }
+                            self.dismiss_error();
+                            self.show_issue(&issue.id);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some((key, text)) = restore {
+                            self.restore_draft(&key, text);
+                            self.error = Some(error);
+                            self.error_of_command = true;
+                        } else if let Some(compose) = self.issue_compose.as_mut() {
+                            compose.busy = false;
+                            compose.error = Some(error);
+                        } else {
+                            self.error = Some(error);
+                            self.error_of_command = true;
+                        }
+                    }
+                }
+                true
             }
             // One live call's whole output, asked for by a person opening its tail. A call
             // whose turn settled answers so: the store's own tool row is the output then,
@@ -5273,6 +5609,9 @@ impl State {
         if text.is_empty() {
             return;
         }
+        if self.submit_slash(&text) {
+            return;
+        }
         let target = if matches!(self.page, Page::Home | Page::Triage) {
             self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)
                 .map(|bot| (bot.id.clone(), bot.thread.clone()))
@@ -5299,6 +5638,7 @@ impl State {
         if turn_state == Some(TurnState::Working) && !self.can_steer_mid_turn() {
             return;
         }
+        let restore = (self.conversation_key(), self.draft.text.clone());
         self.draft = TextEdit::default();
         self.dismiss_error();
         if self.scripted {
@@ -5316,9 +5656,82 @@ impl State {
                 self.awaiting_root_thread = true;
                 self.goto(Page::Thread);
             }
-            self.link.send_to_bot(bot, thread, text);
+            self.link.send_to_bot(bot, thread, text, restore);
         } else {
-            self.link.send(text);
+            self.link.send(text, restore);
+        }
+    }
+
+    /// Handles the two slash verbs in a bot conversation. Unknown slash text returns false
+    /// and is sent as an ordinary line; a spoken refusal returns true and sends nothing.
+    fn submit_slash(&mut self, text: &str) -> bool {
+        let (word, rest) = match text.split_once(|c: char| c.is_whitespace()) {
+            Some((word, rest)) => (word, rest.trim()),
+            None => (text, ""),
+        };
+        if word != "/dispatch" && word != "/issue" {
+            return false;
+        }
+        let Some(target) = self.composer_target() else {
+            return false;
+        };
+        let Some(project) = target.project.clone() else {
+            let refusal = if word == "/dispatch" {
+                "No project in this conversation: add a project or switch to a project bot to dispatch."
+            } else {
+                "No project in this conversation: add a project or switch to a project bot to file an issue."
+            };
+            self.refuse_in_composer(refusal);
+            return true;
+        };
+        if rest.is_empty() {
+            let refusal = if word == "/dispatch" {
+                "Write an instruction after /dispatch."
+            } else {
+                "Write a title after /issue."
+            };
+            self.refuse_in_composer(refusal);
+            return true;
+        }
+        let restore = (self.conversation_key(), self.draft.text.clone());
+        self.draft = TextEdit::default();
+        self.dismiss_error();
+        if word == "/dispatch" {
+            self.link
+                .dispatch(target.bot, project, rest.to_string(), target.thread, restore);
+        } else {
+            self.link.file_issue(
+                project,
+                Some(target.bot),
+                rest.to_string(),
+                String::new(),
+                Some(restore),
+            );
+        }
+        true
+    }
+
+    /// A typed refusal belongs in the composer, with the draft left where it was.
+    fn refuse_in_composer(&mut self, words: &str) {
+        self.error = Some(words.to_string());
+        self.error_of_command = true;
+    }
+
+    /// Puts a refused draft back where it was typed, if the person has not already written
+    /// over it. A conversation that is no longer on screen keeps it for when it returns.
+    fn restore_draft(&mut self, key: &str, text: String) {
+        if self.conversation_key() == key {
+            if self.draft.text.is_empty() {
+                self.draft = TextEdit::new(text);
+            }
+        } else {
+            let held = self
+                .conversation_drafts
+                .entry(key.to_string())
+                .or_insert_with(|| TextEdit::new(text.clone()));
+            if held.text.is_empty() {
+                *held = TextEdit::new(text);
+            }
         }
     }
 
@@ -5486,11 +5899,12 @@ impl State {
     /// Moves the palette's selection by `step`, clamped to the rows there are.
     pub fn move_palette(&mut self, step: isize) {
         let captains = self.snapshot.captains.clone();
+        let projects = self.palette_projects();
         let places = self.places();
         let Some(palette) = &mut self.palette else {
             return;
         };
-        let count = palette.items(&captains, places).len();
+        let count = palette.items(&captains, &projects, places).len();
         if count == 0 {
             palette.selected = 0;
             return;
@@ -5503,7 +5917,8 @@ impl State {
     /// The command under the palette's selection, if the palette is open.
     pub fn chosen(&self) -> Option<PaletteCommand> {
         let palette = self.palette.as_ref()?;
-        let items = palette.items(&self.snapshot.captains, self.places());
+        let projects = self.palette_projects();
+        let items = palette.items(&self.snapshot.captains, &projects, self.places());
         items
             .get(palette.selected.min(items.len().saturating_sub(1)))
             .cloned()
@@ -5516,18 +5931,358 @@ impl State {
         }
     }
 
-    /// Runs the command under the palette's selection and closes it.
-    pub fn run_palette(&mut self) {
-        let Some(command) = self.chosen() else {
-            return;
+    /// The projects the palette names: the active project first, then every project the
+    /// window has read a name for. Duplicates collapse so one project is one entry.
+    pub fn palette_projects(&self) -> Vec<(String, String)> {
+        let mut projects: Vec<(String, String)> = Vec::new();
+        let mut add = |id: &str, name: &str| {
+            if !id.is_empty() && !projects.iter().any(|(known, _)| known == id) {
+                projects.push((id.to_string(), name.to_string()));
+            }
         };
+        if let Some(project) = &self.snapshot.project {
+            add(&project.id, &project.name);
+        }
+        for (id, name) in &self.snapshot.project_names {
+            add(id, name);
+        }
+        for project in &self.snapshot.home.projects {
+            add(&project.id, &project.name);
+        }
+        projects
+    }
+
+    /// The palette query being edited.
+    pub fn palette_query_edit(&mut self) -> Option<&mut TextEdit> {
+        Some(&mut self.palette.as_mut()?.query)
+    }
+
+    /// Runs the command under the palette's selection and closes it. Returns the control that
+    /// should take focus when the command opened a prefilled flow.
+    pub fn run_palette(&mut self) -> Option<&'static str> {
+        let command = self.chosen()?;
         self.palette = None;
         match command.action {
-            PaletteAction::Settings => self.open_settings(),
-            PaletteAction::ToggleRail => self.rail_open = !self.rail_open,
-            PaletteAction::TogglePlan => self.plan_open = !self.plan_open,
-            PaletteAction::Talk(id) => self.open_captain(&id),
+            PaletteAction::Settings => {
+                self.open_settings();
+                None
+            }
+            PaletteAction::ToggleRail => {
+                self.rail_open = !self.rail_open;
+                None
+            }
+            PaletteAction::TogglePlan => {
+                self.plan_open = !self.plan_open;
+                None
+            }
+            PaletteAction::Home => {
+                self.go_home();
+                None
+            }
+            PaletteAction::Talk(id) => {
+                if self.bot(&id).is_some() {
+                    self.open_bot(&id);
+                } else {
+                    self.open_captain(&id);
+                }
+                None
+            }
+            PaletteAction::Issues(project) => {
+                self.open_project_issues(&project);
+                None
+            }
+            PaletteAction::FileIssue(project) => {
+                self.file_issue_in(&project);
+                Some("issue-compose-title")
+            }
+            PaletteAction::Dispatch(project) => {
+                self.prefill_dispatch(&project);
+                Some("draft")
+            }
         }
+    }
+
+    /// Shows a project's issue list in the pane beside the page. The pane lives beside Home
+    /// and a conversation, so another page goes Home first.
+    pub fn open_project_issues(&mut self, _project: &str) {
+        if !matches!(self.page, Page::Home | Page::Thread) {
+            self.go_home();
+        }
+        self.issue_compose = None;
+        self.active_pull = None;
+        self.selected_issue = None;
+        self.status_menu = false;
+        self.issues_open = true;
+    }
+
+    /// The bot the composer would speak to on this page, with its conversation and project.
+    pub fn composer_target(&self) -> Option<ComposerTarget> {
+        match &self.page {
+            Page::Home | Page::Triage => {
+                let bot = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root)?;
+                Some(ComposerTarget {
+                    bot: bot.id.clone(),
+                    name: bot.name.clone(),
+                    thread: bot.thread.clone().or_else(|| self.root_conversation()),
+                    project: bot.project.clone().filter(|project| !project.is_empty()),
+                })
+            }
+            Page::Thread => {
+                let thread = self.shown_thread_id();
+                let captain = self.captain_of(&thread)?;
+                let id = captain.id.clone();
+                let name = captain.name.clone();
+                if let Some(bot) = self.bot(&id) {
+                    return Some(ComposerTarget {
+                        bot: id,
+                        name: bot.name.clone(),
+                        thread: (!thread.is_empty()).then_some(thread),
+                        project: bot.project.clone().filter(|project| !project.is_empty()),
+                    });
+                }
+                let root = self.is_root(&id)
+                    || (self.snapshot.bots.is_empty()
+                        && self.snapshot.home.root_bot.is_empty()
+                        && self
+                            .snapshot
+                            .captains
+                            .first()
+                            .is_some_and(|first| first.id == id));
+                let project = self
+                    .snapshot
+                    .home
+                    .threads
+                    .iter()
+                    .find(|brief| brief.id == thread)
+                    .and_then(|brief| brief.project.clone())
+                    .filter(|project| !project.is_empty())
+                    .or_else(|| {
+                        (!root)
+                            .then(|| self.snapshot.project.as_ref().map(|project| project.id.clone()))
+                            .flatten()
+                    });
+                Some(ComposerTarget {
+                    bot: id,
+                    name,
+                    thread: (!thread.is_empty()).then_some(thread),
+                    project,
+                })
+            }
+            Page::Bot(id) => {
+                let bot = self.bot(id)?;
+                Some(ComposerTarget {
+                    bot: bot.id.clone(),
+                    name: bot.name.clone(),
+                    thread: bot.thread.clone(),
+                    project: bot.project.clone().filter(|project| !project.is_empty()),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The two slash commands, filtered as the draft is typed. Only a bot conversation's
+    /// composer offers them.
+    pub fn slash_suggestions(&self) -> Vec<(&'static str, &'static str)> {
+        if self.composer_target().is_none() {
+            return Vec::new();
+        }
+        slash_suggestions(&self.draft.text)
+    }
+
+    /// Completes a slash command into the composer, ready for its argument.
+    pub fn complete_slash(&mut self, name: &str) {
+        self.draft = TextEdit::new(format!("{name} "));
+    }
+
+    /// The bot names the active `@` fragment matches, from the bots read.
+    pub fn mention_suggestions(&self) -> Vec<MentionSuggestion> {
+        if !matches!(self.page, Page::Home | Page::Triage | Page::Thread | Page::Bot(_)) {
+            return Vec::new();
+        }
+        let Some(fragment) = active_mention(&self.draft.text) else {
+            return Vec::new();
+        };
+        let fragment = fragment.to_lowercase();
+        let bots: Vec<(String, String)> = if !self.snapshot.bots.is_empty() {
+            self.snapshot
+                .bots
+                .iter()
+                .map(|bot| (bot.id.clone(), bot.name.clone()))
+                .collect()
+        } else {
+            self.snapshot
+                .captains
+                .iter()
+                .map(|captain| (captain.id.clone(), captain.name.clone()))
+                .collect()
+        };
+        bots.into_iter()
+            .filter(|(_, name)| fragment.is_empty() || name.to_lowercase().contains(&fragment))
+            .map(|(id, name)| MentionSuggestion { id, name })
+            .collect()
+    }
+
+    /// Picks a mention: the bot's conversation opens and its name replaces the fragment in
+    /// the composer. Navigation only — nothing is sent.
+    pub fn pick_mention(&mut self, id: &str, name: &str) {
+        let inserted = insert_mention(&self.draft.text, name);
+        if self.bot(id).is_some() {
+            self.open_bot(id);
+        } else {
+            self.open_captain(id);
+        }
+        self.draft = TextEdit::new(inserted);
+        self.dismiss_error();
+    }
+
+    /// The title and description the issue compose starts with, drawn from the shown
+    /// conversation: the latest person line as the title, the latest bot reply as the body.
+    fn issue_compose_seed(&self) -> (String, String) {
+        let Some(thread) = self.shown_thread() else {
+            return (String::new(), String::new());
+        };
+        let mut title = String::new();
+        let mut description = String::new();
+        for entry in thread.entries.iter().rev() {
+            let Some(text) = entry.parts.iter().find_map(|part| match part {
+                PartView::Text(text) => {
+                    let text = text.trim();
+                    (!text.is_empty()).then_some(text)
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            if entry.role == "person" && title.is_empty() {
+                title = text.lines().next().unwrap_or_default().trim().to_string();
+            } else if entry.role != "person" && entry.role != "routine" && description.is_empty() {
+                description = text.to_string();
+            }
+            if !title.is_empty() && !description.is_empty() {
+                break;
+            }
+        }
+        if title.is_empty() {
+            let thread_title = thread.title.trim();
+            if !thread_title.is_empty() && thread_title != "New thread" {
+                title = thread_title.to_string();
+            }
+        }
+        (title, description)
+    }
+
+    /// Opens the issue compose in the issues pane, prefilled from conversation context.
+    pub fn file_issue_in(&mut self, project: &str) {
+        let seed = self.issue_compose_seed();
+        let target = self.composer_target();
+        let bot = target
+            .as_ref()
+            .filter(|target| target.project.as_deref() == Some(project))
+            .map(|target| target.bot.clone())
+            .or_else(|| {
+                self.snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| {
+                        bot.kind == BotKind::Project && bot.project.as_deref() == Some(project)
+                    })
+                    .map(|bot| bot.id.clone())
+            })
+            .or_else(|| {
+                self.snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.project.as_deref() == Some(project))
+                    .map(|bot| bot.id.clone())
+            });
+        if !matches!(self.page, Page::Home | Page::Thread) {
+            self.go_home();
+        }
+        self.issue_compose = Some(IssueCompose {
+            project: project.to_string(),
+            bot,
+            title: TextEdit::new(seed.0),
+            body: TextEdit::new(seed.1),
+            busy: false,
+            error: None,
+        });
+        self.active_pull = None;
+        self.selected_issue = None;
+        self.status_menu = false;
+        self.issues_open = true;
+    }
+
+    /// Files the issue compose through the project's existing issue route.
+    pub fn submit_issue_compose(&mut self) {
+        let Some(compose) = self.issue_compose.as_mut() else {
+            return;
+        };
+        if compose.busy {
+            return;
+        }
+        let title = compose.title.text.trim().to_string();
+        if title.is_empty() {
+            compose.error = Some("Write a title before filing the issue.".to_string());
+            return;
+        }
+        let project = compose.project.clone();
+        let bot = compose.bot.clone();
+        let description = compose.body.text.trim().to_string();
+        compose.busy = true;
+        compose.error = None;
+        self.link
+            .file_issue(project, bot, title, description, None);
+    }
+
+    pub fn cancel_issue_compose(&mut self) {
+        self.issue_compose = None;
+        self.status_menu = false;
+    }
+
+    pub fn issue_compose_title_mut(&mut self) -> Option<&mut TextEdit> {
+        Some(&mut self.issue_compose.as_mut()?.title)
+    }
+
+    pub fn issue_compose_body_mut(&mut self) -> Option<&mut TextEdit> {
+        Some(&mut self.issue_compose.as_mut()?.body)
+    }
+
+    /// Prefills the composer with `/dispatch ` for a project, opening that project's bot
+    /// conversation when the composer is on another page or another project.
+    pub fn prefill_dispatch(&mut self, project: &str) {
+        let target = self.composer_target();
+        if target
+            .as_ref()
+            .and_then(|target| target.project.as_deref())
+            != Some(project)
+        {
+            let bot = self
+                .snapshot
+                .bots
+                .iter()
+                .find(|bot| {
+                    bot.project.as_deref() == Some(project) && bot.thread.is_some()
+                })
+                .or_else(|| {
+                    self.snapshot
+                        .bots
+                        .iter()
+                        .find(|bot| bot.project.as_deref() == Some(project))
+                })
+                .map(|bot| bot.id.clone());
+            if let Some(id) = bot {
+                if self.bot(&id).is_some() {
+                    self.open_bot(&id);
+                } else {
+                    self.open_captain(&id);
+                }
+            } else if !matches!(self.page, Page::Home | Page::Thread) {
+                self.go_home();
+            }
+        }
+        self.draft = TextEdit::new("/dispatch ");
+        self.dismiss_error();
     }
 }
 
@@ -5536,7 +6291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_palette_offers_a_captain_per_row_and_nothing_else() {
+    fn the_palette_offers_the_navigation_and_the_two_prefilled_actions() {
         let captains = vec![
             CaptainView {
                 id: "c1".to_string(),
@@ -5551,8 +6306,9 @@ mod tests {
                 turn: TurnState::Idle,
             },
         ];
+        let projects = vec![("p1".to_string(), "demo".to_string())];
         let closed = Places { rail_open: false, plan_open: false };
-        let labels: Vec<String> = matching("", &captains, closed)
+        let labels: Vec<String> = matching("", &captains, &projects, closed)
             .into_iter()
             .map(|command| command.label)
             .collect();
@@ -5561,19 +6317,52 @@ mod tests {
             [
                 "Settings",
                 "Open bots sidebar",
+                "Home",
                 "Talk to monkey",
                 "Talk to reviewer",
+                "Issues in demo",
+                "File issue in demo",
+                "Dispatch in demo",
             ]
         );
-        assert_eq!(matching("review", &captains, closed).len(), 1);
-        assert!(matching("nothing like this", &captains, closed).is_empty());
+        assert_eq!(matching("review", &captains, &projects, closed).len(), 1);
+        assert!(matching("nothing like this", &captains, &projects, closed).is_empty());
         assert_eq!(
-            matching("set", &captains, closed)
+            matching("set", &captains, &projects, closed)
                 .iter()
                 .map(|command| command.label.as_str())
                 .collect::<Vec<_>>(),
             ["Settings"]
         );
+        let demo_commands = matching("in demo", &captains, &projects, closed);
+        let actions: Vec<&str> = demo_commands
+            .iter()
+            .filter(|command| command.is_action())
+            .map(|command| command.label.as_str())
+            .collect();
+        assert_eq!(actions, ["File issue in demo", "Dispatch in demo"]);
+    }
+
+    #[test]
+    fn slash_suggestions_are_only_the_two_verbs_while_the_word_is_typed() {
+        assert_eq!(
+            slash_suggestions("/"),
+            SLASH_COMMANDS.to_vec()
+        );
+        assert_eq!(slash_suggestions("/d"), vec![("/dispatch", "send a dispatch to this bot")]);
+        assert_eq!(slash_suggestions("/i"), vec![("/issue", "file an issue with this bot")]);
+        assert!(slash_suggestions("/dispatch tighten the loop").is_empty());
+        assert!(slash_suggestions("/unknown").is_empty());
+        assert!(slash_suggestions("hello /d").is_empty());
+    }
+
+    #[test]
+    fn a_mention_is_the_last_at_token_and_inserts_the_name() {
+        assert_eq!(active_mention("please @rev"), Some("rev"));
+        assert_eq!(active_mention("please @"), Some(""));
+        assert_eq!(active_mention("mail me at a@b"), None);
+        assert_eq!(active_mention("done @reviewer now"), None);
+        assert_eq!(insert_mention("please @rev", "reviewer"), "please @reviewer ");
     }
 
     #[test]

@@ -14,6 +14,9 @@ use monkey::theme;
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
+type DispatchCall = (String, String, String, Option<String>);
+type FileIssueCall = (String, Option<String>, String, String);
+
 struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
@@ -30,6 +33,13 @@ struct Fake {
     /// What the tool route answers per call, and the calls it was asked for.
     outputs: Mutex<std::collections::BTreeMap<String, ToolOutput>>,
     asked: Mutex<Vec<String>>,
+    /// Slash dispatches that reached the dispatch route: bot, project, instruction, thread.
+    dispatched: Mutex<Vec<DispatchCall>>,
+    /// Issues that reached the issue route: project, bot, title, description.
+    filed: Mutex<Vec<FileIssueCall>>,
+    dispatch_failure: Mutex<Option<String>>,
+    issue_failure: Mutex<Option<String>>,
+    send_failure: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -140,6 +150,11 @@ impl Fake {
             polls: Mutex::new(0),
             outputs: Mutex::new(std::collections::BTreeMap::new()),
             asked: Mutex::new(Vec::new()),
+            dispatched: Mutex::new(Vec::new()),
+            filed: Mutex::new(Vec::new()),
+            dispatch_failure: Mutex::new(None),
+            issue_failure: Mutex::new(None),
+            send_failure: Mutex::new(None),
         }
     }
 
@@ -301,6 +316,11 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
             polls: Mutex::new(0),
             outputs: Mutex::new(std::collections::BTreeMap::new()),
             asked: Mutex::new(Vec::new()),
+            dispatched: Mutex::new(Vec::new()),
+            filed: Mutex::new(Vec::new()),
+            dispatch_failure: Mutex::new(None),
+            issue_failure: Mutex::new(None),
+            send_failure: Mutex::new(None),
         }
     }
 }
@@ -370,6 +390,9 @@ impl Backend for Fake {
 
     fn send(&self, text: &str) -> Result<(), String> {
         self.sent.lock().unwrap().push(text.to_string());
+        if let Some(refusal) = self.send_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
         if let Some(hold) = *self.send_hold.lock().unwrap() {
             std::thread::sleep(hold);
         }
@@ -388,6 +411,55 @@ impl Backend for Fake {
             });
         }
         Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        bot: &str,
+        project: &str,
+        instruction: &str,
+        thread: Option<&str>,
+    ) -> Result<(), String> {
+        self.dispatched.lock().unwrap().push((
+            bot.to_string(),
+            project.to_string(),
+            instruction.to_string(),
+            thread.map(str::to_string),
+        ));
+        if let Some(refusal) = self.dispatch_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
+    fn file_issue(
+        &self,
+        project: &str,
+        bot: Option<&str>,
+        title: &str,
+        description: &str,
+    ) -> Result<IssueView, String> {
+        self.filed.lock().unwrap().push((
+            project.to_string(),
+            bot.map(str::to_string),
+            title.to_string(),
+            description.to_string(),
+        ));
+        if let Some(refusal) = self.issue_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        let issue = IssueView {
+            id: "01m9new0001".to_string(),
+            captain: bot.unwrap_or("c1").to_string(),
+            title: title.to_string(),
+            status: Status::Todo,
+            body: description.to_string(),
+            pull_request: None,
+        };
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
+            snapshot.issues.push(issue.clone());
+        }
+        Ok(issue)
     }
 
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
@@ -648,7 +720,7 @@ fn run_command(runtime: &mut Runtime<State>, label: &str) {
         .palette
         .as_ref()
         .expect("the palette is open")
-        .items(&runtime.state.snapshot.captains, runtime.state.places())
+        .items(&runtime.state.snapshot.captains, &runtime.state.palette_projects(), runtime.state.places())
         .iter()
         .position(|command| command.label == label)
         .unwrap_or_else(|| panic!("{label} is a command"));
@@ -1251,9 +1323,8 @@ fn the_issue_pane_returns_to_its_captain() {
     assert!(runtime.state.issues_open, "and the pane stays open beside the conversation");
 }
 
-/// Opens the palette with the chord, from the thread, where a field holds the focus.
+/// Opens the palette with the chord, from the composer where a field holds the focus.
 fn open_palette(runtime: &mut Runtime<State>) {
-    open_thread(runtime);
     runtime.click("draft");
     runtime.frame(0.0);
     runtime.key(chord("k"));
@@ -2544,4 +2615,374 @@ fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() 
     assert!(!fake.snapshot.lock().unwrap().as_ref().unwrap().captains[0].threads[0]
         .live.dispatches["d1"].applied, "the refusal leaves applied false");
     assert!(*fake.polls.lock().unwrap() - polls < 3, "opening the action did not start a poll");
+}
+
+
+/// Waits for the daemon half of a command to arrive, then lets the frame read it.
+fn until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the daemon's command never arrived");
+}
+
+/// The labels the open palette currently offers.
+fn palette_labels(runtime: &Runtime<State>) -> Vec<String> {
+    let palette = runtime.state.palette.as_ref().expect("the palette is open");
+    palette
+        .items(
+            &runtime.state.snapshot.captains,
+            &runtime.state.palette_projects(),
+            runtime.state.places(),
+        )
+        .into_iter()
+        .map(|command| command.label)
+        .collect()
+}
+
+#[test]
+fn palette_commands_filter_navigate_and_activate_by_keyboard() {
+    let mut runtime = runtime_with(Arc::new(Fake::railed()));
+    open_palette(&mut runtime);
+    let all = palette_labels(&runtime);
+    for want in [
+        "Home",
+        "Talk to monkey",
+        "Talk to reviewer",
+        "Issues in demo",
+        "Settings",
+        "Close bots sidebar",
+        "File issue in demo",
+        "Dispatch in demo",
+    ] {
+        assert!(all.iter().any(|label| label == want), "{want} in {all:?}");
+    }
+    assert!(!all.iter().any(|label| label.contains("Activity")));
+
+    // Arrow keys move the selection; typing filters the list and starts at the first match.
+    click(&mut runtime, "palette-query");
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.palette.as_ref().unwrap().selected, 1, "Down moves");
+    runtime.key(key(Key::Up));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.palette.as_ref().unwrap().selected, 0, "Up moves");
+    type_text(&mut runtime, "reviewer");
+    assert_eq!(palette_labels(&runtime), ["Talk to reviewer"]);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert!(runtime.state.palette.is_none());
+    assert_eq!(runtime.state.thread, "t2");
+    assert_eq!(runtime.state.page, Page::Thread);
+
+    // Home navigates from the conversation; Issues opens the pane on Home.
+    run_command(&mut runtime, "Home");
+    assert_eq!(runtime.state.page, Page::Home);
+    run_command(&mut runtime, "Issues in demo");
+    assert!(runtime.state.issues_open);
+    assert!(runtime.state.selected_issue.is_none());
+    assert!(runtime.state.issue_compose.is_none());
+
+    // Escape closes the palette and focus returns to the field it came from.
+    run_command(&mut runtime, "Talk to reviewer");
+    runtime.click("draft");
+    runtime.frame(0.0);
+    assert!(element(&runtime, "draft").focused);
+    runtime.key(chord("k"));
+    runtime.frame(0.0);
+    assert!(runtime.state.palette.is_some());
+    assert!(element(&runtime, "palette-query").focused);
+    runtime.key(key(Key::Escape));
+    runtime.frame(0.0);
+    assert!(runtime.state.palette.is_none());
+    assert!(element(&runtime, "draft").focused, "focus returns to the composer");
+}
+
+#[test]
+fn palette_actions_prefill_the_dispatch_composer_and_the_issue_compose() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    assert_eq!(runtime.state.thread, "t1");
+
+    open_palette(&mut runtime);
+    click(&mut runtime, "palette-query");
+    type_text(&mut runtime, "file issue");
+    assert_eq!(palette_labels(&runtime), ["File issue in demo"]);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    let compose = runtime.state.issue_compose.as_ref().expect("the issue compose opens");
+    assert_eq!(compose.project, "p1");
+    assert_eq!(compose.title.text, "hello captain", "prefilled from the conversation");
+    assert_eq!(compose.body.text, "the answer", "the last reply is the context");
+    assert!(runtime.state.issues_open);
+    assert!(element(&runtime, "issue-compose-title").focused, "focus lands in the title");
+    assert!(fake.filed.lock().unwrap().is_empty(), "the palette action alone calls nothing");
+    assert!(fake.sent.lock().unwrap().is_empty());
+    click(&mut runtime, "issue-compose-cancel");
+    assert!(runtime.state.issue_compose.is_none());
+
+    // Dispatch from Home switches to the project's bot conversation and prefills /dispatch.
+    run_command(&mut runtime, "Home");
+    assert_eq!(runtime.state.page, Page::Home);
+    open_palette(&mut runtime);
+    click(&mut runtime, "palette-query");
+    type_text(&mut runtime, "dispatch in");
+    assert_eq!(palette_labels(&runtime), ["Dispatch in demo"]);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.draft.text, "/dispatch ");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "t2", "the project's bot conversation");
+    assert!(element(&runtime, "draft").focused);
+    assert!(fake.dispatched.lock().unwrap().is_empty(), "prefill sends nothing");
+    assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn issue_compose_files_the_prefilled_issue_and_keeps_its_draft_on_refusal() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    run_command(&mut runtime, "File issue in demo");
+    assert!(runtime.state.issue_compose.is_some());
+    click(&mut runtime, "issue-compose-submit");
+    wait_for(&mut runtime.state, |state| {
+        state.selected_issue.as_deref() == Some("01m9new0001")
+    });
+    runtime.invalidate();
+    runtime.frame(0.0);
+    assert_eq!(
+        fake.filed.lock().unwrap().as_slice(),
+        [(
+            "p1".to_string(),
+            Some("c2".to_string()),
+            "hello captain".to_string(),
+            "the answer".to_string()
+        )]
+    );
+    assert!(runtime.state.issue_compose.is_none());
+    assert!(runtime.state.issues_open);
+    assert!(shown(&runtime).contains("hello captain"));
+
+    run_command(&mut runtime, "File issue in demo");
+    *fake.issue_failure.lock().unwrap() =
+        Some("project p1 refuses: the issue store is read-only".into());
+    click(&mut runtime, "issue-compose-submit");
+    wait_for(&mut runtime.state, |state| {
+        state
+            .issue_compose
+            .as_ref()
+            .and_then(|compose| compose.error.as_deref())
+            == Some("project p1 refuses: the issue store is read-only")
+    });
+    runtime.invalidate();
+    runtime.frame(0.0);
+    let compose = runtime.state.issue_compose.as_ref().expect("the compose stays open");
+    assert_eq!(compose.title.text, "hello captain", "the draft survives a refusal");
+    let debug = shown(&runtime);
+    assert!(debug.contains("the issue store is read-only"), "the daemon's words: {debug}");
+}
+
+#[test]
+fn slash_suggestions_offer_only_the_two_verbs_and_unknown_slash_is_literal() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to reviewer");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/");
+    let slash_rows = |runtime: &Runtime<State>| {
+        runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                !element.exiting
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("slash-suggestion-") && key.ends_with(|c: char| c.is_ascii_digit()))
+            })
+            .count()
+    };
+    assert_eq!(slash_rows(&runtime), 2);
+    assert!(shown(&runtime).contains("/dispatch"));
+    assert!(shown(&runtime).contains("/issue"));
+    assert!(!shown(&runtime).contains("/plan"));
+
+    type_text(&mut runtime, "d");
+    assert_eq!(slash_rows(&runtime), 1);
+    assert!(shown(&runtime).contains("/dispatch"));
+
+    // /dx is not a command: it is sent as a literal line, never intercepted.
+    type_text(&mut runtime, "x");
+    assert_eq!(slash_rows(&runtime), 0);
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    until(|| !fake.sent.lock().unwrap().is_empty());
+    assert_eq!(fake.sent.lock().unwrap().as_slice(), ["/dx"]);
+    assert_eq!(runtime.state.draft.text, "");
+    assert!(fake.dispatched.lock().unwrap().is_empty());
+    assert!(fake.filed.lock().unwrap().is_empty());
+
+    // Picking a suggestion completes the command into the composer.
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/i");
+    click(&mut runtime, "slash-suggestion-0");
+    assert_eq!(runtime.state.draft.text, "/issue ", "the command is ready for its title");
+    assert!(element(&runtime, "draft").focused);
+}
+
+#[test]
+fn slash_dispatch_sends_to_the_conversations_bot_and_refuses_without_a_project() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to reviewer");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/dispatch tighten the retry loop");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    until(|| !fake.dispatched.lock().unwrap().is_empty());
+    assert_eq!(
+        fake.dispatched.lock().unwrap().as_slice(),
+        [(
+            "c2".to_string(),
+            "p1".to_string(),
+            "tighten the retry loop".to_string(),
+            Some("t2".to_string())
+        )]
+    );
+    assert_eq!(runtime.state.draft.text, "");
+    assert!(runtime.state.error.is_none());
+
+    // The root conversation has no project: a typed refusal in the composer, nothing sent.
+    run_command(&mut runtime, "Talk to monkey");
+    assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/dispatch ship the notes");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(fake.dispatched.lock().unwrap().len(), 1, "nothing was sent");
+    assert_eq!(runtime.state.draft.text, "/dispatch ship the notes", "the draft stays");
+    let refusal = runtime.state.error.clone().expect("a refusal is shown");
+    assert!(refusal.contains("No project in this conversation"), "{refusal}");
+    let error = element(&runtime, "header-error");
+    assert!(error.rect[1] > 0.0, "the refusal sits in the composer");
+
+    // The daemon's error text is kept and the draft is restored.
+    run_command(&mut runtime, "Talk to reviewer");
+    *fake.dispatch_failure.lock().unwrap() =
+        Some("bot reviewer may not dispatch in p1".into());
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/dispatch fail me");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    wait_for(&mut runtime.state, |state| {
+        state.error.as_deref() == Some("bot reviewer may not dispatch in p1")
+    });
+    assert_eq!(runtime.state.draft.text, "/dispatch fail me", "draft preserved on failure");
+}
+
+#[test]
+fn slash_issue_files_with_the_conversation_bot_and_opens_the_detail() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to reviewer");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/issue Bound the retry backoff");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    wait_for(&mut runtime.state, |state| {
+        state.selected_issue.as_deref() == Some("01m9new0001")
+    });
+    runtime.invalidate();
+    runtime.frame(0.0);
+    assert_eq!(
+        fake.filed.lock().unwrap().as_slice(),
+        [(
+            "p1".to_string(),
+            Some("c2".to_string()),
+            "Bound the retry backoff".to_string(),
+            String::new()
+        )]
+    );
+    assert!(runtime.state.issues_open);
+    assert!(runtime.state.issue_compose.is_none());
+    let debug = shown(&runtime);
+    assert!(debug.contains("Bound the retry backoff"), "{debug} issues={:?} selected={:?} page={:?}", runtime.state.snapshot.issues, runtime.state.selected_issue, runtime.state.page);
+    assert_eq!(runtime.state.draft.text, "");
+
+    // Without a project, /issue refuses in the composer and keeps the draft.
+    run_command(&mut runtime, "Talk to monkey");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/issue Ship the notes");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(fake.filed.lock().unwrap().len(), 1);
+    assert_eq!(runtime.state.draft.text, "/issue Ship the notes");
+    assert!(runtime
+        .state
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("No project in this conversation")));
+}
+
+#[test]
+fn mention_switches_to_the_bots_conversation_and_inserts_its_name() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "please @rev");
+    runtime.frame(0.0);
+    let suggestions = runtime.state.mention_suggestions();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].name, "reviewer");
+    assert!(element(&runtime, "mention-suggestion-0").focusable);
+    click(&mut runtime, "mention-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.thread, "t2", "picking switches to that bot's conversation");
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.draft.text, "please @reviewer ", "the name is inserted");
+    assert!(fake.sent.lock().unwrap().is_empty(), "a mention sends nothing");
+    assert!(fake.dispatched.lock().unwrap().is_empty());
+    assert!(fake.filed.lock().unwrap().is_empty());
+
+    // Filtering by name reaches the root bot, and a bot with no thread opens its page.
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("@mon"));
+    runtime.frame(0.0);
+    let filtered = runtime.state.mention_suggestions();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "c1");
+    click(&mut runtime, "mention-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.thread, "t1");
+    assert_eq!(runtime.state.draft.text, "@Monkey ");
+
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("@release"));
+    runtime.frame(0.0);
+    click(&mut runtime, "mention-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Bot("c3".into()));
+    assert_eq!(runtime.state.draft.text, "@release notes writer ");
+    assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_send_keeps_the_drafts_words_and_shows_the_daemons_error() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    *fake.send_failure.lock().unwrap() = Some("POST /messages: connection reset".into());
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "keep these words");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    wait_for(&mut runtime.state, |state| {
+        state.error.as_deref() == Some("POST /messages: connection reset")
+    });
+    assert_eq!(runtime.state.draft.text, "keep these words");
 }
