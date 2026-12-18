@@ -84,16 +84,158 @@ impl Status {
     }
 }
 
+/// How urgent an issue is. Unset is not a level: an issue without one reads
+/// `priority: null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuePriority {
+    Urgent,
+    High,
+    Medium,
+    Low,
+}
+
+impl IssuePriority {
+    pub const ALL: [IssuePriority; 4] = [
+        IssuePriority::Urgent,
+        IssuePriority::High,
+        IssuePriority::Medium,
+        IssuePriority::Low,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssuePriority::Urgent => "urgent",
+            IssuePriority::High => "high",
+            IssuePriority::Medium => "medium",
+            IssuePriority::Low => "low",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IssuePriority::Urgent => "Urgent",
+            IssuePriority::High => "High",
+            IssuePriority::Medium => "Medium",
+            IssuePriority::Low => "Low",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<IssuePriority> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "urgent" => Some(IssuePriority::Urgent),
+            "high" => Some(IssuePriority::High),
+            "medium" => Some(IssuePriority::Medium),
+            "low" => Some(IssuePriority::Low),
+            _ => None,
+        }
+    }
+}
+
+/// One linked pull request chip on an issue payload (`pulls[]`). Every field the
+/// daemon may redact reads as `None`; an unreadable pull keeps its chip and error.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssuePullChip {
+    pub url: String,
+    pub repo: Option<String>,
+    pub number: Option<u64>,
+    pub title: Option<String>,
+    pub state: Option<String>,
+    pub draft: Option<bool>,
+    pub verdict: Option<PullVerdict>,
+    pub readable: bool,
+    pub error: Option<String>,
+}
+
+impl IssuePullChip {
+    /// The chip's short label: `repo#number`, else the URL, else a plain word.
+    pub fn label(&self) -> String {
+        match (self.repo.as_deref(), self.number) {
+            (Some(repo), Some(number)) if !repo.is_empty() => format!("{repo}#{number}"),
+            (_, Some(number)) => format!("#{number}"),
+            _ => {
+                let url = self.url.trim();
+                if url.is_empty() {
+                    "Pull request".to_string()
+                } else {
+                    url.to_string()
+                }
+            }
+        }
+    }
+
+    /// The state word a person reads, when the wire gave one.
+    pub fn state_label(&self) -> Option<String> {
+        let state = self.state.as_deref()?.trim();
+        if state.is_empty() {
+            return None;
+        }
+        if self.draft == Some(true) && state == "open" {
+            return Some("Draft".to_string());
+        }
+        match state {
+            "open" => Some("Open".to_string()),
+            "closed" => Some("Closed".to_string()),
+            "merged" => Some("Merged".to_string()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    /// The checks verdict word, when the wire gave one.
+    pub fn verdict_label(&self) -> Option<&'static str> {
+        match self.verdict? {
+            PullVerdict::Passing => Some("Checks passing"),
+            PullVerdict::Failing => Some("Checks failing"),
+            PullVerdict::Pending => Some("Checks pending"),
+            PullVerdict::None => Some("No checks"),
+        }
+    }
+}
+
+/// One linked dispatch chip on an issue payload (`dispatches[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueDispatchChip {
+    pub id: String,
+    pub issue: Option<String>,
+    pub project: Option<String>,
+    pub bot: String,
+    pub thread: Option<String>,
+    pub state: String,
+    pub summary: Option<String>,
+    pub pull: Option<ConversationPull>,
+    pub at: String,
+}
+
+/// One linked thread chip on an issue payload (`threads[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueThreadChip {
+    pub id: String,
+    pub bot: Option<String>,
+    pub project: Option<String>,
+    pub session: Option<String>,
+    pub unread: bool,
+    pub unread_count: usize,
+}
+
 /// One issue, as the daemon said it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueView {
     pub id: String,
+    pub project: String,
+    pub qualified_id: String,
     pub captain: String,
     pub title: String,
     pub status: Status,
     pub body: String,
     /// The linked pull request URL, when the issue carries one.
     pub pull_request: Option<String>,
+    pub priority: Option<IssuePriority>,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub dispatch: Option<String>,
+    pub thread: Option<String>,
+    pub pulls: Vec<IssuePullChip>,
+    pub dispatches: Vec<IssueDispatchChip>,
+    pub threads: Vec<IssueThreadChip>,
 }
 
 /// The id a row shows: four characters, in capitals. An id is a time-ordered prefix followed
@@ -104,16 +246,127 @@ pub fn short_issue_id(id: &str) -> String {
     id.chars().skip(count.saturating_sub(4)).collect()
 }
 
+impl Default for IssueView {
+    fn default() -> Self {
+        IssueView {
+            id: String::new(),
+            project: String::new(),
+            qualified_id: String::new(),
+            captain: String::new(),
+            title: String::new(),
+            status: Status::Todo,
+            body: String::new(),
+            pull_request: None,
+            priority: None,
+            labels: Vec::new(),
+            assignee: None,
+            dispatch: None,
+            thread: None,
+            pulls: Vec::new(),
+            dispatches: Vec::new(),
+            threads: Vec::new(),
+        }
+    }
+}
+
 impl IssueView {
     /// The id a row shows: four characters, in capitals.
     pub fn short_id(&self) -> String {
         short_issue_id(&self.id)
     }
 
+    /// The canonical cross-project key: `qualified_id` when the wire named one,
+    /// else `project/id`, else the bare id for a legacy record.
+    pub fn qualified(&self) -> String {
+        if !self.qualified_id.trim().is_empty() {
+            return self.qualified_id.clone();
+        }
+        if !self.project.trim().is_empty() {
+            return format!("{}/{}", self.project, self.id);
+        }
+        self.id.clone()
+    }
+
+    /// Whether a selection key names this issue: its qualified id, its project/id
+    /// pair, or (for a legacy selection) its bare id when ids are unique.
+    pub fn matches_key(&self, key: &str) -> bool {
+        self.id == key
+            || self.qualified() == key
+            || (!self.project.trim().is_empty() && format!("{}/{}", self.project, self.id) == key)
+    }
+
     /// The body as prose, when there is one.
     pub fn body(&self) -> Option<&str> {
         let body = self.body.trim();
         (!body.is_empty()).then_some(body)
+    }
+}
+
+/// What the compose form sends to `POST /projects/{project}/issues`: the three
+/// existing fields plus the optional enrichment, each present only when the person set it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueCreate {
+    pub title: String,
+    pub description: String,
+    pub priority: Option<IssuePriority>,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub pull_request: Option<String>,
+    pub dispatch: Option<String>,
+    pub thread: Option<String>,
+}
+
+/// A partial edit sent to `POST /issues/{project}/{issue}/edit`. `None` leaves a field
+/// alone; `Some(None)` clears a nullable field; `Some(vec![])` clears labels.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueChanges {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub assignee: Option<Option<String>>,
+    pub priority: Option<Option<IssuePriority>>,
+    pub labels: Option<Vec<String>>,
+    pub pull_request: Option<Option<String>>,
+    pub dispatch: Option<Option<String>>,
+    pub thread: Option<Option<String>>,
+    pub external_ticket: Option<Option<String>>,
+}
+
+/// One issue linked from a pull request payload's `issues[]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrIssueRef {
+    pub id: String,
+    pub project: String,
+    pub qualified_id: String,
+    pub title: String,
+    pub status: Status,
+}
+
+impl Default for PrIssueRef {
+    fn default() -> Self {
+        PrIssueRef {
+            id: String::new(),
+            project: String::new(),
+            qualified_id: String::new(),
+            title: String::new(),
+            status: Status::Todo,
+        }
+    }
+}
+
+impl PrIssueRef {
+    pub fn short_id(&self) -> String {
+        short_issue_id(&self.id)
+    }
+
+    pub fn qualified(&self) -> String {
+        if !self.qualified_id.trim().is_empty() {
+            return self.qualified_id.clone();
+        }
+        if !self.project.trim().is_empty() {
+            return format!("{}/{}", self.project, self.id);
+        }
+        self.id.clone()
     }
 }
 
@@ -275,6 +528,8 @@ pub struct ConversationDispatch {
     pub applied: bool,
     /// The issue the draft belongs to, once one has been tied.
     pub issue: Option<String>,
+    /// The canonical `<project>/<issue>` key the dispatch payload carries, when tied.
+    pub issue_qualified_id: Option<String>,
     /// The draft, once one is open. The url is kept and never drawn: the column
     /// shows the number.
     pub pull: Option<ConversationPull>,
@@ -339,6 +594,29 @@ impl ConversationDispatch {
     /// A dispatch whose run failed.
     pub fn failed(&self) -> bool {
         self.state == "failed"
+    }
+
+    /// The canonical issue key a dispatch links back to: the wire's `issue_qualified_id`
+    /// first, else `project/issue` when both are present.
+    pub fn issue_link_key(&self) -> Option<String> {
+        if let Some(key) = self
+            .issue_qualified_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key.to_string());
+        }
+        let issue = self.issue.as_deref()?.trim();
+        if issue.is_empty() {
+            return None;
+        }
+        let project = self.project.trim();
+        if project.is_empty() {
+            None
+        } else {
+            Some(format!("{project}/{issue}"))
+        }
     }
 
     /// The issue id and the draft's number, never the url.
@@ -434,6 +712,8 @@ pub struct PullOverviewView {
     pub additions: u64,
     pub deletions: u64,
     pub body: String,
+    /// Every issue whose `pull_request` is this PR or whose tied dispatch opened it.
+    pub issues: Vec<PrIssueRef>,
 }
 
 impl PullOverviewView {
@@ -661,7 +941,46 @@ pub fn parse_pull_overview(value: &serde_json::Value) -> Result<PullOverviewView
         additions: pull_u64(map, "additions", what)?,
         deletions: pull_u64(map, "deletions", what)?,
         body: pull_string(map, "body", what)?,
+        issues: parse_pr_issue_refs(value),
     })
+}
+
+/// The reverse links every PR payload carries: `issues[]` rows with their canonical keys.
+/// An old payload without the array reads as no linked issues rather than an error.
+pub fn parse_pr_issue_refs(value: &serde_json::Value) -> Vec<PrIssueRef> {
+    value
+        .get("issues")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let project = row["project"].as_str().unwrap_or_default().trim().to_string();
+                    let qualified_id = row["qualified_id"]
+                        .as_str()
+                        .filter(|key| !key.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if project.is_empty() {
+                                id.to_string()
+                            } else {
+                                format!("{project}/{id}")
+                            }
+                        });
+                    Some(PrIssueRef {
+                        id: id.to_string(),
+                        project,
+                        qualified_id,
+                        title: row["title"].as_str().unwrap_or_default().to_string(),
+                        status: Status::parse(row["status"].as_str().unwrap_or("todo")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_pull_check(value: &serde_json::Value, what: &str) -> Result<PullCheckView, String> {
@@ -1269,19 +1588,34 @@ pub struct RecentlyCompletedIssue {
     pub pull_request: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HomeIssue {
     pub id: String,
+    pub project: String,
+    pub qualified_id: String,
     pub title: String,
     pub status: String,
     pub assignee: Option<String>,
     pub dispatch_running: bool,
     pub pull_request: Option<String>,
+    pub priority: Option<IssuePriority>,
+    pub labels: Vec<String>,
 }
 
 impl HomeIssue {
     pub fn short_id(&self) -> String {
         short_issue_id(&self.id)
+    }
+
+    /// The canonical key for opening the issue detail from a Home row.
+    pub fn qualified(&self) -> String {
+        if !self.qualified_id.trim().is_empty() {
+            return self.qualified_id.clone();
+        }
+        if !self.project.trim().is_empty() {
+            return format!("{}/{}", self.project, self.id);
+        }
+        self.id.clone()
     }
 }
 
@@ -1618,16 +1952,107 @@ pub struct ComposerTarget {
     pub project: Option<String>,
 }
 
+/// Which optional picker in the issue compose is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposePicker {
+    Assignee,
+    Dispatch,
+    Thread,
+}
+
 /// The issue compose a palette action opens: a small form in the issues pane, prefilled
-/// from the conversation that asked for it.
+/// from the conversation that asked for it. Title and description stay the primary fields;
+/// priority, labels, assignee, pull request, dispatch and thread sit behind one quiet
+/// disclosure and are sent only when the person set them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueCompose {
     pub project: String,
     pub bot: Option<String>,
     pub title: TextEdit,
     pub body: TextEdit,
+    pub priority: Option<IssuePriority>,
+    pub labels: TextEdit,
+    pub assignee: Option<String>,
+    pub pull_request: TextEdit,
+    pub dispatch: Option<String>,
+    pub thread: Option<String>,
+    pub details_open: bool,
+    pub picker: Option<ComposePicker>,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+impl IssueCompose {
+    /// How many optional fields the person has set, for the disclosure's quiet count.
+    pub fn optional_count(&self) -> usize {
+        let labels = parse_labels(&self.labels.text);
+        [
+            self.priority.is_some(),
+            !labels.is_empty(),
+            self.assignee.is_some(),
+            !self.pull_request.text.trim().is_empty(),
+            self.dispatch.is_some(),
+            self.thread.is_some(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count()
+    }
+}
+
+/// Labels typed as a comma-separated list: trimmed, blanks dropped, duplicates dropped,
+/// first-seen order kept — the same shape the daemon stores.
+pub fn parse_labels(text: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        let label = part.trim();
+        if label.is_empty() || labels.iter().any(|known| known == label) {
+            continue;
+        }
+        labels.push(label.to_string());
+    }
+    labels
+}
+
+/// Whether a typed string is a GitHub pull request URL the daemon's parser will accept:
+/// `https://github.com/<owner>/<repo>/pull/<number>`, a query or fragment tolerated (the
+/// daemon strips it) and a trailing slash tolerated too.
+pub fn valid_pull_url(text: &str) -> bool {
+    let value = text.trim();
+    let without_query = value.split(['?', '#']).next().unwrap_or(value);
+    let trimmed = without_query.trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let valid_name = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    };
+    let Some(owner) = parts.next().filter(|part| valid_name(part)) else {
+        return false;
+    };
+    let Some(repo) = parts.next().filter(|part| valid_name(part)) else {
+        return false;
+    };
+    let _ = (owner, repo);
+    if parts.next() != Some("pull") {
+        return false;
+    }
+    let Some(number) = parts.next() else {
+        return false;
+    };
+    if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    if number.parse::<u64>().ok().is_none_or(|number| number == 0) {
+        return false;
+    }
+    parts.next().is_none()
 }
 
 /// The one quiet suggestion list for slash commands: exactly these two verbs, filtered as
@@ -1727,12 +2152,53 @@ pub trait Backend: Send + Sync {
         &self,
         _project: &str,
         _bot: Option<&str>,
-        _title: &str,
-        _description: &str,
+        _fields: &IssueCreate,
     ) -> Result<IssueView, String> {
         Err("Filing an issue is unavailable".into())
     }
-    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
+    /// `GET /issues/{project}/{issue}`: the full issue payload with its linked chips.
+    fn issue_detail(&self, _project: &str, _issue: &str) -> Result<IssueView, String> {
+        Err("Reading an issue is unavailable".into())
+    }
+    /// `POST /issues/{project}/{issue}/status`: move one issue's status.
+    fn set_issue_status(&self, _project: &str, _issue: &str, _status: &str) -> Result<(), String>;
+    /// `POST /issues/{project}/{issue}/edit`: partial edit; absent fields are left alone.
+    fn edit_issue(
+        &self,
+        _project: &str,
+        _issue: &str,
+        _changes: &IssueChanges,
+    ) -> Result<IssueView, String> {
+        Err("Editing an issue is unavailable".into())
+    }
+    /// `POST /issues/{project}/{issue}/comments`: append a bot comment.
+    fn comment_issue(
+        &self,
+        _project: &str,
+        _issue: &str,
+        _bot: &str,
+        _body: &str,
+    ) -> Result<IssueView, String> {
+        Err("Commenting on an issue is unavailable".into())
+    }
+    /// `POST /issues/{project}/{issue}/pull`: link a pull request URL onto the issue.
+    fn link_issue_pull(
+        &self,
+        _project: &str,
+        _issue: &str,
+        _url: &str,
+    ) -> Result<IssueView, String> {
+        Err("Linking a pull request is unavailable".into())
+    }
+    /// `POST /issues/{project}/{issue}/assign`: assign one issue to a bot.
+    fn assign_issue(
+        &self,
+        _project: &str,
+        _issue: &str,
+        _bot: &str,
+    ) -> Result<IssueView, String> {
+        Err("Assigning an issue is unavailable".into())
+    }
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
     /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
@@ -2032,12 +2498,20 @@ enum Command {
     FileIssue {
         project: String,
         bot: Option<String>,
-        title: String,
-        description: String,
+        fields: IssueCreate,
         restore: Option<(String, String)>,
     },
     Refresh,
-    SetStatus(String, String),
+    SetStatus {
+        project: String,
+        issue: String,
+        status: String,
+    },
+    LoadIssueDetail {
+        project: String,
+        issue: String,
+        key: String,
+    },
     AnswerAsk(String, Option<String>, bool),
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
@@ -2095,6 +2569,13 @@ pub enum Message {
         project: String,
         result: Result<IssueView, String>,
         restore: Option<(String, String)>,
+    },
+    /// One canonical issue detail read, answered off the poll thread.
+    IssueDetail {
+        key: String,
+        project: String,
+        issue: String,
+        result: Result<IssueView, String>,
     },
     /// A landing the person asked for. The dispatch is the answer; nothing is polled.
     Landed {
@@ -2287,21 +2768,30 @@ impl Link {
         &self,
         project: String,
         bot: Option<String>,
-        title: String,
-        description: String,
+        fields: IssueCreate,
         restore: Option<(String, String)>,
     ) {
         let _ = self.commands.send(Command::FileIssue {
             project,
             bot,
-            title,
-            description,
+            fields,
             restore,
         });
     }
 
-    pub fn set_status(&self, issue: String, status: String) {
-        let _ = self.commands.send(Command::SetStatus(issue, status));
+    /// Asks for one issue's full payload through its canonical cross-project route.
+    pub fn load_issue_detail(&self, project: String, issue: String, key: String) {
+        let _ = self.commands.send(Command::LoadIssueDetail {
+            project,
+            issue,
+            key,
+        });
+    }
+
+    pub fn set_status(&self, project: String, issue: String, status: String) {
+        let _ = self
+            .commands
+            .send(Command::SetStatus { project, issue, status });
     }
 
     pub fn answer_ask(&self, ask: String, answer: Option<String>, decline: bool) {
@@ -2512,9 +3002,28 @@ impl Link {
                         );
                         None
                     }
-                    Ok(Command::SetStatus(issue, status)) => {
-                        branch(&*backend, || backend.set_issue_status(&issue, &status))
+                    Ok(Command::LoadIssueDetail {
+                        project,
+                        issue,
+                        key,
+                    }) => {
+                        offload_issue_detail(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            project,
+                            issue,
+                            key,
+                        );
+                        None
                     }
+                    Ok(Command::SetStatus {
+                        project,
+                        issue,
+                        status,
+                    }) => branch(&*backend, || {
+                        backend.set_issue_status(&project, &issue, &status)
+                    }),
                     Ok(Command::Refresh) => {
                         asked = true;
                         read(&*backend)
@@ -2699,6 +3208,30 @@ fn land_offload(
     });
 }
 
+/// Reads one issue's full payload beside the poll, once, when it is opened. The detail
+/// request may read GitHub for its linked chips, so it never blocks a frame.
+fn offload_issue_detail(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    project: String,
+    issue: String,
+    key: String,
+) {
+    thread::spawn(move || {
+        let result = backend.issue_detail(&project, &issue);
+        inbox.lock().expect("inbox lock").push_back(Message::IssueDetail {
+            key,
+            project,
+            issue,
+            result,
+        });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+    });
+}
+
 /// Reads or writes one pull request beside the poll. The GitHub calls can be slow, and none
 /// of them changes the stored project, so the poll cadence is untouched.
 fn offload_pull(
@@ -2810,12 +3343,11 @@ fn offload(
         if let Command::FileIssue {
             project,
             bot,
-            title,
-            description,
+            fields,
             restore,
         } = &command
         {
-            let result = backend.file_issue(project, bot.as_deref(), title, description);
+            let result = backend.file_issue(project, bot.as_deref(), fields);
             inbox.lock().expect("inbox lock").push_back(Message::IssueFiled {
                 project: project.clone(),
                 result,
@@ -3452,6 +3984,10 @@ pub struct State {
     pub palette: Option<Palette>,
     /// The issue compose, when the issues pane is filing a new issue.
     pub issue_compose: Option<IssueCompose>,
+    /// A project the issue list is pinned to, when the palette opened "Issues in <project>".
+    pub issue_pin: Option<String>,
+    /// The last canonical detail read's refusal for the open issue, when one failed.
+    pub issue_detail_error: Option<String>,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
     /// The thread on screen, and the captains whose threads are showing in the rail.
@@ -3669,6 +4205,8 @@ impl State {
             setup_from: None,
             palette: None,
             issue_compose: None,
+            issue_pin: None,
+            issue_detail_error: None,
             status_menu: false,
             thread: String::new(),
             expanded: Vec::new(),
@@ -3772,6 +4310,9 @@ impl State {
         ask: bool,
         tab: crate::dispatch_diff::DetailTab,
     ) -> bool {
+        if !matches!(self.page, Page::Home | Page::Thread) {
+            self.go_home();
+        }
         self.issues_open = false;
         self.status_menu = false;
         let mut pane = crate::dispatch_diff::Pane::pending(id, &requested, path);
@@ -5612,14 +6153,51 @@ impl State {
         }
     }
 
-    /// Opens one issue.
-    pub fn open_issue(&mut self, id: &str) {
+    /// One issue by its canonical key, accepting a bare id for legacy callers.
+    pub fn issue_by_key(&self, key: &str) -> Option<&IssueView> {
+        self.snapshot
+            .issues
+            .iter()
+            .find(|issue| issue.matches_key(key))
+    }
+
+    /// Opens one issue: its canonical key when the daemon named one, else the key passed.
+    /// The detail is read through `GET /issues/{project}/{issue}` beside the poll; a refusal
+    /// keeps the list's copy and its words stay in the detail.
+    pub fn open_issue(&mut self, key: &str) {
+        let found = self.issue_by_key(key).cloned();
+        let selected = found
+            .as_ref()
+            .map(IssueView::qualified)
+            .unwrap_or_else(|| key.to_string());
         self.dispatch_diff = None;
         self.active_pull = None;
-        self.selected_issue = Some(id.to_string());
-        self.last_issue = Some(id.to_string());
+        self.selected_issue = Some(selected.clone());
+        self.last_issue = Some(selected.clone());
         self.issues_open = true;
         self.status_menu = false;
+        self.issue_detail_error = None;
+        if !self.fixture && !self.scripted {
+            self.read_issue_detail(found.as_ref(), key, &selected);
+        }
+    }
+
+    fn read_issue_detail(&self, found: Option<&IssueView>, key: &str, selected: &str) {
+        if let Some(issue) = found {
+            self.link
+                .load_issue_detail(issue.project.clone(), issue.id.clone(), selected.to_string());
+            return;
+        }
+        if let Some((project, issue)) = key.split_once('/')
+            && !project.trim().is_empty()
+            && !issue.trim().is_empty()
+        {
+            self.link.load_issue_detail(
+                project.to_string(),
+                issue.to_string(),
+                selected.to_string(),
+            );
+        }
     }
 
     /// One open pull request pane by the URL it was opened from.
@@ -5679,6 +6257,9 @@ impl State {
         if !known {
             self.pulls.push(PullPane::new(url));
         }
+        if !matches!(self.page, Page::Home | Page::Thread) {
+            self.go_home();
+        }
         self.dispatch_diff = None;
         self.active_pull = Some(url.to_string());
         self.issues_open = true;
@@ -5707,16 +6288,89 @@ impl State {
         self.active_pull = None;
         self.selected_issue = None;
         self.status_menu = false;
+        self.issue_detail_error = None;
     }
 
     /// Shows one issue in the side pane.
     pub fn show_issue(&mut self, id: &str) {
+        let found = self.issue_by_key(id).cloned();
+        let selected = found
+            .as_ref()
+            .map(IssueView::qualified)
+            .unwrap_or_else(|| id.to_string());
         self.dispatch_diff = None;
         self.active_pull = None;
-        self.selected_issue = Some(id.to_string());
-        self.last_issue = Some(id.to_string());
+        self.selected_issue = Some(selected.clone());
+        self.last_issue = Some(selected.clone());
         self.issues_open = true;
         self.status_menu = false;
+        self.issue_detail_error = None;
+        if !self.fixture && !self.scripted {
+            self.read_issue_detail(found.as_ref(), id, &selected);
+        }
+    }
+
+    /// The issues the list shows: every project's, unless the pane is pinned to one.
+    /// Legacy rows stamped with no project stay visible instead of disappearing.
+    pub fn visible_issues(&self) -> Vec<&IssueView> {
+        self.snapshot
+            .issues
+            .iter()
+            .filter(|issue| match &self.issue_pin {
+                Some(project) => issue.project == *project || issue.project.is_empty(),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Clears a pinned project filter so the sidebar lists issues across every project.
+    pub fn show_all_issue_projects(&mut self) {
+        self.issue_pin = None;
+        self.show_issue_list();
+    }
+
+    /// Whether the issues sidebar can be drawn at all.
+    pub fn has_issue_surface(&self) -> bool {
+        self.snapshot.project.is_some() || !self.snapshot.issues.is_empty()
+    }
+
+    /// Records one canonical issue detail read: a success replaces the list's copy with
+    /// the full payload (chips included), a refusal stays as its own honest line.
+    pub fn record_issue_detail(
+        &mut self,
+        key: &str,
+        project: &str,
+        issue: &str,
+        result: Result<IssueView, String>,
+    ) -> bool {
+        match result {
+            Ok(full) => {
+                let qualified = full.qualified();
+                if let Some(existing) = self
+                    .snapshot
+                    .issues
+                    .iter_mut()
+                    .find(|known| known.matches_key(key) || known.matches_key(&qualified))
+                {
+                    *existing = full;
+                } else {
+                    self.snapshot.issues.push(full);
+                }
+                if self.selected_issue.as_deref() == Some(key) {
+                    self.selected_issue = Some(qualified.clone());
+                }
+                if self.last_issue.as_deref() == Some(key) {
+                    self.last_issue = Some(qualified);
+                }
+                self.issue_detail_error = None;
+                true
+            }
+            Err(error) => {
+                let _ = (project, issue);
+                self.issue_detail_error = Some(error);
+                true
+            }
+        }
     }
 
     /// Shows one open pull request tab in the side pane.
@@ -6255,7 +6909,7 @@ impl State {
         let Page::Issue(id) = &self.page else {
             return None;
         };
-        self.snapshot.issues.iter().find(|issue| &issue.id == id)
+        self.issue_by_key(id)
     }
 
     /// Takes or releases the hold on the streamed block, from the reading that just landed.
@@ -6613,25 +7267,29 @@ impl State {
                 match result {
                     Ok(issue) => {
                         self.issue_compose = None;
-                        let here = self
+                        let key = issue.qualified();
+                        if let Some(existing) = self
                             .snapshot
-                            .project
-                            .as_ref()
-                            .is_none_or(|current| current.id == project);
-                        if here {
-                            if let Some(existing) = self
-                                .snapshot
-                                .issues
-                                .iter_mut()
-                                .find(|known| known.id == issue.id)
-                            {
-                                *existing = issue.clone();
-                            } else {
-                                self.snapshot.issues.push(issue.clone());
-                            }
-                            self.dismiss_error();
-                            self.show_issue(&issue.id);
+                            .issues
+                            .iter_mut()
+                            .find(|known| known.matches_key(&key) || known.matches_key(&issue.id))
+                        {
+                            *existing = issue.clone();
+                        } else {
+                            self.snapshot.issues.push(issue.clone());
                         }
+                        // The filing may belong to a project other than the one the
+                        // sidebar was pinned to; drop a conflicting pin so the opened
+                        // detail stays reachable when the list returns.
+                        if self
+                            .issue_pin
+                            .as_deref()
+                            .is_some_and(|pin| pin != project.as_str())
+                        {
+                            self.issue_pin = None;
+                        }
+                        self.dismiss_error();
+                        self.show_issue(&key);
                     }
                     Err(error) => {
                         if let Some((key, text)) = restore {
@@ -6649,6 +7307,12 @@ impl State {
                 }
                 true
             }
+            Some(Message::IssueDetail {
+                key,
+                project,
+                issue,
+                result,
+            }) => self.record_issue_detail(&key, &project, &issue, result),
             // One live call's whole output, asked for by a person opening its tail. A call
             // whose turn settled answers so: the store's own tool row is the output then,
             // and it is already in the transcript.
@@ -6871,13 +7535,12 @@ impl State {
             self.link
                 .dispatch(target.bot, project, rest.to_string(), target.thread, restore);
         } else {
-            self.link.file_issue(
-                project,
-                Some(target.bot),
-                rest.to_string(),
-                String::new(),
-                Some(restore),
-            );
+            let fields = IssueCreate {
+                title: rest.to_string(),
+                ..IssueCreate::default()
+            };
+            self.link
+                .file_issue(project, Some(target.bot), fields, Some(restore));
         }
         true
     }
@@ -7076,19 +7739,55 @@ impl State {
     }
 
     /// Moves an issue between Todo, In progress, In review, Done and Canceled, and closes the
-    /// menu it came from. The daemon's own issues and Home's dashboard rows are two readings of
-    /// the same issue, so the new state is written to both and the next poll confirms it.
-    pub fn set_status(&mut self, id: &str, status: Status) {
-        if let Some(issue) = self.snapshot.issues.iter_mut().find(|issue| issue.id == id) {
+    /// menu it came from. Addresses the issue's own project through the canonical
+    /// `/issues/{project}/{issue}/status` route; the optimistic copy keeps Home's rows and
+    /// the snapshot's reading in step until the next poll confirms it.
+    pub fn set_status(&mut self, key: &str, status: Status) {
+        let found = self.issue_by_key(key).cloned();
+        let project = found
+            .as_ref()
+            .map(|issue| issue.project.clone())
+            .filter(|project| !project.is_empty())
+            .or_else(|| self.snapshot.project.as_ref().map(|project| project.id.clone()))
+            .unwrap_or_default();
+        let issue_id = found
+            .as_ref()
+            .map(|issue| issue.id.clone())
+            .unwrap_or_else(|| key.to_string());
+        let qualified = found
+            .as_ref()
+            .map(IssueView::qualified)
+            .unwrap_or_else(|| key.to_string());
+        if let Some(issue) = self
+            .snapshot
+            .issues
+            .iter_mut()
+            .find(|issue| issue.matches_key(key) || issue.matches_key(&qualified))
+        {
             issue.status = status;
         }
-        for project in &mut self.snapshot.home.projects {
-            for issue in project.issues.iter_mut().filter(|issue| issue.id == id) {
+        for home_project in &mut self.snapshot.home.projects {
+            let home_key = if home_project.id == project { project.as_str() } else { "" };
+            for issue in home_project.issues.iter_mut().filter(|issue| {
+                issue.id == issue_id
+                    && (issue.project == project
+                        || (issue.project.is_empty() && (home_key == project || key == issue_id)))
+            }) {
                 issue.status = status.as_str().to_string();
             }
         }
         self.status_menu = false;
-        self.link.set_status(id.to_string(), status.as_str().to_string());
+        self.link
+            .set_status(project, issue_id, status.as_str().to_string());
+    }
+
+    /// Opens one issue from a Home or Work row: leaves a page that has no sidebar for
+    /// Home first, then shows the issue detail in the pane.
+    pub fn open_issue_from_home(&mut self, key: &str) {
+        if !matches!(self.page, Page::Home | Page::Thread) {
+            self.go_home();
+        }
+        self.open_issue(key);
     }
 
     /// Moves the palette's selection by `step`, clamped to the rows there are.
@@ -7197,9 +7896,9 @@ impl State {
         }
     }
 
-    /// Shows a project's issue list in the pane beside the page. The pane lives beside Home
-    /// and a conversation, so another page goes Home first.
-    pub fn open_project_issues(&mut self, _project: &str) {
+    /// Shows a project's issue list in the pane beside the page, pinned to that project.
+    /// The pane lives beside Home and a conversation, so another page goes Home first.
+    pub fn open_project_issues(&mut self, project: &str) {
         if !matches!(self.page, Page::Home | Page::Thread) {
             self.go_home();
         }
@@ -7207,6 +7906,8 @@ impl State {
         self.active_pull = None;
         self.selected_issue = None;
         self.status_menu = false;
+        self.issue_detail_error = None;
+        self.issue_pin = (!project.trim().is_empty()).then(|| project.to_string());
         self.issues_open = true;
     }
 
@@ -7399,16 +8100,165 @@ impl State {
             bot,
             title: TextEdit::new(seed.0),
             body: TextEdit::new(seed.1),
+            priority: None,
+            labels: TextEdit::default(),
+            assignee: None,
+            pull_request: TextEdit::default(),
+            dispatch: None,
+            thread: None,
+            details_open: false,
+            picker: None,
             busy: false,
             error: None,
         });
         self.active_pull = None;
         self.selected_issue = None;
         self.status_menu = false;
+        self.issue_detail_error = None;
         self.issues_open = true;
     }
 
-    /// Files the issue compose through the project's existing issue route.
+    /// The bots allowed in a project, as the window's own bots read names them: the
+    /// project's own bots and the root bot (which acts everywhere).
+    pub fn issue_compose_assignees(&self, project: &str) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for bot in &self.snapshot.bots {
+            let allowed = bot.kind == BotKind::Root
+                || bot.project.as_deref() == Some(project);
+            if !allowed {
+                continue;
+            }
+            if rows.iter().any(|(id, _)| id == &bot.id) {
+                continue;
+            }
+            rows.push((bot.id.clone(), bot.name.clone()));
+        }
+        rows
+    }
+
+    /// The dispatches this project already carries, from the window's dispatch records:
+    /// Home's changed list and the thread live maps.
+    pub fn issue_compose_dispatches(&self, project: &str) -> Vec<(String, String)> {
+        let mut records: Vec<&ConversationDispatch> = Vec::new();
+        for dispatch in &self.snapshot.home.changed_dispatches {
+            records.push(dispatch);
+        }
+        for captain in &self.snapshot.captains {
+            for thread in &captain.threads {
+                for dispatch in thread.live.dispatches.values() {
+                    records.push(dispatch);
+                }
+            }
+        }
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for dispatch in records {
+            if dispatch.id.trim().is_empty() || rows.iter().any(|(id, _)| id == &dispatch.id) {
+                continue;
+            }
+            if dispatch.project != project {
+                continue;
+            }
+            let state = match dispatch.state.as_str() {
+                "queued" => "waiting",
+                "running" => "working",
+                other => other,
+            };
+            let detail = dispatch
+                .result
+                .as_ref()
+                .map(|result| result.summary.lines().next().unwrap_or_default().trim().to_string())
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or_else(|| dispatch.assignment.clone());
+            let label = if detail.is_empty() {
+                format!("{state} · {}", short_issue_id(&dispatch.id))
+            } else {
+                format!("{state} · {detail}")
+            };
+            rows.push((dispatch.id.clone(), label));
+        }
+        rows
+    }
+
+    /// The threads this project already carries, from Home's thread briefs and the bots the
+    /// rail read.
+    pub fn issue_compose_threads(&self, project: &str) -> Vec<(String, String)> {
+        let bot_name = |bot: &str| {
+            self.snapshot
+                .bots
+                .iter()
+                .find(|known| known.id == bot)
+                .map(|known| known.name.clone())
+                .or_else(|| {
+                    self.snapshot
+                        .captains
+                        .iter()
+                        .find(|known| known.id == bot)
+                        .map(|known| known.name.clone())
+                })
+                .unwrap_or_else(|| bot.to_string())
+        };
+        let bot_project = |bot: &str| {
+            self.snapshot
+                .bots
+                .iter()
+                .find(|known| known.id == bot)
+                .and_then(|known| known.project.clone())
+        };
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for brief in &self.snapshot.home.threads {
+            if brief.project.as_deref() != Some(project) {
+                continue;
+            }
+            if rows.iter().any(|(id, _)| id == &brief.id) {
+                continue;
+            }
+            let name = bot_name(&brief.bot);
+            let last = brief.last_text.trim();
+            let detail = if last.is_empty() {
+                short_issue_id(&brief.id)
+            } else {
+                short_title(last)
+            };
+            rows.push((brief.id.clone(), format!("{name} · {detail}")));
+        }
+        for captain in &self.snapshot.captains {
+            let Some(owner_project) = bot_project(&captain.id) else {
+                continue;
+            };
+            if owner_project != project {
+                continue;
+            }
+            for thread in &captain.threads {
+                if rows.iter().any(|(id, _)| id == &thread.id) {
+                    continue;
+                }
+                let title = thread.title.trim();
+                let detail = if title.is_empty() || title == "New thread" {
+                    short_issue_id(&thread.id)
+                } else {
+                    short_title(title)
+                };
+                rows.push((thread.id.clone(), format!("{} · {detail}", captain.name)));
+            }
+        }
+        for bot in &self.snapshot.bots {
+            if bot.project.as_deref() != Some(project) {
+                continue;
+            }
+            let Some(thread) = bot.thread.as_ref() else {
+                continue;
+            };
+            if rows.iter().any(|(id, _)| id == thread) {
+                continue;
+            }
+            rows.push((thread.clone(), format!("{} · {}", bot.name, short_issue_id(thread))));
+        }
+        rows
+    }
+
+    /// Files the issue compose through the project's issue route: title and description
+    /// plus whichever optional enrichment fields the person set. Refusals keep the whole
+    /// form (and every typed value) in place.
     pub fn submit_issue_compose(&mut self) {
         let Some(compose) = self.issue_compose.as_mut() else {
             return;
@@ -7421,13 +8271,28 @@ impl State {
             compose.error = Some("Write a title before filing the issue.".to_string());
             return;
         }
+        let pull_request = compose.pull_request.text.trim().to_string();
+        if !pull_request.is_empty() && !valid_pull_url(&pull_request) {
+            compose.error = Some(
+                "Enter a pull request URL like https://github.com/owner/repo/pull/12.".to_string(),
+            );
+            return;
+        }
         let project = compose.project.clone();
         let bot = compose.bot.clone();
-        let description = compose.body.text.trim().to_string();
+        let fields = IssueCreate {
+            title,
+            description: compose.body.text.trim().to_string(),
+            priority: compose.priority,
+            labels: parse_labels(&compose.labels.text),
+            assignee: compose.assignee.clone().filter(|value| !value.trim().is_empty()),
+            pull_request: (!pull_request.is_empty()).then_some(pull_request),
+            dispatch: compose.dispatch.clone().filter(|value| !value.trim().is_empty()),
+            thread: compose.thread.clone().filter(|value| !value.trim().is_empty()),
+        };
         compose.busy = true;
         compose.error = None;
-        self.link
-            .file_issue(project, bot, title, description, None);
+        self.link.file_issue(project, bot, fields, None);
     }
 
     pub fn cancel_issue_compose(&mut self) {
@@ -7441,6 +8306,62 @@ impl State {
 
     pub fn issue_compose_body_mut(&mut self) -> Option<&mut TextEdit> {
         Some(&mut self.issue_compose.as_mut()?.body)
+    }
+
+    pub fn issue_compose_labels_mut(&mut self) -> Option<&mut TextEdit> {
+        Some(&mut self.issue_compose.as_mut()?.labels)
+    }
+
+    pub fn issue_compose_pull_request_mut(&mut self) -> Option<&mut TextEdit> {
+        Some(&mut self.issue_compose.as_mut()?.pull_request)
+    }
+
+    pub fn toggle_issue_compose_details(&mut self) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.details_open = !compose.details_open;
+            if !compose.details_open {
+                compose.picker = None;
+            }
+        }
+    }
+
+    pub fn toggle_issue_compose_picker(&mut self, picker: ComposePicker) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.details_open = true;
+            compose.picker = if compose.picker == Some(picker) {
+                None
+            } else {
+                Some(picker)
+            };
+        }
+    }
+
+    pub fn set_issue_compose_priority(&mut self, priority: Option<IssuePriority>) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.priority = priority;
+            compose.picker = None;
+        }
+    }
+
+    pub fn set_issue_compose_assignee(&mut self, assignee: Option<String>) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.assignee = assignee;
+            compose.picker = None;
+        }
+    }
+
+    pub fn set_issue_compose_dispatch(&mut self, dispatch: Option<String>) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.dispatch = dispatch;
+            compose.picker = None;
+        }
+    }
+
+    pub fn set_issue_compose_thread(&mut self, thread: Option<String>) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.thread = thread;
+            compose.picker = None;
+        }
     }
 
     /// Prefills the composer with `/dispatch ` for a project, opening that project's bot
@@ -7608,6 +8529,7 @@ mod tests {
             status: Status::Todo,
             body: String::new(),
             pull_request: None,
+            ..Default::default()
         };
         assert_eq!(issue.short_id(), "K000");
         assert_eq!(issue.body(), None);
@@ -7659,6 +8581,51 @@ mod tests {
         assert_eq!(open.state_label(), "Closed");
         open.state = "queued".into();
         assert_eq!(open.state_label(), "Queued", "an unknown word is only capitalised");
+        assert!(overview.issues.is_empty(), "an old payload without issues[] reads as none");
+    }
+
+    #[test]
+    fn pull_overview_reads_issue_links_both_ways() {
+        let value = serde_json::json!({
+            "repo": "charliemartin0/monkey",
+            "number": 84,
+            "title": "Add the pull request pane",
+            "state": "open",
+            "draft": true,
+            "url": "https://github.com/charliemartin0/monkey/pull/84",
+            "base": "main",
+            "head": "feat/issues-window",
+            "mergeable": "mergeable",
+            "review_decision": null,
+            "approvals": 0,
+            "additions": 1,
+            "deletions": 0,
+            "body": "",
+            "issues": [
+                {
+                    "id": "01m9brk0001",
+                    "project": "brk1",
+                    "qualified_id": "brk1/01m9brk0001",
+                    "title": "Incorrect handling in the nightly sweep",
+                    "status": "in_progress"
+                },
+                {
+                    "id": "01m9other001",
+                    "project": "billing",
+                    "title": "Send the receipt after the retry settles",
+                    "status": "todo"
+                }
+            ]
+        });
+        let overview = parse_pull_overview(&value).expect("the overview parses");
+        assert_eq!(overview.issues.len(), 2);
+        assert_eq!(overview.issues[0].qualified(), "brk1/01m9brk0001");
+        assert_eq!(overview.issues[0].status, Status::InProgress);
+        assert_eq!(overview.issues[1].qualified(), "billing/01m9other001");
+        assert_eq!(overview.issues[1].status, Status::Todo);
+        let refs = parse_pr_issue_refs(&value);
+        assert_eq!(refs.len(), 2);
+        assert!(parse_pr_issue_refs(&serde_json::json!({})).is_empty());
     }
 
     #[test]

@@ -51,7 +51,9 @@ daemon-reconnected — and the health surface scenes: doctor-healthy-fixture,
 doctor-failed-fixture, doctor-socket-down-fixture — and the route scenes:
 route-dispatch-fixture, route-degraded-fixture, settings-route-fixture — and the
 attention scenes: attention-rail-fixture, attention-threads-fixture,
-attention-ask-fixture, attention-proposal-fixture.
+attention-ask-fixture, attention-proposal-fixture — and the issues scenes:
+issue-compose-enriched-fixture, issue-detail-chips-fixture, pr-issues-fixture,
+issues-cross-project-fixture, issue-cross-project-detail-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -192,6 +194,11 @@ const SCENES: &[Scene] = &[
     ("pr-edit-fixture", monkey::demo::pr_edit_fixture_scene),
     ("pr-not-connected-fixture", monkey::demo::pr_not_connected_fixture_scene),
     ("pr-issue-link-fixture", monkey::demo::pr_issue_link_fixture_scene),
+    ("issue-compose-enriched-fixture", monkey::demo::issue_compose_enriched_fixture_scene),
+    ("issue-detail-chips-fixture", monkey::demo::issue_detail_chips_fixture_scene),
+    ("pr-issues-fixture", monkey::demo::pr_issues_fixture_scene),
+    ("issues-cross-project-fixture", monkey::demo::issues_cross_project_fixture_scene),
+    ("issue-cross-project-detail-fixture", monkey::demo::issue_cross_project_detail_fixture_scene),
 ];
 
 fn launch() -> Result<Option<Launch>, String> {

@@ -68,7 +68,7 @@ impl Backend for Fake {
         Ok(())
     }
 
-    fn set_issue_status(&self, _issue: &str, _status: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _issue: &str, _status: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -122,6 +122,7 @@ fn overview(url: &str, repo: &str, number: u64, state: &str, draft: bool) -> Pul
         additions: 10,
         deletions: 2,
         body: String::new(),
+        issues: Vec::new(),
     }
 }
 
@@ -207,11 +208,14 @@ fn snapshot_with(completed: Vec<RecentlyCompletedIssue>, dispatches: Vec<Convers
                 name: "monkey".to_string(),
                 issues: vec![HomeIssue {
                     id: "open-1".to_string(),
+                    project: "brk1".to_string(),
+                    qualified_id: "brk1/open-1".to_string(),
                     title: "Still open".to_string(),
                     status: "in_progress".to_string(),
                     assignee: Some("quality-lead".to_string()),
                     dispatch_running: false,
                     pull_request: None,
+                    ..HomeIssue::default()
                 }],
                 recently_completed: completed,
             }],

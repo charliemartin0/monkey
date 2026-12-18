@@ -122,7 +122,7 @@ impl Backend for Fake {
         Ok(())
     }
 
-    fn set_issue_status(&self, _issue: &str, _status: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _issue: &str, _status: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -717,6 +717,7 @@ fn a_linked_issue_draws_the_pr_action_and_an_unlinked_one_does_not() {
             status: Status::Todo,
             body: String::new(),
             pull_request: None,
+            ..Default::default()
         });
         state.show_issue("01m9brk0099");
         tx.instant();

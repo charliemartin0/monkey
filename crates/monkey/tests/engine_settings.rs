@@ -69,7 +69,7 @@ impl Backend for Fake {
     fn send(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    fn set_issue_status(&self, _: &str, _: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
     fn answer_ask(&self, _: &str, _: Option<&str>, _: bool) -> Result<(), String> {
@@ -680,8 +680,8 @@ fn onboarding_keeps_its_picker_and_endpoint_fields_without_settings_pages() {
         fn send(&self, text: &str) -> Result<(), String> {
             self.0.send(text)
         }
-        fn set_issue_status(&self, a: &str, b: &str) -> Result<(), String> {
-            self.0.set_issue_status(a, b)
+        fn set_issue_status(&self, project: &str, a: &str, b: &str) -> Result<(), String> {
+            self.0.set_issue_status(project, a, b)
         }
         fn answer_ask(&self, a: &str, b: Option<&str>, c: bool) -> Result<(), String> {
             self.0.answer_ask(a, b, c)

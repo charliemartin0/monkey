@@ -99,7 +99,7 @@ impl Backend for Fake {
     fn send(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    fn set_issue_status(&self, _: &str, _: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
     fn answer_ask(&self, _: &str, _: Option<&str>, _: bool) -> Result<(), String> {

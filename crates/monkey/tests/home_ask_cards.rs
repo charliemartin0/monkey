@@ -147,7 +147,7 @@ impl Backend for Fake {
         Ok(())
     }
 
-    fn set_issue_status(&self, _issue: &str, _status: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _issue: &str, _status: &str) -> Result<(), String> {
         Ok(())
     }
 
