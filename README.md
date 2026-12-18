@@ -80,8 +80,10 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   speaks its protocol; it does not vendor a copy. Other vendor CLIs are wrapped, not
   reimplemented.
 - **No webview, CSS stack or chart crate in the window.** The window is Rune at a
-  pin recorded in [`rune-pin.toml`](rune-pin.toml), and the palette and mark come
-  from [`brand/`](brand).
+  pin recorded in [`rune-pin.toml`](rune-pin.toml). The Monkey mascot and logo mark
+  come from [`brand/`](brand); the surface theme is the measured Capy dark token
+  ladder (`project-monkey/design/capy-reference/web-capture/CATALOG.md`; Charlie's
+  2026-12-18 call).
 
 ## Build and run
 
@@ -356,9 +358,11 @@ decides nothing about the product.
   list and an issue detail tab: title, status control, filing bot, description, and
   comments. It stays alongside the conversation.
 - **Lists.** Plans have no window surface and the palette does not offer one. The
-  banana accent is used only for accents such as the send control and an open
-  item's mark, never body text. The palette is graphite `#17191C` ground, cream
-  `#FFF5DC` text and banana `#F7CA45` accent; see [`brand/README.md`](brand/README.md).
+  accent `#456af6` is used for the send control, an open item's mark, focus rings
+  and primary actions, never body text. The surface theme is the measured Capy dark
+  token ladder (bg `#09090a`, panel `#121213`, raised `#1a1a1b`, text `#ebebec`,
+  muted `#a3a3a6`/`#8e8e93`/`#5d5d60`, accent `#456af6`); the Monkey mascot and
+  wordmark remain from [`brand/README.md`](brand/README.md).
 - **Onboarding and settings.** First run asks for the model endpoint, model id,
   context and output limits, key file, optional image endpoint, and first project.
   Settings can rerun the same flow. A newer public GitHub release becomes an ask;

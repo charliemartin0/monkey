@@ -42,12 +42,15 @@ The window never talks to omp itself: the daemon owns every session.
   shell, and do not build an "omp behind an opencode-protocol server" seam. We are
   building our own app.
 - **No webview, CSS stack or chart crate in the window.** The window is Rune,
-  pinned to one revision in `rune-pin.toml`; the palette and mark come from
-  `brand/`. The approved look is direction A: no header, one centred reading
+  pinned to one revision in `rune-pin.toml`; the Monkey mascot and logo mark come
+  from `brand/`. The approved look is direction A: no header, one centred reading
   column at the theme measure, a quiet rail of bots, no fill behind the person's
-  message, a status glyph per rail row. Graphite `#17191C` ground, cream `#FFF5DC`
-  text, banana `#F7CA45` as the only accent (send control, an open item's mark),
-  never body text. The mascot is the no-hat monkey over a banana-outlined terminal
+  message, a status glyph per rail row. The surface theme is the measured Capy
+  dark token ladder (`project-monkey/design/capy-reference/web-capture/CATALOG.md`;
+  Charlie's 2026-12-18 call): bg `#09090a`, panel `#121213`, raised `#1a1a1b`,
+  popover `#222223`, text `#ebebec`, muted `#a3a3a6`/`#8e8e93`/`#5d5d60`, borders
+  white .09/.14/.20, accent `#456af6`, radii 4/6/10, motion 150/200ms
+  `cubic-bezier(.23,1,.32,1)`. The mascot is the no-hat monkey over a terminal
   with a `>_` prompt; lowercase `monkey` wordmark; tagline "Your project. Your
   captain. Your machine." The brand is © 2026 Charlie Martin and is not GPL; see
   `NOTICES` and `brand/README.md`.
@@ -199,9 +202,9 @@ which bots are working.
   Home composer and the bot's own thread remain the ways in.
 - Projects with open issues and the sessions/conversations list stay off Home; the
   Work page and the rail own them. Keep Inbox cards unchanged and answer every ask
-  card in place (one banana primary, quiet secondary/Decline, inline free text,
+  card in place (one accent primary, quiet secondary/Decline, inline free text,
   keyboard reachable), and keep Landing's empty state honest and quiet: no cards,
-  no heavy borders, banana only for primary action/focus.
+  no heavy borders, accent only for primary action/focus.
 
 ## 2026-12-16 — Issues are the unit of work, and issues carry the goal
 

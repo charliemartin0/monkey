@@ -63,7 +63,8 @@ const PALETTE_GAP: f32 = 2.0;
 const PALETTE_GROUP_GAP: f32 = 10.0;
 const PALETTE_MAX_H: f32 = 320.0;
 
-pub fn view(s: &State, _: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.set_view_reduced_motion(cx.is_reduced_motion());
     if let Some(flow) = &s.setup {
         let health = if !flow.rerun && flow.step == crate::onboarding::Step::Engine {
             Some(crate::doctor::onboarding_section(s))
@@ -441,10 +442,7 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
 }
 
 fn bot_avatar(s: &State, id: &str, size: f32) -> El {
-    if s.is_root(id) {
-        return house_icon(false).size(size, size);
-    }
-    let image = s.avatar_image(id);
+    let image = s.avatar_image_for(id, s.view_reduced_motion());
     el().size(size, size).radius(size * 0.18)
         .pixels_fit(image.pixels(), rune::SurfaceFit::Fill).shrink()
 }
@@ -2480,9 +2478,46 @@ fn settings(s: &State) -> El {
             } else { false }
         })
         .child(text("Run setup again").font(theme::LABEL).color(theme::text())));
+    content = content.child(settings_credits());
     col().key("settings").w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(row().key("settings-center").w_full().justify_center().child(content))
+}
+
+/// The bot portraits' licence credits: the CC-BY assets credited in full beneath a quiet
+/// summary line, wrapping cleanly inside the Settings column.
+fn settings_credits() -> El {
+    let mut section = col()
+        .key("settings-credits")
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+        .child(
+            text("Credits")
+                .key("settings-credits-title")
+                .font(theme::CAPTION)
+                .color(theme::muted()),
+        )
+        .child(
+            text("Bot portraits: CC-BY assets credited beneath")
+                .key("settings-credits-summary")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    for credit in crate::avatars::CREDITS {
+        section = section.child(
+            text(credit.line)
+                .key(format!("settings-credits-{}", credit.id))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .w_full()
+                .wrap(),
+        );
+    }
+    section
 }
 
 /// The reading column: the measure, centred in the page, so its margins are felt rather than
@@ -5658,7 +5693,7 @@ fn home_ask_bot_id(s: &State, ask: &AskView) -> String {
     }
 }
 
-/// The who/when header of a card: the bot's own portrait or house, its name, and the ask's
+/// The who/when header of a card: the bot's own portrait, its name, and the ask's
 /// clock reading at the right edge. Muted ink: the header says whose ask it is, the body says
 /// what the ask is.
 fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str, at_full: Option<&str>) -> El {
