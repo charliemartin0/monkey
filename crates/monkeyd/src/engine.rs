@@ -5,12 +5,12 @@
 //! through the same port, so the route, the store and the window see one shape
 //! either way.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use monkey_app::{
     Cost, Dispatcher, Engine, EngineCapabilities, EngineError, EngineEvent, EngineKind,
@@ -26,6 +26,67 @@ pub struct Probe {
     pub status: EngineStatus,
     pub version: Option<String>,
     pub detail: Option<String>,
+}
+
+/// Independent probes of every engine kind, cached briefly so routing a turn
+/// or a dispatch does not spawn four CLI probes every time. Each kind is
+/// probed with the same machinery the settings view uses (binary presence,
+/// sign-in where the vendor documents it, omp version pin).
+pub struct EngineRegistry {
+    state: PathBuf,
+    probe_fn: Arc<dyn Fn(EngineKind) -> Probe + Send + Sync>,
+    ttl: Duration,
+    cache: RwLock<HashMap<EngineKind, (Instant, Probe)>>,
+}
+
+impl EngineRegistry {
+    pub fn new(state: &Path) -> EngineRegistry {
+        Self::with_probe(state, Duration::from_secs(60), probe)
+    }
+
+    pub fn with_probe(
+        state: &Path,
+        ttl: Duration,
+        probe_fn: impl Fn(EngineKind) -> Probe + Send + Sync + 'static,
+    ) -> EngineRegistry {
+        EngineRegistry {
+            state: state.to_path_buf(),
+            probe_fn: Arc::new(probe_fn),
+            ttl,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+
+    pub fn probe(&self, kind: EngineKind) -> Probe {
+        if !self.ttl.is_zero()
+            && let Some((at, cached)) = self
+                .cache
+                .read()
+                .expect("engine probe cache lock poisoned")
+                .get(&kind)
+                .cloned()
+            && at.elapsed() < self.ttl
+        {
+            return cached;
+        }
+        let checked = (self.probe_fn)(kind);
+        self.cache
+            .write()
+            .expect("engine probe cache lock poisoned")
+            .insert(kind, (Instant::now(), checked.clone()));
+        checked
+    }
+
+    pub fn statuses(&self) -> Vec<(EngineKind, EngineStatus)> {
+        EngineKind::ALL
+            .into_iter()
+            .map(|kind| (kind, self.probe(kind).status))
+            .collect()
+    }
 }
 
 /// What the daemon got: the engine to hand the routes, and the supervisor it
@@ -46,6 +107,8 @@ pub struct Binding {
     pub activity: RwLock<()>,
     dispatches: RwLock<Weak<crate::dispatch::Dispatches>>,
     github: RwLock<Option<Arc<dyn monkey_app::GitHub>>>,
+    state: RwLock<Option<PathBuf>>,
+    routed: Mutex<HashMap<EngineKind, Arc<Started>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +142,137 @@ impl Binding {
             activity: RwLock::new(()),
             dispatches: RwLock::new(Weak::new()),
             github: RwLock::new(None),
+            state: RwLock::new(None),
+            routed: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_state(&self, state: &Path) {
+        *self.state.write().expect("engine state lock poisoned") = Some(state.to_path_buf());
+    }
+
+    fn state_root(&self) -> Option<PathBuf> {
+        self.state.read().expect("engine state lock poisoned").clone()
+    }
+
+    /// Starts a non-configured engine kind on demand through the same
+    /// [`start_section`] switch the engine picker uses, and keeps it for the
+    /// daemon's lifetime so routed sessions and dispatches reuse one adapter.
+    fn ensure_routed(
+        &self,
+        kind: EngineKind,
+        model_hint: Option<&str>,
+    ) -> Result<Arc<Started>, EngineError> {
+        let mut routed = self.routed.lock().expect("routed engine lock poisoned");
+        if let Some(found) = routed.get(&kind) {
+            return Ok(Arc::clone(found));
+        }
+        let state = self.state_root().ok_or_else(|| {
+            EngineError::Unconfigured(format!(
+                "no state root to start {} for a routed session",
+                kind.as_str()
+            ))
+        })?;
+        let started = start_kind(&state, kind, model_hint).map_err(|detail| {
+            EngineError::Unavailable {
+                engine: kind,
+                status: EngineStatus::Error,
+                detail,
+            }
+        })?;
+        if let Some(omp) = started.omp.as_ref() {
+            if let Some(dispatches) = self
+                .dispatches
+                .read()
+                .expect("dispatch binding lock poisoned")
+                .upgrade()
+            {
+                crate::bots::project(&**dispatches.store(), omp);
+            }
+            crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+        }
+        let started = Arc::new(started);
+        routed.insert(kind, Arc::clone(&started));
+        Ok(started)
+    }
+
+    /// Gives an omp engine its Monkey host tools (dispatch, issue, PR tools).
+    fn wire_host(&self, omp: &Arc<monkey_omp::OmpEngine>) {
+        let dispatches = self
+            .dispatches
+            .read()
+            .expect("dispatch binding lock poisoned")
+            .clone();
+        let github = self
+            .github
+            .read()
+            .expect("github binding lock poisoned")
+            .clone();
+        omp.set_host_dispatch(Arc::new(move |thread, tool, args| {
+            let dispatches = dispatches
+                .upgrade()
+                .ok_or_else(|| "dispatch service unavailable".to_string())?;
+            if tool.starts_with("monkey.pr_") {
+                let github = github
+                    .clone()
+                    .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
+                return host_pr(github.as_ref(), &**dispatches.store(), tool, args);
+            }
+            let field = |key: &str| {
+                args.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| format!("{key} must be a nonempty string"))
+            };
+            match tool {
+                "monkey.report_parent" if host_args(args, &["dispatch", "status", "body"], &[]) => {
+                    dispatches
+                        .report_to_parent(thread, field("dispatch")?, field("status")?, field("body")?)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({"reported": true}).to_string())
+                }
+                "monkey.dispatch" if host_args(args, &["bot", "project", "instruction"], &["issue"]) => {
+                    let issue = args
+                        .get("issue")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.trim().is_empty());
+                    let dispatch = dispatches
+                        .start_promptly(field("bot")?, field("project")?, field("instruction")?, thread, issue)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str(), "issue": dispatch.issue().map(|id| id.as_str())}).to_string())
+                }
+                "monkey.file_issue" if host_args(args, &["project", "title", "description", "state"], &[]) => {
+                    let issue = dispatches
+                        .file_issue(thread, field("project")?, field("title")?, field("description")?, field("state")?)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({"id": issue.id().as_str(), "status": issue.status().as_str()}).to_string())
+                }
+                "monkey.comment_issue" if host_args(args, &["project", "issue", "body"], &[]) => {
+                    let issue = dispatches
+                        .comment_issue(thread, field("project")?, field("issue")?, field("body")?)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({"id": issue.id().as_str(), "comments": issue.comments().len()}).to_string())
+                }
+                "monkey.propose_bot" if args.as_object().is_some_and(|o| o.len() == 4) => {
+                    let evidence = args
+                        .get("evidence")
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| "evidence must be an array".to_string())?
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(str::to_string).ok_or_else(|| {
+                                "evidence must contain citations".to_string()
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let proposal = dispatches
+                        .propose_bot(thread, field("pattern")?, field("name")?, field("charter")?, &evidence)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::json!({"id": proposal.id().as_str(), "ask": proposal.ask().as_str(), "state": proposal.state().as_str()}).to_string())
+                }
+                _ => Err("unknown host tool or invalid arguments".into()),
+            }
+        }));
     }
 
     pub fn set_dispatches(&self, dispatches: &Arc<crate::dispatch::Dispatches>) {
@@ -103,6 +296,7 @@ impl Binding {
 
     pub fn replace(&self, started: Started) {
         *self.current.write().expect("engine binding lock poisoned") = started;
+        self.routed.lock().expect("routed engine lock poisoned").clear();
     }
 
     pub fn omp(&self) -> Option<Arc<monkey_omp::OmpEngine>> {
@@ -181,6 +375,13 @@ fn check_version_at(bin: &Path, timeout: Duration) -> VersionStatus {
         VersionStatus::Incompatible
     }
 }
+fn routed_target(
+    current: Option<EngineKind>,
+    requested: Option<EngineKind>,
+) -> Option<EngineKind> {
+    requested.filter(|kind| Some(*kind) != current)
+}
+
 impl Engine for Binding {
     fn kind(&self) -> Option<EngineKind> {
         let current = self.current.read().expect("engine binding lock poisoned");
@@ -193,55 +394,22 @@ impl Engine for Binding {
     }
 
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        let current_kind = self
+            .current
+            .read()
+            .expect("engine binding lock poisoned")
+            .engine
+            .kind();
+        if let Some(kind) = routed_target(current_kind, request.engine) {
+            let started = self.ensure_routed(kind, request.model)?;
+            if let Some(omp) = &started.omp {
+                self.wire_host(omp);
+            }
+            return started.engine.open(request);
+        }
         let current = self.current.read().expect("engine binding lock poisoned");
         if let Some(omp) = &current.omp {
-            let dispatches = self
-                .dispatches
-                .read()
-                .expect("dispatch binding lock poisoned")
-                .clone();
-            let github = self
-                .github
-                .read()
-                .expect("github binding lock poisoned")
-                .clone();
-            omp.set_host_dispatch(Arc::new(move |thread, tool, args| {
-                let dispatches = dispatches.upgrade().ok_or_else(|| "dispatch service unavailable".to_string())?;
-                if tool.starts_with("monkey.pr_") {
-                    let github = github
-                        .clone()
-                        .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
-                    return host_pr(github.as_ref(), &**dispatches.store(), tool, args);
-                }
-                let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str)
-                    .filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{key} must be a nonempty string"));
-                match tool {
-                    "monkey.report_parent" if host_args(args, &["dispatch", "status", "body"], &[]) => {
-                        dispatches.report_to_parent(thread, field("dispatch")?, field("status")?, field("body")?).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"reported": true}).to_string())
-                    }
-                    "monkey.dispatch" if host_args(args, &["bot", "project", "instruction"], &["issue"]) => {
-                        let issue = args.get("issue").and_then(serde_json::Value::as_str).filter(|value| !value.trim().is_empty());
-                        let dispatch = dispatches.start_promptly(field("bot")?, field("project")?, field("instruction")?, thread, issue).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"id": dispatch.id().as_str(), "state": dispatch.state().as_str(), "issue": dispatch.issue().map(|id| id.as_str())}).to_string())
-                    }
-                    "monkey.file_issue" if host_args(args, &["project", "title", "description", "state"], &[]) => {
-                        let issue = dispatches.file_issue(thread, field("project")?, field("title")?, field("description")?, field("state")?).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"id": issue.id().as_str(), "status": issue.status().as_str()}).to_string())
-                    }
-                    "monkey.comment_issue" if host_args(args, &["project", "issue", "body"], &[]) => {
-                        let issue = dispatches.comment_issue(thread, field("project")?, field("issue")?, field("body")?).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"id": issue.id().as_str(), "comments": issue.comments().len()}).to_string())
-                    }
-                    "monkey.propose_bot" if args.as_object().is_some_and(|o| o.len() == 4) => {
-                        let evidence = args.get("evidence").and_then(serde_json::Value::as_array).ok_or_else(|| "evidence must be an array".to_string())?
-                            .iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| "evidence must contain citations".to_string())).collect::<Result<Vec<_>, _>>()?;
-                        let proposal = dispatches.propose_bot(thread, field("pattern")?, field("name")?, field("charter")?, &evidence).map_err(|e| e.to_string())?;
-                        Ok(serde_json::json!({"id": proposal.id().as_str(), "ask": proposal.ask().as_str(), "state": proposal.state().as_str()}).to_string())
-                    }
-                    _ => Err("unknown host tool or invalid arguments".into()),
-                }
-            }));
+            self.wire_host(omp);
         }
         let engine = current.engine.clone();
         drop(current);
@@ -405,15 +573,32 @@ impl Dispatcher for Binding {
         &self,
         request: &monkey_app::DispatchRequest<'_>,
     ) -> Result<Arc<dyn monkey_app::DispatchRun>, EngineError> {
-        let dispatcher = self
+        let routed = request
+            .dispatch
+            .route()
+            .and_then(|route| route.engine())
+            .and_then(EngineKind::parse);
+        let current_kind = self
             .current
             .read()
             .expect("engine binding lock poisoned")
-            .dispatcher
-            .clone()
-            .ok_or_else(|| {
-                EngineError::Unconfigured("no engine configured for dispatch".to_string())
-            })?;
+            .engine
+            .kind();
+        let dispatcher = match routed_target(current_kind, routed) {
+            Some(kind) => self
+                .ensure_routed(kind, request.model_override())?
+                .dispatcher
+                .clone(),
+            None => self
+                .current
+                .read()
+                .expect("engine binding lock poisoned")
+                .dispatcher
+                .clone(),
+        }
+        .ok_or_else(|| {
+            EngineError::Unconfigured("no engine configured for dispatch".to_string())
+        })?;
         dispatcher.start(request)
     }
 }
@@ -610,6 +795,61 @@ fn start_grok(state: &Path, section: EngineConfig) -> Result<Started, String> {
         omp: None,
         dispatcher: Some(Arc::new(dispatcher) as Arc<dyn Dispatcher>),
     })
+}
+
+fn default_agent_dir(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::Omp => "omp",
+        EngineKind::ClaudeCode => "claude",
+        EngineKind::Codex => "codex",
+        EngineKind::GrokBuild => "grok",
+    }
+}
+
+/// Starts one engine kind for routing: the configured kind uses its stored
+/// section, another kind gets that kind's default directory and the configured
+/// key file, and the routed model rides on the request. The probe gates it the
+/// same way the router's candidate registry does.
+pub fn start_kind(
+    state: &Path,
+    kind: EngineKind,
+    model_hint: Option<&str>,
+) -> Result<Started, String> {
+    let checked = probe(kind);
+    if checked.status != EngineStatus::Ok {
+        return Err(format!(
+            "{} is {}",
+            kind.as_str(),
+            checked.status.as_str()
+        ));
+    }
+    let loaded = EngineConfig::load(state).map_err(|error| error.to_string())?;
+    let section = match loaded {
+        Some(section) if section.kind == kind => section,
+        other => {
+            let key_file = other
+                .map(|section| section.key_file)
+                .unwrap_or_else(|| state.join("model.key"));
+            let model = model_hint
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    crate::config::RouteConfig::load(state)
+                        .ok()
+                        .and_then(|route| route.default_model)
+                })
+                .unwrap_or_default();
+            EngineConfig {
+                kind,
+                model,
+                overlay: None,
+                key_file,
+                agent_dir: state.join("engine").join(default_agent_dir(kind)),
+            }
+        }
+    };
+    start_section(state, section)
 }
 
 fn start_omp(state: &Path, section: EngineConfig) -> Result<Started, String> {
@@ -880,4 +1120,80 @@ mod version_tests {
             VersionStatus::Timeout
         );
     }
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn registry_caches_probes_until_the_ttl_expires() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let registry = EngineRegistry::with_probe(
+            Path::new("/tmp"),
+            Duration::from_secs(60),
+            move |kind| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Probe {
+                    status: if kind == EngineKind::ClaudeCode {
+                        EngineStatus::LoggedOut
+                    } else {
+                        EngineStatus::Ok
+                    },
+                    version: None,
+                    detail: None,
+                }
+            },
+        );
+        assert_eq!(
+            registry.probe(EngineKind::ClaudeCode).status,
+            EngineStatus::LoggedOut
+        );
+        assert_eq!(
+            registry.probe(EngineKind::ClaudeCode).status,
+            EngineStatus::LoggedOut
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let statuses = registry.statuses();
+        assert_eq!(statuses.len(), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "each kind probed once");
+
+        let fresh = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fresh);
+        let registry = EngineRegistry::with_probe(
+            Path::new("/tmp"),
+            Duration::ZERO,
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Probe {
+                    status: EngineStatus::Ok,
+                    version: None,
+                    detail: None,
+                }
+            },
+        );
+        registry.probe(EngineKind::Omp);
+        registry.probe(EngineKind::Omp);
+        assert_eq!(fresh.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_session_or_dispatch_routes_only_to_a_different_kind() {
+        assert_eq!(
+            routed_target(Some(EngineKind::Omp), Some(EngineKind::ClaudeCode)),
+            Some(EngineKind::ClaudeCode)
+        );
+        assert_eq!(
+            routed_target(Some(EngineKind::Omp), Some(EngineKind::Omp)),
+            None
+        );
+        assert_eq!(routed_target(Some(EngineKind::Omp), None), None);
+        assert_eq!(
+            routed_target(None, Some(EngineKind::Omp)),
+            Some(EngineKind::Omp)
+        );
+        assert_eq!(routed_target(None, None), None);
+    }
+}
 }

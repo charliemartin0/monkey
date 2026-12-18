@@ -293,6 +293,23 @@ pub struct DispatchProgress {
     pub tools: Vec<String>,
 }
 
+/// How one captured evidence artifact's raw read stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawState {
+    Pending,
+    Loaded,
+    Failed(String),
+}
+
+/// The per-dispatch evidence cache: created only when the evidence surface is opened, and
+/// kept so reopening never refetches the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EvidenceCache {
+    pub fingerprint: String,
+    pub items: Vec<crate::evidence::EvidenceItem>,
+    pub raw: std::collections::BTreeMap<usize, RawState>,
+}
+
 /// A draft the daemon opened. The number is the forge's. The url is not drawn.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConversationPull {
@@ -818,6 +835,9 @@ pub struct ConversationResult {
     pub findings: Vec<String>,
     pub questions: Vec<String>,
     pub report: Option<String>,
+    /// The before/after evidence a settled result carries. Always present on the wire now;
+    /// old records without it load with an empty list and show nothing extra.
+    pub evidence: Vec<crate::evidence::EvidenceItem>,
 }
 
 /// One tool call in flight as `/live` names it: its id, its name, the one line the daemon
@@ -1724,6 +1744,11 @@ pub trait Backend: Send + Sync {
     fn dispatch_diff(&self, id: &str) -> Result<crate::dispatch_diff::DispatchDiff, String> {
         Err(format!("the diff route is unavailable for {id}"))
     }
+    /// `GET /dispatches/:id/evidence/:index/raw`: one captured artifact's bytes. Read-only;
+    /// the window asks by array index and never reads the item's path itself.
+    fn dispatch_evidence_raw(&self, id: &str, index: usize) -> Result<std::sync::Arc<[u8]>, String> {
+        Err(format!("the evidence route is unavailable for {id} at {index}"))
+    }
     /// `POST /pulls/get` with the pull request URL the window was handed.
     fn pull_overview(&self, _url: &str) -> Result<PullOverviewView, String> {
         Err("pull request reading is unavailable".into())
@@ -1978,6 +2003,8 @@ enum Command {
     Land(String, LandingKind),
     /// Read a dispatch's changed files and diff once, off the poll thread.
     ReadDispatchDiff { id: String, requested: String },
+    /// Read one captured evidence artifact's raw bytes by index, once, off the poll thread.
+    EvidenceRaw { id: String, index: usize },
     LoadPull(String),
     /// Read one linked pull request's status for Home's Landing list: overview and checks
     /// only, once per URL, never the comments and never on a timer.
@@ -2022,6 +2049,12 @@ pub enum Message {
         id: String,
         requested: String,
         result: Box<Result<(crate::dispatch_diff::DispatchFiles, crate::dispatch_diff::DispatchDiff), String>>,
+    },
+    /// One raw evidence artifact read, answered off the poll thread.
+    EvidenceRaw {
+        id: String,
+        index: usize,
+        result: Box<Result<std::sync::Arc<[u8]>, String>>,
     },
     ProjectCreated(Result<String, String>),
     PullLoaded {
@@ -2245,6 +2278,14 @@ impl Link {
             .is_ok()
     }
 
+    /// Asks once for one evidence artifact's raw bytes. The answer comes back on its own;
+    /// nothing refetches it, and nothing polls.
+    pub fn dispatch_evidence_raw(&self, id: String, index: usize) -> bool {
+        self.commands
+            .send(Command::EvidenceRaw { id, index })
+            .is_ok()
+    }
+
     pub fn load_pull(&self, url: String) {
         let _ = self.commands.send(Command::LoadPull(url));
     }
@@ -2327,6 +2368,17 @@ impl Link {
                             Arc::clone(&wake),
                             id,
                             requested,
+                        );
+                        None
+                    }
+                    Ok(Command::EvidenceRaw { id, index }) => {
+                        // One artifact's bytes, read once beside the poll; never on a timer.
+                        crate::evidence::read_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            id,
+                            index,
                         );
                         None
                     }
@@ -3343,6 +3395,11 @@ pub struct State {
     pub diff_fixture: Option<crate::diff::DiffState>,
     /// The dispatch diff pane beside the conversation: one dispatch's branch read, or none.
     pub dispatch_diff: Option<crate::dispatch_diff::Pane>,
+    /// Per-dispatch evidence reads, cached once the person opens the evidence surface.
+    pub evidence: std::collections::BTreeMap<String, EvidenceCache>,
+    /// Decoded images for loaded evidence artifacts, keyed by (dispatch, wire index).
+    pub evidence_images: std::collections::BTreeMap<(String, usize), rune::Image>,
+    evidence_ready: std::collections::BTreeSet<(String, usize)>,
     /// Pull request tabs opened from wire-linked references, in the order they opened.
     pub pulls: Vec<PullPane>,
     /// The pull request tab on screen in the side pane, when one is active.
@@ -3515,6 +3572,9 @@ impl State {
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
             dispatch_diff: None,
+            evidence: std::collections::BTreeMap::new(),
+            evidence_images: std::collections::BTreeMap::new(),
+            evidence_ready: std::collections::BTreeSet::new(),
             pulls: Vec::new(),
             active_pull: None,
             home_pulls: std::collections::BTreeMap::new(),
@@ -3526,6 +3586,21 @@ impl State {
     /// changed path while it is loaded only moves the selection. Nothing opens for a
     /// dispatch the window does not know, and nothing polls.
     pub fn open_dispatch_diff(&mut self, id: &str, path: Option<&str>) -> bool {
+        self.open_dispatch_detail(id, path, crate::dispatch_diff::DetailTab::Changes)
+    }
+
+    /// Opens a dispatch's evidence beside the conversation: the same detail pane on its
+    /// Evidence tab. Raw reads start here, once, and never for a dispatch never opened.
+    pub fn open_dispatch_evidence(&mut self, id: &str) -> bool {
+        self.open_dispatch_detail(id, None, crate::dispatch_diff::DetailTab::Evidence)
+    }
+
+    fn open_dispatch_detail(
+        &mut self,
+        id: &str,
+        path: Option<&str>,
+        tab: crate::dispatch_diff::DetailTab,
+    ) -> bool {
         let requested = self
             .dispatch_of(id)
             .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
@@ -3534,9 +3609,19 @@ impl State {
             && pane.dispatch == id
             && pane.requested == requested
         {
-            return pane.select(path);
+            let previous = pane.tab;
+            pane.tab = tab;
+            let selected = pane.select(path);
+            if tab == crate::dispatch_diff::DetailTab::Evidence {
+                self.ensure_evidence_opened(id);
+            }
+            return previous != tab || selected;
         }
-        self.open_dispatch_diff_request(id, path, requested, true)
+        self.open_dispatch_diff_request(id, path, requested, true, tab);
+        if tab == crate::dispatch_diff::DetailTab::Evidence {
+            self.ensure_evidence_opened(id);
+        }
+        true
     }
 
     fn open_dispatch_diff_request(
@@ -3545,10 +3630,13 @@ impl State {
         path: Option<&str>,
         requested: String,
         ask: bool,
+        tab: crate::dispatch_diff::DetailTab,
     ) -> bool {
         self.issues_open = false;
         self.status_menu = false;
-        self.dispatch_diff = Some(crate::dispatch_diff::Pane::pending(id, &requested, path));
+        let mut pane = crate::dispatch_diff::Pane::pending(id, &requested, path);
+        pane.tab = tab;
+        self.dispatch_diff = Some(pane);
         if ask && !self.fixture {
             self.link.dispatch_diff(id.to_string(), requested);
         }
@@ -3564,17 +3652,130 @@ impl State {
         let Some(pane) = &self.dispatch_diff else { return };
         let id = pane.dispatch.clone();
         let selected = pane.selected_path.clone();
+        let tab = pane.tab;
         let requested = self
             .dispatch_of(&id)
             .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
             .unwrap_or_else(|| pane.requested.clone());
-        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true);
+        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true, tab);
+        if tab == crate::dispatch_diff::DetailTab::Evidence {
+            self.ensure_evidence_opened(&id);
+        }
     }
 
-    /// Returns the loaded diff to all files; the pane's tab does this.
+    /// Returns the loaded diff to all files; the pane's Changes tab does this.
     pub fn select_dispatch_diff_all(&mut self) {
         if let Some(pane) = self.dispatch_diff.as_mut() {
+            pane.tab = crate::dispatch_diff::DetailTab::Changes;
             pane.select(None);
+        }
+    }
+
+    /// Shows the open pane's Evidence tab, loading its raw artifacts once on first open.
+    pub fn select_dispatch_evidence_tab(&mut self) -> bool {
+        let Some(pane) = self.dispatch_diff.as_mut() else { return false };
+        let id = pane.dispatch.clone();
+        let changed = pane.tab != crate::dispatch_diff::DetailTab::Evidence;
+        pane.tab = crate::dispatch_diff::DetailTab::Evidence;
+        self.ensure_evidence_opened(&id);
+        changed
+    }
+
+    /// Starts one raw read per file item the first time a dispatch's evidence surface is
+    /// opened, and reuses the cache on every later open. Never called for a dispatch the
+    /// person has not opened; never polls.
+    fn ensure_evidence_opened(&mut self, id: &str) {
+        let items = self.dispatch_evidence(id).to_vec();
+        if items.is_empty() {
+            return;
+        }
+        let fingerprint = crate::evidence::fingerprint(&items);
+        if self
+            .evidence
+            .get(id)
+            .is_some_and(|cache| cache.fingerprint == fingerprint)
+        {
+            return;
+        }
+        let mut raw = std::collections::BTreeMap::new();
+        let mut fetch = Vec::new();
+        for item in &items {
+            if item.kind.is_file() {
+                raw.insert(item.index, RawState::Pending);
+                fetch.push(item.index);
+            }
+        }
+        self.evidence.insert(
+            id.to_string(),
+            EvidenceCache {
+                fingerprint,
+                items,
+                raw,
+            },
+        );
+        self.evidence_images.retain(|(known, _), _| known != id);
+        self.evidence_ready.retain(|(known, _)| known != id);
+        if !self.fixture {
+            for index in fetch {
+                self.link.dispatch_evidence_raw(id.to_string(), index);
+            }
+        }
+    }
+
+    /// Takes one raw artifact's answer. A stale answer for a dispatch whose evidence surface
+    /// was never opened or whose list has changed is dropped.
+    pub fn record_evidence_raw(
+        &mut self,
+        id: &str,
+        index: usize,
+        result: Result<std::sync::Arc<[u8]>, String>,
+    ) -> bool {
+        let pending = self
+            .evidence
+            .get(id)
+            .and_then(|cache| cache.raw.get(&index))
+            .is_some_and(|state| matches!(state, RawState::Pending));
+        if !pending {
+            return false;
+        }
+        match result {
+            Ok(bytes) => {
+                let image = self.avatar_cache.load(bytes);
+                self.evidence_images.insert((id.to_string(), index), image);
+                if let Some(cache) = self.evidence.get_mut(id) {
+                    cache.raw.insert(index, RawState::Loaded);
+                }
+            }
+            Err(error) => {
+                if let Some(cache) = self.evidence.get_mut(id) {
+                    cache.raw.insert(index, RawState::Failed(error));
+                }
+            }
+        }
+        true
+    }
+
+    /// Installs raw evidence artifacts synchronously for scenes and tests, waiting for each
+    /// image to decode so a still frame carries it.
+    pub fn install_evidence_fixture(&mut self, id: &str, raws: &[(usize, Vec<u8>)]) {
+        self.ensure_evidence_opened(id);
+        for (index, bytes) in raws {
+            self.record_evidence_raw(
+                id,
+                *index,
+                Ok(std::sync::Arc::from(bytes.as_slice())),
+            );
+        }
+        let indices: Vec<usize> = self
+            .evidence
+            .get(id)
+            .map(|cache| cache.raw.keys().copied().collect())
+            .unwrap_or_default();
+        for index in indices {
+            if let Some(image) = self.evidence_images.get(&(id.to_string(), index)) {
+                let _ = image.wait();
+            }
+            self.evidence_ready.insert((id.to_string(), index));
         }
     }
 
@@ -3591,9 +3792,10 @@ impl State {
             return false;
         }
         let selected = pane.selected_path.clone();
+        let old_tab = pane.tab;
         let old_mode = pane.diff.as_ref().map(|diff| diff.mode());
         let old_ws = pane.diff.as_ref().map(|diff| diff.whitespace_ignored());
-        let next = match result {
+        let mut next = match result {
             Ok((files, diff)) => {
                 let mut loaded = crate::dispatch_diff::Pane::loaded(
                     id,
@@ -3619,6 +3821,7 @@ impl State {
                 selected.as_deref(),
             ),
         };
+        next.tab = old_tab;
         *pane = next;
         true
     }
@@ -3633,7 +3836,12 @@ impl State {
             return false;
         }
         let selected = pane.selected_path.clone();
-        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true)
+        let tab = pane.tab;
+        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true, tab);
+        if tab == crate::dispatch_diff::DetailTab::Evidence {
+            self.ensure_evidence_opened(&id);
+        }
+        true
     }
 
     /// Installs a loaded pane synchronously for named scene renders and tests.
@@ -3657,6 +3865,21 @@ impl State {
         ));
     }
 
+    /// Installs a loaded evidence pane synchronously for named scene renders and tests.
+    pub fn open_dispatch_evidence_fixture(
+        &mut self,
+        id: &str,
+        files: crate::dispatch_diff::DispatchFiles,
+        diff: crate::dispatch_diff::DispatchDiff,
+        raws: &[(usize, Vec<u8>)],
+    ) {
+        self.open_dispatch_diff_fixture(id, files, diff, None);
+        if let Some(pane) = self.dispatch_diff.as_mut() {
+            pane.tab = crate::dispatch_diff::DetailTab::Evidence;
+        }
+        self.install_evidence_fixture(id, raws);
+    }
+
     /// Installs a failed pane synchronously for named scene renders and tests.
     pub fn fail_dispatch_diff_fixture(&mut self, id: &str, error: String) {
         let requested = self
@@ -3669,6 +3892,29 @@ impl State {
             error,
             None,
         ));
+    }
+
+    /// A dispatch's evidence list, read from the dispatch record the window already holds.
+    pub fn dispatch_evidence(&self, id: &str) -> &[crate::evidence::EvidenceItem] {
+        self.dispatch_ref(id)
+            .and_then(|dispatch| dispatch.result.as_ref())
+            .map(|result| result.evidence.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The cached evidence reads for a dispatch, once its surface has been opened.
+    pub fn evidence_cache(&self, id: &str) -> Option<&EvidenceCache> {
+        self.evidence.get(id)
+    }
+
+    /// One item's raw read state, when its surface has been opened.
+    pub fn evidence_raw(&self, id: &str, index: usize) -> Option<&RawState> {
+        self.evidence.get(id).and_then(|cache| cache.raw.get(&index))
+    }
+
+    /// One decoded evidence image, once its raw bytes arrived.
+    pub fn evidence_image(&self, id: &str, index: usize) -> Option<&rune::Image> {
+        self.evidence_images.get(&(id.to_string(), index))
     }
 
     /// What to draw under a settled result, or nothing when this dispatch is not one.
@@ -3744,17 +3990,23 @@ impl State {
         self.refresh_dispatch_diff();
     }
 
-    fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
-        self.snapshot.captains.iter().flat_map(|captain| &captain.threads)
-            .find_map(|thread| thread.live.dispatches.get(id).cloned())
+    fn dispatch_ref(&self, id: &str) -> Option<&ConversationDispatch> {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| &captain.threads)
+            .find_map(|thread| thread.live.dispatches.get(id))
             .or_else(|| {
                 self.snapshot
                     .home
                     .changed_dispatches
                     .iter()
                     .find(|dispatch| dispatch.id == id)
-                    .cloned()
             })
+    }
+
+    fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
+        self.dispatch_ref(id).cloned()
     }
 
     fn write_dispatch(&mut self, mut landed: ConversationDispatch) {
@@ -5872,6 +6124,15 @@ impl State {
             self.default_avatars_ready = ready;
             decoded = true;
         }
+        for ((id, index), image) in &self.evidence_images {
+            if image.is_ready()
+                && self
+                    .evidence_ready
+                    .insert((id.clone(), *index))
+            {
+                decoded = true;
+            }
+        }
         let failures = std::mem::take(&mut *self.link.avatar_failures.lock().expect("avatar failures lock"));
         let avatar_changed = decoded || !failures.is_empty();
         self.avatar_errors.extend(failures);
@@ -6127,6 +6388,9 @@ impl State {
             }
             Some(Message::DispatchDiff { id, requested, result }) => {
                 self.record_dispatch_diff(&id, &requested, *result)
+            }
+            Some(Message::EvidenceRaw { id, index, result }) => {
+                self.record_evidence_raw(&id, index, *result)
             }
             Some(Message::PullLoaded {
                 url,

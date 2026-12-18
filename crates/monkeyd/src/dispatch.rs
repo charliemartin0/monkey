@@ -8,15 +8,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use monkey_app::use_cases::{RoutePreview, SessionRouting};
 use monkey_app::{
-    Budget, BudgetError, Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCapabilities,
-    EngineError, EngineKind, Live, ProjectStore, QuotaProvider, RoutePolicy, Router, RulesRouter,
-    StoreError, UseCaseError, WorkClass, use_cases,
+    Budget, BudgetError, Clock, DispatchEvent, DispatchRun, Dispatcher, EngineCandidate,
+    EngineError, EngineKind, EngineStatus, Live, ProjectStore, QuotaProvider, RoutePolicy, Router,
+    RulesRouter, StoreError, UseCaseError, WorkClass, build_engines, use_cases,
 };
 use monkey_domain::{Dispatch, Id};
 use monkey_fs::FsStore;
@@ -34,6 +34,7 @@ pub struct Dispatches {
     journal_start: Mutex<()>,
     quota: Arc<SyntheticQuota>,
     router: Arc<dyn Router>,
+    engines: RwLock<Option<Arc<crate::engine::EngineRegistry>>>,
 }
 
 struct ObservedRun<'a> {
@@ -182,18 +183,55 @@ impl Dispatches {
             journal_start: Mutex::new(()),
             quota,
             router: Arc::new(RulesRouter),
+            engines: RwLock::new(None),
         }
+    }
+
+    /// Binds the daemon's per-kind probe registry so routing sees every engine
+    /// kind's real availability. Without one (single-kind tests), only the
+    /// configured kind is treated as available.
+    pub fn bind_engines(&self, registry: Arc<crate::engine::EngineRegistry>) {
+        *self.engines.write().expect("engine registry lock poisoned") = Some(registry);
+    }
+
+    fn engine_candidates(
+        &self,
+        policy: &RoutePolicy,
+        configured: EngineKind,
+    ) -> Vec<EngineCandidate> {
+        let statuses: Vec<(EngineKind, EngineStatus)> = match self
+            .engines
+            .read()
+            .expect("engine registry lock poisoned")
+            .clone()
+        {
+            Some(registry) => registry.statuses(),
+            None => EngineKind::ALL
+                .into_iter()
+                .map(|kind| (kind, EngineStatus::Ok))
+                .collect(),
+        };
+        build_engines(policy, configured, |kind| {
+            statuses
+                .iter()
+                .find(|(probed, _)| *probed == kind)
+                .map(|(_, status)| *status)
+                .unwrap_or(EngineStatus::Unchecked)
+        })
     }
 
     /// The routing inputs session opens and route previews share: the fresh
     /// [route] policy, the rules router, the quota adapter and the configured
     /// engine's capabilities.
     pub fn session_routing(&self) -> SessionRouting {
+        let policy = self.route_policy();
+        let configured = self.configured_engine_kind();
+        let engines = self.engine_candidates(&policy, configured);
         SessionRouting {
-            policy: self.route_policy(),
+            policy,
             router: Arc::clone(&self.router),
             quota: Arc::clone(&self.quota) as Arc<dyn QuotaProvider>,
-            capabilities: self.engine_capabilities(),
+            engines,
         }
     }
 
@@ -217,6 +255,7 @@ impl Dispatches {
         instruction: &str,
         context_tokens: Option<u32>,
         engine_kind: EngineKind,
+        needs: monkey_app::WorkNeeds,
     ) -> RoutePreview {
         let routing = self.session_routing();
         use_cases::preview_route(
@@ -226,6 +265,7 @@ impl Dispatches {
             instruction,
             context_tokens,
             engine_kind,
+            needs,
         )
     }
 
@@ -235,25 +275,18 @@ impl Dispatches {
             .unwrap_or_default()
     }
 
-    fn engine_capabilities(&self) -> EngineCapabilities {
-        crate::config::EngineConfig::load(self.store.root())
-            .ok()
-            .flatten()
-            .map(|engine| EngineCapabilities::for_kind(engine.kind))
-            .unwrap_or_else(|| EngineCapabilities::for_kind(EngineKind::Omp))
-    }
-
     fn route(&self, dispatch: &mut Dispatch) -> Result<(), UseCaseError> {
         let policy = self.route_policy();
         if !policy.enabled {
             return Ok(());
         }
+        let engines = self.engine_candidates(&policy, self.configured_engine_kind());
         let routing = use_cases::DispatchRouting {
             clock: &*self.clock,
             router: &*self.router,
             policy: &policy,
             quota: &*self.quota,
-            capabilities: self.engine_capabilities(),
+            engines: &engines,
         };
         use_cases::route_dispatch(&*self.store, dispatch, &routing)
     }

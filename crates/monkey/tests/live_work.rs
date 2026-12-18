@@ -203,6 +203,7 @@ fn settled_journal_result_is_one_unit_even_with_a_stale_live_snapshot() {
             findings: vec!["No loss observed.".into()],
             questions: vec!["Check staging?".into()],
             report: Some("Full report".into()),
+            evidence: Vec::new(),
         });
         tx.instant();
     });

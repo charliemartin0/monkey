@@ -1073,6 +1073,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             ],
             questions: vec!["Should staging use the same limit?".into()],
             report: Some("The retry path was examined from ingestion through recovery.".into()),
+            evidence: Vec::new(),
         }),
         ..ConversationDispatch::default()
     };
@@ -1476,6 +1477,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
         ] } else { vec!["No messages were lost in the fixture.".into()] },
         questions: vec!["Should staging use the same limit?".into()],
         report: long.then(|| "The retry path was examined from ingestion through recovery. ".repeat(30)),
+        evidence: Vec::new(),
     });
     let dispatch = ConversationDispatch {
         id: "dispatch-1".into(), bot: "quality-lead".into(), thread: Some("monkey-thread".into()),
@@ -3264,6 +3266,84 @@ pub fn dispatch_diff_error_fixture_scene(state: &mut State) {
         "dispatch-1",
         "dispatch dispatch-1 has no branch to read: it has not settled, or the engine recorded none"
             .into(),
+    );
+}
+
+/// FIXTURE DATA: labelled before/after images for the dispatch evidence fixture.
+pub const EVIDENCE_BEFORE_PNG: &[u8] = include_bytes!("../assets/evidence/before.png");
+pub const EVIDENCE_AFTER_PNG: &[u8] = include_bytes!("../assets/evidence/after.png");
+
+/// FIXTURE DATA: every evidence shape on one settled dispatch — an image pair, a mermaid
+/// diagram pair, a proof excerpt pair and a daemon note about a missing artifact.
+pub fn dispatch_evidence_fixture() -> Vec<crate::evidence::EvidenceItem> {
+    use crate::evidence::{EvidenceBody, EvidenceItem, EvidenceKind};
+    let diagram_before = "flowchart TD\n  A[Request] --> B{Cached?}\n  B -->|yes| C[Serve]\n  B -->|no| D[Fetch]";
+    let diagram_after = "flowchart TD\n  A[Request] --> B{Cached?}\n  B -->|yes| C[Serve]\n  B -->|no| D[Fetch]\n  D --> E[Store]";
+    let proof_before = "$ curl -s localhost/retry\nretry after 0ms -> 429\nretry after 0ms -> 429";
+    let proof_after = "$ curl -s localhost/retry\nretry after 250ms -> 200\nretry after 750ms -> 200";
+    let note = "missing: monkey-evidence/detail.png was not found on the branch or worktree";
+    let inline = |index: usize, kind: EvidenceKind, label: &str, content: &str| EvidenceItem {
+        index,
+        kind,
+        label: label.to_string(),
+        size: Some(content.len() as u64),
+        body: EvidenceBody::Inline(content.to_string()),
+    };
+    vec![
+        EvidenceItem {
+            index: 0,
+            kind: EvidenceKind::ImageBefore,
+            label: "Before".into(),
+            size: Some(EVIDENCE_BEFORE_PNG.len() as u64),
+            body: EvidenceBody::File {
+                path: "dispatches/dispatch-1/evidence/monkey-evidence/before.png".into(),
+            },
+        },
+        EvidenceItem {
+            index: 1,
+            kind: EvidenceKind::ImageAfter,
+            label: "After".into(),
+            size: Some(EVIDENCE_AFTER_PNG.len() as u64),
+            body: EvidenceBody::File {
+                path: "dispatches/dispatch-1/evidence/monkey-evidence/after.png".into(),
+            },
+        },
+        inline(2, EvidenceKind::DiagramBefore, "Before", diagram_before),
+        inline(3, EvidenceKind::DiagramAfter, "After", diagram_after),
+        inline(4, EvidenceKind::ProofBefore, "Failing input", proof_before),
+        inline(5, EvidenceKind::ProofAfter, "After", proof_after),
+        EvidenceItem {
+            index: 6,
+            kind: EvidenceKind::Note,
+            label: "After".into(),
+            size: Some(note.len() as u64),
+            body: EvidenceBody::Inline(note.to_string()),
+        },
+    ]
+}
+
+/// FIXTURE DATA: the settled dispatch row carrying every evidence shape, detail pane closed.
+pub fn dispatch_evidence_group_fixture_scene(state: &mut State) {
+    let dispatch = dispatch_changes_dispatch(state);
+    if let Some(result) = &mut dispatch.result {
+        result.evidence = dispatch_evidence_fixture();
+    }
+}
+
+/// FIXTURE DATA: the evidence surface open beside the settled dispatch, image pair decoded.
+pub fn dispatch_evidence_fixture_scene(state: &mut State) {
+    let dispatch = dispatch_changes_dispatch(state);
+    if let Some(result) = &mut dispatch.result {
+        result.evidence = dispatch_evidence_fixture();
+    }
+    state.open_dispatch_evidence_fixture(
+        "dispatch-1",
+        dispatch_files_fixture(),
+        dispatch_diff_fixture(false),
+        &[
+            (0, EVIDENCE_BEFORE_PNG.to_vec()),
+            (1, EVIDENCE_AFTER_PNG.to_vec()),
+        ],
     );
 }
 
