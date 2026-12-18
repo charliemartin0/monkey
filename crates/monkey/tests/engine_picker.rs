@@ -113,7 +113,7 @@ impl Backend for Fake {
         self.sent.lock().unwrap().push(text.to_string());
         Ok(())
     }
-    fn set_issue_status(&self, _: &str, _: &str) -> Result<(), String> {
+    fn set_issue_status(&self, _project: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {

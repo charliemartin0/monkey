@@ -491,11 +491,37 @@ impl Backend for UnixBackend {
             })
             .transpose()?;
 
-        let issues = self.get(&format!("/projects/{project}/issues"))?;
-        let issues = issues["issues"]
-            .as_array()
-            .map(|issues| issues.iter().map(issue_view).collect())
-            .unwrap_or_default();
+        // The canonical cross-project list carries every project's issues, each with
+        // `project` and `qualified_id`. A daemon that predates `GET /issues` falls back to
+        // the project-scoped read and stamps its project onto those rows.
+        let issues = match self.get("/issues") {
+            Ok(all) => all["issues"]
+                .as_array()
+                .map(|issues| issues.iter().map(issue_view).collect())
+                .unwrap_or_default(),
+            Err(_) => {
+                let legacy = self.get(&format!("/projects/{project}/issues"))?;
+                legacy["issues"]
+                    .as_array()
+                    .map(|issues| {
+                        issues
+                            .iter()
+                            .map(|row| {
+                                let mut row = row.clone();
+                                if row.get("project").is_none_or(Value::is_null) {
+                                    row["project"] = json!(project);
+                                }
+                                if row.get("qualified_id").is_none_or(Value::is_null) {
+                                    let id = row["id"].as_str().unwrap_or_default();
+                                    row["qualified_id"] = json!(format!("{project}/{id}"));
+                                }
+                                issue_view(&row)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        };
 
         let mut snapshot = Snapshot {
             project: Some(crate::state::ProjectView {
@@ -705,27 +731,143 @@ impl Backend for UnixBackend {
         &self,
         project: &str,
         bot: Option<&str>,
-        title: &str,
-        description: &str,
+        fields: &crate::state::IssueCreate,
     ) -> Result<crate::state::IssueView, String> {
         let mut body = json!({
-            "title": title,
-            "description": description,
+            "title": fields.title,
+            "description": fields.description,
         });
         if let Some(bot) = bot.filter(|bot| !bot.is_empty()) {
             body["bot"] = json!(bot);
+        }
+        if let Some(priority) = fields.priority {
+            body["priority"] = json!(priority.as_str());
+        }
+        if !fields.labels.is_empty() {
+            body["labels"] = json!(fields.labels);
+        }
+        if let Some(assignee) = fields.assignee.as_deref().filter(|value| !value.trim().is_empty()) {
+            body["assignee"] = json!(assignee);
+        }
+        if let Some(url) = fields.pull_request.as_deref().map(str::trim).filter(|url| !url.is_empty()) {
+            body["pull_request"] = json!(url);
+        }
+        if let Some(dispatch) = fields.dispatch.as_deref().filter(|value| !value.trim().is_empty()) {
+            body["dispatch"] = json!(dispatch);
+        }
+        if let Some(thread) = fields.thread.as_deref().filter(|value| !value.trim().is_empty()) {
+            body["thread"] = json!(thread);
         }
         let value = self.post(&format!("/projects/{project}/issues"), &body)?;
         Ok(issue_view(&value))
     }
 
-    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
-        let (project, _) = self.target()?;
-        self.post(
+    fn issue_detail(&self, project: &str, issue: &str) -> Result<crate::state::IssueView, String> {
+        let value = self.get_issue(&format!("/issues/{project}/{issue}"), &format!("/projects/{project}/issues/{issue}"))?;
+        Ok(issue_view(&value))
+    }
+
+    fn set_issue_status(&self, project: &str, issue: &str, status: &str) -> Result<(), String> {
+        self.post_issue(
+            &format!("/issues/{project}/{issue}/status"),
             &format!("/projects/{project}/issues/{issue}/status"),
             &json!({ "status": status }),
         )?;
         Ok(())
+    }
+
+    fn edit_issue(
+        &self,
+        project: &str,
+        issue: &str,
+        changes: &crate::state::IssueChanges,
+    ) -> Result<crate::state::IssueView, String> {
+        let mut body = serde_json::Map::new();
+        if let Some(title) = &changes.title {
+            body.insert("title".into(), json!(title));
+        }
+        if let Some(description) = &changes.description {
+            body.insert("description".into(), json!(description));
+        }
+        if let Some(status) = &changes.status {
+            body.insert("status".into(), json!(status));
+        }
+        if let Some(assignee) = &changes.assignee {
+            body.insert("assignee".into(), json!(assignee));
+        }
+        if let Some(priority) = &changes.priority {
+            body.insert(
+                "priority".into(),
+                match priority {
+                    Some(priority) => json!(priority.as_str()),
+                    None => Value::Null,
+                },
+            );
+        }
+        if let Some(labels) = &changes.labels {
+            body.insert("labels".into(), json!(labels));
+        }
+        if let Some(pull_request) = &changes.pull_request {
+            body.insert("pull_request".into(), json!(pull_request));
+        }
+        if let Some(dispatch) = &changes.dispatch {
+            body.insert("dispatch".into(), json!(dispatch));
+        }
+        if let Some(thread) = &changes.thread {
+            body.insert("thread".into(), json!(thread));
+        }
+        if let Some(ticket) = &changes.external_ticket {
+            body.insert("external_ticket".into(), json!(ticket));
+        }
+        let value = self.post_issue(
+            &format!("/issues/{project}/{issue}/edit"),
+            &format!("/projects/{project}/issues/{issue}/edit"),
+            &Value::Object(body),
+        )?;
+        Ok(issue_view(&value))
+    }
+
+    fn comment_issue(
+        &self,
+        project: &str,
+        issue: &str,
+        bot: &str,
+        body: &str,
+    ) -> Result<crate::state::IssueView, String> {
+        let value = self.post_issue(
+            &format!("/issues/{project}/{issue}/comments"),
+            &format!("/projects/{project}/issues/{issue}/comments"),
+            &json!({ "bot": bot, "body": body }),
+        )?;
+        Ok(issue_view(&value))
+    }
+
+    fn link_issue_pull(
+        &self,
+        project: &str,
+        issue: &str,
+        url: &str,
+    ) -> Result<crate::state::IssueView, String> {
+        let value = self.post_issue(
+            &format!("/issues/{project}/{issue}/pull"),
+            &format!("/projects/{project}/issues/{issue}/pull"),
+            &json!({ "url": url }),
+        )?;
+        Ok(issue_view(&value))
+    }
+
+    fn assign_issue(
+        &self,
+        project: &str,
+        issue: &str,
+        bot: &str,
+    ) -> Result<crate::state::IssueView, String> {
+        let value = self.post_issue(
+            &format!("/issues/{project}/{issue}/assign"),
+            &format!("/projects/{project}/issues/{issue}/assign"),
+            &json!({ "bot": bot }),
+        )?;
+        Ok(issue_view(&value))
     }
 
     /// One live call's whole output. The route answers plain text while the turn is live and
@@ -842,6 +984,25 @@ impl Backend for UnixBackend {
 }
 
 impl UnixBackend {
+    /// A canonical issue read, with a fallback to the project-scoped alias for an older
+    /// daemon that answers 404 "is not a route" to the cross-project path.
+    fn get_issue(&self, canonical: &str, legacy: &str) -> Result<Value, String> {
+        match self.get(canonical) {
+            Ok(value) => Ok(value),
+            Err(error) if error.contains("is not a route") => self.get(legacy),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A canonical issue mutation, with the same old-daemon fallback.
+    fn post_issue(&self, canonical: &str, legacy: &str, body: &Value) -> Result<Value, String> {
+        match self.post(canonical, body) {
+            Ok(value) => Ok(value),
+            Err(error) if error.contains("is not a route") => self.post(legacy, body),
+            Err(error) => Err(error),
+        }
+    }
+
     fn read_tool(&self, path: &str, call: &str) -> Result<crate::state::ToolOutput, String> {
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
@@ -1002,14 +1163,132 @@ fn tools_of(value: &Value) -> Vec<crate::state::LiveToolView> {
         .unwrap_or_default()
 }
 
+fn optional_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
 fn issue_view(issue: &Value) -> crate::state::IssueView {
-    crate::state::IssueView {
-        id: issue["id"].as_str().unwrap_or_default().to_string(),
-        captain: issue["captain"].as_str().unwrap_or_default().to_string(),
+    use crate::state::{
+        IssuePriority, IssueView,
+    };
+    let id = issue["id"].as_str().unwrap_or_default().to_string();
+    let project = issue["project"].as_str().unwrap_or_default().to_string();
+    let qualified_id = issue["qualified_id"]
+        .as_str()
+        .filter(|key| !key.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if project.is_empty() {
+                id.clone()
+            } else {
+                format!("{project}/{id}")
+            }
+        });
+    let captain = issue["captain"]
+        .as_str()
+        .or_else(|| issue["bot"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let labels = issue["labels"]
+        .as_array()
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| label.as_str().map(str::trim))
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let pulls = issue["pulls"]
+        .as_array()
+        .map(|pulls| pulls.iter().map(issue_pull_chip).collect())
+        .unwrap_or_default();
+    let dispatches = issue["dispatches"]
+        .as_array()
+        .map(|dispatches| dispatches.iter().map(issue_dispatch_chip).collect())
+        .unwrap_or_default();
+    let threads = issue["threads"]
+        .as_array()
+        .map(|threads| threads.iter().map(issue_thread_chip).collect())
+        .unwrap_or_default();
+    IssueView {
+        id,
+        project,
+        qualified_id,
+        captain,
         title: issue["title"].as_str().unwrap_or_default().to_string(),
         status: crate::state::Status::parse(issue["status"].as_str().unwrap_or("todo")),
-        body: issue["body"].as_str().unwrap_or_default().to_string(),
+        body: issue["body"]
+            .as_str()
+            .or_else(|| issue["description"].as_str())
+            .unwrap_or_default()
+            .to_string(),
         pull_request: issue["pull_request"].as_str().map(str::to_string),
+        priority: issue["priority"]
+            .as_str()
+            .and_then(IssuePriority::parse),
+        labels,
+        assignee: optional_text(&issue["assignee"]),
+        dispatch: optional_text(&issue["dispatch"]),
+        thread: optional_text(&issue["thread"]),
+        pulls,
+        dispatches,
+        threads,
+    }
+}
+
+fn issue_pull_chip(value: &Value) -> crate::state::IssuePullChip {
+    use crate::state::{IssuePullChip, PullVerdict};
+    IssuePullChip {
+        url: value["url"].as_str().unwrap_or_default().to_string(),
+        repo: optional_text(&value["repo"]),
+        number: value["number"].as_u64(),
+        title: optional_text(&value["title"]),
+        state: optional_text(&value["state"]),
+        draft: value["draft"].as_bool(),
+        verdict: value["verdict"].as_str().and_then(PullVerdict::parse),
+        readable: value["readable"].as_bool().unwrap_or(true),
+        error: optional_text(&value["error"]),
+    }
+}
+
+fn issue_dispatch_chip(value: &Value) -> crate::state::IssueDispatchChip {
+    use crate::state::{ConversationPull, IssueDispatchChip};
+    let pull = value["pull"].as_object().and_then(|_| {
+        let url = value["pull"]["url"].as_str().filter(|url| !url.is_empty())?;
+        let number = value["pull"]["number"].as_u64().filter(|number| *number > 0)?;
+        Some(ConversationPull {
+            url: url.to_string(),
+            number,
+        })
+    });
+    IssueDispatchChip {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        issue: optional_text(&value["issue"]),
+        project: optional_text(&value["project"]),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        thread: optional_text(&value["thread"]),
+        state: value["state"].as_str().unwrap_or_default().to_string(),
+        summary: optional_text(&value["summary"]),
+        pull,
+        at: value["at"].as_str().map(clock_of).unwrap_or_default(),
+    }
+}
+
+fn issue_thread_chip(value: &Value) -> crate::state::IssueThreadChip {
+    use crate::state::IssueThreadChip;
+    IssueThreadChip {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: optional_text(&value["bot"]),
+        project: optional_text(&value["project"]),
+        session: optional_text(&value["session"]),
+        unread: value["unread"].as_bool().unwrap_or(false),
+        unread_count: value["unread_count"].as_u64().unwrap_or(0) as usize,
     }
 }
 
@@ -1086,6 +1365,15 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
         // An old record without these reads as not applied, with no issue and no draft.
         applied: value["applied"].as_bool().unwrap_or(false),
         issue: value["issue"].as_str().filter(|issue| !issue.is_empty()).map(str::to_string),
+        issue_qualified_id: value["issue_qualified_id"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let issue = value["issue"].as_str().filter(|issue| !issue.is_empty())?;
+                let project = value["project"].as_str().filter(|project| !project.is_empty())?;
+                Some(format!("{project}/{issue}"))
+            }),
         pull: conversation_pull(&value["pull"]),
         progress: value["progress"].as_object().map(|_| crate::state::DispatchProgress {
             text: value["progress"]["text"].as_str().unwrap_or_default().to_string(),
@@ -1172,14 +1460,49 @@ fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView
             Some(crate::state::HomeProject {
                 id: project["id"].as_str()?.to_string(),
                 name: project["name"].as_str()?.to_string(),
-                issues: project["issues"].as_array()?.iter().filter_map(|issue| Some(crate::state::HomeIssue {
-                    id: issue["id"].as_str()?.to_string(),
-                    title: issue["title"].as_str()?.to_string(),
-                    status: issue["status"].as_str()?.to_string(),
-                    assignee: issue["assignee"].as_str().map(str::to_string),
-                    dispatch_running: issue["dispatch_running"].as_bool().unwrap_or(false),
-                    pull_request: issue["pull_request"].as_str().map(str::to_string),
-                })).collect(),
+                issues: project["issues"].as_array()?.iter().filter_map(|issue| {
+                    let id = issue["id"].as_str()?.to_string();
+                    let project_id = issue["project"]
+                        .as_str()
+                        .or_else(|| project["id"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let qualified_id = issue["qualified_id"]
+                        .as_str()
+                        .filter(|key| !key.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if project_id.is_empty() {
+                                id.clone()
+                            } else {
+                                format!("{project_id}/{id}")
+                            }
+                        });
+                    Some(crate::state::HomeIssue {
+                        id,
+                        project: project_id,
+                        qualified_id,
+                        title: issue["title"].as_str()?.to_string(),
+                        status: issue["status"].as_str()?.to_string(),
+                        assignee: issue["assignee"].as_str().map(str::to_string),
+                        dispatch_running: issue["dispatch_running"].as_bool().unwrap_or(false),
+                        pull_request: issue["pull_request"].as_str().map(str::to_string),
+                        priority: issue["priority"]
+                            .as_str()
+                            .and_then(crate::state::IssuePriority::parse),
+                        labels: issue["labels"]
+                            .as_array()
+                            .map(|labels| {
+                                labels
+                                    .iter()
+                                    .filter_map(|label| label.as_str().map(str::trim))
+                                    .filter(|label| !label.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                }).collect(),
                 recently_completed: project["recently_completed"]
                     .as_array()
                     .into_iter()
@@ -1571,7 +1894,15 @@ mod avatar_tests {
             .dispatch("b1", "p1", "tighten the loop", Some("t1"))
             .unwrap();
         let issue = backend
-            .file_issue("p1", Some("b1"), "Bound the backoff", "from the thread")
+            .file_issue(
+                "p1",
+                Some("b1"),
+                &crate::state::IssueCreate {
+                    title: "Bound the backoff".into(),
+                    description: "from the thread".into(),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(issue.id, "i-new");
         assert_eq!(issue.title, "Bound the backoff");
@@ -2685,5 +3016,347 @@ mod pull_wire_tests {
         );
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn issue_view_parses_enriched_payload_and_legacy_defaults() {
+        let full = issue_view(&json!({
+            "id": "i1",
+            "project": "alpha",
+            "qualified_id": "alpha/i1",
+            "bot": "b1",
+            "title": "Bound the backoff",
+            "status": "in_progress",
+            "body": "Body",
+            "pull_request": "https://github.com/acme/demo/pull/12",
+            "priority": "high",
+            "labels": ["bug", " ui ", ""],
+            "assignee": "b2",
+            "dispatch": "d1",
+            "thread": "t1",
+            "pulls": [
+                {
+                    "url": "https://github.com/acme/demo/pull/12",
+                    "repo": "acme/demo",
+                    "number": 12,
+                    "title": "Add PR tools",
+                    "state": "open",
+                    "draft": true,
+                    "verdict": "failing",
+                    "readable": true,
+                    "error": null
+                },
+                {
+                    "url": "https://github.com/acme/private/pull/9",
+                    "repo": "acme/private",
+                    "number": 9,
+                    "title": null,
+                    "state": null,
+                    "draft": null,
+                    "verdict": null,
+                    "readable": false,
+                    "error": "gh is not logged in"
+                }
+            ],
+            "dispatches": [{
+                "id": "d1",
+                "issue": "i1",
+                "project": "alpha",
+                "bot": "b1",
+                "thread": "t1",
+                "state": "settled",
+                "summary": "Done it",
+                "pull": {"url": "https://github.com/acme/demo/pull/12", "number": 12},
+                "at": "2026-12-18T14:26:00Z"
+            }],
+            "threads": [{
+                "id": "t1",
+                "bot": "b1",
+                "project": "alpha",
+                "session": "s1",
+                "unread": true,
+                "unread_count": 2
+            }]
+        }));
+        assert_eq!(full.project, "alpha");
+        assert_eq!(full.qualified(), "alpha/i1");
+        assert_eq!(full.captain, "b1");
+        assert_eq!(full.priority, Some(crate::state::IssuePriority::High));
+        assert_eq!(full.labels, ["bug", "ui"]);
+        assert_eq!(full.assignee.as_deref(), Some("b2"));
+        assert_eq!(full.dispatch.as_deref(), Some("d1"));
+        assert_eq!(full.thread.as_deref(), Some("t1"));
+        assert_eq!(full.pulls.len(), 2);
+        assert_eq!(full.pulls[0].label(), "acme/demo#12");
+        assert_eq!(full.pulls[0].state_label().as_deref(), Some("Draft"));
+        assert_eq!(full.pulls[0].verdict_label(), Some("Checks failing"));
+        assert!(full.pulls[0].readable);
+        assert_eq!(full.pulls[1].label(), "acme/private#9");
+        assert!(!full.pulls[1].readable);
+        assert_eq!(full.pulls[1].title, None);
+        assert_eq!(full.pulls[1].state_label(), None);
+        assert_eq!(full.pulls[1].verdict_label(), None);
+        assert_eq!(full.pulls[1].error.as_deref(), Some("gh is not logged in"));
+        assert_eq!(full.dispatches[0].id, "d1");
+        assert_eq!(full.dispatches[0].state, "settled");
+        assert_eq!(full.dispatches[0].summary.as_deref(), Some("Done it"));
+        assert!(full.dispatches[0].at.contains("14:26"));
+        assert_eq!(full.dispatches[0].pull.as_ref().map(|pull| pull.number), Some(12));
+        assert_eq!(full.threads[0].id, "t1");
+        assert!(full.threads[0].unread);
+        assert_eq!(full.threads[0].unread_count, 2);
+        assert_eq!(full.threads[0].session.as_deref(), Some("s1"));
+
+        let legacy = issue_view(&json!({
+            "id": "old",
+            "captain": "c1",
+            "title": "Old row",
+            "status": "todo",
+            "body": "Legacy body"
+        }));
+        assert_eq!(legacy.project, "");
+        assert_eq!(legacy.qualified(), "old");
+        assert_eq!(legacy.priority, None);
+        assert!(legacy.labels.is_empty());
+        assert_eq!(legacy.assignee, None);
+        assert_eq!(legacy.dispatch, None);
+        assert_eq!(legacy.thread, None);
+        assert!(legacy.pulls.is_empty());
+        assert!(legacy.dispatches.is_empty());
+        assert!(legacy.threads.is_empty());
+    }
+
+    #[test]
+    fn file_issue_posts_only_the_fields_the_person_set() {
+        let path = std::env::temp_dir().join(format!(
+            "monkey-issue-file-{}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let response = r#"{"id":"i-new","project":"p1","qualified_id":"p1/i-new","captain":"b1","title":"T","status":"todo","body":"D"}"#;
+            for expected in [
+                json!({
+                    "title": "T",
+                    "description": "D",
+                    "bot": "b1",
+                    "priority": "high",
+                    "labels": ["bug", "ui"],
+                    "assignee": "b1",
+                    "pull_request": "https://github.com/acme/demo/pull/12",
+                    "dispatch": "d1",
+                    "thread": "t1"
+                }),
+                json!({"title": "T", "description": "D"}),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with("POST /projects/p1/issues "), "{request}");
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+                write!(
+                    socket,
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let enriched = backend
+            .file_issue(
+                "p1",
+                Some("b1"),
+                &crate::state::IssueCreate {
+                    title: "T".into(),
+                    description: "D".into(),
+                    priority: Some(crate::state::IssuePriority::High),
+                    labels: vec!["bug".into(), "ui".into()],
+                    assignee: Some("b1".into()),
+                    pull_request: Some("https://github.com/acme/demo/pull/12".into()),
+                    dispatch: Some("d1".into()),
+                    thread: Some("t1".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(enriched.project, "p1");
+        assert_eq!(enriched.qualified(), "p1/i-new");
+        let plain = backend
+            .file_issue(
+                "p1",
+                None,
+                &crate::state::IssueCreate {
+                    title: "T".into(),
+                    description: "D".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(plain.title, "T");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn canonical_issue_routes_post_partial_bodies_and_fall_back_to_the_project_alias() {
+        let path = std::env::temp_dir().join(format!(
+            "monkey-issue-routes-{}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let payload = r#"{"id":"i1","project":"p1","qualified_id":"p1/i1","captain":"b1","title":"Bound","status":"in_review","body":"D","priority":"high","labels":["bug"],"pulls":[],"dispatches":[],"threads":[]}"#;
+            let serve = |expected: &str, status: &str, sent_body: &str, response: &str| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                let (head, sent) = request.split_once("\r\n\r\n").unwrap();
+                assert!(head.starts_with(expected), "{head} expected {expected}");
+                if !expected.starts_with("GET ") {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(sent).unwrap(),
+                        serde_json::from_str::<Value>(sent_body).unwrap(),
+                        "body for {expected}"
+                    );
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            };
+            serve("GET /issues/p1/i1 ", "200 OK", "", payload);
+            serve(
+                "POST /issues/p1/i1/status ",
+                "200 OK",
+                r#"{"status":"in_review"}"#,
+                payload,
+            );
+            serve(
+                "POST /issues/p1/i1/edit ",
+                "200 OK",
+                r#"{"priority":null,"labels":[]}"#,
+                payload,
+            );
+            serve(
+                "POST /issues/p1/i1/comments ",
+                "200 OK",
+                r#"{"bot":"b1","body":"note"}"#,
+                payload,
+            );
+            serve(
+                "POST /issues/p1/i1/pull ",
+                "200 OK",
+                r#"{"url":"https://github.com/acme/demo/pull/12"}"#,
+                payload,
+            );
+            serve(
+                "POST /issues/p1/i1/assign ",
+                "200 OK",
+                r#"{"bot":"b2"}"#,
+                payload,
+            );
+            serve(
+                "GET /issues/p1/i1 ",
+                "404 Not Found",
+                "",
+                r#"{"error":"GET /issues/p1/i1 is not a route"}"#,
+            );
+            serve("GET /projects/p1/issues/i1 ", "200 OK", "", payload);
+        });
+        let backend = UnixBackend::new(&path, None);
+        let detail = backend.issue_detail("p1", "i1").unwrap();
+        assert_eq!(detail.qualified(), "p1/i1");
+        assert_eq!(detail.priority, Some(crate::state::IssuePriority::High));
+        backend.set_issue_status("p1", "i1", "in_review").unwrap();
+        let edited = backend
+            .edit_issue(
+                "p1",
+                "i1",
+                &crate::state::IssueChanges {
+                    priority: Some(None),
+                    labels: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(edited.title, "Bound");
+        let commented = backend.comment_issue("p1", "i1", "b1", "note").unwrap();
+        assert_eq!(commented.qualified(), "p1/i1");
+        let linked = backend
+            .link_issue_pull("p1", "i1", "https://github.com/acme/demo/pull/12")
+            .unwrap();
+        assert_eq!(linked.qualified(), "p1/i1");
+        let assigned = backend.assign_issue("p1", "i1", "b2").unwrap();
+        assert_eq!(assigned.qualified(), "p1/i1");
+        let fallback = backend.issue_detail("p1", "i1").unwrap();
+        assert_eq!(fallback.qualified(), "p1/i1");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conversation_dispatch_and_home_view_read_the_enriched_links() {
+        let dispatch = conversation_dispatch(&json!({
+            "id": "d1",
+            "bot": "q",
+            "project": "billing",
+            "issue": "i2",
+            "issue_qualified_id": "billing/i2",
+            "state": "running"
+        }));
+        assert_eq!(dispatch.issue_qualified_id.as_deref(), Some("billing/i2"));
+        assert_eq!(dispatch.issue_link_key().as_deref(), Some("billing/i2"));
+        let fallback = conversation_dispatch(&json!({
+            "id": "d2",
+            "bot": "q",
+            "project": "billing",
+            "issue": "i2",
+            "state": "running"
+        }));
+        assert_eq!(fallback.issue_qualified_id.as_deref(), Some("billing/i2"));
+        let none = conversation_dispatch(&json!({
+            "id": "d3",
+            "bot": "q",
+            "project": "billing",
+            "issue": null,
+            "state": "running"
+        }));
+        assert_eq!(none.issue_qualified_id, None);
+        assert_eq!(none.issue_link_key(), None);
+
+        let (home, _) = home_view(&json!({
+            "projects": [{
+                "id": "alpha",
+                "name": "Alpha",
+                "issues": [
+                    {
+                        "id": "i1",
+                        "project": "alpha",
+                        "qualified_id": "alpha/i1",
+                        "title": "Enriched",
+                        "status": "todo",
+                        "assignee": null,
+                        "dispatch_running": false,
+                        "pull_request": null,
+                        "priority": "urgent",
+                        "labels": ["bug", " ui "]
+                    },
+                    {"id": "i2", "title": "Old", "status": "done"}
+                ]
+            }]
+        }));
+        let issue = &home.projects[0].issues[0];
+        assert_eq!(issue.project, "alpha");
+        assert_eq!(issue.qualified(), "alpha/i1");
+        assert_eq!(issue.priority, Some(crate::state::IssuePriority::Urgent));
+        assert_eq!(issue.labels, ["bug", "ui"]);
+        let old = &home.projects[0].issues[1];
+        assert_eq!(old.project, "alpha");
+        assert_eq!(old.qualified(), "alpha/i2");
+        assert_eq!(old.priority, None);
+        assert!(old.labels.is_empty());
     }
 }

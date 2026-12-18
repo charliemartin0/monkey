@@ -133,11 +133,14 @@ fn a_pane_status_change_reaches_the_work_page_and_the_daemon_snapshot() {
         name: "Aleksandra Wiśniewska-Kowalczyk".to_string(),
         issues: vec![HomeIssue {
             id: "01m9brk0001".to_string(),
+            project: "brk1".to_string(),
+            qualified_id: "brk1/01m9brk0001".to_string(),
             title: "Incorrect handling in the nightly sweep summary line".to_string(),
             status: "in_progress".to_string(),
             assignee: None,
             dispatch_running: false,
             pull_request: None,
+            ..HomeIssue::default()
         }],
         recently_completed: Vec::new(),
     });

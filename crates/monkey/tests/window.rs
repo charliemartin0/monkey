@@ -37,6 +37,8 @@ struct Fake {
     dispatched: Mutex<Vec<DispatchCall>>,
     /// Issues that reached the issue route: project, bot, title, description.
     filed: Mutex<Vec<FileIssueCall>>,
+    /// Every field the compose sent with each filed issue.
+    filed_fields: Mutex<Vec<monkey::state::IssueCreate>>,
     dispatch_failure: Mutex<Option<String>>,
     issue_failure: Mutex<Option<String>>,
     send_failure: Mutex<Option<String>>,
@@ -137,7 +139,8 @@ impl Fake {
                         status: Status::InProgress,
                         body: "A table, a graph and a report.".into(),
                         pull_request: None,
-                    },
+            ..Default::default()
+        },
                     IssueView {
                         id: "01m9scn0002".into(),
                         captain: "c1".into(),
@@ -145,7 +148,8 @@ impl Fake {
                         status: Status::Todo,
                         body: String::new(),
                         pull_request: None,
-                    },
+            ..Default::default()
+        },
                 ],
             })),
             sent: Mutex::new(Vec::new()),
@@ -159,6 +163,7 @@ impl Fake {
             asked: Mutex::new(Vec::new()),
             dispatched: Mutex::new(Vec::new()),
             filed: Mutex::new(Vec::new()),
+            filed_fields: Mutex::new(Vec::new()),
             dispatch_failure: Mutex::new(None),
             issue_failure: Mutex::new(None),
             send_failure: Mutex::new(None),
@@ -327,6 +332,7 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
             asked: Mutex::new(Vec::new()),
             dispatched: Mutex::new(Vec::new()),
             filed: Mutex::new(Vec::new()),
+            filed_fields: Mutex::new(Vec::new()),
             dispatch_failure: Mutex::new(None),
             issue_failure: Mutex::new(None),
             send_failure: Mutex::new(None),
@@ -448,25 +454,31 @@ impl Backend for Fake {
         &self,
         project: &str,
         bot: Option<&str>,
-        title: &str,
-        description: &str,
+        fields: &monkey::state::IssueCreate,
     ) -> Result<IssueView, String> {
         self.filed.lock().unwrap().push((
             project.to_string(),
             bot.map(str::to_string),
-            title.to_string(),
-            description.to_string(),
+            fields.title.clone(),
+            fields.description.clone(),
         ));
+        self.filed_fields.lock().unwrap().push(fields.clone());
         if let Some(refusal) = self.issue_failure.lock().unwrap().clone() {
             return Err(refusal);
         }
         let issue = IssueView {
             id: "01m9new0001".to_string(),
             captain: bot.unwrap_or("c1").to_string(),
-            title: title.to_string(),
+            title: fields.title.clone(),
             status: Status::Todo,
-            body: description.to_string(),
-            pull_request: None,
+            body: fields.description.clone(),
+            pull_request: fields.pull_request.clone(),
+            priority: fields.priority,
+            labels: fields.labels.clone(),
+            assignee: fields.assignee.clone(),
+            dispatch: fields.dispatch.clone(),
+            thread: fields.thread.clone(),
+            ..Default::default()
         };
         if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut() {
             snapshot.issues.push(issue.clone());
@@ -474,13 +486,27 @@ impl Backend for Fake {
         Ok(issue)
     }
 
-    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
+    fn issue_detail(&self, project: &str, issue: &str) -> Result<IssueView, String> {
+        let guard = self.snapshot.lock().unwrap();
+        let snapshot = guard.as_ref().map_err(|error| error.clone())?;
+        snapshot
+            .issues
+            .iter()
+            .find(|known| {
+                known.matches_key(issue)
+                    && (project.is_empty() || known.project.is_empty() || known.project == project)
+            })
+            .cloned()
+            .ok_or_else(|| format!("no issue {issue}"))
+    }
+
+    fn set_issue_status(&self, _project: &str, issue: &str, status: &str) -> Result<(), String> {
         self.statuses
             .lock()
             .unwrap()
             .push((issue.to_string(), status.to_string()));
         if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
-            && let Some(found) = snapshot.issues.iter_mut().find(|known| known.id == issue)
+            && let Some(found) = snapshot.issues.iter_mut().find(|known| known.matches_key(issue))
         {
             found.status = Status::parse(status);
         }
@@ -1209,7 +1235,8 @@ fn a_rail_of_thirty_filings_keeps_its_row_heights_and_scrolls() {
                 },
                 body: String::new(),
                 pull_request: None,
-            });
+            ..Default::default()
+        });
         }
     }
     let mut runtime = runtime_with(Arc::new(fake));

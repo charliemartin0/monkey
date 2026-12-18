@@ -87,7 +87,18 @@ fn the_issues_pane_names_its_actual_project_and_plans_stay_hidden() {
     settle(&mut runtime);
     click(&mut runtime, "titlebar-issues");
     assert_eq!(element(&runtime, "issues-project-scope").text.as_deref(),
-        Some(runtime.state.snapshot.project.as_ref().unwrap().name.as_str()));
+        Some("All projects"), "the default pane scope is every project");
+    runtime.update(|s, _| s.open_project_issues("brk1"));
+    settle(&mut runtime);
+    let expected = format!(
+        "{} · All projects",
+        runtime.state.snapshot.project.as_ref().unwrap().name
+    );
+    assert_eq!(element(&runtime, "issues-scope").label.as_deref(),
+        Some(expected.as_str()),
+        "a project-pinned pane names its actual project");
+    runtime.update(|s, _| s.show_all_issue_projects());
+    settle(&mut runtime);
     let pane = element(&runtime, "issues-pane").rect;
     let conversation = element(&runtime, "thread-column").rect;
     assert!(conversation[2] > 0.0 && pane[2] > 0.0);

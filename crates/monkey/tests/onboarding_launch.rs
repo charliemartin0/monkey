@@ -45,7 +45,7 @@ impl Backend for Fake {
     fn snapshot(&self) -> Result<Snapshot, String> { Ok(monkey::demo::snapshot()) }
     fn poll_live(&self, _: bool) -> Result<LiveReply, String> { Ok(LiveReply::default()) }
     fn send(&self, _: &str) -> Result<(), String> { Ok(()) }
-    fn set_issue_status(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+    fn set_issue_status(&self, _project: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
     fn answer_ask(&self, _: &str, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
     fn tool_output(&self, _: &str) -> Result<ToolOutput, String> { Ok(ToolOutput::Settled) }
 }

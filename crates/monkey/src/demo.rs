@@ -417,6 +417,7 @@ IssueView {
             title: "Investigate memory pressure in the ingestion worker during the quarterly backlog reconciliation window that Vera's team pinned to staging".to_string(),
             status: Status::Todo,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: Some(FIXTURE_PULL_URL.to_string()),
@@ -425,6 +426,7 @@ IssueView {
             title: "Incorrect 🌟 handling in the nightly sweep summary line".to_string(),
             status: Status::InProgress,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -433,6 +435,7 @@ IssueView {
             title: "Retry backoff decays without jitter on the dead-letter path".to_string(),
             status: Status::Done,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -441,6 +444,7 @@ IssueView {
             title: "S".to_string(),
             status: Status::Todo,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -449,6 +453,7 @@ IssueView {
             title: "p99 latency of the nightly reconciliation sweep regressed by 1,802 ms after the shared staging cluster moved".to_string(),
             status: Status::InProgress,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -457,6 +462,7 @@ IssueView {
             title: "Fix é handling in titles".to_string(),
             status: Status::Done,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -465,6 +471,7 @@ IssueView {
             title: "bartholomew.fitzgerald@northwind-industries-holdings.example.com needs access to the throughput dashboard before Thursday's review with the whole team".to_string(),
             status: Status::Todo,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -473,6 +480,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 7".to_string(),
             status: Status::InProgress,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -481,6 +489,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 8".to_string(),
             status: Status::Done,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -489,6 +498,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 9".to_string(),
             status: Status::Todo,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -497,6 +507,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 10".to_string(),
             status: Status::InProgress,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -505,6 +516,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 11".to_string(),
             status: Status::Done,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -513,6 +525,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 12".to_string(),
             status: Status::Todo,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -521,6 +534,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 13".to_string(),
             status: Status::InProgress,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -529,6 +543,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 14".to_string(),
             status: Status::Done,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -537,6 +552,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 15".to_string(),
             status: Status::Todo,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -545,6 +561,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 16".to_string(),
             status: Status::InProgress,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -553,6 +570,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 17".to_string(),
             status: Status::Done,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -561,6 +579,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 18".to_string(),
             status: Status::Todo,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -569,6 +588,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 19".to_string(),
             status: Status::InProgress,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -577,6 +597,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 20".to_string(),
             status: Status::Done,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -585,6 +606,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 21".to_string(),
             status: Status::Todo,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -593,6 +615,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 22".to_string(),
             status: Status::InProgress,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -601,6 +624,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 23".to_string(),
             status: Status::Done,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -609,6 +633,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 24".to_string(),
             status: Status::Todo,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -617,6 +642,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 25".to_string(),
             status: Status::InProgress,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -625,6 +651,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 26".to_string(),
             status: Status::Done,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -633,6 +660,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 27".to_string(),
             status: Status::Todo,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -641,6 +669,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 28".to_string(),
             status: Status::InProgress,
             body: "".to_string(),
+            ..Default::default()
         },
         IssueView {
             pull_request: None,
@@ -649,6 +678,7 @@ IssueView {
             title: "Follow up on the retry backoff tuning from the weekly throughput review, batch 29".to_string(),
             status: Status::Done,
             body: "A part is data the daemon stores.\n\n- measured at 1,284,000 requests per minute\n- owner: Aleksandra Wiśniewska-Kowalczyk".to_string(),
+            ..Default::default()
         },
     ]
 }
@@ -960,8 +990,18 @@ pub fn home_work_fixture_scene(state: &mut State) {
     state.page = Page::Work;
     state.snapshot.home.projects = vec![HomeProject {
         id: "fixture-project".into(), name: "monkey".into(),
-        issues: vec![HomeIssue { id: "fixture-issue".into(), title: "Fix the build".into(), status: "in_review".into(),
-            assignee: None, dispatch_running: false, pull_request: Some("https://github.com/example/monkey/pull/42".into()) }],
+        issues: vec![HomeIssue {
+            id: "fixture-issue".into(),
+            project: "fixture-project".into(),
+            qualified_id: "fixture-project/fixture-issue".into(),
+            title: "Fix the build".into(),
+            status: "in_review".into(),
+            priority: Some(crate::state::IssuePriority::High),
+            labels: vec!["bug".into()],
+            assignee: None,
+            dispatch_running: false,
+            pull_request: Some("https://github.com/example/monkey/pull/42".into()),
+        }],
         recently_completed: Vec::new(),
     }];
     state.snapshot.home.suggestions = vec![
@@ -1182,19 +1222,27 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             issues: vec![
                 HomeIssue {
                     id: "fixture-issue".into(),
+                    project: "brk1".into(),
+                    qualified_id: "brk1/fixture-issue".into(),
                     title: "Fix the build".into(),
                     status: "in_review".into(),
                     assignee: Some("quality-lead".into()),
                     dispatch_running: false,
                     pull_request: Some("https://github.com/example/monkey/pull/42".into()),
+                    priority: Some(crate::state::IssuePriority::High),
+                    labels: vec!["bug".into(), "ui".into()],
                 },
                 HomeIssue {
                     id: "fixture-retry".into(),
+                    project: "brk1".into(),
+                    qualified_id: "brk1/fixture-retry".into(),
                     title: "Bound the retry backoff".into(),
                     status: "in_progress".into(),
                     assignee: None,
                     dispatch_running: true,
                     pull_request: None,
+                    priority: None,
+                    labels: Vec::new(),
                 },
             ],
             recently_completed: vec![
@@ -1604,6 +1652,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
         branch: (status == "settled").then(|| "feat/queue-retry".into()),
         applied: false,
         issue: None,
+        issue_qualified_id: None,
         pull: None,
         progress: None,
         reason: match status {
@@ -2429,6 +2478,7 @@ pub fn turns_scene(state: &mut State) {
         reason: None,
         applied: false,
         issue: None,
+        issue_qualified_id: None,
         pull: None,
         progress: None,
         result: Some(ConversationResult {
@@ -3487,6 +3537,7 @@ pub fn pull_overview_fixture() -> crate::state::PullOverviewView {
         additions: 412,
         deletions: 37,
         body: "Shows a pull request beside the conversation: its state, branches, checks and comments.\n\n## What the pane carries\n\n- the title, body, base and head from the daemon\n- a checks verdict that lists failing and pending checks\n- comments in the daemon's newest-first order, with a reply composer\n\n```rust\nlet pane = state.shown_pull();\n```".to_string(),
+        issues: Vec::new(),
     }
 }
 
@@ -3554,6 +3605,7 @@ pub fn home_pull_statuses_fixture() -> std::collections::BTreeMap<String, crate:
                 additions: 64,
                 deletions: 12,
                 body: String::new(),
+                issues: Vec::new(),
             }),
             checks: Some(crate::state::PullChecksView {
                 repo: "charliemartin0/monkey".to_string(),
@@ -3683,6 +3735,241 @@ pub fn pr_issue_link_fixture_scene(state: &mut State) {
     state.last_issue = Some("01m9brk0001".to_string());
 }
 
+/// Uses the projects' plain names in these scenes so the project tags read cleanly.
+fn name_fixture_projects(state: &mut State) {
+    if let Some(project) = state.snapshot.project.as_mut() {
+        project.name = "monkey".to_string();
+    }
+    state.snapshot.project_names = vec![
+        ("brk1".to_string(), "monkey".to_string()),
+        ("billing".to_string(), "billing".to_string()),
+    ];
+}
+
+/// Marks one fixture issue as belonging to a project, so cross-project keys resolve.
+fn assign_issue_project<'a>(state: &'a mut State, id: &str, project: &str) -> &'a mut IssueView {
+    let issue = state
+        .snapshot
+        .issues
+        .iter_mut()
+        .find(|known| known.id == id)
+        .expect("the fixture issue");
+    issue.project = project.to_string();
+    issue.qualified_id = format!("{project}/{id}");
+    issue
+}
+
+/// FIXTURE DATA: the compose form with every optional field set behind the disclosure open.
+pub fn issue_compose_enriched_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    name_fixture_projects(state);
+    state.issues_open = true;
+    state.issue_pin = None;
+    state.file_issue_in("brk1");
+    if let Some(compose) = state.issue_compose.as_mut() {
+        compose.title = rune::TextEdit::new("Keep the nightly sweep inside its lease");
+        compose.body = rune::TextEdit::new(
+            "The nightly reconciliation sweep can outlive its 90-minute lease when the shared staging cluster is busy. The worker should stop at the lease and hand the remainder to the dead-letter path.",
+        );
+        compose.priority = Some(crate::state::IssuePriority::High);
+        compose.labels = rune::TextEdit::new("bug, queue, nightly");
+        compose.assignee = Some("quality-lead".to_string());
+        compose.pull_request = rune::TextEdit::new(FIXTURE_PULL_URL);
+        compose.dispatch = Some("d-1".to_string());
+        compose.thread = Some("worst-thread".to_string());
+        compose.details_open = true;
+        compose.picker = None;
+    }
+}
+
+/// FIXTURE DATA: an enriched issue detail with readable and unreadable PR chips, dispatches
+/// and threads, plus its priority and labels.
+pub fn issue_detail_chips_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    name_fixture_projects(state);
+    if !state.snapshot.captains.iter().any(|captain| captain.id == "py-lines") {
+        state.snapshot.captains.push(crate::state::CaptainView {
+            id: "py-lines".into(),
+            name: "PyLines".into(),
+            turn: crate::state::TurnState::Idle,
+            threads: vec![crate::state::ThreadView {
+                id: "py-thread".into(),
+                title: "Line count".into(),
+                entries: Vec::new(),
+                live: crate::state::LiveView::default(),
+            }],
+        });
+    }
+    state.issues_open = true;
+    state.issue_pin = None;
+    state.issue_detail_error = None;
+    let issue = assign_issue_project(state, "01m9brk0001", "brk1");
+    issue.priority = Some(crate::state::IssuePriority::High);
+    issue.labels = vec!["bug".into(), "nightly".into()];
+    issue.assignee = Some("quality-lead".into());
+    issue.dispatch = Some("dispatch-1".into());
+    issue.thread = Some("worst-thread".into());
+    issue.pulls = vec![
+        crate::state::IssuePullChip {
+            url: FIXTURE_PULL_URL.to_string(),
+            repo: Some("charliemartin0/monkey".into()),
+            number: Some(84),
+            title: Some("Add the pull request pane beside the conversation".into()),
+            state: Some("open".into()),
+            draft: Some(true),
+            verdict: Some(crate::state::PullVerdict::Failing),
+            readable: true,
+            error: None,
+        },
+        crate::state::IssuePullChip {
+            url: "https://github.com/acme/private/pull/9".into(),
+            repo: Some("acme/private".into()),
+            number: Some(9),
+            title: None,
+            state: None,
+            draft: None,
+            verdict: None,
+            readable: false,
+            error: Some("gh is not logged in; run `gh auth login` on this machine".into()),
+        },
+    ];
+    issue.dispatches = vec![
+        crate::state::IssueDispatchChip {
+            id: "dispatch-1".into(),
+            issue: Some("01m9brk0001".into()),
+            project: Some("brk1".into()),
+            bot: "quality-lead".into(),
+            thread: Some("worst-thread".into()),
+            state: "settled".into(),
+            summary: Some("Bound the retry backoff and documented the cap".into()),
+            pull: Some(crate::state::ConversationPull {
+                url: "https://github.com/charliemartin0/monkey/pull/81".into(),
+                number: 81,
+            }),
+            at: "14:26".into(),
+        },
+        crate::state::IssueDispatchChip {
+            id: "d-1".into(),
+            issue: Some("01m9brk0001".into()),
+            project: Some("brk1".into()),
+            bot: "quality-lead".into(),
+            thread: Some("worst-thread".into()),
+            state: "running".into(),
+            summary: None,
+            pull: None,
+            at: "14:31".into(),
+        },
+    ];
+    issue.threads = vec![
+        crate::state::IssueThreadChip {
+            id: "worst-thread".into(),
+            bot: Some("quality-lead".into()),
+            project: Some("brk1".into()),
+            session: Some("session-1".into()),
+            unread: true,
+            unread_count: 2,
+        },
+        crate::state::IssueThreadChip {
+            id: "py-thread".into(),
+            bot: Some("py-lines".into()),
+            project: Some("brk1".into()),
+            session: None,
+            unread: false,
+            unread_count: 0,
+        },
+    ];
+    let qualified = issue.qualified();
+    state.selected_issue = Some(qualified.clone());
+    state.last_issue = Some(qualified);
+}
+
+/// FIXTURE DATA: the PR pane with the reverse `issues[]` links back to the issues it serves.
+pub fn pr_issues_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+    name_fixture_projects(state);
+    assign_issue_project(state, "01m9brk0001", "brk1");
+    state.snapshot.issues.push(IssueView {
+        id: "01m9other001".into(),
+        project: "billing".into(),
+        qualified_id: "billing/01m9other001".into(),
+        captain: "quality-lead".into(),
+        title: "Send the receipt after the retry settles".into(),
+        status: Status::Todo,
+        body: String::new(),
+        pull_request: Some("https://github.com/charliemartin0/monkey/pull/84".into()),
+        priority: Some(crate::state::IssuePriority::Urgent),
+        labels: vec!["billing".into()],
+        ..Default::default()
+    });
+    state.snapshot.project_names.push(("billing".into(), "billing".into()));
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL)
+        && let Some(overview) = pane.overview.as_mut()
+    {
+        overview.issues = vec![
+            crate::state::PrIssueRef {
+                id: "01m9brk0001".into(),
+                project: "brk1".into(),
+                qualified_id: "brk1/01m9brk0001".into(),
+                title: "Incorrect 🌟 handling in the nightly sweep summary line".into(),
+                status: Status::InProgress,
+            },
+            crate::state::PrIssueRef {
+                id: "01m9other001".into(),
+                project: "billing".into(),
+                qualified_id: "billing/01m9other001".into(),
+                title: "Send the receipt after the retry settles".into(),
+                status: Status::Todo,
+            },
+        ];
+    }
+}
+
+/// FIXTURE DATA: the cross-project issue list: rows from two projects, keyed by qualified id.
+pub fn issues_cross_project_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    name_fixture_projects(state);
+    state.issues_open = true;
+    state.issue_pin = None;
+    state.selected_issue = None;
+    state.last_issue = None;
+    for issue in &mut state.snapshot.issues {
+        if issue.project.trim().is_empty() {
+            issue.project = "brk1".to_string();
+            issue.qualified_id = format!("brk1/{}", issue.id);
+        }
+    }
+    state.snapshot.issues.push(IssueView {
+        id: "01m9other001".into(),
+        project: "billing".into(),
+        qualified_id: "billing/01m9other001".into(),
+        captain: "quality-lead".into(),
+        title: "Send the receipt after the retry settles".into(),
+        status: Status::Todo,
+        body: String::new(),
+        priority: Some(crate::state::IssuePriority::Urgent),
+        labels: vec!["billing".into(), "bug".into()],
+        ..Default::default()
+    });
+    state.snapshot.issues.push(IssueView {
+        id: "01m9other002".into(),
+        project: "billing".into(),
+        qualified_id: "billing/01m9other002".into(),
+        captain: "quality-lead".into(),
+        title: "Reconcile the invoice totals after a failed charge".into(),
+        status: Status::InProgress,
+        body: String::new(),
+        ..Default::default()
+    });
+    state.snapshot.project_names.push(("billing".into(), "billing".into()));
+}
+
+/// FIXTURE DATA: an issue detail opened from another project through its qualified id.
+pub fn issue_cross_project_detail_fixture_scene(state: &mut State) {
+    issues_cross_project_fixture_scene(state);
+    state.selected_issue = Some("billing/01m9other001".into());
+    state.last_issue = Some("billing/01m9other001".into());
+}
+
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.
 #[derive(Default)]
 pub struct DemoBackend {
@@ -3720,15 +4007,46 @@ impl Backend for DemoBackend {
         Ok(())
     }
 
-    fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
+    fn set_issue_status(&self, project: &str, issue: &str, status: &str) -> Result<(), String> {
         let mut snapshot = self.snapshot.lock().expect("demo snapshot");
         let found = snapshot
             .issues
             .iter_mut()
-            .find(|known| known.id == issue)
+            .find(|known| {
+                known.matches_key(issue)
+                    && (project.is_empty() || known.project.is_empty() || known.project == project)
+            })
             .ok_or_else(|| format!("no issue {issue}"))?;
         found.status = Status::parse(status);
         Ok(())
+    }
+
+    fn file_issue(
+        &self,
+        project: &str,
+        bot: Option<&str>,
+        fields: &crate::state::IssueCreate,
+    ) -> Result<IssueView, String> {
+        let mut snapshot = self.snapshot.lock().expect("demo snapshot");
+        let id = format!("01m9demo{:04}", snapshot.issues.len());
+        let issue = IssueView {
+            id: id.clone(),
+            project: project.to_string(),
+            qualified_id: format!("{project}/{id}"),
+            captain: bot.unwrap_or("monkey").to_string(),
+            title: fields.title.clone(),
+            status: Status::Todo,
+            body: fields.description.clone(),
+            pull_request: fields.pull_request.clone(),
+            priority: fields.priority,
+            labels: fields.labels.clone(),
+            assignee: fields.assignee.clone(),
+            dispatch: fields.dispatch.clone(),
+            thread: fields.thread.clone(),
+            ..Default::default()
+        };
+        snapshot.issues.push(issue.clone());
+        Ok(issue)
     }
 
     fn poll_live(&self, fetch_asks: bool) -> Result<crate::state::LiveReply, String> {
