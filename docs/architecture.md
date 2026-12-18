@@ -123,15 +123,14 @@ The rule is layering, not preference:
   update check and the mark. It depends on `monkey-app` for shared view-side types,
   but does not write to the store or drive the engine.
 
-### Model routing (slices 1 and 2)
+### Model routing (slices 1, 2 and 3)
 
 Routing is opt-in and model-only: `[route]` in `<state>/config.toml` is read with
 `enabled = false` by default, `mode = "subscription"` by default and
 `backend = "rules"`. When disabled nothing changes: no quota request, no route
-record, and the configured engine/model are left alone. Slice 1 does not switch
-engine kinds and makes no Jev HTTP call (that is slice 5); `mode = "priced"` and
-`backend = "jev"` degrade to the engine default with a recorded reason until
-their slices land.
+record, and the configured engine/model are left alone. Routing does not switch
+engine kinds and makes no Jev HTTP call (slices 4 and 5); `backend = "jev"`
+degrades to the engine default with a recorded reason until slice 5.
 
 - **Ports and rules (`monkey-app`).** `route.rs` declares `QuotaProvider`
   (`read_quotas -> Budget { usage_pct, renews_at, limit, source, fetched_at }`),
@@ -147,7 +146,48 @@ their slices land.
   lowest-burn eligible model at or below the reserve; and degrades to the engine
   default (`quota_unknown`, `quota_unavailable`, `quota_exhausted`,
   `no_eligible_candidate`, unsupported mode/backend) instead of inventing a
-  percentage, ability, price or overage.
+  percentage, ability, price or overage. **Priced mode** (`mode = "priced"`)
+  ignores quota and scores configured candidates with the embedded ability and
+  Synthetic price snapshots plus user overrides: it filters by engine capability,
+  ability floor (`[route] ability_floor`, else 0.35 dispatch / 0.45
+  conversation turn), context fit and a known `(model, engine kind)` price,
+  computes expected cost as input tokens + output reserve at the usage rates
+  (cached fraction 0; unknown context compares normalized per-Mtok input +
+  output and records `context_unknown`), and picks the lowest expected cost,
+  tie-breaking by higher ability, lower wall time, then model id
+  (`priced_lowest_cost`). Effective price lookup prefers user overrides over
+  snapshot rows (exact engine kind, then base `*`) and snapshot harness rows
+  over base rows; a model missing ability or price data is excluded with
+  `ability_unknown`/`price_unknown` notes unless a user override supplies the
+  number. `[[route.price_overrides]]` rows carry `model`, optional
+  `engine_kind`, `input_usd_per_mtok`, `cached_input_usd_per_mtok`,
+  `output_usd_per_mtok`, optional `context_tokens`, `currency` and
+  `billing_route`. Priced mode with no configured models degrades with
+  `priced_without_models` (and `POST /config/route/settings` refuses that save
+  with the same code); no eligible priced candidate degrades with
+  `no_priced_candidate`.
+- **Snapshots and provenance (`monkey-app/data.rs`).** Runtime snapshots are
+  checked-in JSON embedded at compile time with `include_str!`:
+  `crates/monkey-app/data/abilities.json`
+  (`aa-coding-agents-2026-12-18`, Artificial Analysis Coding Agent Index v2.1,
+  14 rows with per-row `source_url`/`fetched_at`, explicit reviewed
+  `model_map_for_monkey` and `harness_map_for_monkey` where `omp` is null and
+  never mapped to Pi) and `crates/monkey-app/data/synthetic-prices.json`
+  (`synthetic-prices-2026-12-18`, 9 Synthetic models with usage and
+  subscription-discounted rates, base `engine_kind: "*"` rows, and
+  `syn:`/`infinite:` aliases). Parsing is pure data in `monkey-app`; the daemon
+  never fetches Artificial Analysis or Synthetic pricing at runtime, and no
+  missing ability or price is ever defaulted or invented. Provenance tests
+  assert schema, snapshot version, required provenance fields, per-row source
+  and fetch stamps, no missing numbers, and value parity with
+  `plans/jev-routing.reference.json`. Abilities and prices are separately
+  versioned; both versions appear in `GET /config` (`route.abilities` and
+  `route.prices`) and on every `RouteRecord` (domain, DTO, dispatch/thread
+  JSON). Refresh is manual and offline: `python3 scripts/refresh-abilities.py
+  abilities --from-page saved.html` / `prices --from-json saved.json` stamp a
+  new `fetched_at` and version from locally saved files, and `check` validates
+  provenance; the script makes no network calls and leaves the snapshot
+  unchanged on bad input. A person reviews and commits the diff.
 - **Quota adapter (`monkeyd/quota.rs`).** `SyntheticQuota` sends
   `GET <quota_base_url>/v2/quotas` with the engine key from the existing 0600 key
   file in an `Authorization: Bearer` header (never in argv, logs or errors),
@@ -161,8 +201,8 @@ their slices land.
 - **Recording and spawn.** `use_cases::route_dispatch` runs when routing is
   enabled, before the engine spawns, and persists a `RouteRecord` on the
   dispatch (`dispatches/<id>.toml`; old files without one still load). The
-  dispatch JSON carries `"route": { model, reason, backend, degraded }` (or
-  `null` when routing was off). Adapters read the chosen model from the
+  dispatch JSON carries `"route": { model, reason, backend, degraded,
+  abilities_version, prices_version }` (or `null` when routing was off). Adapters read the chosen model from the
   dispatch via `DispatchRequest::model_override()`; `None` leaves the configured
   model in place. On a thread turn, `use_cases::route_thread_session` routes the
   session (re)open with the thread's last recorded entry route as `previous`:
@@ -178,16 +218,21 @@ their slices land.
   in the #88 settings style (`route.enabled`, `mode`, `backend`, `modes`,
   `backends`, `reserve_pct`, `spend_down_hours`, `allow_overage`, `models`,
   `subscription { provider, quota_base_url, key_file, key: present|missing,
-  refresh_secs }`). `POST /config/route/settings` (alias
-  `POST /bootstrap/route/settings`) saves `enabled`, `mode`, `backend`,
-  `reserve_pct` (0–100), `spend_down_hours` (0–8760), `allow_overage` and
-  `models` with the #88 rules (`null` clears to the default, absent keeps); it
-  returns the updated config view and refuses with a typed 400
-  `{ section: "route", field, reason }` naming `unknown_mode`, `unknown_backend`,
-  `invalid_reserve_pct`, `invalid_spend_down_hours`, `invalid_model_entry`,
-  `jev_backend_not_available`, `priced_without_models` or
-  `backend_not_implemented` (enabling `backend = "jev"` is refused until slice
-  5), and 409 `active_turn` while work runs. `GET /config/route` is the explicit
+  refresh_secs }`, `ability_floor`, `price_overrides`, per-model `ability`,
+  and snapshot metadata `abilities { snapshot_version, source, index_version,
+  fetched_at }` / `prices { snapshot_version, source, fetched_at }`).
+  `POST /config/route/settings` (alias `POST /bootstrap/route/settings`) saves
+  `enabled`, `mode`, `backend`, `reserve_pct` (0–100), `spend_down_hours`
+  (0–8760), `allow_overage`, `models` (optional `ability` in 0–1),
+  `ability_floor` (0–1) and `price_overrides` with the #88 rules (`null`
+  clears to the default, absent keeps); it returns the updated config view and
+  refuses with a typed 400 `{ section: "route", field, reason }` naming
+  `unknown_mode`, `unknown_backend`, `invalid_reserve_pct`,
+  `invalid_spend_down_hours`, `invalid_model_entry`, `invalid_ability_floor`,
+  `invalid_price_entry`, `jev_backend_not_available`,
+  `priced_without_models` or `backend_not_implemented` (enabling
+  `backend = "jev"` is refused until slice 5), and 409 `active_turn` while
+  work runs. `GET /config/route` is the explicit
   quota view: `{ config_version: 1, route, quota: { state, budget, reason } }`
   where `state` is `ok` or a typed error (`unreachable`, `refused`, `malformed`,
   `key_unavailable`, `config`) and `budget` is
@@ -195,11 +240,15 @@ their slices land.
   the quota endpoint. `POST /route/preview` takes
   `{ work?, instruction?, context_tokens?, engine_kind? }` (`work` is `dispatch`
   or `conversation_turn`) and returns `enabled`, `work`, `engine_kind`, `target`
-  (`model` or `engine_default`), `model`, `reason`, `backend`, `degraded`, the
-  `candidates` list with `eligible`/`chosen`/`notes`, `budget` and a typed
-  `budget_error { code, reason }`; it is read-only and calls the quota provider
-  only for rules mode. No key is echoed. The design and later slices are in
-  [plans/jev-routing.md](../plans/jev-routing.md).
+  (`model` or `engine_default`), `model`, `reason`, `backend`, `degraded`,
+  `abilities_version`, `prices_version`, the `candidates` list with
+  `eligible`/`chosen`/`notes` plus priced columns (`ability`,
+  `ability_source`, `wall_time_sec`, `expected_cost_usd`,
+  `input_usd_per_mtok`, `cached_input_usd_per_mtok`, `output_usd_per_mtok`,
+  `price_source`), `budget` and a typed `budget_error { code, reason }`; it is
+  read-only, calls the quota provider only for subscription mode (priced preview
+  makes no HTTP call), and never echoes a key. The design and later slices are
+  in [plans/jev-routing.md](../plans/jev-routing.md).
 
 ### A vocabulary note
 

@@ -68,11 +68,6 @@ fn settle(runtime: &mut Runtime<State>) {
     }
 }
 
-fn reveal(runtime: &mut Runtime<State>, key: &str) {
-    runtime.update(|_, tx| tx.scroll_into_view(key.to_string()));
-    settle(runtime);
-}
-
 fn ink(runtime: &Runtime<State>, key: &str) -> String {
     element(runtime, key)
         .text_color
@@ -85,20 +80,24 @@ fn top(runtime: &Runtime<State>, key: &str) -> f32 {
 }
 
 #[test]
-fn home_mission_control_shows_every_section_from_real_data() {
+fn home_is_a_person_inbox_with_attention_asks_compact_live_rows_and_landing_choices() {
     let runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
     let text = shown(&runtime);
-    for caption in ["Attention", "Inbox", "Active work", "Recent dispatches", "Projects", "Conversations"] {
+    for caption in ["Attention", "Inbox", "Active work", "Landing"] {
         assert!(text.contains(caption), "caption {caption} is drawn: {text}");
     }
     assert!(
         top(&runtime, "home-section-attention") < top(&runtime, "home-section-inbox")
             && top(&runtime, "home-section-inbox") < top(&runtime, "home-section-active")
-            && top(&runtime, "home-section-active") < top(&runtime, "home-section-dispatches")
-            && top(&runtime, "home-section-dispatches") < top(&runtime, "home-section-projects")
-            && top(&runtime, "home-section-projects") < top(&runtime, "home-section-conversations"),
-        "the dashboard reads top to bottom: attention, inbox, active work, dispatches, projects, conversations"
+            && top(&runtime, "home-section-active") < top(&runtime, "home-section-landing"),
+        "the person inbox reads top to bottom: attention, inbox, active work, landing"
     );
+    for dropped in ["Recent dispatches", "Projects", "Conversations"] {
+        assert!(!text.contains(dropped), "Home no longer lists {dropped}: {text}");
+    }
+    for dropped in ["home-section-projects", "home-section-conversations"] {
+        assert!(!drawn(&runtime, dropped));
+    }
 
     assert_eq!(element(&runtime, "home-title").text.as_deref(), Some("Monkey"));
     assert_eq!(element(&runtime, "home-title").text_color, Some(theme::text()));
@@ -110,7 +109,7 @@ fn home_mission_control_shows_every_section_from_real_data() {
     assert!(drawn(&runtime, "home-attention-ask-mission-check"));
     assert!(drawn(&runtime, "home-attention-ask-ask-prop-1"));
     assert!(drawn(&runtime, "home-attention-failed-d-failed"));
-    assert!(text.contains("The engine exited before the work began."));
+    assert_eq!(text.matches("The engine exited before the work began.").count(), 1, "the failure lives in Attention");
     assert!(ink(&runtime, "home-attention-failed-d-failed-state").starts_with("#e5484d"));
     assert_eq!(element(&runtime, "home-attention-engine-label").text.as_deref(), Some("omp · Check failed"));
     assert_eq!(element(&runtime, "home-attention-engine-detail").text.as_deref(), Some("omp 19.6.1 was not found on PATH"));
@@ -140,51 +139,61 @@ fn home_mission_control_shows_every_section_from_real_data() {
     assert_eq!(element(&runtime, "ask-mission-check-question").text_color, Some(theme::text()));
     assert_eq!(element(&runtime, "ask-mission-check-detail").text.as_deref(), Some("checks / release · pnpm test"));
 
-    // Active work mirrors the works[] hierarchy: thinking, tools, streaming text.
-    let turn_caption = element(&runtime, "home-work-worst-thread-turn-thinking-caption");
-    assert!(turn_caption.text.as_deref().is_some_and(|line| line.starts_with("Thinking · ")));
-    assert_eq!(turn_caption.text_color, Some(theme::muted()));
-    assert!(!drawn(&runtime, "home-work-worst-thread-turn-thinking-text"));
-    assert_eq!(
-        element(&runtime, "home-work-worst-thread-turn-text").text.as_deref(),
-        Some("Reading the queue worker and retry policy before I summarize the throughput run.")
-    );
-    assert_eq!(element(&runtime, "home-work-worst-thread-turn-text").text_color, Some(theme::text()));
-    assert_eq!(
-        element(&runtime, "home-work-worst-thread-turn-tools-counts").text.as_deref(),
-        Some("bash × 1 · read × 1")
-    );
+    // Active work is a compact live status row only: no mirrored thinking, text or tools.
+    assert!(drawn(&runtime, "home-work-worst-thread-turn"));
+    let turn_row = element(&runtime, "home-work-worst-thread-turn");
+    assert!(turn_row.rect[3] <= 28.0, "a live row is one compact line: {:?}", turn_row.rect);
+    assert_eq!(element(&runtime, "home-work-worst-thread-turn-project").text.as_deref(), Some("monkey"));
+    let turn_state = element(&runtime, "home-work-worst-thread-turn-state");
+    assert_eq!(turn_state.text.as_deref(), Some("working"));
+    assert_eq!(turn_state.text_color, Some(theme::muted()));
+    assert!(drawn(&runtime, "home-work-worst-thread-turn-open"));
+    for detail in [
+        "home-work-worst-thread-turn-thinking-header",
+        "home-work-worst-thread-turn-thinking-text",
+        "home-work-worst-thread-turn-text",
+        "home-work-worst-thread-turn-tools-counts",
+        "home-work-worst-thread-turn-snapshot",
+    ] {
+        assert!(!drawn(&runtime, detail), "{detail} is not on Home");
+    }
+    assert!(!text.contains("Reading the queue worker and retry policy before I summarize the throughput run."));
+    assert!(!text.contains("Thinking · "));
+    assert!(!text.contains("bash × 1"));
     assert!(drawn(&runtime, "home-work-d-active"));
-    assert_eq!(element(&runtime, "home-work-d-active-state").text.as_deref(), Some("working"));
-    assert_eq!(element(&runtime, "home-work-d-active-state").text_color, Some(theme::text()));
-    assert_eq!(
-        element(&runtime, "home-work-d-active-progress-tools-counts").text.as_deref(),
-        Some("read × 1 · grep × 1")
-    );
-    assert_eq!(
-        element(&runtime, "home-work-d-active-text").text.as_deref(),
-        Some("Reading crates/queue/src/retry.rs and the worker.")
-    );
+    let dispatch_state = element(&runtime, "home-work-d-active-state");
+    assert_eq!(dispatch_state.text.as_deref(), Some("working"));
+    assert_eq!(dispatch_state.text_color, Some(theme::muted()));
+    assert_eq!(element(&runtime, "home-work-d-active-project").text.as_deref(), Some("monkey"));
+    for detail in [
+        "home-work-d-active-progress-tools-header",
+        "home-work-d-active-progress-tools-counts",
+        "home-work-d-active-progress-tool-0",
+        "home-work-d-active-text",
+        "home-work-d-active-snapshot",
+    ] {
+        assert!(!drawn(&runtime, detail), "{detail} is not on Home");
+    }
+    assert!(!text.contains("Reading crates/queue/src/retry.rs and the worker."));
+    assert!(!text.contains("pub fn retry_limit()"));
 
-    // Settled dispatches: result summary and landing verbs only where the state allows.
+    // Landing: only settled work still waiting on the person's apply or draft choice.
     let settled = element(&runtime, "home-dispatch-d-settled-summary");
     assert_eq!(settled.text.as_deref(), Some("Reviewed the queue worker and updated the retry policy."));
     assert_eq!(settled.text_color, Some(theme::text()));
     assert!(drawn(&runtime, "home-dispatch-d-settled-apply"));
     assert!(drawn(&runtime, "home-dispatch-d-settled-draft"));
-    let failed_state = element(&runtime, "home-dispatch-d-failed-state");
-    assert_eq!(failed_state.text.as_deref(), Some("failed"));
-    assert_eq!(failed_state.text_color, Some(theme::danger()));
-    assert!(text.contains("The engine exited before the work began."));
+    assert!(!drawn(&runtime, "home-dispatch-d-settled-changed"), "the card is a decision, not a result log");
+    assert!(!drawn(&runtime, "home-dispatch-d-settled-findings"));
+    assert!(!text.contains("Retries now use bounded jitter."));
+    assert!(!drawn(&runtime, "home-dispatch-d-failed"));
     assert!(!drawn(&runtime, "home-dispatch-d-failed-apply"));
     assert!(!drawn(&runtime, "home-dispatch-d-failed-draft"));
-    assert_eq!(element(&runtime, "home-dispatch-d-landed-applied").text.as_deref(), Some("Applied"));
-    assert_eq!(
-        element(&runtime, "home-dispatch-d-landed-draft-line").text.as_deref(),
-        Some("fixture-issue · #7")
-    );
-    assert!(!drawn(&runtime, "home-dispatch-d-landed-apply"));
-    assert!(!drawn(&runtime, "home-dispatch-d-landed-draft"));
+    assert!(!drawn(&runtime, "home-dispatch-d-landed"), "a fully landed record drops out of Home");
+    assert!(!drawn(&runtime, "home-dispatch-d-landed-applied"));
+    assert!(!drawn(&runtime, "home-dispatch-d-landed-draft-line"));
+    assert!(!text.contains("Summarized the soak run and opened a draft."));
+    assert!(!text.contains("fixture-issue · #7"));
     assert!(!text.contains("github.com"), "a draft is its number, never the URL");
     let empty_labels = labels(&runtime);
     assert!(
@@ -195,13 +204,13 @@ fn home_mission_control_shows_every_section_from_real_data() {
         "no merge, ready or approve choice is offered: {empty_labels:?}"
     );
 
-    // Projects and one-click conversations.
-    assert!(text.contains("Fix the build") && text.contains("In review"));
-    assert!(text.contains("Bound the retry backoff") && text.contains("Unassigned") && text.contains("Working"));
-    assert!(drawn(&runtime, "work-issue-fixture-issue"));
-    assert!(drawn(&runtime, "work-thread-worst-thread"));
-    assert!(drawn(&runtime, "work-thread-py-thread"));
-    assert!(!drawn(&runtime, "work-thread-monkey-thread"), "the root conversation is the one door");
+    // Projects and Conversations are not person items on Home; the Work page still owns them.
+    assert!(!text.contains("Fix the build"));
+    assert!(!text.contains("Bound the retry backoff"));
+    assert!(!drawn(&runtime, "work-issue-fixture-issue"));
+    assert!(!drawn(&runtime, "work-thread-worst-thread"));
+    assert!(!drawn(&runtime, "work-thread-py-thread"));
+    assert!(!drawn(&runtime, "work-thread-monkey-thread"));
 }
 
 #[test]
@@ -347,34 +356,54 @@ fn landing_choices_follow_the_records_state_and_show_typed_errors() {
 }
 
 #[test]
-fn home_active_work_mirrors_works_and_settles_without_duplicates() {
+fn landing_section_drops_a_dispatch_once_both_choices_are_done() {
+    let mut runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
+    assert!(drawn(&runtime, "home-dispatch-d-settled"));
+    runtime.update(|state, tx| {
+        state.record_landing(
+            "d-settled",
+            LandingKind::Apply,
+            Ok(ConversationDispatch {
+                id: "d-settled".into(),
+                state: "settled".into(),
+                applied: true,
+                pull: Some(monkey::state::ConversationPull {
+                    url: "https://github.com/example/monkey/pull/8".into(),
+                    number: 8,
+                }),
+                result: Some(ConversationResult {
+                    summary: "Reviewed the queue worker and updated the retry policy.".into(),
+                    ..ConversationResult::default()
+                }),
+                ..ConversationDispatch::default()
+            }),
+        );
+        tx.instant();
+    });
+    runtime.frame(0.05);
+    assert!(!drawn(&runtime, "home-dispatch-d-settled"), "fully landed work leaves Home");
+    assert_eq!(element(&runtime, "home-landing-empty").text.as_deref(), Some("Nothing waiting to land."));
+    assert!(!shown(&runtime).contains("github.com"), "a draft is its number, never the URL");
+}
+
+#[test]
+fn home_active_work_mirrors_works_as_compact_rows_and_settles_without_duplicates() {
     let mut runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
     assert_eq!(
         runtime.state.home_active_work().iter().filter(|work| work.work.as_deref() == Some("d-active")).count(),
         1,
         "a running dispatch with a live work row and a record is listed once"
     );
-    let caption = element(&runtime, "home-work-worst-thread-turn-thinking-header");
-    assert_eq!(caption.expanded, Some(false));
-    reveal(&mut runtime, "home-work-worst-thread-turn-thinking-header");
-    click(&mut runtime, "home-work-worst-thread-turn-thinking-header");
-    settle(&mut runtime);
-    assert_eq!(element(&runtime, "home-work-worst-thread-turn-thinking-header").expanded, Some(true));
-    let thinking = element(&runtime, "home-work-worst-thread-turn-thinking-text");
-    assert_eq!(thinking.text_color, Some(theme::muted()));
-    assert_eq!(thinking.text_style.as_ref().expect("type").size, 15.0);
-    assert!(
-        thinking.rect[1] + thinking.rect[3] <= element(&runtime, "home-work-worst-thread-turn-text").rect[1],
-        "thinking reads before the answer it thinks toward"
-    );
-    reveal(&mut runtime, "home-work-d-active-progress-tools-header");
-    click(&mut runtime, "home-work-d-active-progress-tools-header");
-    settle(&mut runtime);
-    assert_eq!(element(&runtime, "home-work-d-active-progress-tool-0").text.as_deref(), Some("read"));
-    assert_eq!(element(&runtime, "home-work-d-active-progress-tool-1").text.as_deref(), Some("grep"));
-    assert!(!drawn(&runtime, "home-dispatch-d-active"), "the running record is not repeated in settled");
+    assert!(drawn(&runtime, "home-work-worst-thread-turn"));
+    assert_eq!(element(&runtime, "home-work-worst-thread-turn-state").text.as_deref(), Some("working"));
+    assert!(!drawn(&runtime, "home-work-worst-thread-turn-thinking-header"), "thinking detail stays off Home");
+    assert!(!drawn(&runtime, "home-work-worst-thread-turn-tools-counts"), "tool detail stays off Home");
+    assert!(drawn(&runtime, "home-work-d-active"));
+    assert_eq!(element(&runtime, "home-work-d-active-state").text.as_deref(), Some("working"));
+    assert!(!drawn(&runtime, "home-work-d-active-progress-tools-header"), "tool detail stays off Home");
+    assert!(!drawn(&runtime, "home-dispatch-d-active"), "the running record is not repeated in landing");
 
-    // Settle the dispatch: the live row leaves and the settled record takes its place once.
+    // Settle the dispatch: the live row leaves and the landing choice takes its place once.
     runtime.update(|state, tx| {
         let settled = state
             .snapshot
@@ -525,9 +554,11 @@ fn home_empty_states_are_honest_and_engine_ok_is_not_an_alarm() {
     assert!(text.contains("Nothing needs attention."));
     assert!(text.contains("No asks waiting."));
     assert!(text.contains("Nothing is running right now."));
-    assert!(text.contains("No settled dispatches yet."));
-    assert!(text.contains("No projects yet."));
-    assert!(text.contains("No conversations yet."));
+    assert!(text.contains("Nothing waiting to land."));
+    assert!(!text.contains("No projects yet."), "Projects left Home; the Work page owns them");
+    assert!(!text.contains("No conversations yet."), "Conversations left Home; the rail owns bots");
+    assert!(!drawn(&runtime, "home-section-projects"));
+    assert!(!drawn(&runtime, "home-section-conversations"));
     assert!(!drawn(&runtime, "home-attention-engine"), "an ok engine is not an attention item");
     assert!(drawn(&runtime, "home-root-conversation"));
     assert!(drawn(&runtime, "composer-field"));
@@ -565,9 +596,7 @@ fn home_stays_full_width_and_inside_the_window_from_1280_to_1920() {
             "home-section-attention",
             "home-section-inbox",
             "home-section-active",
-            "home-section-dispatches",
-            "home-section-projects",
-            "home-section-conversations",
+            "home-section-landing",
             "composer-field",
         ] {
             let rect = element(&runtime, key).rect;

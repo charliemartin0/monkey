@@ -1599,6 +1599,8 @@ fn route_json(route: &monkey_domain::RouteRecord) -> Value {
         "reason": route.reason(),
         "backend": route.backend().as_str(),
         "degraded": route.degraded(),
+        "abilities_version": route.abilities_version(),
+        "prices_version": route.prices_version(),
     })
 }
 

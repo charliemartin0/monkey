@@ -310,6 +310,22 @@ pub struct RouteModelConfig {
     pub burn: f64,
     pub subscription_eligible: bool,
     pub context_tokens: Option<u32>,
+    pub ability: Option<f64>,
+}
+
+/// One row in `[[route.price_overrides]]`: a user price override keyed by
+/// `(model, engine_kind)` (or the base `"*"` row). Overrides always win over
+/// the embedded Synthetic price snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutePriceConfig {
+    pub model: String,
+    pub engine_kind: Option<EngineKind>,
+    pub input_usd_per_mtok: f64,
+    pub cached_input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    pub context_tokens: Option<u32>,
+    pub currency: String,
+    pub billing_route: String,
 }
 
 /// `[route.subscription]`: where quota reads go and how often they refresh.
@@ -335,6 +351,8 @@ pub struct RouteConfig {
     pub models: Vec<RouteModelConfig>,
     pub subscription: SubscriptionConfig,
     pub default_model: Option<String>,
+    pub ability_floor: Option<f64>,
+    pub price_overrides: Vec<RoutePriceConfig>,
 }
 
 impl RouteConfig {
@@ -354,6 +372,8 @@ impl RouteConfig {
                 refresh_secs: 60,
             },
             default_model: None,
+            ability_floor: None,
+            price_overrides: Vec::new(),
         }
     }
 
@@ -448,12 +468,95 @@ impl RouteConfig {
                     .and_then(|value| value.as_integer())
                     .and_then(|value| u32::try_from(value).ok())
                     .filter(|value| *value > 0);
+                let ability = table
+                    .get("ability")
+                    .and_then(number)
+                    .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
                 config.models.push(RouteModelConfig {
                     model: model.to_string(),
                     strength,
                     burn,
                     subscription_eligible,
                     context_tokens,
+                    ability,
+                });
+            }
+        }
+        if let Some(floor) = route.get("ability_floor").and_then(number)
+            && floor.is_finite()
+            && (0.0..=1.0).contains(&floor)
+        {
+            config.ability_floor = Some(floor);
+        }
+        if let Some(overrides) = route.get("price_overrides").and_then(toml::Value::as_array) {
+            for entry in overrides {
+                let Some(table) = entry.as_table() else {
+                    continue;
+                };
+                let Some(model) = table
+                    .get("model")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                else {
+                    continue;
+                };
+                let engine_kind = match table
+                    .get("engine_kind")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    None | Some("*") => None,
+                    Some(value) => match EngineKind::parse(value) {
+                        Some(kind) => Some(kind),
+                        None => continue,
+                    },
+                };
+                let (Some(input), Some(cached), Some(output)) = (
+                    table
+                        .get("input_usd_per_mtok")
+                        .and_then(number)
+                        .filter(|value| value.is_finite() && *value >= 0.0),
+                    table
+                        .get("cached_input_usd_per_mtok")
+                        .and_then(number)
+                        .filter(|value| value.is_finite() && *value >= 0.0),
+                    table
+                        .get("output_usd_per_mtok")
+                        .and_then(number)
+                        .filter(|value| value.is_finite() && *value >= 0.0),
+                ) else {
+                    continue;
+                };
+                let context_tokens = table
+                    .get("context_tokens")
+                    .and_then(|value| value.as_integer())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value > 0);
+                let currency = table
+                    .get("currency")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("USD")
+                    .to_string();
+                let billing_route = table
+                    .get("billing_route")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "usage" | "subscription_discounted"))
+                    .unwrap_or("usage")
+                    .to_string();
+                config.price_overrides.push(RoutePriceConfig {
+                    model: model.to_string(),
+                    engine_kind,
+                    input_usd_per_mtok: input,
+                    cached_input_usd_per_mtok: cached,
+                    output_usd_per_mtok: output,
+                    context_tokens,
+                    currency,
+                    billing_route,
                 });
             }
         }
@@ -505,7 +608,7 @@ impl RouteConfig {
     pub fn policy(&self) -> RoutePolicy {
         RoutePolicy {
             enabled: self.enabled,
-            mode: RouteMode::parse(&self.mode).unwrap_or(RouteMode::Priced),
+            mode: RouteMode::parse(&self.mode).unwrap_or(RouteMode::Unsupported),
             backend: RouteBackend::parse(&self.backend).unwrap_or(RouteBackend::Jev),
             reserve_pct: self.reserve_pct,
             spend_down_hours: self.spend_down_hours,
@@ -519,9 +622,25 @@ impl RouteConfig {
                     burn: model.burn,
                     subscription_eligible: model.subscription_eligible,
                     context_tokens: model.context_tokens,
+                    ability: model.ability,
                 })
                 .collect(),
             default_model: self.default_model.clone(),
+            ability_floor: self.ability_floor,
+            price_overrides: self
+                .price_overrides
+                .iter()
+                .map(|row| monkey_app::PriceOverride {
+                    model: row.model.clone(),
+                    engine_kind: row.engine_kind,
+                    input_usd_per_mtok: row.input_usd_per_mtok,
+                    cached_input_usd_per_mtok: row.cached_input_usd_per_mtok,
+                    output_usd_per_mtok: row.output_usd_per_mtok,
+                    context_tokens: row.context_tokens,
+                    currency: row.currency.clone(),
+                    billing_route: row.billing_route.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -538,6 +657,8 @@ pub struct RouteSettings {
     pub spend_down_hours: Option<Option<f32>>,
     pub allow_overage: Option<Option<bool>>,
     pub models: Option<Option<Vec<RouteModelConfig>>>,
+    pub ability_floor: Option<Option<f64>>,
+    pub price_overrides: Option<Option<Vec<RoutePriceConfig>>>,
 }
 
 /// Writes the [route] settings, keeping [route.subscription] and every other
@@ -644,6 +765,9 @@ pub fn save_route_settings(
                                 toml::Value::Integer(i64::from(context_tokens)),
                             );
                         }
+                        if let Some(ability) = model.ability {
+                            entry.insert("ability".to_string(), toml::Value::Float(ability));
+                        }
                         toml::Value::Table(entry)
                     })
                     .collect();
@@ -651,6 +775,73 @@ pub fn save_route_settings(
             }
             None => {
                 route.remove("models");
+            }
+        }
+    }
+    if let Some(floor) = settings.ability_floor {
+        match floor {
+            Some(value) => {
+                route.insert("ability_floor".to_string(), toml::Value::Float(value));
+            }
+            None => {
+                route.remove("ability_floor");
+            }
+        }
+    }
+    if let Some(overrides) = settings.price_overrides {
+        match overrides {
+            Some(overrides) => {
+                let entries: Vec<toml::Value> = overrides
+                    .iter()
+                    .map(|row| {
+                        let mut entry = toml::map::Map::new();
+                        entry.insert(
+                            "model".to_string(),
+                            toml::Value::String(row.model.clone()),
+                        );
+                        entry.insert(
+                            "engine_kind".to_string(),
+                            toml::Value::String(match row.engine_kind {
+                                Some(kind) => kind.as_str().to_string(),
+                                None => "*".to_string(),
+                            }),
+                        );
+                        entry.insert(
+                            "input_usd_per_mtok".to_string(),
+                            toml::Value::Float(row.input_usd_per_mtok),
+                        );
+                        entry.insert(
+                            "cached_input_usd_per_mtok".to_string(),
+                            toml::Value::Float(row.cached_input_usd_per_mtok),
+                        );
+                        entry.insert(
+                            "output_usd_per_mtok".to_string(),
+                            toml::Value::Float(row.output_usd_per_mtok),
+                        );
+                        if let Some(context_tokens) = row.context_tokens {
+                            entry.insert(
+                                "context_tokens".to_string(),
+                                toml::Value::Integer(i64::from(context_tokens)),
+                            );
+                        }
+                        entry.insert(
+                            "currency".to_string(),
+                            toml::Value::String(row.currency.clone()),
+                        );
+                        entry.insert(
+                            "billing_route".to_string(),
+                            toml::Value::String(row.billing_route.clone()),
+                        );
+                        toml::Value::Table(entry)
+                    })
+                    .collect();
+                route.insert(
+                    "price_overrides".to_string(),
+                    toml::Value::Array(entries),
+                );
+            }
+            None => {
+                route.remove("price_overrides");
             }
         }
     }

@@ -22,6 +22,7 @@ use crate::ports::{
     EngineCapabilities, EngineEvent, EngineKind, Landing, LandingError, ProjectStore, RosterEntry,
     SessionRequest, StoreError, ThreadRef, UseCaseError,
 };
+use crate::data::snapshots;
 use crate::route::{
     Budget, BudgetError, CandidateAssessment, QuotaProvider, RouteDecision, RouteMode, RoutePolicy,
     RouteRequest, Router, WorkClass, assess_candidates, evaluate_rules,
@@ -1739,20 +1740,18 @@ fn decide_request(
             "backend_unavailable",
         );
     }
-    if policy.mode != RouteMode::Subscription {
-        return RouteDecision::leave_default(
-            format!(
-                "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
-                policy.mode.as_str()
-            ),
-            "mode_unavailable",
-        );
-    }
-    let (budget, budget_error) = match quota.read_quotas() {
-        Ok(budget) => (Some(budget), None),
-        Err(error) => (None, Some(error)),
+    let data = snapshots();
+    let prices = data.prices.with_overrides(&policy.price_overrides);
+    let (budget, budget_error) = if policy.mode == RouteMode::Subscription {
+        match quota.read_quotas() {
+            Ok(budget) => (Some(budget), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
     };
     let excerpt: String = instruction.chars().take(2000).collect();
+    let engine_kind = capabilities_kind(capabilities);
     let request = RouteRequest {
         work,
         instruction: &excerpt,
@@ -1766,12 +1765,27 @@ fn decide_request(
         now,
         default_model: policy.default_model.as_deref(),
         previous,
+        mode: policy.mode,
+        engine_kind,
+        prices: &prices,
+        abilities: &data.abilities,
+        ability_floor: policy.ability_floor,
     };
     router.route(&request)
 }
 
+fn capabilities_kind(capabilities: EngineCapabilities) -> EngineKind {
+    for kind in EngineKind::ALL {
+        if EngineCapabilities::for_kind(kind) == capabilities {
+            return kind;
+        }
+    }
+    EngineKind::Omp
+}
+
 fn decision_record(decision: RouteDecision) -> RouteRecord {
-    decision.into_record().unwrap_or_else(|error| {
+    let (abilities_version, prices_version) = crate::data::snapshot_versions();
+    let record = decision.into_record().unwrap_or_else(|error| {
         RouteRecord::new(
             None,
             format!("route_failed: {error}"),
@@ -1779,7 +1793,8 @@ fn decision_record(decision: RouteDecision) -> RouteRecord {
             Some("route_failed".to_string()),
         )
         .expect("a route failure record always has a reason")
-    })
+    });
+    record.with_snapshot_versions(abilities_version, prices_version)
 }
 
 /// Routes one queued dispatch before the engine is spawned, recording the
@@ -1853,7 +1868,9 @@ pub fn preview_route(
     let policy = &routing.policy;
     let capabilities = EngineCapabilities::for_kind(engine_kind);
     let excerpt: String = instruction.chars().take(2000).collect();
-    if policy.backend != RouteBackend::Rules || policy.mode != RouteMode::Subscription {
+    let data = snapshots();
+    let prices = data.prices.with_overrides(&policy.price_overrides);
+    if policy.backend != RouteBackend::Rules {
         let request = RouteRequest {
             work,
             instruction: &excerpt,
@@ -1867,25 +1884,20 @@ pub fn preview_route(
             now: clock.now(),
             default_model: policy.default_model.as_deref(),
             previous: None,
+            mode: policy.mode,
+            engine_kind,
+            prices: &prices,
+            abilities: &data.abilities,
+            ability_floor: policy.ability_floor,
         };
         let candidates = assess_candidates(&request);
-        let decision = if policy.backend != RouteBackend::Rules {
-            RouteDecision::leave_default(
-                format!(
-                    "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
-                    policy.backend.as_str()
-                ),
-                "backend_unavailable",
-            )
-        } else {
-            RouteDecision::leave_default(
-                format!(
-                    "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
-                    policy.mode.as_str()
-                ),
-                "mode_unavailable",
-            )
-        };
+        let decision = RouteDecision::leave_default(
+            format!(
+                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
+                policy.backend.as_str()
+            ),
+            "backend_unavailable",
+        );
         return RoutePreview {
             enabled: policy.enabled,
             work,
@@ -1896,9 +1908,13 @@ pub fn preview_route(
             budget_error: None,
         };
     }
-    let (budget, budget_error) = match routing.quota.read_quotas() {
-        Ok(budget) => (Some(budget), None),
-        Err(error) => (None, Some(error)),
+    let (budget, budget_error) = if policy.mode == RouteMode::Subscription {
+        match routing.quota.read_quotas() {
+            Ok(budget) => (Some(budget), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
     };
     let request = RouteRequest {
         work,
@@ -1913,6 +1929,11 @@ pub fn preview_route(
         now: clock.now(),
         default_model: policy.default_model.as_deref(),
         previous: None,
+        mode: policy.mode,
+        engine_kind,
+        prices: &prices,
+        abilities: &data.abilities,
+        ability_floor: policy.ability_floor,
     };
     let evaluation = evaluate_rules(&request);
     RoutePreview {

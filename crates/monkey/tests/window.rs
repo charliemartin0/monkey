@@ -2412,7 +2412,10 @@ fn home_control_and_palette_keep_the_root_conversation_reachable() {
     click(&mut runtime, "home-link");
     assert_eq!(runtime.state.page, Page::Home);
     assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")));
-    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")));
+    assert!(
+        runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t2")),
+        "Home is the person inbox; sessions live in the rail and Work"
+    );
     let root = runtime.elements().into_iter()
         .find(|element| element.key.as_deref() == Some("home-root-conversation")).unwrap();
     assert_eq!(root.label.as_deref(), Some("Open root conversation"));
@@ -2453,10 +2456,11 @@ fn a_daemon_without_the_bots_route_keeps_the_root_conversation_reachable() {
         "the root named by /home is not a rail row");
     assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("captain-c2")),
         "the other captains stay in the rail");
-    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")),
-        "the root conversation is not an ordinary session");
-    assert!(runtime.elements().iter().any(|element| element.key.as_deref() == Some("work-thread-t2")),
-        "and the other sessions remain");
+    assert!(runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t1")));
+    assert!(
+        runtime.elements().iter().all(|element| element.key.as_deref() != Some("work-thread-t2")),
+        "sessions are not mirrored on Home"
+    );
     let root = runtime.elements().into_iter()
         .find(|element| element.key.as_deref() == Some("home-root-conversation"))
         .expect("Home names the root conversation without a bots route");

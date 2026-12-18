@@ -367,6 +367,7 @@ fn engine_entries(
 /// enabled. The key is reported only as present/missing, never echoed.
 fn route_json(root: &Path, config: &toml::Value) -> Value {
     let route = crate::config::RouteConfig::from_value(root, config);
+    let snapshots = monkey_app::snapshots();
     let key_present = key(&route.subscription.key_file).is_ok();
     json!({
         "enabled": route.enabled,
@@ -383,7 +384,30 @@ fn route_json(root: &Path, config: &toml::Value) -> Value {
             "burn": model.burn,
             "subscription_eligible": model.subscription_eligible,
             "context_tokens": model.context_tokens,
+            "ability": model.ability,
         })).collect::<Vec<_>>(),
+        "ability_floor": route.ability_floor,
+        "price_overrides": route.price_overrides.iter().map(|row| json!({
+            "model": row.model,
+            "engine_kind": row.engine_kind.map(EngineKind::as_str).unwrap_or("*"),
+            "input_usd_per_mtok": row.input_usd_per_mtok,
+            "cached_input_usd_per_mtok": row.cached_input_usd_per_mtok,
+            "output_usd_per_mtok": row.output_usd_per_mtok,
+            "context_tokens": row.context_tokens,
+            "currency": row.currency,
+            "billing_route": row.billing_route,
+        })).collect::<Vec<_>>(),
+        "abilities": {
+            "snapshot_version": snapshots.abilities_meta.snapshot_version,
+            "source": snapshots.abilities_meta.source_url,
+            "index_version": snapshots.abilities_meta.index_version,
+            "fetched_at": snapshots.abilities_meta.fetched_at,
+        },
+        "prices": {
+            "snapshot_version": snapshots.prices_meta.snapshot_version,
+            "source": snapshots.prices_meta.source_url,
+            "fetched_at": snapshots.prices_meta.fetched_at,
+        },
         "subscription": {
             "provider": route.subscription.provider,
             "quota_base_url": route.subscription.quota_base_url,
@@ -997,6 +1021,7 @@ fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelCon
                     "burn",
                     "subscription_eligible",
                     "context_tokens",
+                    "ability",
                 ];
                 if object.keys().any(|key| !allowed.contains(&key.as_str())) {
                     return Err(invalid_entry());
@@ -1042,15 +1067,140 @@ fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelCon
                     }
                     Some(_) => return Err(invalid_entry()),
                 };
+                let ability = match object.get("ability") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(number)) => {
+                        let Some(value) = number
+                            .as_f64()
+                            .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 1.0)
+                        else {
+                            return Err(invalid_entry());
+                        };
+                        Some(value)
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
                 models.push(crate::config::RouteModelConfig {
                     model: model.to_string(),
                     strength,
                     burn,
                     subscription_eligible,
                     context_tokens,
+                    ability,
                 });
             }
             Ok(Some(models))
+        }
+        _ => Err(invalid_entry()),
+    }
+}
+
+fn route_price_overrides(
+    value: &Value,
+) -> Result<Option<Vec<crate::config::RoutePriceConfig>>, Response> {
+    let invalid_entry = || invalid("route", "price_overrides", "invalid_price_entry");
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let mut rows = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(object) = item.as_object() else {
+                    return Err(invalid_entry());
+                };
+                let allowed = [
+                    "model",
+                    "engine_kind",
+                    "input_usd_per_mtok",
+                    "cached_input_usd_per_mtok",
+                    "output_usd_per_mtok",
+                    "context_tokens",
+                    "currency",
+                    "billing_route",
+                ];
+                if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+                    return Err(invalid_entry());
+                }
+                let Some(model) = object
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                else {
+                    return Err(invalid_entry());
+                };
+                let engine_kind = match object.get("engine_kind") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => {
+                        let text = text.trim();
+                        if text == "*" {
+                            None
+                        } else {
+                            match EngineKind::parse(text) {
+                                Some(kind) => Some(kind),
+                                None => return Err(invalid_entry()),
+                            }
+                        }
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
+                let rate = |key: &str| -> Result<f64, Response> {
+                    object
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .filter(|value| value.is_finite() && *value >= 0.0)
+                        .ok_or_else(invalid_entry)
+                };
+                let input_usd_per_mtok = rate("input_usd_per_mtok")?;
+                let cached_input_usd_per_mtok = rate("cached_input_usd_per_mtok")?;
+                let output_usd_per_mtok = rate("output_usd_per_mtok")?;
+                let context_tokens = match object.get("context_tokens") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(number)) => {
+                        let Some(value) = number
+                            .as_u64()
+                            .and_then(|value| u32::try_from(value).ok())
+                            .filter(|value| *value > 0)
+                        else {
+                            return Err(invalid_entry());
+                        };
+                        Some(value)
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
+                let currency = match object.get("currency") {
+                    None | Some(Value::Null) => "USD".to_string(),
+                    Some(Value::String(text)) => {
+                        let text = text.trim();
+                        if text.is_empty() {
+                            return Err(invalid_entry());
+                        }
+                        text.to_string()
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
+                let billing_route = match object.get("billing_route") {
+                    None | Some(Value::Null) => "usage".to_string(),
+                    Some(Value::String(text)) => {
+                        let text = text.trim();
+                        if !matches!(text, "usage" | "subscription_discounted") {
+                            return Err(invalid_entry());
+                        }
+                        text.to_string()
+                    }
+                    Some(_) => return Err(invalid_entry()),
+                };
+                rows.push(crate::config::RoutePriceConfig {
+                    model: model.to_string(),
+                    engine_kind,
+                    input_usd_per_mtok,
+                    cached_input_usd_per_mtok,
+                    output_usd_per_mtok,
+                    context_tokens,
+                    currency,
+                    billing_route,
+                });
+            }
+            Ok(Some(rows))
         }
         _ => Err(invalid_entry()),
     }
@@ -1076,6 +1226,8 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         "spend_down_hours",
         "allow_overage",
         "models",
+        "ability_floor",
+        "price_overrides",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return invalid("route", "body", "invalid_fields");
@@ -1144,6 +1296,25 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
             Err(response) => return response,
         },
     };
+    let ability_floor = match object.get("ability_floor") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match route_setting_number(value) {
+            Ok(Some(value)) if (0.0..=1.0).contains(&value) => Some(Some(value)),
+            Ok(Some(_)) | Err(()) => {
+                return invalid("route", "ability_floor", "invalid_ability_floor");
+            }
+            Ok(None) => Some(None),
+        },
+    };
+    let price_overrides = match object.get("price_overrides") {
+        None => None,
+        Some(value) => match route_price_overrides(value) {
+            Ok(Some(rows)) => Some(Some(rows)),
+            Ok(None) => Some(None),
+            Err(response) => return response,
+        },
+    };
     let root = api.store.root();
     let existing = match crate::config::RouteConfig::load(root) {
         Ok(config) => config,
@@ -1169,15 +1340,16 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         Some(None) => 0,
         None => existing.models.len(),
     };
+    if effective_mode == "priced" && effective_models == 0 {
+        return invalid("route", "models", "priced_without_models");
+    }
     if effective_enabled && effective_backend == "jev" {
         return invalid("route", "backend", "backend_not_implemented");
     }
     if matches!(&backend, Some(Some(value)) if value == "jev") {
         return invalid("route", "backend", "jev_backend_not_available");
     }
-    if effective_mode == "priced" && effective_models == 0 {
-        return invalid("route", "models", "priced_without_models");
-    }
+
     let Some(binding) = &api.binding else {
         return Response::error(503, "configuration unavailable");
     };
@@ -1195,6 +1367,8 @@ pub fn save_route_settings(api: &Api, body: &str) -> Response {
         spend_down_hours,
         allow_overage,
         models,
+        ability_floor,
+        price_overrides,
     };
     if let Err(error) = crate::config::save_route_settings(root, settings) {
         return Response::error(500, error.to_string());
@@ -1257,12 +1431,21 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
                 "burn": candidate.burn,
                 "subscription_eligible": candidate.subscription_eligible,
                 "context_tokens": candidate.context_tokens,
+                "ability": candidate.ability,
+                "ability_source": candidate.ability_source,
+                "wall_time_sec": candidate.wall_time_sec,
+                "expected_cost_usd": candidate.expected_cost_usd,
+                "input_usd_per_mtok": candidate.input_usd_per_mtok,
+                "cached_input_usd_per_mtok": candidate.cached_input_usd_per_mtok,
+                "output_usd_per_mtok": candidate.output_usd_per_mtok,
+                "price_source": candidate.price_source,
                 "eligible": candidate.eligible,
                 "chosen": candidate.chosen,
                 "notes": candidate.notes,
             })
         })
         .collect();
+    let (abilities_version, prices_version) = monkey_app::snapshot_versions();
     Response::ok(&json!({
         "enabled": preview.enabled,
         "work": preview.work.as_str(),
@@ -1272,6 +1455,8 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
         "reason": preview.decision.reason,
         "backend": preview.decision.backend.as_str(),
         "degraded": preview.decision.degraded,
+        "abilities_version": abilities_version,
+        "prices_version": prices_version,
         "candidates": candidates,
         "budget": preview.budget.as_ref().map(budget_json),
         "budget_error": preview.budget_error.as_ref().map(|error| json!({

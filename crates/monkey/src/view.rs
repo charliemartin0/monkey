@@ -3898,13 +3898,7 @@ fn home_dashboard(s: &State) -> El {
     body = body.child(home_section("attention", "Attention", home_attention(s)));
     body = body.child(home_section("inbox", "Inbox", home_inbox(s)));
     body = body.child(home_section("active", "Active work", home_active_section(s)));
-    body = body.child(home_section(
-        "dispatches",
-        "Recent dispatches",
-        home_dispatches_section(s),
-    ));
-    body = body.child(home_section("projects", "Projects", home_projects(s)));
-    body = body.child(home_section("conversations", "Conversations", home_conversations(s)));
+    body = body.child(home_section("landing", "Landing", home_landing_section(s)));
     body
 }
 
@@ -4148,21 +4142,21 @@ fn home_attention(s: &State) -> El {
 }
 
 fn home_inbox(s: &State) -> El {
-    let mut rows = col().key("home-inbox-list").w_full().gap(16.0);
+    let mut rows = col()
+        .key("home-inbox-list")
+        .w_full()
+        .gap(16.0)
+        .growth(GrowthSpec::default());
     let mut any = false;
     let mut seen = Vec::new();
     for ask in s.asks_in_order() {
         any = true;
         seen.push(ask.id.clone());
-        let mut item = col()
-            .key(format!("home-inbox-item-{}", ask.id))
-            .w_full()
-            .gap(4.0)
-            .child(ask_row(s, ask));
-        if let Some(error) = s.ask_failures.get(&ask.id) {
-            item = item.child(home_ask_error(&format!("home-ask-{}", ask.id), error));
-        }
-        rows = rows.child(item);
+        let card = match &ask.proposal {
+            Some(proposal) => home_proposal_card(s, ask, proposal),
+            None => home_ask_card(s, ask),
+        };
+        rows = rows.child(home_inbox_row(&ask.id, card));
     }
     for proposal in &s.snapshot.home.proposals {
         if proposal.ask.is_empty() || seen.contains(&proposal.ask) {
@@ -4170,15 +4164,10 @@ fn home_inbox(s: &State) -> El {
         }
         any = true;
         seen.push(proposal.ask.clone());
-        let mut item = col()
-            .key(format!("home-inbox-item-{}", proposal.ask))
-            .w_full()
-            .gap(4.0)
-            .child(proposal_only_row(s, proposal));
-        if let Some(error) = s.ask_failures.get(&proposal.ask) {
-            item = item.child(home_ask_error(&format!("home-ask-{}", proposal.ask), error));
-        }
-        rows = rows.child(item);
+        rows = rows.child(home_inbox_row(
+            &proposal.ask,
+            home_proposal_only_card(s, proposal),
+        ));
     }
     if !any {
         return text("No asks waiting.")
@@ -4188,6 +4177,17 @@ fn home_inbox(s: &State) -> El {
             .w_full();
     }
     rows
+}
+
+/// One Home inbox row in the growth stack: a decided card folds on the snap spring while the
+/// cards and bands below glide with it, rather than jumping to the settled height in one frame.
+fn home_inbox_row(id: &str, card: El) -> El {
+    col()
+        .key(format!("home-inbox-item-{id}"))
+        .w_full()
+        .fold_glide(motion::SNAP)
+        .fold_feather(FOLD_FEATHER)
+        .child(card)
 }
 
 fn home_ask_error(key: &str, error: &str) -> El {
@@ -4229,25 +4229,240 @@ fn home_ask_error(key: &str, error: &str) -> El {
         )
 }
 
-fn proposal_only_row(s: &State, proposal: &crate::state::ProposalView) -> El {
-    let open = proposal.state == crate::state::ProposalState::Open;
-    let at = |suffix: &str| format!("proposal-{}-{suffix}", proposal.id);
-    let mut block = col()
-        .key(format!("proposal-{}", proposal.id))
+fn home_root_bot_id(s: &State) -> String {
+    s.snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.kind == crate::state::BotKind::Root)
+        .map(|bot| bot.id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            (!s.snapshot.home.root_bot.trim().is_empty()).then(|| s.snapshot.home.root_bot.clone())
+        })
+        .or_else(|| {
+            s.snapshot
+                .captains
+                .iter()
+                .find(|captain| s.is_root(&captain.id))
+                .map(|captain| captain.id.clone())
+        })
+        .unwrap_or_else(|| "monkey".to_string())
+}
+
+fn home_bot_name(s: &State, id: &str) -> String {
+    s.snapshot
+        .bots
+        .iter()
+        .find(|bot| bot.id == id)
+        .map(|bot| bot.name.clone())
+        .or_else(|| {
+            s.snapshot
+                .captains
+                .iter()
+                .find(|captain| captain.id == id)
+                .map(|captain| captain.name.clone())
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if id.trim().is_empty() {
+                home_root_name(s)
+            } else {
+                id.to_string()
+            }
+        })
+}
+
+fn home_ask_bot_id(s: &State, ask: &AskView) -> String {
+    if ask.captain.trim().is_empty() {
+        home_root_bot_id(s)
+    } else {
+        ask.captain.clone()
+    }
+}
+
+/// The who/when header of a card: the bot's own portrait or house, its name, and the ask's
+/// clock reading at the right edge. Muted ink: the header says whose ask it is, the body says
+/// what the ask is.
+fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str) -> El {
+    let mut head = row()
+        .key(format!("{base}-head"))
         .w_full()
-        .gap(2.0)
+        .px(16.0)
+        .pt(12.0)
+        .pb(10.0)
+        .gap(8.0)
+        .center_y()
+        .child(bot_avatar(s, bot_id, 20.0).key(format!("{base}-sigil")))
         .child(
-            text(proposal.name.clone())
-                .key(at("name"))
-                .font(theme::HEADING)
-                .color(if open { theme::text() } else { theme::muted() })
-                .w_full()
-                .wrap(),
+            text(home_bot_name(s, bot_id))
+                .key(format!("{base}-bot"))
+                .font(theme::LABEL)
+                .color(theme::muted())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         );
+    if !at.trim().is_empty() {
+        head = head.child(
+            text(at.trim().to_string())
+                .key(format!("{base}-time"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    head
+}
+
+/// A card's body on the graphite ground, bounded by the one hairline.
+fn home_card_shell(key: &str) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .fill(theme::ground())
+        .border(1.0, theme::line())
+        .radius(theme::RADIUS_CONTROL)
+}
+
+fn home_card_footer(base: &str) -> El {
+    col()
+        .key(format!("{base}-footer"))
+        .w_full()
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::line())
+        .px(16.0)
+        .pt(12.0)
+        .pb(14.0)
+        .gap(8.0)
+}
+
+fn home_card_error(key: &str, error: &str) -> El {
+    col()
+        .key(format!("{key}-section"))
+        .w_full()
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::line())
+        .px(16.0)
+        .pt(10.0)
+        .pb(12.0)
+        .child(home_ask_error(key, error))
+}
+
+/// A card's option: the first option (or Accept) is the one banana-filled primary action with
+/// a graphite label; the rest sit on the raised step with cream ink. Both are real buttons,
+/// keyboard-reachable with a banana focus ring.
+fn home_card_button(
+    key: &str,
+    label: &str,
+    primary: bool,
+    action: impl Fn(&mut State) + Clone + 'static,
+) -> El {
+    let press = action.clone();
+    let keys = action;
+    let mut control = row()
+        .key(key.to_string())
+        .shrink()
+        .max_w(520.0)
+        .min_h(30.0)
+        .px(if primary { 14.0 } else { 12.0 })
+        .py(5.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| press(s))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                keys(s);
+                true
+            } else {
+                false
+            }
+        });
+    control = if primary {
+        control
+            .fill(theme::accent())
+            .hover_brightness(1.06)
+            .press_brightness(0.94)
+    } else {
+        control
+            .fill(theme::raised())
+            .hover_brightness(1.12)
+            .press_brightness(0.92)
+    };
+    control.child(
+        text(label.to_string())
+            .key(format!("{key}-label"))
+            .font(theme::LABEL)
+            .color(if primary { theme::ground() } else { theme::text() })
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    )
+}
+
+/// A quiet secondary action: muted cream words, no surface, hover and focus visible.
+fn home_card_quiet_button(
+    key: &str,
+    label: &str,
+    action: impl Fn(&mut State) + Clone + 'static,
+) -> El {
+    let press = action.clone();
+    let keys = action;
+    row()
+        .key(key.to_string())
+        .shrink()
+        .min_h(30.0)
+        .px(10.0)
+        .py(5.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| press(s))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                keys(s);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(theme::LABEL)
+                .color(theme::muted()),
+        )
+}
+
+/// A proposal's charter and citations, shared by the ask-carried card and the proposal-only
+/// fallback. The first three citations stay in the open; the rest wait behind one quiet count.
+fn home_proposal_details(
+    s: &State,
+    proposal: &crate::state::ProposalView,
+    base: &str,
+    open: bool,
+    mut body: El,
+) -> El {
+    if !open {
+        return body;
+    }
     if !proposal.charter.trim().is_empty() {
-        block = block.child(
+        body = body.child(
             text(proposal.charter.clone())
-                .key(at("charter"))
+                .key(format!("{base}-charter"))
                 .font(theme::BODY)
                 .color(theme::muted())
                 .pt(2.0)
@@ -4255,7 +4470,7 @@ fn proposal_only_row(s: &State, proposal: &crate::state::ProposalView) -> El {
                 .wrap(),
         );
     }
-    let more_key = at("more");
+    let more_key = format!("{base}-more");
     let expanded = s.tool_expanded(&more_key);
     let folded = if expanded {
         proposal.evidence.len()
@@ -4263,7 +4478,7 @@ fn proposal_only_row(s: &State, proposal: &crate::state::ProposalView) -> El {
         proposal.evidence.len().min(theme::EVIDENCE_FOLD)
     };
     if folded > 0 {
-        let mut rows = col().key(at("evidence")).w_full().gap(3.0).pt(6.0);
+        let mut rows = col().key(format!("{base}-evidence")).w_full().gap(3.0).pt(8.0);
         for (index, citation) in proposal.evidence.iter().take(folded).enumerate() {
             rows = rows.child(citation_row(s, proposal, index, citation));
         }
@@ -4275,30 +4490,298 @@ fn proposal_only_row(s: &State, proposal: &crate::state::ProposalView) -> El {
             };
             rows = rows.child(quiet_action(&more_key, &label));
         }
-        block = block.child(rows);
+        body = body.child(rows);
     }
-    if open {
-        block.child(
-            row()
-                .key(at("verbs"))
+    body
+}
+
+/// One ordinary ask as a Home card: who/when header, the ask and its detail, then a footer of
+/// option buttons or, for a free-text ask, an inline field and its Answer button. Decided asks
+/// collapse to their muted title and record, with no controls left to press.
+fn home_ask_card(s: &State, ask: &AskView) -> El {
+    let open = ask.resolution == crate::state::AskResolution::Open;
+    let base = format!("ask-{}", ask.id);
+    let bot_id = home_ask_bot_id(s, ask);
+    let mut card = home_card_shell(&base)
+        .child(home_card_header(s, &base, &bot_id, &ask.opened_at));
+    let mut body = col()
+        .key(format!("{base}-body"))
+        .w_full()
+        .px(16.0)
+        .pb(14.0)
+        .gap(4.0)
+        .child(
+            text(ask.question.clone())
+                .key(format!("{base}-question"))
+                .font(theme::HEADING)
+                .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
-                .pt(8.0)
-                .gap(14.0)
-                .center_y()
-                .child(ask_verb(&at("accept"), "Accept", "Accept", &proposal.ask, true))
-                .child(ask_verb(&at("decline"), "Decline", "Decline", &proposal.ask, false)),
-        )
-    } else {
-        block.child(
-            text(proposal.state.label().to_string())
-                .key(at("record"))
+                .wrap(),
+        );
+    if open {
+        if let Some(detail) = &ask.detail {
+            body = body.child(
+                text(detail.clone())
+                    .key(format!("{base}-detail"))
+                    .font(theme::CODE)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        if s.snapshot
+            .home
+            .suggestions
+            .iter()
+            .any(|suggestion| suggestion.ask == ask.id && suggestion.kind == "failing_check")
+        {
+            body = body.child(
+                text("From the last recorded poll.")
+                    .key(format!("{base}-poll-note"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+    }
+    if let Some(line) = ask.resolution_line() {
+        body = body.child(
+            text(line)
+                .key(format!("{base}-resolution"))
                 .font(theme::SMALL)
                 .color(theme::muted())
                 .pt(4.0)
                 .w_full()
                 .wrap(),
-        )
+        );
     }
+    card = card.child(body);
+    if open {
+        card = card.child(home_ask_footer(s, ask, &base));
+    }
+    if let Some(error) = s.ask_failures.get(&ask.id) {
+        card = card.child(home_card_error(&format!("home-ask-{}", ask.id), error));
+    }
+    card
+}
+
+fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
+    let mut footer = home_card_footer(base);
+    if ask.options.is_empty() {
+        let empty = rune::TextEdit::default();
+        let draft = s.home_ask_drafts.get(&ask.id).unwrap_or(&empty);
+        let edit_id = ask.id.clone();
+        let submit_enter = ask.id.clone();
+        let submit_press = ask.id.clone();
+        let decline_id = ask.id.clone();
+        footer = footer.child(
+            text_input(draft, theme::BODY)
+                .key(format!("{base}-answer"))
+                .label_static("Answer this ask")
+                .placeholder("Type an answer", theme::muted())
+                .color(theme::text())
+                .single_line()
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(theme::raised())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+                .focus_border(theme::accent())
+                .on_edit_opt(move |s: &mut State| Some(s.home_ask_draft_mut(&edit_id)))
+                .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                    s.submit_home_ask_answer(&submit_enter);
+                }),
+        );
+        return footer.child(
+            row()
+                .key(format!("{base}-actions"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(home_card_button(
+                    &format!("{base}-submit"),
+                    "Answer",
+                    true,
+                    move |s: &mut State| s.submit_home_ask_answer(&submit_press),
+                ))
+                .child(home_card_quiet_button(
+                    &format!("{base}-decline"),
+                    "Decline",
+                    move |s: &mut State| s.answer_ask(&decline_id, "Decline"),
+                )),
+        );
+    }
+    let mut options = row()
+        .key(format!("{base}-options"))
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .items_center();
+    for (index, option) in ask.options.iter().enumerate() {
+        let id = ask.id.clone();
+        let answer = option.clone();
+        options = options.child(home_card_button(
+            &format!("{base}-opt-{index}"),
+            option,
+            index == 0,
+            move |s: &mut State| s.answer_ask(&id, &answer),
+        ));
+    }
+    let has_decline_option = ask
+        .options
+        .iter()
+        .any(|option| option.eq_ignore_ascii_case("Deny") || option.eq_ignore_ascii_case("Decline"));
+    if !has_decline_option {
+        let decline_id = ask.id.clone();
+        options = options.child(home_card_quiet_button(
+            &format!("{base}-decline"),
+            "Decline",
+            move |s: &mut State| s.answer_ask(&decline_id, "Decline"),
+        ));
+    }
+    footer.child(options)
+}
+
+/// A proposal ask as a Home card: its name is the card's title, its charter the body, its
+/// citations the evidence, and Accept / Decline its footer options. Accept is the one banana
+/// primary; deciding collapses the card to its muted title and one-line record.
+fn home_proposal_card(
+    s: &State,
+    ask: &AskView,
+    proposal: &crate::state::ProposalView,
+) -> El {
+    let open = ask.resolution == crate::state::AskResolution::Open;
+    let base = format!("proposal-{}", proposal.id);
+    let bot_id = home_ask_bot_id(s, ask);
+    let mut card = home_card_shell(&base)
+        .child(home_card_header(s, &base, &bot_id, &ask.opened_at));
+    let body = col()
+        .key(format!("{base}-body"))
+        .w_full()
+        .px(16.0)
+        .pb(14.0)
+        .gap(4.0)
+        .child(
+            text(proposal.name.clone())
+                .key(format!("{base}-name"))
+                .font(theme::HEADING)
+                .color(if open { theme::text() } else { theme::muted() })
+                .w_full()
+                .wrap(),
+        );
+    let mut body = home_proposal_details(s, proposal, &base, open, body);
+    if let Some(line) = ask.resolution_line() {
+        body = body.child(
+            text(line)
+                .key(format!("{base}-record"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(6.0)
+                .w_full()
+                .wrap(),
+        );
+    } else if !open {
+        body = body.child(
+            text(proposal.state.label().to_string())
+                .key(format!("{base}-record"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(6.0)
+                .w_full()
+                .wrap(),
+        );
+    }
+    card = card.child(body);
+    if open {
+        let accept_id = ask.id.clone();
+        let decline_id = ask.id.clone();
+        card = card.child(home_card_footer(&base).child(
+            row()
+                .key(format!("{base}-verbs"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(home_card_button(
+                    &format!("{base}-accept"),
+                    "Accept",
+                    true,
+                    move |s: &mut State| s.answer_ask(&accept_id, "Accept"),
+                ))
+                .child(home_card_quiet_button(
+                    &format!("{base}-decline"),
+                    "Decline",
+                    move |s: &mut State| s.answer_ask(&decline_id, "Decline"),
+                )),
+        ));
+    }
+    if let Some(error) = s.ask_failures.get(&ask.id) {
+        card = card.child(home_card_error(&format!("home-ask-{}", ask.id), error));
+    }
+    card
+}
+
+/// A proposal the route listed apart from the asks: the root bot's proposal, in the same card
+/// grammar. The proposal payload carries no time, so the header says who without inventing one.
+fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> El {
+    let open = proposal.state == crate::state::ProposalState::Open;
+    let base = format!("proposal-{}", proposal.id);
+    let bot_id = home_root_bot_id(s);
+    let mut card = home_card_shell(&base).child(home_card_header(s, &base, &bot_id, ""));
+    let body = col()
+        .key(format!("{base}-body"))
+        .w_full()
+        .px(16.0)
+        .pb(14.0)
+        .gap(4.0)
+        .child(
+            text(proposal.name.clone())
+                .key(format!("{base}-name"))
+                .font(theme::HEADING)
+                .color(if open { theme::text() } else { theme::muted() })
+                .w_full()
+                .wrap(),
+        );
+    let mut body = home_proposal_details(s, proposal, &base, open, body);
+    if !open {
+        body = body.child(
+            text(proposal.state.label().to_string())
+                .key(format!("{base}-record"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(6.0)
+                .w_full()
+                .wrap(),
+        );
+    }
+    card = card.child(body);
+    if open && !proposal.ask.is_empty() {
+        let accept_id = proposal.ask.clone();
+        let decline_id = proposal.ask.clone();
+        card = card.child(home_card_footer(&base).child(
+            row()
+                .key(format!("{base}-verbs"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(home_card_button(
+                    &format!("{base}-accept"),
+                    "Accept",
+                    true,
+                    move |s: &mut State| s.answer_ask(&accept_id, "Accept"),
+                ))
+                .child(home_card_quiet_button(
+                    &format!("{base}-decline"),
+                    "Decline",
+                    move |s: &mut State| s.answer_ask(&decline_id, "Decline"),
+                )),
+        ));
+    }
+    if let Some(error) = s.ask_failures.get(&proposal.ask) {
+        card = card.child(home_card_error(&format!("home-ask-{}", proposal.ask), error));
+    }
+    card
 }
 
 fn home_active_section(s: &State) -> El {
@@ -4310,14 +4793,16 @@ fn home_active_section(s: &State) -> El {
             .color(theme::muted())
             .w_full();
     }
-    let mut rows = col().key("home-active-list").w_full().gap(24.0);
+    let mut rows = col().key("home-active-list").w_full().gap(8.0);
     for (index, work) in works.iter().enumerate() {
-        rows = rows.child(home_work_block(s, work, index));
+        rows = rows.child(home_active_row(s, work, index));
     }
     rows
 }
 
-fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El {
+/// One quiet live-status row: who is working and that they are working, no mirrored
+/// transcript, thinking, or tool detail. The conversation stays one door away.
+fn home_active_row(s: &State, work: &crate::state::HomeWork, index: usize) -> El {
     let base = match &work.work {
         Some(id) => format!("home-work-{id}"),
         None if !work.thread.is_empty() => format!("home-work-{}-turn", work.thread),
@@ -4338,6 +4823,27 @@ fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El
         })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| work.bot.clone());
+    let project = work
+        .dispatch
+        .as_ref()
+        .map(|dispatch| dispatch.project.clone())
+        .unwrap_or_else(|| work.project.clone().unwrap_or_default());
+    let project_name = s
+        .snapshot
+        .project_names
+        .iter()
+        .find(|(id, _)| id == &project)
+        .map(|(_, name)| name.clone())
+        .unwrap_or(project);
+    let state_word = if s.daemon_offline {
+        "unconfirmed"
+    } else {
+        match &work.dispatch {
+            Some(dispatch) => dispatch_state(&dispatch.state),
+            None if work.running() => "working",
+            None => "waiting",
+        }
+    };
     let thread_to_open = match &work.work {
         Some(_) => {
             if work.thread.is_empty() {
@@ -4348,54 +4854,58 @@ fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El
         }
         None => (!work.thread.is_empty()).then(|| work.thread.clone()),
     };
-    let mut head = col().key(format!("{base}-head")).w_full().gap(theme::ATTR_GAP);
-    if work.work.is_some() {
-        let (bot, project, state, record) = match &work.dispatch {
-            Some(dispatch) => (
-                dispatch.bot.as_str(),
-                dispatch.project.as_str(),
-                dispatch.state.as_str(),
-                Some(dispatch),
-            ),
-            None => (
-                work.bot.as_str(),
-                work.project.as_deref().unwrap_or(""),
-                "",
-                None,
-            ),
-        };
-        let state = if s.daemon_offline {
-            "unconfirmed"
-        } else {
-            dispatch_state(state)
-        };
-        head = head.child(dispatch_eyebrow(
-            s,
-            &base,
-            bot,
-            project,
-            state,
-            false,
-            !s.daemon_offline,
-        ));
-        if let Some(record) = record
-            && let Some(meta) = dispatch_meta(record, &base)
-        {
-            head = head.child(meta);
-        }
-    } else {
-        head = head.child(activity_line(
-            s,
-            &base,
-            Some(&bot_name),
-            Some(&work.bot),
-            true,
-            work.running(),
-        ));
+    let mut words = row()
+        .key(format!("{base}-words"))
+        .gap(6.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            text(bot_name.clone())
+                .key(format!("{base}-bot"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink()
+                .min_w(0.0)
+                .max_w(235.0)
+                .truncate(),
+        );
+    if project_name != bot_name && !project_name.is_empty() {
+        words = words
+            .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+            .child(
+                text(project_name)
+                    .key(format!("{base}-project"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(235.0)
+                    .truncate(),
+            );
     }
+    if !state_word.is_empty() {
+        words = words
+            .child(text(" · ").font(theme::SMALL).color(theme::muted()))
+            .child(
+                text(state_word.to_string())
+                    .key(format!("{base}-state"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            );
+    }
+    let mut line = row()
+        .key(base.clone())
+        .w_full()
+        .min_h(20.0)
+        .gap(8.0)
+        .center_y()
+        .child(bot_avatar(s, &work.bot, 16.0).key(format!("{base}-sigil")))
+        .child(words);
     if let Some(thread) = thread_to_open {
         let keyboard_thread = thread.clone();
-        head = head.child(
+        line = line.child(
             row()
                 .key(format!("{base}-open"))
                 .shrink()
@@ -4418,268 +4928,77 @@ fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El
                 .child(text("Open conversation").font(theme::SMALL).color(theme::muted()).py(2.0)),
         );
     }
-    let mut rows: Vec<El> = Vec::new();
-    if !work.thinking.trim().is_empty() {
-        rows.push(thinking_row(s, &format!("{base}-thinking"), &work.thinking));
+    line
+}
+
+/// Settled dispatches still waiting on the person's apply or draft choice. Fully landed
+/// records are not a log Home keeps; failures live in Attention.
+fn home_landing_section(s: &State) -> El {
+    let dispatches: Vec<&crate::state::ConversationDispatch> = s
+        .home_settled_dispatches()
+        .into_iter()
+        .filter(|dispatch| dispatch.awaiting_landing())
+        .collect();
+    if dispatches.is_empty() {
+        return text("Nothing waiting to land.")
+            .key("home-landing-empty")
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full();
     }
-    let progress = work.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref());
-    let streamed = progress.map_or(work.text.as_str(), |progress| progress.text.as_str());
-    if !streamed.trim().is_empty() {
-        let thread = if work.thread.is_empty() { "" } else { work.thread.as_str() };
-        let paced = s.paced_live_text(thread, &base, streamed);
-        rows.push(
-            fold_row(&format!("{base}-text-row")).child(
-                text(paced)
-                    .key(format!("{base}-text"))
-                    .font(theme::BODY)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap()
-                    .reveal(WORD_FADE),
-            ),
-        );
-    }
-    if let Some(progress) = progress {
-        let counts = crate::state::tool_counts(progress.tools.iter().map(String::as_str));
-        if !counts.is_empty() {
-            let tools_key = format!("{base}-progress-tools");
-            let rows_key = format!("{tools_key}-rows");
-            let tools = progress.tools.clone();
-            let progress_base = base.clone();
-            rows.push(tool_activity_row(s, &tools_key, &counts, || {
-                let mut detail = col().key(rows_key).w_full().gap(2.0);
-                for (index, tool) in tools.iter().enumerate() {
-                    detail = detail.child(
-                        text(tool.clone())
-                            .key(format!("{progress_base}-progress-tool-{index}"))
-                            .font(theme::SMALL)
-                            .color(theme::muted())
-                            .w_full()
-                            .wrap(),
-                    );
-                }
-                detail
-            }));
-        }
-    } else {
-        let counts = crate::state::tool_counts(work.tools.iter().map(|tool| tool.name.as_str()));
-        if !counts.is_empty() {
-            let tools_key = format!("{base}-tools");
-            let rows_key = format!("{tools_key}-rows");
-            let live_row = work.live_row();
-            rows.push(tool_activity_row(s, &tools_key, &counts, || {
-                live_tools_detail(s, &live_row, &work.tools, &rows_key)
-            }));
-        }
-    }
-    let live_row = work.live_row();
-    if let Some(details) = row_snapshot(&live_row) {
-        rows.push(
-            fold_row(&format!("{base}-snapshot-row")).child(
-                text(details)
-                    .key(format!("{base}-snapshot"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap(),
-            ),
-        );
-    }
-    let mut block = col()
-        .key(base.clone())
+    let mut rows = col()
+        .key("home-landing-list")
         .w_full()
+        .gap(12.0)
+        .growth(GrowthSpec::default());
+    for dispatch in dispatches {
+        rows = rows.child(home_landing_block(
+            s,
+            &format!("home-dispatch-{}", dispatch.id),
+            dispatch,
+        ));
+    }
+    rows
+}
+
+fn home_landing_block(s: &State, key: &str, dispatch: &crate::state::ConversationDispatch) -> El {
+    let mut block = col()
+        .key(key.to_string())
+        .w_full()
+        .gap(12.0)
         .fold_glide(motion::SNAP)
-        .fold_feather(FOLD_FEATHER)
-        .child(head);
-    if !rows.is_empty() {
+        .fold_feather(FOLD_FEATHER);
+    let mut lead = col()
+        .key(format!("{key}-lead"))
+        .w_full()
+        .gap(4.0)
+        .child(dispatch_eyebrow(
+            s,
+            key,
+            &dispatch.bot,
+            &dispatch.project,
+            dispatch_state(&dispatch.state),
+            false,
+            false,
+        ));
+    if let Some(meta) = dispatch_meta(dispatch, key) {
+        lead = lead.child(meta);
+    }
+    block = block.child(lead);
+    if let Some(result) = &dispatch.result {
         block = block.child(
-            growth_stack(&format!("{base}-stack"))
-                .pt(theme::ATTR_GAP)
-                .gap(theme::PART_GAP)
-                .children(rows),
+            text(result.summary.clone())
+                .key(format!("{key}-summary"))
+                .font(theme::BODY)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
         );
+    }
+    if let Some(landing) = s.landing(dispatch) {
+        block = block.child(landing_group(key, &dispatch.id, &landing));
     }
     block
-}
-
-fn home_dispatches_section(s: &State) -> El {
-    let dispatches = s.home_settled_dispatches();
-    if dispatches.is_empty() {
-        return text("No settled dispatches yet.")
-            .key("home-dispatches-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-    }
-    let mut rows = col().key("home-dispatches-list").w_full().gap(24.0);
-    for dispatch in dispatches {
-        rows = rows.child(dispatch_block(s, &format!("home-dispatch-{}", dispatch.id), dispatch));
-    }
-    rows
-}
-
-fn home_projects(s: &State) -> El {
-    let mut body = col().key("home-projects-list").w_full().gap(0.0);
-    if s.snapshot.home.projects.is_empty() {
-        return text("No projects yet.")
-            .key("home-projects-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-    }
-    for (project_index, project) in s.snapshot.home.projects.iter().enumerate() {
-        body = body
-            .child(
-                text(project.name.clone())
-                    .key(format!("work-project-{}", project.id))
-                    .font(theme::HEADING)
-                    .color(theme::text())
-                    .pt(if project_index == 0 { 0.0 } else { 24.0 })
-                    .w_full()
-                    .wrap(),
-            );
-        if project.issues.is_empty() {
-            body = body.child(text("No open issues.").font(theme::SMALL).color(theme::muted()).pt(12.0));
-        }
-        for issue in &project.issues {
-            body = body
-                .child(
-                    row()
-                        .key(format!("work-issue-{}", issue.id))
-                        .w_full()
-                        .pt(12.0)
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            text(issue.title.clone())
-                                .font(theme::BODY)
-                                .color(theme::text())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap(),
-                        )
-                        .child(
-                            text(
-                                match issue.status.as_str() {
-                                    "todo" => "Todo",
-                                    "in_progress" => "In progress",
-                                    "in_review" => "In review",
-                                    "done" => "Done",
-                                    "canceled" => "Canceled",
-                                    other => other,
-                                }
-                                .to_string(),
-                            )
-                            .font(theme::SMALL)
-                            .color(theme::muted())
-                            .w(100.0),
-                        )
-                        .child(
-                            text(
-                                issue
-                                    .assignee
-                                    .as_deref()
-                                    .map(|id| {
-                                        s.bot(id)
-                                            .map(|bot| bot.name.as_str())
-                                            .unwrap_or(id)
-                                    })
-                                    .unwrap_or("Unassigned")
-                                    .to_string(),
-                            )
-                            .font(theme::SMALL)
-                            .color(theme::muted())
-                            .w(140.0)
-                            .truncate(),
-                        )
-                        .child(
-                            text(if issue.dispatch_running { "Working" } else { "Not running" })
-                                .font(theme::SMALL)
-                                .color(theme::muted())
-                                .w(85.0),
-                        ),
-                );
-        }
-    }
-    body
-}
-
-fn home_conversations(s: &State) -> El {
-    let sessions: Vec<_> = s
-        .snapshot
-        .home
-        .threads
-        .iter()
-        .filter(|brief| brief.bot_kind != crate::state::BotKind::Root && !s.is_root(&brief.bot))
-        .collect();
-    if sessions.is_empty() {
-        return text("No conversations yet.")
-            .key("home-conversations-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-    }
-    let mut rows = col().key("home-conversations-list").w_full().gap(2.0);
-    for brief in sessions {
-        let id = brief.id.clone();
-        let keyboard_id = id.clone();
-        let name = s
-            .bot(&brief.bot)
-            .map(|bot| bot.name.clone())
-            .unwrap_or_else(|| brief.bot.clone());
-        let avatar = bot_avatar(s, &brief.bot, 20.0);
-        let mut text_col = col().key(format!("work-thread-{}-words", brief.id)).grow(1.0).min_w(0.0).gap(0.0)
-            .child(text(name.clone()).font(theme::BODY).color(theme::text()).w_full().wrap());
-        if !brief.last_text.trim().is_empty() {
-            text_col = text_col.child(
-                text(brief.last_text.clone())
-                    .key(format!("work-thread-{}-last", brief.id))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap(),
-            );
-        }
-        let mut line = row()
-            .key(format!("work-thread-{}", brief.id))
-            .w_full()
-            .px(4.0)
-            .py(8.0)
-            .gap(10.0)
-            .center_y()
-            .role("button")
-            .label(name)
-            .focusable(true)
-            .tab_always(true)
-            .hover_fill(theme::raised())
-            .focus_fill(theme::raised())
-            .focus_ring(1.0, 2.0, theme::accent())
-            .radius(theme::RADIUS_CONTROL)
-            .on_press(move |s: &mut State| s.open_thread(&id))
-            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter)
-                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                {
-                    s.open_thread(&keyboard_id);
-                    true
-                } else {
-                    false
-                }
-            })
-            .child(avatar)
-            .child(text_col);
-        if !brief.last_at.trim().is_empty() {
-            line = line.child(
-                text(brief.last_at.clone())
-                    .key(format!("work-thread-{}-time", brief.id))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink(),
-            );
-        }
-        rows = rows.child(line);
-    }
-    rows
 }
 
 fn project_control(s: &State) -> El {
