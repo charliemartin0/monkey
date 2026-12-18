@@ -678,7 +678,9 @@ mod tests {
         empty.agent_dir = None;
         let untouched = SettingsSave::from_edits(&empty, "", "", "");
         assert_eq!(untouched.body(), json!({ "kind": "omp" }), "clearing an unset field omits it");
-        let cleared_model = SettingsSave::from_edits(&omp, "", "", &omp.agent_dir.clone().unwrap());
+        let overlay = omp.overlay.clone().unwrap();
+        let agent_dir = omp.agent_dir.clone().unwrap();
+        let cleared_model = SettingsSave::from_edits(&omp, "", &overlay, &agent_dir);
         assert_eq!(
             cleared_model.body(),
             json!({ "kind": "omp", "model": null }),
