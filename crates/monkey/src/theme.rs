@@ -149,6 +149,12 @@ pub fn info() -> Color {
     ink("#4aa3f5")
 }
 
+/// The catalogued done purple: the Done state's check ink, the same measured violet the
+/// diff syntax sample uses.
+pub fn purple() -> Color {
+    ink("#b392f0")
+}
+
 /// The modal backdrop: black at sixty-five percent.
 pub fn overlay() -> Color {
     Color::BLACK.alpha(0.65)
@@ -368,6 +374,7 @@ mod tests {
             (warning(), "#e8c547"),
             (danger(), "#e5534b"),
             (info(), "#4aa3f5"),
+            (purple(), "#b392f0"),
             (diff_added(), "#212721"),
             (diff_number(), "#6a737d"),
             (syntax_teal(), "#5ab7ae"),
@@ -455,6 +462,8 @@ mod tests {
             assert!(warning >= 4.5, "warning on {name}: {warning:.2}");
             let info = contrast("#4aa3f5", surface);
             assert!(info >= 4.5, "info on {name}: {info:.2}");
+            let purple = contrast("#b392f0", surface);
+            assert!(purple >= 4.5, "purple on {name}: {purple:.2}");
             let accent = contrast("#456af6", surface);
             assert!(accent >= 3.0, "accent UI mark on {name}: {accent:.2}");
             let accent_text = contrast("#456af6", surface);

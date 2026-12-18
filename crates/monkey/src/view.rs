@@ -21,8 +21,8 @@ use crate::state::{
     AskView, CaptainView, ComposerSuggestion, ComposePicker, CompletedIssue, EntryView,
     HomePullStatus, IssueCompose, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
     IssueView, Page, PaletteAction, PartView, PrIssueRef, PullCheckView, PullCommentKind,
-    PullCommentView, PullOverviewView, PullPane, PullVerdict, State, Status, ThreadView, TurnState,
-    UpdateNotice,
+    PullCommentView, PullOverviewView, PullPane, PullVerdict, State, StateGlyph, Status,
+    ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -555,18 +555,23 @@ fn caret(open: bool) -> El {
     .shrink_by(0.0)
 }
 
-/// A filing's state, at the left of its title: a ring for a todo, that ring half-filled while
-/// it is in progress, a solid disc when it is done. Muted ink, nothing else.
+/// A filing's state, at the left of its title, in the state vocabulary's own glyph and ink:
+/// grey ring for a todo, amber half-ring while in progress, green ring in review, purple check
+/// when done, grey cross when canceled.
 fn status_glyph(issue: &IssueView, key: String) -> El {
-    let status = issue.status;
+    state_glyph(issue.status, key)
+}
+
+fn state_glyph(status: Status, key: String) -> El {
+    let style = status.style();
     canvas_with(move |size, _scale| {
         let [width, height] = size;
         let (x, y) = (width * 0.5, height * 0.5);
         let radius = width.min(height) * 0.5 - 0.6;
-        let ink = theme::muted();
-        match status {
-            Status::Todo => Shape::new().fill(ring(x, y, radius, 1.4), ink),
-            Status::InProgress => {
+        let ink = style.color;
+        match style.glyph {
+            StateGlyph::Ring => Shape::new().fill(ring(x, y, radius, 1.4), ink),
+            StateGlyph::HalfRing => {
                 let mut half = vec![[x, y]];
                 for step in 0..=12 {
                     let angle =
@@ -575,14 +580,23 @@ fn status_glyph(issue: &IssueView, key: String) -> El {
                 }
                 Shape::new().fill(ring(x, y, radius, 1.4), ink).fill(half, ink)
             }
-            Status::InReview => Shape::new().fill(ring(x, y, radius, 2.0), ink),
-            Status::Done => Shape::new().fill(disc(x, y, radius), ink),
-            Status::Canceled => Shape::new()
+            StateGlyph::ThickRing => Shape::new().fill(ring(x, y, radius, 2.0), ink),
+            StateGlyph::Check => Shape::new().stroke(
+                vec![
+                    [x - radius * 0.72, y + radius * 0.02],
+                    [x - radius * 0.18, y + radius * 0.56],
+                    [x + radius * 0.78, y - radius * 0.52],
+                ],
+                1.6,
+                ink,
+            ),
+            StateGlyph::Cross => Shape::new()
                 .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.2, ink)
                 .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.2, ink),
         }
     })
     .key(key)
+    .label(status.label().to_string())
     .w(12.0)
     .h(12.0)
     .shrink()
@@ -1743,8 +1757,9 @@ fn pull_issues(s: &State, issues: &[PrIssueRef]) -> El {
                 .font(theme::CODE).color(theme::muted()).shrink())
             .child(text(issue.title.clone()).key(format!("{key}-title"))
                 .font(theme::SMALL).color(theme::text()).grow(1.0).min_w(0.0).truncate())
+            .child(state_glyph(issue.status, format!("{key}-status-glyph")))
             .child(text(issue.status.label()).key(format!("{key}-status"))
-                .font(theme::SMALL).color(theme::muted()).shrink());
+                .font(theme::SMALL).color(issue.status.style().color).shrink());
         if !project.is_empty() {
             row_el = row_el.child(text(s.project_name(project)).key(format!("{key}-project"))
                 .font(theme::SMALL).color(theme::muted()).max_w(90.0).shrink().truncate());
@@ -1978,80 +1993,646 @@ fn pull_reply(pane: &PullPane, url: &str) -> El {
 }
 
 fn issue_list(s: &State) -> El {
-    let visible = s.visible_issues();
-    let mut list = col().key("issues-list").w_full().px(6.0).pb(12.0);
-    for status in [Status::InReview, Status::InProgress, Status::Todo, Status::Done, Status::Canceled] {
-        let count = visible.iter().filter(|issue| issue.status == status).count();
-        let open = !s.closed_issue_groups.contains(&status);
-        let label = format!("{} · {count}", status.label());
-        let section_key = format!("issues-section-{}", status.as_str());
-        list = list.child(row().key(section_key).w_full().h(28.0).px(8.0).gap(6.0).center_y()
-            .fill(theme::panel()).radius(theme::RADIUS_SM).role("button").label(label.clone())
-            .expanded(open).focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-            .on_press(move |s: &mut State| toggle_issue_group(s, status))
-            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter)
-                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                {
-                    toggle_issue_group(s, status);
-                    true
-                } else { false }
-            })
-            .child(caret(open)).child(text(label).font(theme::SMALL).color(theme::text())));
-        if open {
-            for issue in visible.iter().filter(|issue| issue.status == status) {
-                let id = issue.qualified();
-                let key_id = id.clone();
-                let label = if s.issue_pin.is_none() && !issue.project.is_empty() {
-                    format!("{} · {} · {}", issue.short_id(), issue.title, s.project_name(&issue.project))
-                } else {
-                    format!("{} · {}", issue.short_id(), issue.title)
-                };
-                let mut row_el = row().key(format!("issues-row-{}", issue.id)).w_full().h(36.0)
-                    .px(8.0).gap(8.0).center_y().role("button").label(label)
-                    .focusable(true).tab_always(true).hover_fill(theme::hover())
-                    .focus_ring(1.0, 2.0, theme::accent())
-                    .on_press(move |s: &mut State| s.open_issue(&id))
-                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                        if matches!(event.key, rune::Key::Enter)
-                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                        {
-                            s.open_issue(&key_id);
-                            true
-                        } else { false }
-                    })
-                    .child(status_glyph(issue, format!("issues-row-{}-status", issue.id)))
-                    .child(text(issue.short_id()).font(theme::SMALL).color(theme::muted()).shrink())
-                    .child(text(issue.title.clone())
-                        .key(format!("issues-row-{}-title", issue.id))
-                        .font(theme::BODY).color(theme::text())
-                        .grow(1.0).min_w(0.0).truncate());
-                if s.issue_pin.is_none() && !issue.project.is_empty() {
-                    row_el = row_el.child(
-                        text(s.project_name(&issue.project))
-                            .key(format!("issues-row-{}-project", issue.id))
-                            .font(theme::SMALL)
-                            .color(theme::muted())
-                            .max_w(100.0)
-                            .shrink()
-                            .truncate(),
-                    );
+    let base = s.visible_issues();
+    let filtered = if base.is_empty() { Vec::new() } else { s.filtered_issues() };
+    let mut content = col().key("issues-list").w_full().px(6.0).pb(12.0);
+    if base.is_empty() {
+        content = content.child(
+            col().w_full().px(6.0).pt(6.0).child(issue_empty_card(
+                "issues-empty",
+                "No issues yet",
+                "Bots file issues as they work, and they show up here.",
+            )),
+        );
+    } else if filtered.is_empty() {
+        content = content.child(
+            col().w_full().px(6.0).pt(6.0).child(issue_no_match_card()),
+        );
+    } else {
+        let statuses = [
+            Status::InReview,
+            Status::InProgress,
+            Status::Todo,
+            Status::Done,
+            Status::Canceled,
+        ];
+        for (index, status) in statuses.into_iter().enumerate() {
+            let count = filtered.iter().filter(|issue| issue.status == status).count();
+            let open = !s.closed_issue_groups.contains(&status);
+            let style = status.style();
+            let label = format!("{} · {count}", style.label);
+            let section_key = format!("issues-section-{}", status.as_str());
+            let toggle_keys = section_key.clone();
+            let strip = row()
+                .key(section_key.clone())
+                .w_full()
+                .h(30.0)
+                .mt(if index == 0 { 0.0 } else { 8.0 })
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .fill(theme::raised())
+                .radius(theme::RADIUS_CONTROL)
+                .role("button")
+                .label(label.clone())
+                .expanded(open)
+                .focusable(true)
+                .tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| toggle_issue_group(s, status))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        toggle_issue_group(s, status);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(caret(open).key(format!("{toggle_keys}-caret")).w(12.0).h(12.0))
+                .child(state_glyph(status, format!("issues-section-{}-glyph", status.as_str())))
+                .child(
+                    text(style.label.to_string())
+                        .key(format!("issues-section-{}-label", status.as_str()))
+                        .font(theme::SMALL)
+                        .color(style.color)
+                        .shrink(),
+                )
+                .child(
+                    text(count.to_string())
+                        .key(format!("issues-section-{}-count", status.as_str()))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .shrink(),
+                );
+            content = content.child(strip);
+            if open {
+                for issue in filtered.iter().filter(|issue| issue.status == status) {
+                    content = content.child(issue_list_row(s, issue));
                 }
-                list = list.child(row_el);
             }
         }
     }
     let at = s.issue_list_scroll.clone();
-    col().w_full().grow(1.0).min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |pos: rune::ScrollPos| { at.set(pos.offset[1]); })
-        .on_mount(|s: &mut State, tx: &mut rune::Tx| {
-            let at = s.issue_list_scroll.get();
-            if at > 0.0 {
-                tx.scroll_to_y("issues-list", at);
+    let mut header = col()
+        .key("issues-header")
+        .w_full()
+        .shrink()
+        .child(issue_chip_row(s));
+    if s.issue_assignee_menu_open && !s.snapshot.bots.is_empty() {
+        header = header.child(issue_assignee_menu(s).absolute(8.0, 42.0).raise());
+    }
+    let view = col().key("issues-list-view").w_full().grow(1.0).min_h(0.0).child(header);
+    view.child(
+        col()
+            .key("issues-list-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset(move |pos: rune::ScrollPos| {
+                at.set(pos.offset[1]);
+            })
+            .on_mount(|s: &mut State, tx: &mut rune::Tx| {
+                let at = s.issue_list_scroll.get();
+                if at > 0.0 {
+                    tx.scroll_to_y("issues-list", at);
+                }
+            })
+            .child(content),
+    )
+}
+
+/// The chip row above the list: an active filled All pill, the bot-assignee filter and a plain
+/// local search over the already-loaded rows. The search is not a daemon query.
+fn issue_chip_row(s: &State) -> El {
+    let all_active = !s.issue_filter_active();
+    let all_keys = s.issue_filter_active();
+    let mut chips = row()
+        .key("issues-chips")
+        .w_full()
+        .px(8.0)
+        .pt(8.0)
+        .pb(6.0)
+        .gap(6.0)
+        .center_y();
+    chips = chips.child(
+        row()
+            .key("issues-filter-all")
+            .shrink()
+            .h(26.0)
+            .px(10.0)
+            .center_y()
+            .radius(theme::RADIUS_PILL)
+            .fill(if all_active { theme::accent() } else { theme::clear() })
+            .role("button")
+            .label("Show all issues")
+            .checked(all_active)
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(if all_active { theme::accent() } else { theme::raised() })
+            .focus_ring(1.0, 2.0, theme::link())
+            .on_press(|s: &mut State| s.clear_issue_filters())
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    if all_keys {
+                        s.clear_issue_filters();
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(
+                text("All")
+                    .key("issues-filter-all-label")
+                    .font(theme::SMALL)
+                    .color(if all_active { theme::on_accent() } else { theme::muted() })
+                    .shrink(),
+            ),
+    );
+    if !s.snapshot.bots.is_empty() {
+        let selected = s
+            .issue_assignee_filter
+            .as_deref()
+            .and_then(|id| s.snapshot.bots.iter().find(|bot| bot.id == id));
+        let selected_name = selected.map(|bot| bot.name.clone());
+        let shown = selected_name.clone().unwrap_or_else(|| "Assignee".to_string());
+        let active = selected_name.is_some();
+        let menu_open = s.issue_assignee_menu_open;
+        let accessible = match &selected_name {
+            Some(name) => format!("Filter by assignee, {name}"),
+            None => "Filter by assignee bot".to_string(),
+        };
+        chips = chips.child(
+            row()
+                .key("issues-assignee-filter")
+                .shrink()
+                .max_w(170.0)
+                .h(26.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(theme::RADIUS_PILL)
+                .fill(if active || menu_open { theme::raised() } else { theme::clear() })
+                .role("button")
+                .label(accessible)
+                .expanded(menu_open)
+                .checked(active)
+                .focusable(true)
+                .tab_always(true)
+                .hover_fill(theme::hover())
+                .focus_ring(1.0, 2.0, theme::link())
+                .on_press(|s: &mut State| s.toggle_issue_assignee_menu())
+                .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.toggle_issue_assignee_menu();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text(shown)
+                        .key("issues-assignee-filter-label")
+                        .font(theme::SMALL)
+                        .color(if active { theme::text() } else { theme::muted() })
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    caret(menu_open)
+                        .key("issues-assignee-filter-caret")
+                        .w(12.0)
+                        .h(12.0),
+                ),
+        );
+    }
+    chips = chips.child(
+        text_input(&s.issue_search, theme::SMALL)
+            .key("issues-search")
+            .label_static("Filter issues")
+            .single_line()
+            .grow(1.0)
+            .min_w(60.0)
+            .h(26.0)
+            .px(8.0)
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::raised())
+            .color(theme::text())
+            .placeholder("Filter issues", theme::muted())
+            .border(1.0, theme::line())
+            .focus_border(theme::accent())
+            .on_edit(|s: &mut State| &mut s.issue_search)
+            .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                s.issue_assignee_menu_open = false;
+                tx.instant();
+            }),
+    );
+    chips
+}
+
+/// The bot-assignee filter popover: the real bot roster, portraits and all, with All bots on
+/// top. Picking one filters rows to that assignee id; picking All bots clears the filter.
+fn issue_assignee_menu(s: &State) -> El {
+    let [ring, drop] = theme::overlay_shadow();
+    let mut menu = col()
+        .key("issues-assignee-menu")
+        .w(240.0)
+        .shrink()
+        .padding(4.0)
+        .gap(2.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::popover())
+        .border(1.0, theme::border())
+        .box_shadow(ring)
+        .box_shadow(drop)
+        .role("listbox")
+        .label("Assignees")
+        .modal(true, |s: &mut State| s.issue_assignee_menu_open = false)
+        .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Escape) {
+                s.issue_assignee_menu_open = false;
+                true
+            } else {
+                false
+            }
+        });
+    menu = menu.child(issue_assignee_option(s, "issues-assignee-all", None, "All bots", None));
+    for bot in &s.snapshot.bots {
+        menu = menu.child(issue_assignee_option(
+            s,
+            &format!("issues-assignee-{}", bot.id),
+            Some(bot.id.as_str()),
+            &bot.name,
+            Some(bot),
+        ));
+    }
+    menu
+}
+
+fn issue_assignee_option(
+    s: &State,
+    key: &str,
+    bot_id: Option<&str>,
+    name: &str,
+    bot: Option<&crate::state::BotView>,
+) -> El {
+    let selected = s.issue_assignee_filter.as_deref() == bot_id;
+    let press_bot = bot_id.map(str::to_string);
+    let key_bot = press_bot.clone();
+    let mut item = row()
+        .key(key.to_string())
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("option")
+        .label(name.to_string())
+        .checked(selected)
+        .fill(if selected { theme::selected() } else { theme::clear() })
+        .hover_fill(theme::raised())
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.set_issue_assignee_filter(press_bot.clone()))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.set_issue_assignee_filter(key_bot.clone());
+                true
+            } else {
+                false
+            }
+        });
+    if let Some(bot) = bot {
+        item = item.child(bot_avatar(s, &bot.id, 20.0).key(format!("{key}-portrait")));
+    }
+    item = item.child(
+        text(name.to_string())
+            .key(format!("{key}-name"))
+            .font(theme::SMALL)
+            .color(theme::text())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if selected {
+        item = item.child(check_mark(format!("{key}-check"), theme::accent()));
+    }
+    item
+}
+
+fn check_mark(key: String, ink: rune::Color) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        Shape::new().stroke(
+            vec![
+                [x - width * 0.28, y + height * 0.02],
+                [x - width * 0.06, y + height * 0.24],
+                [x + width * 0.3, y - height * 0.22],
+            ],
+            1.5,
+            ink,
+        )
+    })
+    .key(key)
+    .w(10.0)
+    .h(10.0)
+    .shrink()
+}
+
+/// One issue row: ~46 pt, two lines. Line one is the state glyph and the title; line two is
+/// the muted qualified id/project and any labels. Right meta carries what wire fields exist:
+/// priority, the linked PR pill, the assignee portrait. No age: the payload has no timestamp.
+fn issue_list_row(s: &State, issue: &IssueView) -> El {
+    let id = issue.qualified();
+    let key_id = id.clone();
+    let selected = s
+        .selected_issue
+        .as_deref()
+        .is_some_and(|key| issue.matches_key(key));
+    let project_tag = if s.issue_pin.is_none() && !issue.project.is_empty() {
+        Some(s.project_name(&issue.project))
+    } else {
+        None
+    };
+    let mut accessible: Vec<String> = vec![issue.short_id(), issue.title.clone()];
+    if let Some(project) = &project_tag {
+        accessible.push(project.clone());
+    }
+    if let Some(priority) = issue.priority {
+        accessible.push(priority.label().to_string());
+    }
+    if let Some(first) = issue.pulls.first() {
+        accessible.push(format!("pull request {}", first.label()));
+    }
+    if let Some(bot) = issue
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|bot| !bot.is_empty())
+    {
+        let name = s
+            .bot(bot)
+            .map(|known| known.name.clone())
+            .unwrap_or_else(|| bot.to_string());
+        accessible.push(format!("assigned to {name}"));
+    }
+    let label = accessible.join(" · ");
+    let mut row_el = row()
+        .key(format!("issues-row-{}", issue.id))
+        .w_full()
+        .h(46.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if selected { theme::selected() } else { theme::clear() })
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.open_issue(&id))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_issue(&key_id);
+                true
+            } else {
+                false
             }
         })
-        .child(list)
+        .child(status_glyph(issue, format!("issues-row-{}-status", issue.id)));
+
+    let mut line2 = row()
+        .key(format!("issues-row-{}-meta", issue.id))
+        .w_full()
+        .gap(5.0)
+        .center_y();
+    if let Some(project) = &project_tag {
+        line2 = line2.child(
+            text(project.clone())
+                .key(format!("issues-row-{}-project", issue.id))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .max_w(96.0)
+                .shrink()
+                .truncate(),
+        );
+        line2 = line2.child(
+            text("/")
+                .key(format!("issues-row-{}-sep", issue.id))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        );
+    }
+    line2 = line2.child(
+        text(issue.short_id())
+            .key(format!("issues-row-{}-id", issue.id))
+            .font(theme::SMALL)
+            .color(theme::muted_2())
+            .shrink(),
+    );
+    for (index, label) in issue.labels.iter().enumerate() {
+        line2 = line2.child(
+            row()
+                .key(format!("issues-row-{}-label-{index}", issue.id))
+                .shrink()
+                .px(5.0)
+                .py(1.0)
+                .radius(theme::RADIUS_SM)
+                .fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(
+                    text(label.clone())
+                        .key(format!("issues-row-{}-label-{index}-text", issue.id))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .max_w(96.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    }
+    let words = col()
+        .key(format!("issues-row-{}-words", issue.id))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(issue.title.clone())
+                .key(format!("issues-row-{}-title", issue.id))
+                .font(theme::LABEL)
+                .color(theme::text())
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(line2);
+    row_el = row_el.child(words);
+
+    let mut meta = row()
+        .key(format!("issues-row-{}-right", issue.id))
+        .shrink()
+        .gap(8.0)
+        .center_y();
+    let mut has_meta = false;
+    if let Some(priority) = issue.priority {
+        has_meta = true;
+        meta = meta.child(
+            text(priority.label().to_string())
+                .key(format!("issues-row-{}-priority", issue.id))
+                .font(theme::SMALL)
+                .color(priority_ink(priority))
+                .shrink(),
+        );
+    }
+    if let Some(pill) = issue_row_pr_pill(issue) {
+        has_meta = true;
+        meta = meta.child(pill);
+    }
+    if let Some(bot) = issue
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|bot| !bot.is_empty())
+    {
+        has_meta = true;
+        meta = meta.child(
+            bot_avatar(s, bot, 20.0)
+                .key(format!("issues-row-{}-assignee", issue.id)),
+        );
+    }
+    if has_meta {
+        row_el = row_el.child(meta);
+    }
+    row_el
+}
+
+fn priority_ink(priority: IssuePriority) -> rune::Color {
+    match priority {
+        IssuePriority::Urgent => theme::danger(),
+        IssuePriority::High => theme::warning(),
+        IssuePriority::Medium => theme::info(),
+        IssuePriority::Low => theme::muted_2(),
+    }
+}
+
+/// The row's linked PR pill: the first `pulls[]` entry as `repo#number`. A readable PR adds a
+/// checks-verdict glyph in the ladder's passing/failing/pending ink; an unreadable PR keeps
+/// its plain label and draws no verdict at all.
+fn issue_row_pr_pill(issue: &IssueView) -> Option<El> {
+    let chip = issue.pulls.first()?;
+    let mut pill = row()
+        .key(format!("issues-row-{}-pr", issue.id))
+        .shrink()
+        .gap(4.0)
+        .center_y()
+        .px(6.0)
+        .py(2.0)
+        .radius(theme::RADIUS_PILL)
+        .fill(theme::panel())
+        .border(1.0, theme::line());
+    let readable = chip.readable;
+    if let Some(verdict) = chip.verdict.filter(|_| readable) {
+        pill = pill.child(home_verdict_glyph(
+            &format!("issues-row-{}-pr-verdict", issue.id),
+            verdict,
+        ));
+    }
+    pill = pill.child(
+        text(chip.label())
+            .key(format!("issues-row-{}-pr-label", issue.id))
+            .font(theme::SMALL)
+            .color(if readable { theme::muted() } else { theme::muted_2() })
+            .max_w(180.0)
+            .shrink()
+            .truncate(),
+    );
+    Some(pill)
+}
+
+fn issue_empty_card(key: &str, title: &str, line: &str) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .padding(16.0)
+        .gap(4.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::raised())
+        .border(1.0, theme::line())
+        .child(
+            text(title.to_string())
+                .key(format!("{key}-title"))
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
+        .child(
+            text(line.to_string())
+                .key(format!("{key}-line"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn issue_no_match_card() -> El {
+    issue_empty_card(
+        "issues-no-match",
+        "No issues match",
+        "Try a different search, or clear the filter.",
+    )
+    .child(
+        row()
+            .key("issues-clear-filter")
+            .w_fit()
+            .shrink()
+            .mt(8.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::panel())
+            .border(1.0, theme::line())
+            .role("button")
+            .label("Clear filter")
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(theme::hover())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.clear_issue_filters())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.clear_issue_filters();
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(
+                text("Clear filter")
+                    .key("issues-clear-filter-label")
+                    .font(theme::SMALL)
+                    .color(theme::text())
+                    .shrink(),
+            ),
+    )
 }
 
 fn toggle_issue_group(s: &mut State, status: Status) {
@@ -2091,7 +2672,8 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
                     true
                 } else { false }
             })
-            .child(text(issue.status.label()).font(theme::LABEL).color(theme::text()))
+            .child(state_glyph(issue.status, "issues-detail-status-glyph".to_string()))
+            .child(text(issue.status.label()).font(theme::LABEL).color(issue.status.style().color))
             .child(caret(s.status_menu).key("issues-detail-status-caret").w(12.0).h(12.0)));
     if s.status_menu {
         let mut menu = col().key("issues-status-menu").w_full().pt(8.0).gap(4.0)
@@ -2100,7 +2682,8 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
             let press = id.clone();
             let keyboard = keyboard_id.clone();
             menu = menu.child(row().key(format!("issues-status-{}", status.as_str()))
-                .w_full().py(6.0).px(8.0).role("button").label(status.label())
+                .w_full().py(6.0).px(8.0).gap(8.0).center_y()
+                .role("button").label(status.label())
                 .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
                 .on_press(move |s: &mut State| s.set_status(&press, status))
                 .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
@@ -2111,7 +2694,8 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
                         true
                     } else { false }
                 })
-                .child(text(status.label()).font(theme::SMALL).color(theme::text())));
+                .child(state_glyph(status, format!("issues-status-{}-glyph", status.as_str())))
+                .child(text(status.label()).font(theme::SMALL).color(status.style().color)));
         }
         body = body.child(menu);
     }
@@ -2638,12 +3222,12 @@ fn issue_page(s: &State, id: &str) -> El {
                         .color(theme::muted())
                         .w(90.0),
                 )
-
+                .child(state_glyph(issue.status, "issue-status-glyph".to_string()))
                 .child(
                     text(issue.status.label())
                         .key("issue-status")
                         .font(theme::BODY)
-                        .color(theme::text()),
+                        .color(issue.status.style().color),
                 ),
         );
 
@@ -2693,13 +3277,18 @@ fn issue_page(s: &State, id: &str) -> El {
                                 .key(format!("status-{}", status.as_str()))
                                 .w_full()
                                 .h(24.0)
+                                .gap(6.0)
                                 .center_y()
                                 .on_press(move |s: &mut State| s.set_status(&id, status))
                                 .child(el_w(102.0))
+                                .child(state_glyph(
+                                    status,
+                                    format!("status-{}-glyph", status.as_str()),
+                                ))
                                 .child(
                                     text(status.label())
                                         .font(theme::BODY)
-                                        .color(theme::muted()),
+                                        .color(status.style().color),
                                 )
                         }),
                 ),
@@ -6469,16 +7058,7 @@ fn pull_verdict_ink(verdict: PullVerdict) -> rune::Color {
 
 /// A completed issue's done mark: a solid muted disc, the same glyph the filing list uses.
 fn home_done_glyph(key: &str) -> El {
-    canvas_with(|size, _scale| {
-        let [width, height] = size;
-        let (x, y) = (width * 0.5, height * 0.5);
-        let radius = width.min(height) * 0.5 - 0.6;
-        Shape::new().fill(disc(x, y, radius), theme::muted())
-    })
-    .key(key.to_string())
-    .w(12.0)
-    .h(12.0)
-    .shrink()
+    state_glyph(Status::Done, key.to_string())
 }
 
 /// A pull request verdict in the filing glyphs' own grammar: solid disc passing, half ring
@@ -6627,14 +7207,13 @@ fn work_contents(s: &State) -> El {
                     .key(format!("work-issue-{}-priority", issue.id))
                     .font(theme::SMALL).color(theme::muted()).shrink());
             }
-            issue_row = issue_row.child(text(match issue.status.as_str() {
-                    "todo" => "Todo",
-                    "in_progress" => "In progress",
-                    "in_review" => "In review",
-                    "done" => "Done",
-                    "canceled" => "Canceled",
-                    other => other,
-                }.to_string()).font(theme::SMALL).color(theme::muted()).w(100.0))
+            let state = Status::parse(&issue.status);
+            let style = state.style();
+            issue_row = issue_row.child(row().key(format!("work-issue-{}-status-row", issue.id))
+                    .w(100.0).gap(5.0).center_y().shrink()
+                    .child(state_glyph(state, format!("work-issue-{}-status-glyph", issue.id)))
+                    .child(text(style.label.to_string()).key(format!("work-issue-{}-status", issue.id))
+                        .font(theme::SMALL).color(style.color).shrink()))
                 .child(text(issue.assignee.as_deref().map(|id| {
                     s.bot(id).map(|bot| bot.name.as_str()).unwrap_or(id)
                 }).unwrap_or("Unassigned").to_string()).font(theme::SMALL).color(theme::muted()).w(140.0).truncate())

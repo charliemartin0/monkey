@@ -52,17 +52,75 @@ pub enum Status {
     Canceled,
 }
 
+/// The mark a state draws at the head of a row or strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateGlyph {
+    /// A quiet outline ring: todo.
+    Ring,
+    /// A half-filled ring: work in progress.
+    HalfRing,
+    /// A heavier outline ring: in review.
+    ThickRing,
+    /// A check mark: done.
+    Check,
+    /// A cross: canceled.
+    Cross,
+}
+
+/// One state's whole presentation in the window: the word it is called, the glyph it draws
+/// and the ink it wears on the token ladder. The five domain states are defined here once so
+/// the list, detail, Home and pull-request surfaces cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IssueStateStyle {
+    pub status: Status,
+    pub label: &'static str,
+    pub glyph: StateGlyph,
+    pub color: rune::Color,
+}
+
 impl Status {
     pub const ALL: [Status; 5] = [Status::Todo, Status::InProgress, Status::InReview, Status::Done, Status::Canceled];
 
-    pub fn label(self) -> &'static str {
+    /// The state's word, glyph and ink on the measured token ladder: Todo grey ring,
+    /// In progress amber half-ring, In review green ring, Done purple check, Canceled grey
+    /// cross. Every ink clears WCAG AA for readable labels on every dark surface.
+    pub fn style(self) -> IssueStateStyle {
         match self {
-            Status::Todo => "Todo",
-            Status::InProgress => "In progress",
-            Status::InReview => "In review",
-            Status::Done => "Done",
-            Status::Canceled => "Canceled",
+            Status::Todo => IssueStateStyle {
+                status: Status::Todo,
+                label: "Todo",
+                glyph: StateGlyph::Ring,
+                color: crate::theme::muted(),
+            },
+            Status::InProgress => IssueStateStyle {
+                status: Status::InProgress,
+                label: "In progress",
+                glyph: StateGlyph::HalfRing,
+                color: crate::theme::warning(),
+            },
+            Status::InReview => IssueStateStyle {
+                status: Status::InReview,
+                label: "In review",
+                glyph: StateGlyph::ThickRing,
+                color: crate::theme::success(),
+            },
+            Status::Done => IssueStateStyle {
+                status: Status::Done,
+                label: "Done",
+                glyph: StateGlyph::Check,
+                color: crate::theme::purple(),
+            },
+            Status::Canceled => IssueStateStyle {
+                status: Status::Canceled,
+                label: "Canceled",
+                glyph: StateGlyph::Cross,
+                color: crate::theme::muted_2(),
+            },
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.style().label
     }
 
     /// The wire's word for it, which is the domain's word too.
@@ -4212,6 +4270,12 @@ pub struct State {
     pub issue_detail_error: Option<String>,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
+    /// The bot the issues list is filtered to by assignee, when one is chosen. `None` is All.
+    pub issue_assignee_filter: Option<String>,
+    /// Whether the bot-assignee filter menu is open over the list.
+    pub issue_assignee_menu_open: bool,
+    /// The local search over the already-loaded issue rows: title, id, labels and project.
+    pub issue_search: TextEdit,
     /// The thread on screen, and the captains whose threads are showing in the rail.
     pub thread: String,
     pub expanded: Vec<String>,
@@ -4440,6 +4504,9 @@ impl State {
             issue_pin: None,
             issue_detail_error: None,
             status_menu: false,
+            issue_assignee_filter: None,
+            issue_assignee_menu_open: false,
+            issue_search: TextEdit::default(),
             thread: String::new(),
             expanded: Vec::new(),
             conversation_tabs: Vec::new(),
@@ -6489,6 +6556,7 @@ impl State {
         self.last_issue = Some(selected.clone());
         self.issues_open = true;
         self.status_menu = false;
+        self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
         if !self.fixture && !self.scripted {
             self.read_issue_detail(found.as_ref(), key, &selected);
@@ -6601,6 +6669,7 @@ impl State {
         self.active_pull = None;
         self.selected_issue = None;
         self.status_menu = false;
+        self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
     }
 
@@ -6617,6 +6686,7 @@ impl State {
         self.last_issue = Some(selected.clone());
         self.issues_open = true;
         self.status_menu = false;
+        self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
         if !self.fixture && !self.scripted {
             self.read_issue_detail(found.as_ref(), id, &selected);
@@ -6634,6 +6704,69 @@ impl State {
                 None => true,
             })
             .collect()
+    }
+
+    /// Whether the local search box holds anything worth matching.
+    pub fn issue_search_query(&self) -> String {
+        self.issue_search.text.trim().to_lowercase()
+    }
+
+    /// Whether a row survives the chip row's assignee filter and local search: its loaded
+    /// title, id, qualified id, labels or project (id or display name). Client-side over the
+    /// issues the daemon already sent; it is not a daemon query.
+    pub fn issue_matches_filters(&self, issue: &IssueView) -> bool {
+        if let Some(bot) = self.issue_assignee_filter.as_deref()
+            && issue.assignee.as_deref() != Some(bot)
+        {
+            return false;
+        }
+        let query = self.issue_search_query();
+        if query.is_empty() {
+            return true;
+        }
+        let project_name = self.project_name(&issue.project).to_lowercase();
+        issue.title.to_lowercase().contains(&query)
+            || issue.id.to_lowercase().contains(&query)
+            || issue.short_id().to_lowercase().contains(&query)
+            || issue.qualified().to_lowercase().contains(&query)
+            || issue.project.to_lowercase().contains(&query)
+            || project_name.contains(&query)
+            || issue
+                .labels
+                .iter()
+                .any(|label| label.to_lowercase().contains(&query))
+    }
+
+    /// The rows the list draws after the pane's pin, the bot-assignee filter and the local
+    /// search, in the daemon's order (no sort, no re-derivation here).
+    pub fn filtered_issues(&self) -> Vec<&IssueView> {
+        self.visible_issues()
+            .into_iter()
+            .filter(|issue| self.issue_matches_filters(issue))
+            .collect()
+    }
+
+    /// Whether the chip row is narrowing the list at all.
+    pub fn issue_filter_active(&self) -> bool {
+        self.issue_assignee_filter.is_some() || !self.issue_search_query().is_empty()
+    }
+
+    /// Picks a bot-assignee filter, or `None` for All, and closes the menu.
+    pub fn set_issue_assignee_filter(&mut self, bot: Option<String>) {
+        self.issue_assignee_filter = bot;
+        self.issue_assignee_menu_open = false;
+    }
+
+    /// Opens or closes the bot-assignee filter menu.
+    pub fn toggle_issue_assignee_menu(&mut self) {
+        self.issue_assignee_menu_open = !self.issue_assignee_menu_open;
+    }
+
+    /// Clears the bot-assignee filter and the local search, returning the list to All.
+    pub fn clear_issue_filters(&mut self) {
+        self.issue_assignee_filter = None;
+        self.issue_search = TextEdit::default();
+        self.issue_assignee_menu_open = false;
     }
 
     /// Clears a pinned project filter so the sidebar lists issues across every project.
