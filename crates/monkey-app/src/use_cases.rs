@@ -529,6 +529,7 @@ pub fn take_turn_live(
 /// [`take_turn_live`], routing the thread session before the engine is opened.
 /// A disabled policy is a no-op; a routed model rides on the session request
 /// and the decision is carried on the turn's answer entry.
+#[allow(clippy::too_many_arguments)]
 pub fn take_turn_live_routed(
     store: &dyn ProjectStore,
     engine: &dyn Engine,
@@ -1701,8 +1702,8 @@ pub fn route_dispatch(
     }
     let decision = decide_request(
         policy,
-        &*routing.router,
-        &*routing.quota,
+        routing.router,
+        routing.quota,
         routing.capabilities,
         WorkClass::Dispatch,
         dispatch.assignment(),
