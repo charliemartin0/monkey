@@ -1669,7 +1669,7 @@ where
 /// editor. Nothing here merges, marks ready or approves.
 fn pull_detail(s: &State, pane: &PullPane) -> El {
     let url = pane.url.as_str();
-    let mut body = col().key("pr-detail").w_full().px(14.0).pt(20.0).pb(24.0).gap(0.0);
+    let mut body = col().key("pr-detail").w_full().px(14.0).pt(16.0).pb(24.0).gap(0.0);
     if pane.loading && pane.overview.is_none() && pane.overview_error.is_none() {
         body = body.child(text("Loading pull request…")
             .key("pr-loading").font(theme::BODY).color(theme::muted()).w_full().wrap());
@@ -3748,7 +3748,7 @@ fn entry_reply(key: &str, entry_id: &str) -> El {
         .shrink()
         .center_y()
         .justify_center()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label("Reply to entry")
         .focusable(true)
@@ -3869,7 +3869,7 @@ fn reply_context(
         .shrink()
         .gap(4.0)
         .center_y()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label(format!("Jump to the entry this replies to: {who}"))
         .help("Jump to the entry this replies to")
@@ -4910,7 +4910,7 @@ fn composer_reply_bar(s: &State) -> Option<El> {
         .shrink()
         .px(8.0)
         .center_y()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label("Cancel reply")
         .help("Cancel reply")
@@ -5008,7 +5008,7 @@ fn composer_pending_chips(s: &State) -> Option<El> {
                 .shrink()
                 .center_y()
                 .justify_center()
-                .radius(4.0)
+                .radius(theme::RADIUS_PILL)
                 .role("button")
                 .label(format!("Remove attachment {name}"))
                 .help(format!("Remove {name}\n{path}"))
@@ -5042,7 +5042,7 @@ fn composer_pending_chips(s: &State) -> Option<El> {
                 .pl(8.0)
                 .pr(2.0)
                 .center_y()
-                .radius(theme::RADIUS_CONTROL)
+                .radius(theme::RADIUS_PILL)
                 .fill(theme::raised())
                 .border(1.0, theme::line())
                 .label(format!("Attachment {name} at {path}"))
@@ -5100,7 +5100,7 @@ fn composer_attach_field(s: &State) -> Option<El> {
         .shrink()
         .px(10.0)
         .center_y()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label("Add attachment")
         .focusable(true)
@@ -5132,7 +5132,7 @@ fn composer_attach_field(s: &State) -> Option<El> {
         .shrink()
         .px(8.0)
         .center_y()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label("Close attach field")
         .focusable(true)

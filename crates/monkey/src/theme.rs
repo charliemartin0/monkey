@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(RADIUS_CONTROL, 6.0);
         assert_eq!(RADIUS_CARD, 10.0);
         assert_eq!(RADIUS_FIELD, 10.0);
-        assert!(RADIUS_PILL > RADIUS_CARD, "pills are fully rounded");
+        const { assert!(RADIUS_PILL > RADIUS_CARD, "pills are fully rounded") };
     }
 
     #[test]
