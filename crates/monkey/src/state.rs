@@ -1546,6 +1546,10 @@ pub trait Backend: Send + Sync {
     fn setup_action(&self, _action: &crate::onboarding::Action) -> Result<serde_json::Value, crate::onboarding::Failure> {
         Err(crate::onboarding::Failure { field: None, reason: "connection".into() })
     }
+    /// `GET /doctor`: the daemon's read-only health pass for the window's health surface.
+    fn doctor(&self) -> Result<serde_json::Value, String> {
+        Err("Could not reach the local daemon. Check that it is running and try again.".into())
+    }
     fn snapshot(&self) -> Result<Snapshot, String>;
     /// The cheap half of a poll: `GET /live`, plus the asks when their count moved. One
     /// request while a turn streams, so the window can read quickly without a full project
@@ -1928,6 +1932,7 @@ pub struct Link {
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     completed_sends: Arc<Mutex<Vec<(String, String)>>>,
     setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
+    doctor_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
 }
 
 enum SetupResult {
@@ -1955,6 +1960,7 @@ impl Link {
             avatar_failures: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             completed_sends: Arc::new(Mutex::new(Vec::new())),
             setup_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            doctor_result: Arc::new(Mutex::new(None)),
         };
         link.start_worker(receiver);
         link
@@ -1981,6 +1987,21 @@ impl Link {
             results.lock().expect("setup results lock").push_back(result);
             if let Some(wake) = wake.lock().expect("wake lock").as_ref() { wake(); }
         });
+    }
+
+    /// One `GET /doctor` read on its own thread; the result wakes the window once.
+    pub fn read_doctor(&self) {
+        let backend = Arc::clone(&self.backend);
+        let result = Arc::clone(&self.doctor_result);
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            *result.lock().expect("doctor result lock") = Some(backend.doctor());
+            if let Some(wake) = wake.lock().expect("wake lock").as_ref() { wake(); }
+        });
+    }
+
+    pub fn take_doctor(&self) -> Option<Result<serde_json::Value, String>> {
+        self.doctor_result.lock().expect("doctor result lock").take()
     }
 
     pub fn refresh(&self) {
@@ -3082,6 +3103,9 @@ pub struct State {
     /// The selected engine kind's settings page in Settings: its draft, typed refusal and
     /// save state, synced from `engine.engines[].settings` on every config read.
     pub engine_settings: crate::engine_settings::Editor,
+    /// The health surface's last `/doctor` report or read error, its in-flight flag, and
+    /// its disclosures. Read only on open and on Refresh.
+    pub doctor: crate::doctor::Model,
     /// The page and conversation the person was reading when they opened Settings. A rerun
     /// leaves and returns there: setup was entered to change a binding, not to be moved.
     pub setup_from: Option<(Page, String)>,
@@ -3284,6 +3308,7 @@ impl State {
             engine_busy: None,
             engine_error: None,
             engine_settings: crate::engine_settings::Editor::default(),
+            doctor: crate::doctor::Model::default(),
             setup_from: None,
             palette: None,
             issue_compose: None,
@@ -3790,6 +3815,56 @@ impl State {
         }
         self.engine_error = None;
         self.goto(Page::Settings);
+        self.refresh_doctor();
+    }
+
+    /// Starts one `GET /doctor` read. Nothing is requested while a read is already in
+    /// flight, and no timer or poll ever repeats it.
+    pub fn refresh_doctor(&mut self) -> bool {
+        if self.doctor.loading {
+            return false;
+        }
+        self.doctor.loading = true;
+        self.doctor.error = None;
+        self.link.read_doctor();
+        true
+    }
+
+    pub fn toggle_doctor_skipped(&mut self) {
+        self.doctor.show_skipped = !self.doctor.show_skipped;
+    }
+
+    pub fn toggle_doctor_onboarding(&mut self) {
+        self.doctor.onboarding_open = !self.doctor.onboarding_open;
+    }
+
+    fn apply_doctor(&mut self) -> bool {
+        let Some(result) = self.link.take_doctor() else {
+            return false;
+        };
+        self.doctor.loading = false;
+        match result {
+            Ok(value) => match crate::doctor::Report::from_json(&value) {
+                Ok(report) => {
+                    if !report.summary.ok
+                        && self.setup.as_ref().is_some_and(|flow| !flow.rerun)
+                    {
+                        self.doctor.onboarding_open = true;
+                    }
+                    self.doctor.report = Some(report);
+                    self.doctor.error = None;
+                }
+                Err(error) => {
+                    self.doctor.report = None;
+                    self.doctor.error = Some(error);
+                }
+            },
+            Err(error) => {
+                self.doctor.report = None;
+                self.doctor.error = Some(error);
+            }
+        }
+        true
     }
 
     /// Escape on a Settings rerun is the Cancel button: leave, and write nothing.
@@ -3832,6 +3907,7 @@ impl State {
                                 Ok(flow) => {
                                     self.engine = flow.engine_config.clone();
                                     self.setup = Some(flow);
+                                    self.refresh_doctor();
                                 }
                                 Err(error) => self.setup_error = Some(error.into()),
                             },
@@ -5389,6 +5465,7 @@ impl State {
     /// fixture owns the state and the link is quiescent, so there is nothing to apply.
     pub fn apply(&mut self) -> bool {
         let setup_changed = self.apply_setup();
+        let doctor_changed = self.apply_doctor();
         let mut decoded = false;
         for (id, (_, image)) in &self.avatars {
             if image.size().is_some() && self.avatar_ready.insert(id.clone()) {
@@ -5421,7 +5498,12 @@ impl State {
             }
             _ => false,
         };
-        let expired = expired || avatar_changed || setup_changed || sends_settled || self.apply_update();
+        let expired = expired
+            || avatar_changed
+            || setup_changed
+            || doctor_changed
+            || sends_settled
+            || self.apply_update();
         if self.fixture {
             return self.refresh_dispatch_diff() || expired;
         }

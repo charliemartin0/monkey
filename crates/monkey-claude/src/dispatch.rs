@@ -262,9 +262,14 @@ impl Run {
             "--json-schema".to_string(),
             schema,
         ];
-        if !config.model.trim().is_empty() {
+        let model = request
+            .model_override()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| config.model.trim());
+        if !model.is_empty() {
             args.push("--model".to_string());
-            args.push(config.model.trim().to_string());
+            args.push(model.to_string());
         }
         let mut command = Command::new(&config.bin);
         command

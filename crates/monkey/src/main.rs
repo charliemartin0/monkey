@@ -44,9 +44,10 @@ pull request scenes: pr-detail-fixture, pr-reply-fixture,
 pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
 pr-issue-link-fixture — and the engineer settings scenes:
 settings-engine-omp, settings-engine-omp-key-mode, settings-engine-cli,
-settings-engine-overlay-error, settings-engine-agent-dir-error — and the
-daemon resilience scenes: daemon-disconnected-home, daemon-disconnected-worker,
-daemon-reconnected.
+settings-engine-overlay-error, settings-engine-agent-dir-error — the daemon
+resilience scenes: daemon-disconnected-home, daemon-disconnected-worker,
+daemon-reconnected — and the health surface scenes: doctor-healthy-fixture,
+doctor-failed-fixture, doctor-socket-down-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -128,6 +129,9 @@ const SCENES: &[Scene] = &[
     ("settings-engine-cli", monkey::demo::settings_engine_cli_scene),
     ("settings-engine-overlay-error", monkey::demo::settings_engine_overlay_error_scene),
     ("settings-engine-agent-dir-error", monkey::demo::settings_engine_agent_dir_error_scene),
+    ("doctor-healthy-fixture", monkey::demo::doctor_healthy_fixture_scene),
+    ("doctor-failed-fixture", monkey::demo::doctor_failed_fixture_scene),
+    ("doctor-socket-down-fixture", monkey::demo::doctor_socket_down_fixture_scene),
     ("streaming-keeps-message", monkey::demo::streaming_keeps_message_scene),
     ("streaming-settled-message", monkey::demo::streaming_settled_message_scene),
     ("bot-conversation-closed", monkey::demo::bot_conversation_closed_scene),

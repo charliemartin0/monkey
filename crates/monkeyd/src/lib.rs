@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod model;
 pub mod onboarding;
 pub mod pulls;
+pub mod quota;
 pub mod scheduler;
 pub mod server;
 
@@ -27,6 +28,7 @@ pub use dispatch::Dispatches;
 pub use engine::Started;
 pub use image::Images;
 pub use model::ChatCompletions;
+pub use quota::SyntheticQuota;
 pub use server::{ServerError, serve};
 
 use std::path::{Path, PathBuf};

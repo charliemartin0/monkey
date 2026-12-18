@@ -1391,6 +1391,12 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
             "url": pull.url(),
             "number": pull.number(),
         })),
+        "route": dispatch.route().map(|route| json!({
+            "model": route.model(),
+            "reason": route.reason(),
+            "backend": route.backend().as_str(),
+            "degraded": route.degraded(),
+        })),
     })
 }
 

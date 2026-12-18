@@ -205,6 +205,21 @@ pub struct DispatchDto {
     pub pull_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_number: Option<u64>,
+    /// The route decision, when routing was enabled for this dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteRecordDto>,
+}
+
+/// A dispatch's route decision on disk: the chosen model (or none, left to the
+/// engine default), the reason, which backend decided and any degradation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub reason: String,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -44,7 +44,12 @@ const COPY_WIDTH: f32 = 50.0;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
-        let mut screen = crate::onboarding::view_for::<State>(flow);
+        let health = if !flow.rerun && flow.step == crate::onboarding::Step::Engine {
+            Some(crate::doctor::onboarding_section(s))
+        } else {
+            None
+        };
+        let mut screen = crate::onboarding::view_for::<State>(flow, health);
         // Escape is Cancel, and only on a rerun. A field may hold focus, so this has to see the
         // key before the field does; a first run has no Cancel and answers nothing.
         if flow.rerun {
@@ -1674,6 +1679,7 @@ fn settings(s: &State) -> El {
     if let Some(settings_page) = crate::engine_settings::section(s) {
         content = content.child(settings_page);
     }
+    content = content.child(crate::doctor::settings_section(s));
     content = content.child(row().key("settings-setup").role("button").label("Run setup again").focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press(|s: &mut State| s.restart_setup())
