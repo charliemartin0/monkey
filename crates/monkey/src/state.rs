@@ -251,6 +251,8 @@ pub struct ConversationDispatch {
     pub bot: String,
     pub project: String,
     pub state: String,
+    /// The branch the dispatch left its work on, once settled; the diff route reads it.
+    pub branch: Option<String>,
     pub reason: Option<String>,
     pub result: Option<ConversationResult>,
     /// Whether the branch's changes were copied into the project folder. An old
@@ -1001,6 +1003,14 @@ pub trait Backend: Send + Sync {
             error: format!("a draft is unavailable for {id}"),
         })
     }
+    /// `GET /dispatches/:id/files`: the paths a dispatch's branch changed, typed. Read-only.
+    fn dispatch_files(&self, id: &str) -> Result<crate::dispatch_diff::DispatchFiles, String> {
+        Err(format!("the changed-files route is unavailable for {id}"))
+    }
+    /// `GET /dispatches/:id/diff`: the branch's unified patch and truncation flag. Read-only.
+    fn dispatch_diff(&self, id: &str) -> Result<crate::dispatch_diff::DispatchDiff, String> {
+        Err(format!("the diff route is unavailable for {id}"))
+    }
 }
 
 /// What the tool route says: the output in full, or that the turn has settled and the store
@@ -1088,6 +1098,8 @@ enum Command {
     GenerateAvatar(String),
     /// Apply or open a draft. The answer is the dispatch, so this does not refresh.
     Land(String, LandingKind),
+    /// Read a dispatch's changed files and diff once, off the poll thread.
+    ReadDispatchDiff { id: String, requested: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1104,6 +1116,12 @@ pub enum Message {
         id: String,
         kind: LandingKind,
         result: Box<Result<ConversationDispatch, LandingRefusal>>,
+    },
+    /// The one read of a dispatch's changed files and diff, answered off the poll thread.
+    DispatchDiff {
+        id: String,
+        requested: String,
+        result: Box<Result<(crate::dispatch_diff::DispatchFiles, crate::dispatch_diff::DispatchDiff), String>>,
     },
     ProjectCreated(Result<String, String>),
 }
@@ -1214,6 +1232,14 @@ impl Link {
         self.commands.send(Command::Land(id, kind)).is_ok()
     }
 
+    /// Asks for one dispatch's changed files and diff. The git read runs beside the poll;
+    /// this never starts a timer and never asks for a project refresh.
+    pub fn dispatch_diff(&self, id: String, requested: String) -> bool {
+        self.commands
+            .send(Command::ReadDispatchDiff { id, requested })
+            .is_ok()
+    }
+
     /// Takes the newest reading, if one landed since the last frame.
     pub fn take(&self) -> Option<Message> {
         self.inbox.lock().expect("inbox lock").pop_front()
@@ -1268,6 +1294,17 @@ impl Link {
                             Arc::clone(&wake),
                             id,
                             kind,
+                        );
+                        None
+                    }
+                    Ok(Command::ReadDispatchDiff { id, requested }) => {
+                        // A slow git read runs beside the poll; nothing refreshes on its own.
+                        crate::dispatch_diff::read_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            id,
+                            requested,
                         );
                         None
                     }
@@ -2030,6 +2067,8 @@ pub struct State {
     /// The diff viewer on its fixture route, for named scene renders only. Later slices wire
     /// dispatch results and the PR pane to the component; the ordinary window never sets it.
     pub diff_fixture: Option<crate::diff::DiffState>,
+    /// The dispatch diff pane beside the conversation: one dispatch's branch read, or none.
+    pub dispatch_diff: Option<crate::dispatch_diff::Pane>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -2169,7 +2208,156 @@ impl State {
             landing_notices: std::collections::BTreeMap::new(),
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
+            dispatch_diff: None,
         }
+    }
+
+    /// Opens a dispatch's changes beside the conversation. One read is requested when the
+    /// pane is new or the dispatch record it last read for has changed; clicking another
+    /// changed path while it is loaded only moves the selection. Nothing opens for a
+    /// dispatch the window does not know, and nothing polls.
+    pub fn open_dispatch_diff(&mut self, id: &str, path: Option<&str>) -> bool {
+        let requested = self
+            .dispatch_of(id)
+            .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
+            .unwrap_or_default();
+        if let Some(pane) = self.dispatch_diff.as_mut()
+            && pane.dispatch == id
+            && pane.requested == requested
+        {
+            return pane.select(path);
+        }
+        self.open_dispatch_diff_request(id, path, requested, true)
+    }
+
+    fn open_dispatch_diff_request(
+        &mut self,
+        id: &str,
+        path: Option<&str>,
+        requested: String,
+        ask: bool,
+    ) -> bool {
+        self.dispatch_diff = Some(crate::dispatch_diff::Pane::pending(id, &requested, path));
+        if ask && !self.fixture {
+            self.link.dispatch_diff(id.to_string(), requested);
+        }
+        true
+    }
+
+    pub fn close_dispatch_diff(&mut self) {
+        self.dispatch_diff = None;
+    }
+
+    /// A retry from the error state reads the same dispatch again, once.
+    pub fn retry_dispatch_diff(&mut self) {
+        let Some(pane) = &self.dispatch_diff else { return };
+        let id = pane.dispatch.clone();
+        let selected = pane.selected_path.clone();
+        let requested = self
+            .dispatch_of(&id)
+            .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
+            .unwrap_or_else(|| pane.requested.clone());
+        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true);
+    }
+
+    /// Returns the loaded diff to all files; the pane's tab does this.
+    pub fn select_dispatch_diff_all(&mut self) {
+        if let Some(pane) = self.dispatch_diff.as_mut() {
+            pane.select(None);
+        }
+    }
+
+    /// Takes the answer to one read. A stale answer for a pane that closed or now asks
+    /// about a newer record is dropped.
+    pub fn record_dispatch_diff(
+        &mut self,
+        id: &str,
+        requested: &str,
+        result: Result<(crate::dispatch_diff::DispatchFiles, crate::dispatch_diff::DispatchDiff), String>,
+    ) -> bool {
+        let Some(pane) = self.dispatch_diff.as_mut() else { return false };
+        if pane.dispatch != id || pane.requested != requested {
+            return false;
+        }
+        let selected = pane.selected_path.clone();
+        let old_mode = pane.diff.as_ref().map(|diff| diff.mode());
+        let old_ws = pane.diff.as_ref().map(|diff| diff.whitespace_ignored());
+        let next = match result {
+            Ok((files, diff)) => {
+                let mut loaded = crate::dispatch_diff::Pane::loaded(
+                    id,
+                    requested,
+                    files,
+                    diff,
+                    selected.as_deref(),
+                );
+                if let Some(state) = loaded.diff.as_mut() {
+                    if let Some(mode) = old_mode {
+                        state.set_mode(mode);
+                    }
+                    if let Some(ignore) = old_ws {
+                        state.set_ignore_whitespace(ignore);
+                    }
+                }
+                loaded
+            }
+            Err(error) => crate::dispatch_diff::Pane::failed(
+                id,
+                requested,
+                error,
+                selected.as_deref(),
+            ),
+        };
+        *pane = next;
+        true
+    }
+
+    /// Reloads the open pane only when the dispatch record it read for has changed.
+    fn refresh_dispatch_diff(&mut self) -> bool {
+        let Some(pane) = self.dispatch_diff.as_ref() else { return false };
+        let id = pane.dispatch.clone();
+        let Some(dispatch) = self.dispatch_of(&id) else { return false };
+        let requested = crate::dispatch_diff::record_fingerprint(&dispatch);
+        if pane.requested == requested {
+            return false;
+        }
+        let selected = pane.selected_path.clone();
+        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true)
+    }
+
+    /// Installs a loaded pane synchronously for named scene renders and tests.
+    pub fn open_dispatch_diff_fixture(
+        &mut self,
+        id: &str,
+        files: crate::dispatch_diff::DispatchFiles,
+        diff: crate::dispatch_diff::DispatchDiff,
+        path: Option<&str>,
+    ) {
+        let requested = self
+            .dispatch_of(id)
+            .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
+            .unwrap_or_default();
+        self.dispatch_diff = Some(crate::dispatch_diff::Pane::loaded(
+            id,
+            &requested,
+            files,
+            diff,
+            path,
+        ));
+    }
+
+    /// Installs a failed pane synchronously for named scene renders and tests.
+    pub fn fail_dispatch_diff_fixture(&mut self, id: &str, error: String) {
+        let requested = self
+            .dispatch_of(id)
+            .map(|dispatch| crate::dispatch_diff::record_fingerprint(&dispatch))
+            .unwrap_or_default();
+        self.dispatch_diff = Some(crate::dispatch_diff::Pane::failed(
+            id,
+            &requested,
+            error,
+            None,
+        ));
     }
 
     /// What to draw under a settled result, or nothing when this dispatch is not one.
@@ -2241,6 +2429,7 @@ impl State {
             }
             (kind, Err(refusal)) => self.set_notice(id, kind, refusal.error),
         }
+        self.refresh_dispatch_diff();
     }
 
     fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
@@ -3742,7 +3931,7 @@ impl State {
         };
         let expired = expired || avatar_changed || setup_changed || self.apply_update();
         if self.fixture {
-            return expired;
+            return self.refresh_dispatch_diff() || expired;
         }
         match self.link.take() {
             Some(Message::ProjectCreated(result)) => {
@@ -3801,6 +3990,7 @@ impl State {
                 // Applied only moves to true. An issue and a draft, once named, stay.
                 retain_landing(&previous, &mut self.snapshot);
                 self.settle_notices();
+                let diff_changed = self.refresh_dispatch_diff();
                 self.sync_avatars();
                 if let Some((id, live, entries)) = before
                     && live.streaming
@@ -3821,7 +4011,7 @@ impl State {
                 } else {
                     self.error.take().is_some()
                 };
-                changed || had_error || expired
+                changed || had_error || expired || diff_changed
             }
             Some(Message::Failed { error, of_command }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
@@ -3868,6 +4058,9 @@ impl State {
             Some(Message::Landed { id, kind, result }) => {
                 self.record_landing(&id, kind, *result);
                 true
+            }
+            Some(Message::DispatchDiff { id, requested, result }) => {
+                self.record_dispatch_diff(&id, &requested, *result)
             }
             None => expired,
         }

@@ -605,6 +605,16 @@ impl Backend for UnixBackend {
     fn open_dispatch_draft(&self, id: &str) -> Result<crate::state::ConversationDispatch, crate::state::LandingRefusal> {
         self.land(&format!("/dispatches/{id}/pull"))
     }
+
+    fn dispatch_files(&self, id: &str) -> Result<crate::dispatch_diff::DispatchFiles, String> {
+        let value = self.get(&format!("/dispatches/{id}/files"))?;
+        crate::dispatch_diff::parse_files(&value)
+    }
+
+    fn dispatch_diff(&self, id: &str) -> Result<crate::dispatch_diff::DispatchDiff, String> {
+        let value = self.get(&format!("/dispatches/{id}/diff"))?;
+        crate::dispatch_diff::parse_diff(&value)
+    }
 }
 
 impl UnixBackend {
@@ -820,6 +830,7 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
         bot: value["bot"].as_str().unwrap_or_default().to_string(),
         project: value["project"].as_str().unwrap_or_default().to_string(),
         state: value["state"].as_str().unwrap_or_default().to_string(),
+        branch: value["branch"].as_str().filter(|branch| !branch.is_empty()).map(str::to_string),
         reason: value["reason"].as_str().map(str::to_string),
         result: result_view(&value["result"]),
         // An old record without these reads as not applied, with no issue and no draft.
@@ -1286,6 +1297,47 @@ mod avatar_tests {
         let refused = backend.open_dispatch_draft("d1").unwrap_err();
         assert_eq!(refused.status, 409);
         assert_eq!(refused.error, "cannot push feat/queue: permission denied");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dispatch_files_and_diff_routes_are_read_typed_and_errors_show_the_daemons_text() {
+        let path = std::env::temp_dir().join(format!("monkey-dispatch-read-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let files = r#"{"dispatch":"d1","branch":"feat/queue-retry","base":"9d293ab4","changes":[{"status":"modified","path":"a.rs","from":null},{"status":"renamed","path":"b.rs","from":"a.rs"},{"status":"type-changed","path":"run","from":null}]}"#;
+            let diff = r#"{"dispatch":"d1","branch":"feat/queue-retry","base":"9d293ab4","diff":"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n","truncated":true}"#;
+            let refused = r#"{"error":"dispatch d2 has no branch to read: it has not settled, or the engine recorded none"}"#;
+            for (expected, status, body) in [
+                ("GET /dispatches/d1/files ", 200, files),
+                ("GET /dispatches/d1/diff ", 200, diff),
+                ("GET /dispatches/d2/files ", 400, refused),
+                ("GET /dispatches/d2/diff ", 400, refused),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let files = backend.dispatch_files("d1").unwrap();
+        assert_eq!(files.dispatch, "d1");
+        assert_eq!(files.branch, "feat/queue-retry");
+        assert_eq!(files.base, "9d293ab4");
+        assert_eq!(files.changes.len(), 3);
+        assert_eq!(files.changes[0].status.word(), "modified");
+        assert_eq!(files.changes[1].from.as_deref(), Some("a.rs"));
+        assert_eq!(files.changes[2].status.glyph(), "T");
+        let diff = backend.dispatch_diff("d1").unwrap();
+        assert!(diff.truncated);
+        assert!(diff.text.contains("+++ b/a.rs"));
+        assert_eq!(diff.branch, "feat/queue-retry");
+        let refused = "dispatch d2 has no branch to read: it has not settled, or the engine recorded none";
+        assert_eq!(backend.dispatch_files("d2").unwrap_err(), refused);
+        assert_eq!(backend.dispatch_diff("d2").unwrap_err(), refused);
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

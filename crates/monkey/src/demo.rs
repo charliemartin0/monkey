@@ -981,6 +981,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
     let dispatch = ConversationDispatch {
         id: "dispatch-1".into(), bot: "quality-lead".into(), project: "brk1".into(),
         state: status.into(), result,
+        branch: (status == "settled").then(|| "feat/queue-retry".into()),
         applied: false,
         issue: None,
         pull: None,
@@ -1531,6 +1532,7 @@ pub fn turns_scene(state: &mut State) {
         bot: "jo".into(),
         project: "queue".into(),
         state: "settled".into(),
+        branch: None,
         reason: None,
         applied: false,
         issue: None,
@@ -2234,6 +2236,156 @@ pub fn diff_empty_fixture_scene(state: &mut State) {
 pub fn diff_states_fixture_scene(state: &mut State) {
     let text = format!("{DIFF_FIXTURE_PATCH}{DIFF_FIXTURE_EXTRA}");
     diff_fixture(state, crate::diff::DiffDoc::parse_read(&text, true));
+}
+
+/// FIXTURE DATA: a settled dispatch whose changed list names the diff fixture's three paths.
+fn dispatch_changes_dispatch(state: &mut State) -> &mut crate::state::ConversationDispatch {
+    dispatch_scene(state, "settled", false);
+    let dispatch = state.snapshot.captains.last_mut()
+        .and_then(|captain| captain.threads.last_mut())
+        .and_then(|thread| thread.live.dispatches.get_mut("dispatch-1"))
+        .expect("the settled fixture dispatch");
+    dispatch.branch = Some("feat/queue-retry".into());
+    if let Some(result) = &mut dispatch.result {
+        result.changed = vec![
+            "crates/monkey/src/diff.rs".into(),
+            "crates/monkey/src/theme.rs".into(),
+            "docs/diff-viewer.md".into(),
+        ];
+    }
+    dispatch
+}
+
+/// FIXTURE DATA: the changed-files reply for the diff fixture's branch.
+pub fn dispatch_files_fixture() -> crate::dispatch_diff::DispatchFiles {
+    use crate::dispatch_diff::{ChangeStatus, ChangedFile, DispatchFiles};
+    DispatchFiles {
+        dispatch: "dispatch-1".into(),
+        branch: "feat/queue-retry".into(),
+        base: "9d293ab4a3558e5a04a6865965064dc1e5e75bfe".into(),
+        changes: vec![
+            ChangedFile {
+                status: ChangeStatus::Modified,
+                path: "crates/monkey/src/diff.rs".into(),
+                from: None,
+            },
+            ChangedFile {
+                status: ChangeStatus::Modified,
+                path: "crates/monkey/src/theme.rs".into(),
+                from: None,
+            },
+            ChangedFile {
+                status: ChangeStatus::Added,
+                path: "docs/diff-viewer.md".into(),
+                from: None,
+            },
+        ],
+    }
+}
+
+/// FIXTURE DATA: the truncated branch's five changes, including a binary and a mode-only file.
+pub fn dispatch_files_truncated_fixture() -> crate::dispatch_diff::DispatchFiles {
+    let mut files = dispatch_files_fixture();
+    files.changes.push(crate::dispatch_diff::ChangedFile {
+        status: crate::dispatch_diff::ChangeStatus::Modified,
+        path: "assets/mark.png".into(),
+        from: None,
+    });
+    files.changes.push(crate::dispatch_diff::ChangedFile {
+        status: crate::dispatch_diff::ChangeStatus::Modified,
+        path: "scripts/deploy.sh".into(),
+        from: None,
+    });
+    files
+}
+
+/// FIXTURE DATA: the diff reply for the fixture's branch, cut at the wire limit when asked.
+pub fn dispatch_diff_fixture(truncated: bool) -> crate::dispatch_diff::DispatchDiff {
+    let text = if truncated {
+        format!("{DIFF_FIXTURE_PATCH}{DIFF_FIXTURE_EXTRA}")
+    } else {
+        DIFF_FIXTURE_PATCH.to_string()
+    };
+    crate::dispatch_diff::DispatchDiff {
+        dispatch: "dispatch-1".into(),
+        branch: "feat/queue-retry".into(),
+        base: "9d293ab4a3558e5a04a6865965064dc1e5e75bfe".into(),
+        text,
+        truncated,
+    }
+}
+
+/// FIXTURE DATA: the settled dispatch row with its changed list, pane closed (before opening).
+pub fn dispatch_changes_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state);
+}
+
+/// FIXTURE DATA: the changes pane open beside the conversation, unified view, all files.
+pub fn dispatch_diff_unified_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state);
+    state.open_dispatch_diff_fixture(
+        "dispatch-1",
+        dispatch_files_fixture(),
+        dispatch_diff_fixture(false),
+        None,
+    );
+}
+
+/// FIXTURE DATA: the changes pane open in side-by-side view with one file selected.
+pub fn dispatch_diff_side_by_side_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state);
+    state.open_dispatch_diff_fixture(
+        "dispatch-1",
+        dispatch_files_fixture(),
+        dispatch_diff_fixture(false),
+        Some("crates/monkey/src/diff.rs"),
+    );
+    if let Some(diff) = state.dispatch_diff.as_mut().and_then(|pane| pane.diff.as_mut()) {
+        diff.set_mode(crate::diff::DiffMode::SideBySide);
+    }
+}
+
+/// FIXTURE DATA: a branch whose diff the wire cut at 512 KiB, with binary and mode-only files.
+pub fn dispatch_diff_truncated_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state);
+    state.open_dispatch_diff_fixture(
+        "dispatch-1",
+        dispatch_files_truncated_fixture(),
+        dispatch_diff_fixture(true),
+        None,
+    );
+}
+
+/// FIXTURE DATA: a settled dispatch whose branch changed nothing.
+pub fn dispatch_diff_empty_fixture_scene(state: &mut State) {
+    let dispatch = dispatch_changes_dispatch(state);
+    if let Some(result) = &mut dispatch.result {
+        result.changed.clear();
+    }
+    let files = crate::dispatch_diff::DispatchFiles {
+        dispatch: "dispatch-1".into(),
+        branch: "feat/queue-retry".into(),
+        base: "9d293ab4a3558e5a04a6865965064dc1e5e75bfe".into(),
+        changes: Vec::new(),
+    };
+    let diff = crate::dispatch_diff::DispatchDiff {
+        dispatch: "dispatch-1".into(),
+        branch: "feat/queue-retry".into(),
+        base: "9d293ab4a3558e5a04a6865965064dc1e5e75bfe".into(),
+        text: String::new(),
+        truncated: false,
+    };
+    state.open_dispatch_diff_fixture("dispatch-1", files, diff, None);
+}
+
+/// FIXTURE DATA: a failed dispatch with no branch, showing the daemon's refusal verbatim.
+pub fn dispatch_diff_error_fixture_scene(state: &mut State) {
+    dispatch_scene(state, "failed", false);
+    state.fail_dispatch_diff_fixture(
+        "dispatch-1",
+        "dispatch dispatch-1 has no branch to read: it has not settled, or the engine recorded none"
+            .into(),
+    );
 }
 
 /// A daemon that is not a daemon: the fixture's data, and a send that only echoes.

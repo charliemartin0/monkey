@@ -860,8 +860,16 @@ fn title_bar(s: &State) -> El {
 fn page_with_sidebar(s: &State) -> El {
     let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
-    if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.snapshot.project.is_some() {
+    let diff_pane = matches!(s.page, Page::Home | Page::Thread) && s.dispatch_diff.is_some();
+    if matches!(s.page, Page::Home | Page::Thread)
+        && s.issues_open
+        && s.snapshot.project.is_some()
+        && !diff_pane
+    {
         main = main.child(issues_pane(s));
+    }
+    if diff_pane {
+        main = main.child(crate::dispatch_diff::pane(s));
     }
     main
 }
@@ -1873,7 +1881,9 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
             lead = lead.child(text(reason.clone()).key(format!("{key}-reason"))
                 .font(theme::SMALL).color(theme::muted()).w_full().wrap());
         }
-        return block.child(lead);
+        return block
+            .child(lead)
+            .child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
     }
     // A dispatch the window has no live work row for — a daemon that has not published
     // `works` yet — still shows what it is doing from the record's own progress.
@@ -1908,25 +1918,30 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
             );
         }
     }
-    let Some(result) = &dispatch.result else { return block.child(lead) };
+    let Some(result) = &dispatch.result else {
+        return block
+            .child(lead)
+            .child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
+    };
     lead = lead.child(text(result.summary.clone()).key(format!("{key}-summary"))
         .font(theme::BODY).color(theme::text()).w_full().wrap());
     block = block.child(lead);
     let paths_key = format!("{key}-paths");
     let paths_open = s.tool_expanded(&paths_key);
+    let mut changes = col().key(format!("{key}-changes-group")).w_full().gap(4.0);
     if !result.changed.is_empty() {
         let mut paths = col().key(format!("{key}-changed")).w_full().gap(2.0);
         for (index, path) in result.changed.iter().take(if paths_open { usize::MAX } else { 3 }).enumerate() {
-            let start = path.rfind('/').map_or(0, |index| index + 1);
-            paths = paths.child(rune::rich(path.clone(), vec![rune::Span::new(start, path.len()).color(theme::text())])
-                .key(format!("{key}-path-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            paths = paths.child(dispatch_change_path(&format!("{key}-path-{index}"), path, &dispatch.id));
         }
         if result.changed.len() > 3 {
             let label = if paths_open { "Show less".to_string() } else { format!("+{} more", result.changed.len() - 3) };
             paths = paths.child(quiet_action(&paths_key, &label));
         }
-        block = block.child(paths);
+        changes = changes.child(paths);
     }
+    changes = changes.child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
+    block = block.child(changes);
     if !result.findings.is_empty() {
         let mut findings = col().key(format!("{key}-findings")).w_full().gap(2.0);
         for (index, finding) in result.findings.iter().enumerate() {
@@ -1953,6 +1968,102 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         block = block.child(landing_group(key, &dispatch.id, &landing));
     }
     block
+}
+
+/// One changed path in a settled result: the same muted dir / cream file ink, now a quiet
+/// button that opens the dispatch's diff pane at that file.
+fn dispatch_change_path(key: &str, path: &str, id: &str) -> El {
+    let press_id = id.to_string();
+    let press_path = path.to_string();
+    let key_id = press_id.clone();
+    let key_path = press_path.clone();
+    let start = path.rfind('/').map_or(0, |index| index + 1);
+    row()
+        .key(key.to_string())
+        .w_full()
+        .shrink()
+        .role("button")
+        .label(format!("View changes in {path}"))
+        .help(format!("View changes in {path}"))
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .hover_fill(theme::hover())
+        .on_press(move |s: &mut State| {
+            s.open_dispatch_diff(&press_id, Some(&press_path));
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_dispatch_diff(&key_id, Some(&key_path));
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            rune::rich(
+                path.to_string(),
+                vec![rune::Span::new(start, path.len()).color(theme::text())],
+            )
+            .key(format!("{key}-label"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+        )
+}
+
+/// Open or close a dispatch's changes beside the conversation: one quiet text action, the
+/// same weight as the report and path disclosures.
+fn dispatch_changes_action(s: &State, key: &str, id: &str) -> El {
+    let open = s
+        .dispatch_diff
+        .as_ref()
+        .is_some_and(|pane| pane.dispatch == id);
+    let label = if open { "Hide changes" } else { "View changes" };
+    let press_id = id.to_string();
+    let key_id = press_id.clone();
+    row()
+        .key(key.to_string())
+        .shrink()
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .hover_fill(theme::hover())
+        .on_press(move |s: &mut State| toggle_dispatch_diff(s, &press_id))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                toggle_dispatch_diff(s, &key_id);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        )
+}
+
+fn toggle_dispatch_diff(s: &mut State, id: &str) {
+    if s.dispatch_diff
+        .as_ref()
+        .is_some_and(|pane| pane.dispatch == id)
+    {
+        s.close_dispatch_diff();
+    } else {
+        s.open_dispatch_diff(id, None);
+    }
 }
 
 /// Apply and Open draft, under the settled groups. Two quiet text actions, the same
@@ -2593,6 +2704,15 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
                 .pt(theme::ATTR_GAP)
                 .gap(theme::PART_GAP)
                 .children(rows),
+        );
+    }
+    if row.work.is_some() {
+        block = block.child(
+            col()
+                .key(format!("{base}-changes-row"))
+                .w_full()
+                .pt(theme::ATTR_GAP)
+                .child(dispatch_changes_action(s, &format!("{base}-changes"), id)),
         );
     }
     block
