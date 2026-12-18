@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::thread;
 
+use base64::Engine as _;
+
 use monkey_app::ports::{EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
     BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image, Live, ProjectStore, PullChecks,
@@ -200,7 +202,7 @@ impl Api {
             // --- home: the person's one read -----------------------------
             ("GET", ["home"]) => {
                 let home = use_cases::mission_home(self.store(), &self.live, &*self.clock)?;
-                let mut value = home_json(&home);
+                let mut value = home_json(&home, self.store.root());
                 value["changed"]["dispatches"] = json!(
                     home.changed
                         .dispatches
@@ -304,6 +306,28 @@ impl Api {
                     "diff": read.text,
                     "truncated": read.truncated,
                 })))
+            }
+            // The before/after evidence a settled dispatch carries: the list,
+            // one item (with base64 bytes for an image artifact), or the image
+            // itself. Paths stay inside this dispatch's evidence directory.
+            ("GET", ["dispatches", dispatch, "evidence"]) => {
+                let found = use_cases::dispatch(self.store(), dispatch)?;
+                Ok(Response::ok(&evidence_list_json(self.store.root(), &found)))
+            }
+            ("GET", ["dispatches", dispatch, "evidence", index]) => {
+                let found = use_cases::dispatch(self.store(), dispatch)?;
+                let index = evidence_index(index)?;
+                Ok(Response::ok(&evidence_item_json(
+                    self.store.root(),
+                    &found,
+                    index,
+                )?))
+            }
+            ("GET", ["dispatches", dispatch, "evidence", index, "raw"]) => {
+                let found = use_cases::dispatch(self.store(), dispatch)?;
+                let index = evidence_index(index)?;
+                let (bytes, content_type) = evidence_raw(self.store.root(), &found, index)?;
+                Ok(Response::bytes(200, bytes, content_type))
             }
 
             // --- bots -----------------------------------------------------
@@ -681,7 +705,13 @@ impl Api {
             ("POST", ["projects", id, "issues", issue, "status"]) => {
                 let status = field(&request.body, "status")?;
                 let status = IssueStatus::parse(&status)?;
-                let issue = use_cases::set_issue_status(self.store(), id, issue, status)?;
+                let issue = use_cases::set_issue_status(
+                    self.store(),
+                    &*self.clock,
+                    id,
+                    issue,
+                    status,
+                )?;
                 Ok(Response::ok(&one_issue_json(self.store(), &issue)?))
             }
             ("POST", ["projects", id, "issues", issue, "comments"]) => {
@@ -1051,7 +1081,7 @@ impl Api {
     }
 
     fn dispatch_json(&self, dispatch: &monkey_domain::Dispatch) -> Value {
-        let mut value = dispatch_json(dispatch);
+        let mut value = dispatch_json(dispatch, self.store.root());
         let progress = if dispatch.state().is_terminal() {
             None
         } else {
@@ -1371,10 +1401,161 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
     })
 }
 
+/// One piece of dispatch evidence on the wire: kind, label and size, with
+/// inline `content` or the state-relative `path` of the captured artifact.
+fn evidence_json(
+    state_root: &std::path::Path,
+    item: &monkey_domain::DispatchEvidence,
+) -> Value {
+    match item.content() {
+        monkey_domain::EvidenceContent::File(path) => {
+            let size = std::fs::metadata(state_root.join(path))
+                .ok()
+                .map(|meta| meta.len());
+            json!({
+                "kind": item.kind().as_str(),
+                "label": item.label(),
+                "size": size,
+                "path": path,
+            })
+        }
+        monkey_domain::EvidenceContent::Text(text) => json!({
+            "kind": item.kind().as_str(),
+            "label": item.label(),
+            "size": text.len(),
+            "content": text,
+        }),
+    }
+}
+
+fn evidence_list_json(state_root: &std::path::Path, dispatch: &monkey_domain::Dispatch) -> Value {
+    let evidence = dispatch
+        .result()
+        .map(|result| result.evidence())
+        .unwrap_or(&[]);
+    json!({
+        "dispatch": dispatch.id().as_str(),
+        "evidence": evidence
+            .iter()
+            .map(|item| evidence_json(state_root, item))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn evidence_index(segment: &str) -> Result<usize, UseCaseError> {
+    segment
+        .parse::<usize>()
+        .map_err(|_| invalid(format!("evidence index must be a number, not {segment:?}")))
+}
+
+fn evidence_item_json(
+    state_root: &std::path::Path,
+    dispatch: &monkey_domain::Dispatch,
+    index: usize,
+) -> Result<Value, UseCaseError> {
+    let evidence = dispatch
+        .result()
+        .map(|result| result.evidence())
+        .unwrap_or(&[]);
+    let item = evidence.get(index).ok_or_else(|| StoreError::NotFound {
+        kind: "evidence",
+        id: index.to_string(),
+    })?;
+    let mut value = evidence_json(state_root, item);
+    if let monkey_domain::EvidenceContent::File(path) = item.content() {
+        let (bytes, content_type) = read_evidence_file(state_root, dispatch.id().as_str(), path)?;
+        value["size"] = json!(bytes.len());
+        value["mime"] = json!(content_type);
+        value["content_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+    Ok(value)
+}
+
+fn evidence_raw(
+    state_root: &std::path::Path,
+    dispatch: &monkey_domain::Dispatch,
+    index: usize,
+) -> Result<(Vec<u8>, &'static str), UseCaseError> {
+    let evidence = dispatch
+        .result()
+        .map(|result| result.evidence())
+        .unwrap_or(&[]);
+    let item = evidence.get(index).ok_or_else(|| StoreError::NotFound {
+        kind: "evidence",
+        id: index.to_string(),
+    })?;
+    match item.content() {
+        monkey_domain::EvidenceContent::File(path) => {
+            read_evidence_file(state_root, dispatch.id().as_str(), path)
+        }
+        monkey_domain::EvidenceContent::Text(_) => Err(invalid(format!(
+            "evidence {index} is inline text, not a file artifact"
+        ))),
+    }
+}
+
+fn read_evidence_file(
+    state_root: &std::path::Path,
+    dispatch_id: &str,
+    path: &str,
+) -> Result<(Vec<u8>, &'static str), UseCaseError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(invalid(
+            "evidence path must stay inside the dispatch's evidence directory",
+        ));
+    }
+    let evidence_dir = state_root.join("dispatches").join(dispatch_id).join("evidence");
+    let candidate = state_root.join(path);
+    if !candidate.starts_with(&evidence_dir) {
+        return Err(invalid(
+            "evidence path must stay inside the dispatch's evidence directory",
+        ));
+    }
+    let not_found = || StoreError::NotFound {
+        kind: "evidence",
+        id: path.to_string(),
+    };
+    let resolved = candidate.canonicalize().map_err(|_| not_found())?;
+    let root = evidence_dir.canonicalize().map_err(|_| not_found())?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(invalid(
+            "evidence path must stay inside the dispatch's evidence directory",
+        ));
+    }
+    let bytes = std::fs::read(&resolved).map_err(|_| not_found())?;
+    if bytes.len() as u64 > crate::evidence::MAX_FILE_BYTES {
+        return Err(invalid(
+            "evidence artifact is over the per-file evidence cap",
+        ));
+    }
+    Ok((bytes, evidence_content_type(path)))
+}
+
+fn evidence_content_type(path: &str) -> &'static str {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
 /// One dispatch on the wire: its state, one line of what it did, and the typed
 /// result in full. `artifact` is where the engine wrote the agent's own report;
 /// `result.report` is the path the agent named inside its worktree.
-fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
+fn dispatch_json(dispatch: &monkey_domain::Dispatch, state_root: &std::path::Path) -> Value {
     json!({
         "id": dispatch.id().as_str(),
         "bot": dispatch.bot().as_str(),
@@ -1391,6 +1572,7 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
             "findings": result.findings(),
             "questions": result.questions(),
             "report": result.report(),
+            "evidence": result.evidence().iter().map(|item| evidence_json(state_root, item)).collect::<Vec<_>>(),
         })),
         "branch": dispatch.branch(),
         "artifact": dispatch.artifact(),
@@ -1407,8 +1589,24 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch) -> Value {
     })
 }
 
+/// One recently completed issue on home. `completed_at` is omitted for legacy
+/// Done issues that never had a completion time.
+fn recently_completed_json(issue: &Issue) -> Value {
+    let mut value = json!({
+        "id": issue.id().as_str(),
+        "title": issue.title(),
+        "status": issue.status().as_str(),
+        "assignee": issue.assignee().map(|id| id.as_str()),
+        "pull_request": issue.pull_request(),
+    });
+    if let Some(at) = issue.completed_at() {
+        value["completed_at"] = json!(stamp_to_string(at));
+    }
+    value
+}
+
 /// Home: the three bands, as the window draws them.
-fn home_json(home: &use_cases::Home) -> Value {
+fn home_json(home: &use_cases::Home, state_root: &std::path::Path) -> Value {
     json!({
         "projects": home.projects.iter().map(|project| json!({
             "id": project.project.id().as_str(),
@@ -1422,6 +1620,11 @@ fn home_json(home: &use_cases::Home) -> Value {
                 "dispatch_running": row.dispatch_running,
                 "pull_request": row.issue.pull_request(),
             })).collect::<Vec<_>>(),
+            "recently_completed": project
+                .recently_completed
+                .iter()
+                .map(recently_completed_json)
+                .collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "suggestions": home.suggestions.iter().map(|suggestion| json!({
             "kind": suggestion.kind,
@@ -1462,7 +1665,7 @@ fn home_json(home: &use_cases::Home) -> Value {
                 .changed
                 .dispatches
                 .iter()
-                .map(dispatch_json)
+                .map(|dispatch| dispatch_json(dispatch, state_root))
                 .collect::<Vec<_>>(),
             "plans": home
                 .changed

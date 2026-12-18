@@ -283,6 +283,23 @@ fn get(api: &Api, path: &str) -> Value {
     value
 }
 
+/// Polls the child's own ask list until its ask is open.
+fn until_project_asks(api: &Api, project: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, value) = call(api, "GET", &format!("/projects/{project}/asks"), "");
+        assert_eq!(status, 200, "{value}");
+        if value["open"] == 1 {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the project's ask list never opened an ask: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Polls home until `done` holds, so a test never races the turn it started.
 fn until(api: &Api, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -434,7 +451,10 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
     let tmp = TempDir::new().unwrap();
     let fixture = fixture(&tmp);
 
-    // The turn asks mid-way, as a real engine does; answer it in place.
+    // The turn asks mid-way, as a real engine does. Contract update
+    // (2026-12-18): an ask filed in a child bot's conversation is addressed to
+    // its parent, so it stays out of Home's person-facing list; the child's own
+    // ask still lives in its thread and can be answered there.
     let api = Arc::clone(&fixture.api);
     let project = fixture.project.clone();
     let thread = fixture.thread.clone();
@@ -445,14 +465,19 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
             body: json!({ "text": "hello" }).to_string(),
         })
     });
-    let home = until(&fixture.api, |home| {
-        !home["needs"]["asks"].as_array().unwrap().is_empty()
-    });
-    let ask = home["needs"]["asks"][0]["id"].as_str().unwrap().to_string();
+    let listed = until_project_asks(&fixture.api, &fixture.project);
+    assert!(
+        get(&fixture.api, "/home")["needs"]["asks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a child conversation ask does not surface to the person before its parent tries"
+    );
+    let ask = listed["asks"][0]["id"].as_str().unwrap().to_string();
     let (status, _) = call(
         &fixture.api,
         "POST",
-        &format!("/asks/{ask}/answer"),
+        &format!("/projects/{}/asks/{ask}/answer", fixture.project),
         &json!({ "answer": "main" }).to_string(),
     );
     assert_eq!(status, 200);
@@ -537,4 +562,108 @@ fn home_never_says_nothing_changed_over_a_changed_band_with_rows() {
     assert!(line.contains("1 dispatch"), "{line}");
     assert!(!line.contains("plan"), "{line}");
     assert_eq!(home["changed"]["plans"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn home_carries_recently_completed_with_its_exact_shape() {
+    use monkey_domain::{Issue, IssueStatus, Timestamp};
+
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let store = &*f.api.store;
+    let project = Id::parse(&f.project).unwrap();
+    let bot = Id::parse(&f.bot).unwrap();
+
+    let mut newer = Issue::new(
+        Id::parse("done-newer").unwrap(),
+        bot.clone(),
+        "Newest done",
+        "",
+    )
+    .unwrap();
+    newer.assign(bot.clone());
+    newer
+        .link_pull_request("https://github.com/example/repo/pull/42")
+        .unwrap();
+    newer.set_status(IssueStatus::Done, Timestamp::from_millis(1_700_000_060_000));
+    store.save_issue(&project, &newer).unwrap();
+
+    let mut older = Issue::new(
+        Id::parse("done-older").unwrap(),
+        bot.clone(),
+        "Older done",
+        "",
+    )
+    .unwrap();
+    older.set_status(IssueStatus::Done, Timestamp::from_millis(1_700_000_000_000));
+    store.save_issue(&project, &older).unwrap();
+
+    let legacy = Issue::restore(
+        Id::parse("done-legacy").unwrap(),
+        bot.clone(),
+        "Legacy done",
+        IssueStatus::Done,
+        "",
+    )
+    .unwrap();
+    store.save_issue(&project, &legacy).unwrap();
+
+    let mut canceled = Issue::new(
+        Id::parse("canceled").unwrap(),
+        bot.clone(),
+        "Dropped",
+        "",
+    )
+    .unwrap();
+    canceled.set_status(IssueStatus::Canceled, Timestamp::from_millis(1_700_000_100_000));
+    store.save_issue(&project, &canceled).unwrap();
+
+    let open = Issue::new(Id::parse("still-open").unwrap(), bot.clone(), "Still open", "").unwrap();
+    store.save_issue(&project, &open).unwrap();
+
+    let home = get(&f.api, "/home");
+    let row = &home["projects"][0];
+
+    // The contract is additive: projects[].issues[] stays open-only and reads
+    // exactly as before, and recently_completed is a new sibling key whose
+    // legacy rows omit completed_at.
+    assert_eq!(row["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(row["issues"][0]["id"], "still-open");
+    assert_eq!(
+        row["recently_completed"],
+        json!([
+            {
+                "id": "done-newer",
+                "title": "Newest done",
+                "status": "done",
+                "assignee": f.bot,
+                "pull_request": "https://github.com/example/repo/pull/42",
+                "completed_at": "2023-11-14T22:14:20.000Z"
+            },
+            {
+                "id": "done-older",
+                "title": "Older done",
+                "status": "done",
+                "assignee": Value::Null,
+                "pull_request": Value::Null,
+                "completed_at": "2023-11-14T22:13:20.000Z"
+            },
+            {
+                "id": "done-legacy",
+                "title": "Legacy done",
+                "status": "done",
+                "assignee": Value::Null,
+                "pull_request": Value::Null
+            }
+        ]),
+        "recently_completed is newest-completed first, excludes Canceled and open issues, and omits completed_at on legacy rows"
+    );
+    assert!(
+        row["recently_completed"][2]
+            .as_object()
+            .unwrap()
+            .get("completed_at")
+            .is_none(),
+        "a legacy Done issue omits completed_at rather than sending null"
+    );
 }

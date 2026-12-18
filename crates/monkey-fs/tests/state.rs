@@ -737,6 +737,7 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
 
     use_cases::set_issue_status(
         &store,
+        &FixedClock,
         made.project.as_str(),
         issue.id().as_str(),
         IssueStatus::InProgress,
@@ -750,6 +751,54 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
     assert_eq!(issues[0].title(), "Draw the parts");
     assert_eq!(issues[0].body(), "A table, a graph.");
     assert_eq!(issues[0].status(), IssueStatus::InProgress);
+}
+
+#[test]
+fn a_completed_issue_round_trips_its_completion_time_and_legacy_files_still_load() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let store = FsStore::open(&state).unwrap();
+    let made = created(&store, &tmp, "demo");
+
+    let issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        made.project.as_str(),
+        made.bot.as_str(),
+        "Draw the parts",
+        "",
+    )
+    .unwrap();
+    use_cases::set_issue_status(
+        &store,
+        &FixedClock,
+        made.project.as_str(),
+        issue.id().as_str(),
+        IssueStatus::Done,
+    )
+    .unwrap();
+
+    let dir = state
+        .join("projects")
+        .join(made.project.as_str())
+        .join("issues");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("legacy-done.toml"),
+        "id = \"legacy-done\"\ntitle = \"Legacy done\"\nstatus = \"done\"\nbody = \"\"\n",
+    )
+    .unwrap();
+    let written = fs::read_to_string(dir.join(format!("{}.toml", issue.id()))).unwrap();
+    assert!(written.contains("completed_at"), "the time is stored: {written}");
+    drop(store);
+
+    let reopened = FsStore::open(&state).unwrap();
+    let stored = use_cases::issue(&reopened, made.project.as_str(), issue.id().as_str()).unwrap();
+    assert_eq!(stored.status(), IssueStatus::Done);
+    assert_eq!(stored.completed_at(), Some(FixedClock.now()));
+    let legacy = use_cases::issue(&reopened, made.project.as_str(), "legacy-done").unwrap();
+    assert_eq!(legacy.status(), IssueStatus::Done);
+    assert_eq!(legacy.completed_at(), None, "an old file loads without a time");
 }
 
 #[test]
@@ -1253,6 +1302,10 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
     assert_eq!(result.findings(), ["monkey-domain has no serde"]);
     assert_eq!(result.questions(), ["Where should the report live?"]);
     assert_eq!(result.report(), Some("reports/crates.md"));
+    assert!(
+        result.evidence().is_empty(),
+        "an old dispatch file without evidence loads unchanged"
+    );
     assert_eq!(stored.branch(), Some("omp/task/dispatch-1"));
     assert!(!stored.applied(), "an old file has not been applied");
     assert_eq!(stored.pull(), None);
@@ -1291,6 +1344,112 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
     );
     assert_eq!(again.pull().unwrap().url(), "https://github.com/example/repo/pull/7");
     assert_eq!(again.pull().unwrap().number(), 7);
+}
+
+#[test]
+fn a_dispatch_round_trips_its_evidence_and_an_old_file_has_none() {
+    use monkey_domain::{DispatchEvidence, EvidenceContent, EvidenceKind};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let made = {
+        let store = FsStore::open(&root).unwrap();
+        created(&store, &tmp, "evidence")
+    };
+    let id = Id::parse("01m9tevidence000000000001").unwrap();
+    let image = DispatchEvidence::file(
+        EvidenceKind::ImageBefore,
+        "Before",
+        format!("dispatches/{id}/evidence/monkey-evidence/before.png"),
+    )
+    .unwrap();
+    let diagram = DispatchEvidence::text(
+        EvidenceKind::DiagramAfter,
+        "After",
+        "flowchart LR\n  a --> b",
+    )
+    .unwrap();
+    let note = DispatchEvidence::text(
+        EvidenceKind::Note,
+        "After screenshot",
+        "missing: monkey-evidence/after.png was not found",
+    )
+    .unwrap();
+    {
+        let store = FsStore::open(&root).unwrap();
+        let mut dispatch = Dispatch::start(
+            id.clone(),
+            made.bot.clone(),
+            None,
+            Some(made.project.clone()),
+            "change the flow",
+            Timestamp::from_millis(1_700_000_000_000),
+        )
+        .unwrap();
+        dispatch
+            .begin(DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap())
+            .unwrap();
+        dispatch
+            .settle(
+                DispatchResult::new("did it", vec![], vec![], vec![], None)
+                    .unwrap()
+                    .with_evidence(vec![image.clone(), diagram.clone(), note.clone()]),
+                None,
+                Some("omp/task/d1".to_string()),
+                None,
+            )
+            .unwrap();
+        store.save_dispatch(&dispatch).unwrap();
+    }
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.dispatch(&id).unwrap();
+    let result = stored.result().unwrap();
+    assert_eq!(result.evidence(), [image.clone(), diagram.clone(), note.clone()]);
+    assert_eq!(
+        result.evidence()[0].content(),
+        &EvidenceContent::File(format!(
+            "dispatches/{id}/evidence/monkey-evidence/before.png"
+        ))
+    );
+    let text = fs::read_to_string(reopened.root().join("dispatches").join(format!("{id}.toml")))
+        .unwrap();
+    assert!(text.contains("kind = \"image_before\""), "{text}");
+    assert!(text.contains("kind = \"diagram_after\""), "{text}");
+
+    // A result with no evidence writes no evidence key; an old file like it
+    // loads with an empty list.
+    let old_id = Id::parse("01m9tevidence000000000002").unwrap();
+    {
+        let store = FsStore::open(&root).unwrap();
+        let mut dispatch = Dispatch::start(
+            old_id.clone(),
+            made.bot.clone(),
+            None,
+            Some(made.project.clone()),
+            "old work",
+            Timestamp::from_millis(1_700_000_000_000),
+        )
+        .unwrap();
+        dispatch
+            .begin(DispatchEngine::new("5f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d22").unwrap())
+            .unwrap();
+        dispatch
+            .settle(
+                DispatchResult::new("old", vec![], vec![], vec![], None).unwrap(),
+                None,
+                Some("omp/task/d2".to_string()),
+                None,
+            )
+            .unwrap();
+        store.save_dispatch(&dispatch).unwrap();
+    }
+    let old_text =
+        fs::read_to_string(reopened.root().join("dispatches").join(format!("{old_id}.toml")))
+            .unwrap();
+    assert!(!old_text.contains("[result.evidence]"), "{old_text}");
+    assert!(!old_text.contains("kind ="), "{old_text}");
+    let old = FsStore::open(&root).unwrap().dispatch(&old_id).unwrap();
+    assert!(old.result().unwrap().evidence().is_empty());
 }
 
 #[test]

@@ -284,6 +284,20 @@ pub struct DispatchResultDto {
     pub questions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<DispatchEvidenceDto>,
+}
+
+/// One piece of evidence on disk: its kind, label, and either a state-relative
+/// file path or inline text.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchEvidenceDto {
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 impl DispatchResultDto {
@@ -294,10 +308,62 @@ impl DispatchResultDto {
             findings: result.findings().to_vec(),
             questions: result.questions().to_vec(),
             report: result.report().map(str::to_string),
+            evidence: result
+                .evidence()
+                .iter()
+                .map(|item| {
+                    let (path, content) = match item.content() {
+                        monkey_domain::EvidenceContent::File(path) => (Some(path.clone()), None),
+                        monkey_domain::EvidenceContent::Text(text) => (None, Some(text.clone())),
+                    };
+                    DispatchEvidenceDto {
+                        kind: item.kind().as_str().to_string(),
+                        label: item.label().to_string(),
+                        path,
+                        content,
+                    }
+                })
+                .collect(),
         }
     }
 
     pub fn to_domain(&self) -> Result<monkey_domain::DispatchResult, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "dispatch",
+            why: error.to_string(),
+        };
+        let evidence = self
+            .evidence
+            .iter()
+            .map(|item| {
+                let kind = monkey_domain::EvidenceKind::parse(&item.kind).ok_or_else(|| {
+                    StoreError::Invalid {
+                        what: "dispatch",
+                        why: format!("unknown evidence kind {:?}", item.kind),
+                    }
+                })?;
+                match (kind.is_image(), item.path.as_ref(), item.content.as_ref()) {
+                    (true, Some(path), None) => {
+                        monkey_domain::DispatchEvidence::file(kind, item.label.clone(), path.clone())
+                    }
+                    (false, None, Some(content)) => monkey_domain::DispatchEvidence::text(
+                        kind,
+                        item.label.clone(),
+                        content.clone(),
+                    ),
+                    _ => {
+                        return Err(StoreError::Invalid {
+                            what: "dispatch",
+                            why: format!(
+                                "{} evidence needs exactly one of path or content",
+                                kind.as_str()
+                            ),
+                        });
+                    }
+                }
+                .map_err(invalid)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         monkey_domain::DispatchResult::new(
             self.summary.clone(),
             self.changed.clone(),
@@ -305,10 +371,8 @@ impl DispatchResultDto {
             self.questions.clone(),
             self.report.clone(),
         )
-        .map_err(|error| StoreError::Invalid {
-            what: "dispatch",
-            why: error.to_string(),
-        })
+        .map(|result| result.with_evidence(evidence))
+        .map_err(invalid)
     }
 }
 
@@ -710,6 +774,10 @@ pub struct IssueDto {
     /// stored on the dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
+    /// When the issue moved to Done. Absent on legacy files and on issues that
+    /// did not complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<IssueCommentDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -728,6 +796,7 @@ impl IssueDto {
             external: issue.external().map(str::to_string),
             external_ticket: None,
             pull_request: issue.pull_request().map(str::to_string),
+            completed_at: issue.completed_at().map(stamp_to_string),
             comments: issue
                 .comments()
                 .iter()
@@ -770,6 +839,13 @@ impl IssueDto {
         }
         if let Some(url) = &self.pull_request {
             issue.link_pull_request(url).map_err(invalid)?;
+        }
+        if let Some(at) = &self.completed_at {
+            let at = stamp_from_string(at).ok_or_else(|| StoreError::Invalid {
+                what: "issue",
+                why: format!("unknown completion time {at:?}"),
+            })?;
+            issue = issue.with_completed_at(Some(at));
         }
         for comment in &self.comments {
             let at = stamp_from_string(&comment.at).ok_or_else(|| StoreError::Invalid {

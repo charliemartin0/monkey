@@ -466,24 +466,44 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
     assert_eq!(delivered["thread"], thread.as_str());
     let live = get(&api, &format!("{path}/live")).1;
     assert!(live["dispatches"].as_array().unwrap().iter().any(|d| d["id"] == id && d["result"]["summary"] == "done"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    // Contract update (2026-12-17): a child's dispatch questions now surface as
-    // asks in the root conversation, so the person's needs stay on the root bot.
-    // The executing bot's own transcript still keeps the journal and typed result.
-    loop {
-        let asks = use_cases::open_asks(&*api.store).unwrap();
-        if let Some(ask) = asks
-            .iter()
-            .find(|ask| ask.bot == *root.id() && ask.ask.title() == "Which option?")
-        {
-            let detail = ask.ask.detail().unwrap_or_default();
-            assert!(detail.contains(&format!("Dispatch: {id}")), "{detail}");
-            assert!(detail.contains(&format!("Bot: {}", fixture.bot)), "{detail}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "dispatch question did not become a root ask");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Contract update (2026-12-18): a child's dispatch question now goes to its
+    // parent first as a durable child question; it surfaces to the person as a
+    // root ask only when the parent cannot answer it. The executing bot's own
+    // transcript still keeps the journal and typed result.
+    assert!(
+        use_cases::open_asks(&*api.store).unwrap().is_empty(),
+        "a child question does not surface to the person before the parent tries"
+    );
+    let questions = use_cases::pending_child_questions(&*api.store).unwrap();
+    let question = questions
+        .iter()
+        .find(|question| question.question == "Which option?")
+        .expect("the settled result's question is a child question for the parent");
+    assert_eq!(question.parent_bot, *root.id());
+    assert_eq!(question.dispatch.as_ref(), Some(&monkey_domain::Id::parse(id.as_str()).unwrap()));
+    let outcome = use_cases::answer_child_question(
+        &*api.store,
+        &QuietEngine,
+        &SystemClock,
+        None,
+        None,
+        question,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, use_cases::ParentAnswer::Escalated { .. }),
+        "a parent turn that cannot open escalates: {outcome:?}"
+    );
+    let asks = use_cases::open_asks(&*api.store).unwrap();
+    let ask = asks
+        .iter()
+        .find(|ask| ask.bot == *root.id() && ask.ask.title() == "Which option?")
+        .expect("the escalation ask is in the root conversation");
+    let detail = ask.ask.detail().unwrap_or_default();
+    assert!(detail.contains(&format!("Dispatch: {id}")), "{detail}");
+    assert!(detail.contains(&format!("Bot: {}", fixture.bot)), "{detail}");
+    assert!(detail.contains("Parent attempt:"), "{detail}");
     let child_named = api
         .store
         .threads()
@@ -666,6 +686,121 @@ fn root_turn_proposals_are_decided_through_their_asks() {
             .filter(|p| p.state().as_str() == "accepted")
             .count(),
         2
+    );
+}
+
+#[test]
+fn dispatch_evidence_is_captured_served_and_readable() {
+    use base64::Engine as _;
+    use monkey_domain::{DispatchEvidence, EvidenceKind};
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let project_dir = tmp.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(project_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "evidence@example.com"]);
+    git(&["config", "user.name", "evidence test"]);
+    fs::write(project_dir.join(".gitignore"), "state/\n").unwrap();
+    fs::create_dir_all(project_dir.join("monkey-evidence")).unwrap();
+    let bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
+    fs::write(project_dir.join("monkey-evidence/before.png"), &bytes).unwrap();
+    git(&["add", ".gitignore", "monkey-evidence/before.png"]);
+    git(&["commit", "-m", "evidence"]);
+    git(&["branch", "evidence-branch"]);
+
+    let dispatch = filed(&fixture.api, &fixture, "make the change");
+    let id = dispatch["id"].as_str().unwrap().to_string();
+    let result = DispatchResult::new("Updated the view", vec![], vec![], vec![], None)
+        .unwrap()
+        .with_evidence(vec![
+            DispatchEvidence::file(
+                EvidenceKind::ImageBefore,
+                "Before",
+                "monkey-evidence/before.png",
+            )
+            .unwrap(),
+            DispatchEvidence::text(
+                EvidenceKind::DiagramAfter,
+                "After",
+                "flowchart LR\n  a --> b",
+            )
+            .unwrap(),
+            DispatchEvidence::text(EvidenceKind::ProofAfter, "After proof", "input -> ok")
+                .unwrap(),
+        ]);
+    fixture.dispatcher.event(DispatchEvent::Settled {
+        result,
+        branch: Some("evidence-branch".to_string()),
+        artifact: None,
+        cost: None,
+    });
+    let settled = until_dispatch(&fixture.api, &id, |d| d["state"] == "settled");
+    let evidence = settled["result"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 3, "{settled}");
+    assert_eq!(evidence[0]["kind"], "image_before");
+    assert_eq!(evidence[0]["label"], "Before");
+    assert_eq!(
+        evidence[0]["path"],
+        format!("dispatches/{id}/evidence/monkey-evidence/before.png")
+    );
+    assert_eq!(evidence[0]["size"], json!(bytes.len()));
+    assert!(evidence[0].get("content").is_none(), "{settled}");
+    assert_eq!(evidence[1]["kind"], "diagram_after");
+    assert_eq!(evidence[1]["content"], "flowchart LR\n  a --> b");
+    assert_eq!(evidence[1]["size"], json!("flowchart LR\n  a --> b".len()));
+    assert!(evidence[1].get("path").is_none(), "{settled}");
+    assert_eq!(evidence[2]["kind"], "proof_after");
+
+    let (status, list) = get(&fixture.api, &format!("/dispatches/{id}/evidence"));
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["dispatch"], id.as_str());
+    assert_eq!(list["evidence"].as_array().unwrap().len(), 3);
+
+    let (status, item) = get(&fixture.api, &format!("/dispatches/{id}/evidence/0"));
+    assert_eq!(status, 200, "{item}");
+    assert_eq!(item["mime"], "image/png");
+    assert_eq!(
+        item["content_base64"],
+        json!(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    );
+    let (status, inline) = get(&fixture.api, &format!("/dispatches/{id}/evidence/1"));
+    assert_eq!(status, 200, "{inline}");
+    assert_eq!(inline["content"], "flowchart LR\n  a --> b");
+
+    let raw = fixture.api.handle(&Request {
+        method: "GET".to_string(),
+        path: format!("/dispatches/{id}/evidence/0/raw"),
+        body: String::new(),
+    });
+    assert_eq!(raw.status, 200);
+    assert_eq!(raw.content_type, "image/png");
+    assert_eq!(raw.body, bytes);
+
+    let (status, _) = get(&fixture.api, &format!("/dispatches/{id}/evidence/nope"));
+    assert_eq!(status, 400);
+    let traversal = fixture.api.handle(&Request {
+        method: "GET".to_string(),
+        path: format!("/dispatches/{id}/evidence/../../etc/passwd"),
+        body: String::new(),
+    });
+    assert!(
+        traversal.status == 404 || traversal.status == 400,
+        "traversal refused: {}",
+        traversal.status
     );
 }
 

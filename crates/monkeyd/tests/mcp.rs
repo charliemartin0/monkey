@@ -215,6 +215,10 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     let listed = mcp.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert!(tools.len() >= 30, "the tool table is thin: {}", tools.len());
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "dispatches_evidence"),
+        "the evidence tool is listed"
+    );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
@@ -363,6 +367,51 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         "retry backoff is unbounded"
     );
     assert!(settled["result"]["questions"].as_array().unwrap().is_empty());
+    let evidence = settled["result"]["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 3, "{settled}");
+    assert_eq!(evidence[0]["kind"], "note");
+    assert_eq!(evidence[0]["label"], "Before screenshot");
+    assert!(
+        evidence[0]["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("missing:")),
+        "{settled}"
+    );
+    assert!(evidence[0]["size"].as_u64().is_some(), "{settled}");
+    assert_eq!(evidence[1]["kind"], "diagram_before");
+    assert_eq!(evidence[1]["content"], "flowchart LR\n  a --> b");
+    assert_eq!(evidence[2]["kind"], "proof_after");
+    assert_eq!(evidence[2]["content"], "input -> ok");
+
+    let listed_evidence =
+        mcp.call("dispatches_evidence", json!({ "dispatch": dispatch_id }));
+    assert_eq!(listed_evidence["dispatch"], dispatch_id.as_str());
+    assert_eq!(
+        listed_evidence["evidence"].as_array().unwrap().len(),
+        3,
+        "{listed_evidence}"
+    );
+    let read_evidence =
+        mcp.call("dispatches_evidence", json!({ "dispatch": dispatch_id, "index": 1 }));
+    assert_eq!(read_evidence["kind"], "diagram_before");
+    assert_eq!(read_evidence["content"], "flowchart LR\n  a --> b");
+    let read_note =
+        mcp.call("dispatches_evidence", json!({ "dispatch": dispatch_id, "index": 0 }));
+    assert_eq!(read_note["kind"], "note");
+    assert!(
+        read_note["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("missing:")),
+        "{read_note}"
+    );
+    let traversal = mcp.request(
+        "tools/call",
+        json!({
+            "name": "dispatches_evidence",
+            "arguments": { "dispatch": dispatch_id, "path": "../secret" }
+        }),
+    );
+    assert_eq!(traversal["error"]["code"], -32602, "{traversal}");
     assert_eq!(
         settled["branch"],
         json!(format!("omp/task/{dispatch_id}")),

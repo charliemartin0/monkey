@@ -22,11 +22,23 @@ use monkey_app::{
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
     EngineError, EngineEvent, EngineKind, EngineStatus,
 };
-use monkey_domain::{DispatchResult, Issue};
+use monkey_domain::{DispatchEvidence, DispatchResult, EvidenceKind, Issue};
 use serde_json::Value;
 
 use crate::stream::Projection;
 use crate::{GrokConfig, GrokEngine, base_args, curated_env, drain, grouped, kill_tree, prompt_file};
+
+/// How the child ships evidence, per work type. Absent evidence is not an error.
+const EVIDENCE_GUIDE: &str = "\
+# Evidence (when it applies)\n\
+Add evidence to the result's `evidence` list when the work calls for it; omit it otherwise. \
+Absent evidence is not an error.\n\
+- Visual/frontend change: write before and after PNGs under `monkey-evidence/` in your worktree \
+and list `image_before` and `image_after` items with their relative `path` and a short `label`.\n\
+- Backend/architecture change: list `diagram_before` and `diagram_after` items with inline \
+mermaid `content` and a short `label`.\n\
+- Bug fix: list `proof_before` (the failing input and what it did) and `proof_after` (the same \
+input and what it does now) items with inline `content` and a short `label`.";
 
 const DISPATCH_SYSTEM: &str = "\
 You are monkeyd's dispatch worker. You run headless in an isolated git worktree. No one is \
@@ -142,9 +154,11 @@ fn dispatch_prompt(request: &DispatchRequest<'_>, issue: Option<&Issue>) -> Stri
          Finish with a single JSON object matching the output schema and nothing after it: \
          `summary` (what you did and found), `changed` (files you changed), `findings` \
          (what the person needs to know), `questions` (what only a person can decide; empty \
-         when there is none), and `report` (the path of a report you wrote, if any). \
-         Monkey also derives changed files from git and saves your final message as a report.",
-        request.dispatch.assignment()
+         when there is none), `report` (the path of a report you wrote, if any), and optional \
+         `evidence` (see below). \
+         Monkey also derives changed files from git and saves your final message as a report.\n\n{}",
+        request.dispatch.assignment(),
+        EVIDENCE_GUIDE
     ));
     prompt
 }
@@ -584,7 +598,7 @@ fn finalize(paths: &Paths, info: &crate::stream::ResultInfo) -> Result<Outcome, 
     changed.dedup();
 
     let typed = parse_terminal(&info.text);
-    let (summary, findings, questions, report) = match typed {
+    let (summary, findings, questions, report, evidence) = match typed {
         Some(object) => {
             let summary = object
                 .get("summary")
@@ -602,17 +616,19 @@ fn finalize(paths: &Paths, info: &crate::stream::ResultInfo) -> Result<Outcome, 
                     .map(str::trim)
                     .filter(|report| !report.is_empty())
                     .map(str::to_string),
+                parse_evidence(&object)?,
             )
         }
         None => {
             let summary = summary_from_text(&info.text).ok_or_else(|| {
                 "Grok Build finished without a result object or a final summary".to_string()
             })?;
-            (summary, Vec::new(), Vec::new(), None)
+            (summary, Vec::new(), Vec::new(), None, Vec::new())
         }
     };
     let report = report.or_else(|| Some(artifact.clone()));
     let result = DispatchResult::new(summary, changed, findings, questions, report)
+        .map(|result| result.with_evidence(evidence))
         .map_err(|error| error.to_string())?;
     Ok(Outcome {
         result,
@@ -713,6 +729,64 @@ fn has_summary(value: &Value) -> bool {
             .get("summary")
             .and_then(Value::as_str)
             .is_some_and(|summary| !summary.trim().is_empty())
+}
+
+fn parse_evidence(data: &Value) -> Result<Vec<DispatchEvidence>, String> {
+    let Some(rows) = data.get("evidence") else {
+        return Ok(Vec::new());
+    };
+    if rows.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| "`evidence` must be a list".to_string())?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        let kind_name = row
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "an evidence item needs a kind".to_string())?;
+        let kind = EvidenceKind::parse(kind_name)
+            .filter(|kind| *kind != EvidenceKind::Note)
+            .ok_or_else(|| format!("unknown evidence kind {kind_name:?}"))?;
+        let label = row
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        if kind.is_image() {
+            let path = row
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{} evidence needs a path", kind.as_str()))?;
+            let label = label.map(str::to_string).unwrap_or_else(|| {
+                path.rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(kind.as_str())
+                    .to_string()
+            });
+            evidence.push(
+                DispatchEvidence::file(kind, label, path).map_err(|error| error.to_string())?,
+            );
+        } else {
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{} evidence needs inline content", kind.as_str()))?;
+            if content.trim().is_empty() {
+                continue;
+            }
+            let label = label
+                .map(str::to_string)
+                .unwrap_or_else(|| kind.as_str().to_string());
+            evidence.push(
+                DispatchEvidence::text(kind, label, content).map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    Ok(evidence)
 }
 
 fn string_array(value: &Value, field: &str) -> Vec<String> {

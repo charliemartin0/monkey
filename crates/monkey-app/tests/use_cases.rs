@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
-    BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineError, EngineEvent, GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore,
-    Prompt, Root, RosterThread, Session, SessionRequest, ThreadRef, Tunables,
+    AskDraft, AskKind, BotRules, CatchUp, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
+    Dispatcher, Engine, EngineError, EngineEvent, GeneratedImage, Image, ImageError, Model,
+    ModelError, ProjectStore, Prompt, Root, RosterThread, Session, SessionRequest, ThreadRef,
+    Tunables,
 };
 use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
 use monkey_domain::Ask;
@@ -960,6 +961,7 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
 
     let moved = use_cases::set_issue_status(
         &store,
+        &FixedClock,
         &id,
         issue.id().as_str(),
         IssueStatus::Done,
@@ -967,8 +969,90 @@ fn an_issue_is_created_in_todo_and_moves_to_done() {
     .unwrap();
     assert_eq!(moved.status(), IssueStatus::Done);
     assert_eq!(
+        moved.completed_at(),
+        Some(FixedClock.now()),
+        "Done stamps the completion time from the injected clock"
+    );
+    assert_eq!(
         use_cases::issue(&store, &id, issue.id().as_str()).unwrap().status(),
         IssueStatus::Done
+    );
+    let reopened = use_cases::issue(&store, &id, issue.id().as_str()).unwrap();
+    assert_eq!(reopened.completed_at(), Some(FixedClock.now()));
+}
+
+#[test]
+fn home_lists_recently_completed_issues_newest_first_ties_by_id_legacy_last() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let project_id = project.id().clone();
+    let bot = project.default_bot().clone();
+
+    let save = |id: &str, title: &str, status: IssueStatus, completed: Option<Timestamp>| {
+        let id = Id::parse(id).unwrap();
+        let issue = Issue::restore(id, bot.clone(), title, status, "")
+            .unwrap()
+            .with_completed_at(completed);
+        store.save_issue(&project_id, &issue).unwrap();
+    };
+    save("done-newest", "Newest", IssueStatus::Done, Some(Timestamp::from_millis(500)));
+    save("done-tie-b", "Tie B", IssueStatus::Done, Some(Timestamp::from_millis(300)));
+    save("done-tie-a", "Tie A", IssueStatus::Done, Some(Timestamp::from_millis(300)));
+    save("legacy-z", "Legacy Z", IssueStatus::Done, None);
+    save("legacy-m", "Legacy M", IssueStatus::Done, None);
+    save("canceled", "Dropped", IssueStatus::Canceled, Some(Timestamp::from_millis(900)));
+    save("open", "Still open", IssueStatus::InProgress, None);
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    let listed = &home.projects[0];
+    let completed: Vec<&str> = listed
+        .recently_completed
+        .iter()
+        .map(|issue| issue.id().as_str())
+        .collect();
+    assert_eq!(
+        completed,
+        ["done-newest", "done-tie-a", "done-tie-b", "legacy-m", "legacy-z"],
+        "newest completion first, ties and legacy by id, legacy after stamped, Canceled excluded"
+    );
+    assert_eq!(listed.recently_completed[3].completed_at(), None);
+    let open: Vec<&str> = listed
+        .issues
+        .iter()
+        .map(|row| row.issue.id().as_str())
+        .collect();
+    assert_eq!(open, ["open"], "projects[].issues stays open-only");
+}
+
+#[test]
+fn home_caps_recently_completed_at_ten_per_project() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let project_id = project.id().clone();
+    let bot = project.default_bot().clone();
+    for step in 1..=12_u64 {
+        let issue = Issue::restore(
+            Id::parse(format!("done-{step:02}")).unwrap(),
+            bot.clone(),
+            format!("Done {step}"),
+            IssueStatus::Done,
+            "",
+        )
+        .unwrap()
+        .with_completed_at(Some(Timestamp::from_millis(1_000 + step)));
+        store.save_issue(&project_id, &issue).unwrap();
+    }
+
+    let home = use_cases::home(&store, &Live::new()).unwrap();
+    let completed = &home.projects[0].recently_completed;
+    assert_eq!(completed.len(), 10, "capped at ten per project");
+    let ids: Vec<&str> = completed.iter().map(|issue| issue.id().as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "done-12", "done-11", "done-10", "done-09", "done-08", "done-07", "done-06",
+            "done-05", "done-04", "done-03"
+        ]
     );
 }
 
@@ -2588,15 +2672,14 @@ fn a_dispatch_settles_into_a_typed_record_and_asks_in_the_bots_thread() {
     assert_eq!(stored.state(), monkey_domain::DispatchState::Settled);
     assert_eq!(stored.result().unwrap().changed(), ["README.md"]);
 
-    // The question a headless dispatch could not ask is an ask in the bot's
-    // thread, with the question itself as the detail.
+    // Contract update (2026-12-18): the question a headless dispatch could not
+    // ask is a durable child question for its parent first, not a person ask.
+    // Only a parent that cannot answer it escalates it to the person.
     let asks = store.asks(&bot, &thread_of(&store, &project)).unwrap();
-    assert_eq!(asks.len(), 1);
-    assert!(asks[0].resolution().is_open());
-    assert_eq!(
-        asks[0].detail(),
-        Some("Should the report live in reports/ or docs/?")
-    );
+    assert!(asks.is_empty(), "no child question surfaces to the person first");
+    let pending = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].question.contains("Should the report live in reports/ or docs/?"));
 
     // And home carries it, newest first, with one line of what it did.
     let home = use_cases::home(&store, &Live::new()).unwrap();
@@ -3392,19 +3475,55 @@ fn a_settled_dispatch_reports_to_its_handing_thread_once_and_child_stays_clean()
         "the parent bot sees its child's report: {prompt:?}"
     );
 
-    // The question lands in the handing (root) thread, not the executing bot's.
-    let root_asks = store.asks(&root, &root_thread).unwrap();
-    assert_eq!(root_asks.len(), 1);
+    // The settled question is read from the parent's thread as a child
+    // question; it is not a person ask until the parent cannot answer it.
+    let questions = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].origin_bot, worker);
+    assert_eq!(questions[0].dispatch.as_ref(), Some(ended.id()));
     assert!(
-        root_asks[0].id().as_str().starts_with("dispatch-ask-"),
+        questions[0]
+            .question
+            .contains("Should the report live in reports/ or docs/?"),
         "{}",
-        root_asks[0].id()
+        questions[0].question
     );
-    assert!(root_asks[0].id().as_str().len() <= 64);
-    let detail = root_asks[0].detail().expect("the question keeps its detail");
-    assert!(detail.contains("Should the report live in reports/ or docs/?"), "question missing: {detail:?}");
-    assert!(detail.contains(&format!("Dispatch: {}", ended.id())), "dispatch missing ({}) vs {detail:?}", ended.id());
-    assert!(detail.contains(&format!("Bot: {}", worker)), "bot missing ({worker}) vs {detail:?}");
+    assert!(store.asks(&root, &root_thread).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    // A parent that knows the answer records it in its own thread, and the
+    // question never surfaces to the person.
+    let engine = FakeEngine::new(FakeScript {
+        plain: true,
+        ..FakeScript::default()
+    });
+    let slots = use_cases::ParentSlots::new();
+    let answered = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &questions[0],
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the first attempt runs");
+    match answered {
+        use_cases::ParentAnswer::Answered(entry) => assert_eq!(entry.text(), "straight answer"),
+        other => panic!("expected Answered, got {other:?}"),
+    }
+    let parent = store.thread(&root, &root_thread).unwrap();
+    assert!(
+        parent
+            .entries()
+            .iter()
+            .any(|entry| entry.role() == monkey_domain::Role::Captain && entry.text() == "straight answer"),
+        "the parent answer is recorded in its thread"
+    );
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+    assert!(store.asks(&root, &root_thread).unwrap().is_empty());
     assert!(store.asks(&worker, &child_thread).unwrap().is_empty());
     let child = store.thread(&worker, &child_thread).unwrap();
     assert!(
@@ -3412,13 +3531,29 @@ fn a_settled_dispatch_reports_to_its_handing_thread_once_and_child_stays_clean()
         "the child's own thread is untouched by the parent report"
     );
 
-    // Restart reconciliation and retries do not duplicate report or asks.
+    // Restart reconciliation and retries do not duplicate report or turns.
     use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
     use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    use_cases::reconcile_parent_answers(&store, &FixedClock).unwrap();
     assert!(!use_cases::report_dispatch_terminal(&store, &FixedClock, &ended).unwrap());
-    assert_eq!(
-        use_cases::questions_become_asks(&store, &FixedClock, &ended).unwrap(),
-        0
+    assert!(
+        use_cases::pending_child_questions(&store).unwrap().is_empty(),
+        "once-only: the answered question is never pending again"
+    );
+    assert!(
+        use_cases::answer_child_question_once(
+            &store,
+            &engine,
+            &FixedClock,
+            None,
+            None,
+            &slots,
+            &questions[0],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .is_none(),
+        "a second attempt is refused"
     );
     let parent = store.thread(&root, &root_thread).unwrap();
     assert_eq!(
@@ -3429,7 +3564,7 @@ fn a_settled_dispatch_reports_to_its_handing_thread_once_and_child_stays_clean()
             .count(),
         1
     );
-    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 1);
+    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 0);
 }
 
 #[test]
@@ -3474,7 +3609,32 @@ fn a_question_from_a_project_handed_dispatch_still_lands_in_the_root_thread() {
         .find(|entry| entry.work() == Some(ended.id()))
         .expect("the handing thread gets the parent report");
     assert_eq!(report.role(), monkey_domain::Role::Routine);
-    // ...while the person-facing question always goes to the root bot.
+    // ...and the question is answered by that parent first. Only when the
+    // parent asks back or fails does it escalate to the person in the root
+    // conversation.
+    let questions = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert!(store.asks(&root, &root_thread).unwrap().is_empty());
+    let engine = FakeEngine::new(FakeScript::default());
+    let slots = use_cases::ParentSlots::new();
+    let escalated = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &questions[0],
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the parent attempt runs");
+    match escalated {
+        use_cases::ParentAnswer::Escalated { ask, .. } => {
+            assert_eq!(ask.title(), "Should the report live in reports/ or docs/?");
+        }
+        other => panic!("expected Escalated, got {other:?}"),
+    }
     assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 1);
     assert!(store.asks(&worker, &handing).unwrap().is_empty());
 }
@@ -3811,6 +3971,671 @@ fn a_child_reports_stuck_and_finished_from_its_own_thread_only() {
     .unwrap_err();
     assert!(error.to_string().contains("no handing thread"), "{error}");
     assert_eq!(store.thread(&worker, &child_thread).unwrap(), before);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ParentMode {
+    Answer,
+    Ask,
+    Fail,
+    Stall,
+    Gated,
+}
+
+struct ParentGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release_tx: std::sync::mpsc::SyncSender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    waited: AtomicBool,
+}
+
+struct ParentEngine {
+    mode: ParentMode,
+    opens: AtomicU64,
+    gate: Option<Arc<ParentGate>>,
+}
+
+impl ParentEngine {
+    fn new(mode: ParentMode) -> ParentEngine {
+        ParentEngine {
+            mode,
+            opens: AtomicU64::new(0),
+            gate: None,
+        }
+    }
+
+    fn gated() -> (Arc<ParentEngine>, std::sync::mpsc::Receiver<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let engine = Arc::new(ParentEngine {
+            mode: ParentMode::Gated,
+            opens: AtomicU64::new(0),
+            gate: Some(Arc::new(ParentGate {
+                entered: entered_tx,
+                release_tx,
+                release_rx: Mutex::new(release_rx),
+                waited: AtomicBool::new(false),
+            })),
+        });
+        (engine, entered_rx)
+    }
+
+    fn opens(&self) -> u64 {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        if let Some(gate) = &self.gate {
+            let _ = gate.release_tx.send(());
+        }
+    }
+}
+
+impl Engine for ParentEngine {
+    fn open(&self, _request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(ParentSession {
+            mode: self.mode,
+            gate: self.gate.clone(),
+            step: Mutex::new(0),
+        }))
+    }
+}
+
+struct ParentSession {
+    mode: ParentMode,
+    gate: Option<Arc<ParentGate>>,
+    step: Mutex<usize>,
+}
+
+impl Session for ParentSession {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        if let Some(gate) = &self.gate
+            && !gate.waited.swap(true, Ordering::SeqCst)
+        {
+            let _ = gate.entered.send(());
+            let _ = gate.release_rx.lock().unwrap().recv();
+        }
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        let mut step = self.step.lock().unwrap();
+        let event = match (self.mode, *step) {
+            (ParentMode::Fail, 0) => {
+                *step = 2;
+                EngineEvent::Failed {
+                    message: "the model went away".into(),
+                }
+            }
+            (ParentMode::Stall, _) => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+            (ParentMode::Ask, 0) => {
+                *step = 1;
+                EngineEvent::Ask(AskDraft {
+                    id: Id::parse("parent-ask-1").unwrap(),
+                    kind: AskKind::Select,
+                    title: "Parent needs approval?".into(),
+                    detail: Some("pick one".into()),
+                    options: vec!["yes".into(), "no".into()],
+                })
+            }
+            (_, 0) => {
+                *step = 1;
+                EngineEvent::Text {
+                    id: "parent-msg-1".into(),
+                    text: "parent answer".into(),
+                }
+            }
+            (_, 1) => {
+                *step = 2;
+                EngineEvent::Settled
+            }
+            _ => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+struct OneAskEngine;
+
+impl Engine for OneAskEngine {
+    fn open(&self, _request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        Ok(Arc::new(OneAskTurn {
+            step: Mutex::new(0),
+        }))
+    }
+}
+
+struct OneAskTurn {
+    step: Mutex<usize>,
+}
+
+impl Session for OneAskTurn {
+    fn prompt(&self, _text: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        let mut step = self.step.lock().unwrap();
+        let event = match *step {
+            0 => {
+                *step = 1;
+                EngineEvent::Ask(AskDraft {
+                    id: Id::parse("child-ask-1").unwrap(),
+                    kind: AskKind::Select,
+                    title: "Which branch?".into(),
+                    detail: Some("main or release".into()),
+                    options: vec!["main".into(), "release".into()],
+                })
+            }
+            1 => {
+                *step = 2;
+                EngineEvent::Text {
+                    id: "child-msg-1".into(),
+                    text: "asked my parent".into(),
+                }
+            }
+            2 => {
+                *step = 3;
+                EngineEvent::Settled
+            }
+            _ => {
+                drop(step);
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+        };
+        Ok(Some(event))
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn park(&self) {}
+}
+
+fn stuck_child_question(
+    store: &MemoryStore,
+    root_thread: &Id,
+    project: &Project,
+    worker: &Id,
+    child_thread: &Id,
+    text: &str,
+) -> (monkey_domain::Dispatch, use_cases::ChildQuestion) {
+    let dispatch = use_cases::file_dispatch(
+        store,
+        &FixedClock,
+        worker.as_str(),
+        project.id().as_str(),
+        "deploy the service",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    use_cases::report_from_thread(
+        store,
+        &FixedClock,
+        child_thread.as_str(),
+        dispatch.id().as_str(),
+        "stuck",
+        text,
+    )
+    .unwrap();
+    let question = use_cases::pending_child_questions(store)
+        .unwrap()
+        .into_iter()
+        .find(|question| question.question == text)
+        .expect("the stuck report becomes a child question");
+    (dispatch, question)
+}
+
+#[test]
+fn a_stuck_report_and_a_child_conversation_ask_become_parent_questions() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+
+    let (dispatch, question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "need the deploy key",
+    );
+    assert_eq!(question.parent_bot, root);
+    assert_eq!(question.origin_bot, worker);
+    assert_eq!(question.dispatch.as_ref(), Some(dispatch.id()));
+    assert_eq!(question.thread, None);
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    let slots = use_cases::ParentSlots::new();
+    let engine = ParentEngine::new(ParentMode::Answer);
+    let answered = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the parent answers");
+    assert!(matches!(answered, use_cases::ParentAnswer::Answered(_)));
+    let parent = store.thread(&root, &root_thread).unwrap();
+    assert!(
+        parent
+            .entries()
+            .iter()
+            .any(|entry| entry.role() == monkey_domain::Role::Captain
+                && entry.text() == "parent answer")
+    );
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    // An ask filed inside a child conversation is addressed to the parent by
+    // writing a durable parent-report entry in the parent's thread; it never
+    // becomes a person ask on its own.
+    use_cases::take_turn_within(
+        &store,
+        &OneAskEngine,
+        &FixedClock,
+        worker.as_str(),
+        child_thread.as_str(),
+        "ask my parent",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(store.asks(&worker, &child_thread).unwrap().len(), 1);
+    assert!(
+        use_cases::open_asks(&store).unwrap().is_empty(),
+        "the child's engine ask stays out of the person's list"
+    );
+    let pending = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(pending.len(), 1);
+    let asked = &pending[0];
+    assert_eq!(asked.parent_bot, root);
+    assert_eq!(asked.origin_bot, worker);
+    assert_eq!(asked.dispatch, None);
+    assert_eq!(asked.thread.as_ref(), Some(&child_thread));
+    assert!(asked.question.contains("Which branch?"), "{}", asked.question);
+    assert!(asked.question.contains("main or release"), "{}", asked.question);
+
+    let answered = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        asked,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the parent answers the conversation question");
+    assert!(matches!(answered, use_cases::ParentAnswer::Answered(_)));
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+}
+
+#[test]
+fn a_parent_turn_that_asks_back_escalates_with_the_question_and_attempt() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let (dispatch, question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "need the deploy key",
+    );
+
+    let slots = use_cases::ParentSlots::new();
+    let engine = ParentEngine::new(ParentMode::Ask);
+    let outcome = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the parent attempts an answer");
+    let use_cases::ParentAnswer::Escalated { ask, reason } = outcome else {
+        panic!("the parent asked back, so it must escalate: {outcome:?}");
+    };
+    assert_eq!(ask.title(), "need the deploy key");
+    let detail = ask.detail().expect("the escalation carries the attempt");
+    assert!(detail.contains("Parent attempt:"), "{detail}");
+    assert!(detail.contains("the parent asked a question back"), "{detail}");
+    assert!(detail.contains("Parent needs approval?"), "{detail}");
+    assert!(detail.contains(&format!("Dispatch: {}", dispatch.id())), "{detail}");
+    assert!(detail.contains(&format!("Bot: {worker}")), "{detail}");
+    assert!(reason.contains("Parent needs approval?"), "{reason}");
+
+    let open = use_cases::open_asks(&store).unwrap();
+    assert_eq!(open.len(), 1, "exactly one person-facing escalation ask");
+    assert_eq!(open[0].bot, root);
+    assert_eq!(open[0].thread, root_thread);
+    assert_eq!(open[0].ask.id(), ask.id());
+    assert_eq!(store.asks(&root, &root_thread).unwrap().len(), 1);
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    // The daemon-filed escalation is answerable in place without an engine ask.
+    let engine = ParentEngine::new(ParentMode::Answer);
+    let answered = use_cases::answer_ask(
+        &store,
+        &engine,
+        root.as_str(),
+        root_thread.as_str(),
+        ask.id().as_str(),
+        "escalated answer",
+    )
+    .unwrap();
+    assert_eq!(answered.resolution().answer(), Some("escalated answer"));
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+}
+
+#[test]
+fn a_parent_turn_that_fails_or_times_out_escalates_with_the_reason() {
+    let store = MemoryStore::with_rules(rules());
+    let (_root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let (_failed_dispatch, failed_question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "first question",
+    );
+    let slots = use_cases::ParentSlots::new();
+    let failed = ParentEngine::new(ParentMode::Fail);
+    let outcome = use_cases::answer_child_question_once(
+        &store,
+        &failed,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &failed_question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the failed attempt runs");
+    let use_cases::ParentAnswer::Escalated { ask, .. } = outcome else {
+        panic!("a failed parent turn must escalate: {outcome:?}");
+    };
+    assert_eq!(ask.title(), "first question");
+    let detail = ask.detail().expect("detail");
+    assert!(detail.contains("the model went away"), "{detail}");
+
+    let (_slow_dispatch, slow_question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "second question",
+    );
+    let slow = ParentEngine::new(ParentMode::Stall);
+    let outcome = use_cases::answer_child_question_once(
+        &store,
+        &slow,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &slow_question,
+        Duration::from_millis(30),
+    )
+    .unwrap()
+    .expect("the timed-out attempt runs");
+    let use_cases::ParentAnswer::Escalated { ask, reason } = outcome else {
+        panic!("a timed-out parent turn must escalate: {outcome:?}");
+    };
+    assert_eq!(ask.title(), "second question");
+    let detail = ask.detail().expect("detail");
+    assert!(detail.contains("deadline"), "{detail}");
+    assert!(reason.contains("deadline"), "{reason}");
+
+    let open = use_cases::open_asks(&store).unwrap();
+    assert_eq!(open.len(), 2, "two questions, two escalation asks");
+}
+
+#[test]
+fn a_child_question_gets_one_parent_turn_and_one_escalation() {
+    let store = MemoryStore::with_rules(rules());
+    let (_root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let (_dispatch, question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "once only",
+    );
+    let slots = use_cases::ParentSlots::new();
+    let engine = ParentEngine::new(ParentMode::Answer);
+    let first = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("first attempt");
+    assert!(matches!(first, use_cases::ParentAnswer::Answered(_)));
+    let second = use_cases::answer_child_question_once(
+        &store,
+        &engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &question,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(second.is_none(), "no second parent turn for the same question");
+    assert_eq!(engine.opens(), 1);
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    let (_other_dispatch, other_question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "fails once",
+    );
+    let failing = ParentEngine::new(ParentMode::Fail);
+    let escalated = use_cases::answer_child_question_once(
+        &store,
+        &failing,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &other_question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("one failed attempt");
+    assert!(matches!(escalated, use_cases::ParentAnswer::Escalated { .. }));
+    let again = use_cases::answer_child_question_once(
+        &store,
+        &failing,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &other_question,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(again.is_none(), "a failed attempt is not retried");
+    assert_eq!(failing.opens(), 1);
+    assert_eq!(use_cases::open_asks(&store).unwrap().len(), 1);
+    assert_eq!(
+        use_cases::reconcile_parent_answers(&store, &FixedClock).unwrap(),
+        0,
+        "a settled escalation is not reconciled twice"
+    );
+}
+
+#[test]
+fn a_parent_runs_at_most_one_auto_answer_turn_at_a_time() {
+    let store = MemoryStore::with_rules(rules());
+    let (_root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let (_one, first_question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "first queued question",
+    );
+    let (_two, second_question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "second queued question",
+    );
+    let slots = Arc::new(use_cases::ParentSlots::new());
+    let (engine, entered) = ParentEngine::gated();
+
+    std::thread::scope(|scope| {
+        let store_ref = &store;
+        let slots_first = Arc::clone(&slots);
+        let engine_first = Arc::clone(&engine);
+        let question = first_question.clone();
+        let first = scope.spawn(move || {
+            use_cases::answer_child_question_once(
+                store_ref,
+                &*engine_first,
+                &FixedClock,
+                None,
+                None,
+                &slots_first,
+                &question,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        });
+        entered
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first parent turn starts");
+        assert!(slots.busy(&first_question.parent_bot));
+        let blocked = use_cases::answer_child_question_once(
+            &store,
+            &*engine,
+            &FixedClock,
+            None,
+            None,
+            &slots,
+            &second_question,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            blocked.is_none(),
+            "a second turn for the same parent is capped"
+        );
+        assert_eq!(engine.opens(), 1, "the busy parent opens no second session");
+        engine.release();
+        let first = first.join().unwrap().expect("the first question answered");
+        assert!(matches!(first, use_cases::ParentAnswer::Answered(_)));
+        assert!(!slots.busy(&first_question.parent_bot));
+        let second = use_cases::answer_child_question_once(
+            &store,
+            &*engine,
+            &FixedClock,
+            None,
+            None,
+            &slots,
+            &second_question,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("the queued question runs after the slot frees");
+        assert!(matches!(second, use_cases::ParentAnswer::Answered(_)));
+        assert_eq!(engine.opens(), 2);
+    });
 }
 
 /// A tiny namespace so the spawn event reads at the call site.

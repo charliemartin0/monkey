@@ -53,8 +53,9 @@ The rule is layering, not preference:
   `Graph`, `Report`, `Tool`); `Issue`, `IssueStatus` and `IssueComment`;
   `Ask` and `AskResolution`; `Plan`, `PlanVersion`, `Annotation`, `Gate`;
   `Routine`; `Dispatch`, `DispatchState`, `DispatchEngine`, `DispatchResult`,
-  `DispatchPull` and an optional `RouteRecord` (`model`, `reason`, `backend`,
-  `degraded`) with `RouteBackend`; `Proposal` with its evidence floor and state; `Avatar`;
+  `DispatchEvidence` (`EvidenceKind`, `EvidenceContent`), `DispatchPull` and an
+  optional `RouteRecord` (`model`, `reason`, `backend`, `degraded`) with
+  `RouteBackend`; `Proposal` with its evidence floor and state; `Avatar`;
   `ReleaseVersion`; and `Id`, `SessionId` and `Timestamp`. Its only dependency is
   `thiserror`. It has no serde, no filesystem, no clock, no HTTP and no process
   types.
@@ -108,7 +109,7 @@ The rule is layering, not preference:
   marks ready or approves. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
-  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 41 typed tools
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 42 typed tools
   that sends one request per tool to the same socket the CLI uses; it opens no
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
@@ -272,7 +273,7 @@ thread. The protocol is HTTP/1.1 with one request per connection:
 - response: status line, `Content-Type`, `Content-Length`, `Connection: close`,
   then the body. Responses are JSON (`application/json; charset=utf-8`), or
   `text/plain; charset=utf-8` for a live tool's full output, or the raw bytes and
-  content type for a bot avatar;
+  content type for a bot avatar or a dispatch evidence image;
 - errors: `{"error": "..."}` with a status (`400`, `404`, `405`, `409`, `410`,
   `502`, `503`, or `500`).
 
@@ -349,16 +350,16 @@ the daemon is asked. Daemon failures return `isError: true` with
 `daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
 socket and the command to start it.
 
-The 41 tools are grouped by noun:
+The 42 tools are grouped by noun:
 
 - **projects (3):** `projects_list`, `projects_create`, `projects_get`.
 - **issues (7):** `issues_file`, `issues_list`, `issues_get`,
   `issues_set_status`, `issues_assign`, `issues_link_pull`, `issues_comment`.
 - **bots (8):** `bots_list`, `bots_get`, `bots_rules`, `bots_threads`,
   `bots_threads_start`, `bots_thread_get`, `bots_thread_live`, `bots_say`.
-- **dispatches (8):** `dispatches_file`, `dispatches_get`, `dispatches_list`,
+- **dispatches (9):** `dispatches_file`, `dispatches_get`, `dispatches_list`,
   `dispatches_steer`, `dispatches_cancel`, `dispatches_land`, `dispatches_files`,
-  `dispatches_diff`.
+  `dispatches_diff`, `dispatches_evidence`.
 - **pull requests (6):** `pr_get`, `pr_checks`, `pr_comments`, `pr_create`,
   `pr_comment`, `pr_edit`. They use the machine's `gh` login; the same six are
   registered as `monkey.pr_*` omp host tools. No tool merges, marks ready or
@@ -454,14 +455,50 @@ process holds the prompt at spawn time.
 A dispatch's handing thread identifies its parent; no additional parent field is
 stored. A terminal dispatch is recorded in that conversation with its typed
 result or failure reason, and reconciliation retries terminal reporting on
-daemon restart. Settlement questions become asks in the root conversation with
-the question text and dispatch/bot provenance. The app derives child reports
-added since the previous person message and feeds them, once, as input ahead of
-the parent's next turn. Isolated dispatch children and vendor engines expose no
-host tools, so a dispatch reports stuck by finishing with its question in the
-typed result's `questions`; conversational omp sessions can additionally call
-`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
-`finished`, which records a report without pausing work.
+daemon restart. The app derives child reports added since the previous person
+message and feeds them, once, as input ahead of the parent's next turn. Isolated
+dispatch children and vendor engines expose no host tools, so a dispatch reports
+stuck by finishing with its question in the typed result's `questions`;
+conversational omp sessions can additionally call `monkey.report_parent` for a
+dispatch owned by that bot, using status `stuck` or `finished`, which records a
+report without pausing work.
+
+#### Escalation ladder: child → parent → person
+
+Parents answer children's questions from their own knowledge and context when
+they can; only what needs the person reaches Home.
+
+- **A `ChildQuestion` is read from the parent's thread**, never stored as a new
+  record: the origin bot and dispatch/thread come from the durable parent-report
+  entries already there. Its three sources are (1) a settled dispatch result's
+  typed `questions`, (2) a `stuck` report recorded from a conversational child
+  (including `monkey.report_parent`), and (3) an ask filed inside a child
+  conversation, mirrored to the parent as a durable parent-report entry with the
+  child thread as its work id and `question` as its state. The question's id is
+  derived from the report entry and question text.
+- **One automatic parent turn per question.** The daemon's parent-answer worker
+  (a periodic worker like the routine scheduler, but it runs the turn itself
+  instead of only appending a wake-up entry) finds pending child questions,
+  atomically records a derived `parent-attempt` marker entry in the parent thread
+  via `append_entry_once`, and runs one turn on the parent's main thread with
+  the child's question and context. The parent answers with the existing tools
+  (`monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`, and so on)
+  and its answer is recorded in the parent thread. A hard slot table allows at most one
+  parent turn in flight per parent bot.
+- **Escalation is the only path to the person.** If the parent turn asks a
+  question back, fails, or times out, the daemon files one ask to the person in
+  the root conversation with the original question, its dispatch/bot/thread
+  provenance, and the parent's attempt attached. A question the parent answered
+  never produces a person-facing ask; asks filed in child conversations stay out
+  of `open_asks` and Home until they escalate. Prompt scenes for root, project
+  and specialist bots state this responsibility and that children ask their
+  parent, never the person directly.
+- **Loop safety.** One attempt per question is enforced by the durable attempt
+  marker (no retries, including after a failed answer); an attempt a previous
+  daemon left without an outcome is escalated at boot through
+  `reconcile_parent_answers` instead of re-run; one parent turn per parent is
+  enforced by `ParentSlots`; escalation ask and outcome ids are derived from the
+  question id, so retries or concurrent workers cannot duplicate them.
 
 ### Adapters today
 
@@ -642,7 +679,8 @@ The daemon creates the root mode 0700 and the socket mode 0600.
     issues/<id>.toml
     routines/<name>.toml
     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl   # legacy record
-  dispatches/<id>.toml        record, state, typed result, branch, handles, cost
+  dispatches/<id>.toml        record, state, typed result, evidence, branch, handles, cost
+  dispatches/<id>/evidence/   captured before/after image artifacts (10 MiB per file, 50 MiB total)
   engine/omp/
     models.yml                providers, model ids, the apiKey env var name
     agents/<bot-id>.md        projected omp agent definitions
@@ -719,14 +757,30 @@ alongside it.
    settled dispatch's `branch` is recorded only when the engine reports one (it
    changed something), normally `omp/task/<dispatch id>`.
 6. **The typed result.** The child yields `summary` (required), `changed`,
-   `findings`, `questions` and `report`. The adapter's reader accepts a yield frame
-   as the result even if the task delivery frame is absent, checks the spawned
-   agent is the requested bot, and rejects a result without a summary. The record
-   stores the result plus the engine's handles: session, subagent id, session file,
-   branch, artifact path and per-spawn dollar cost.
-7. **Settling.** `drive_dispatch` writes the terminal state (`settled`, `failed` or
-   `cancelled`) through the store's compare-and-set (`save_live_dispatch`) so a late
-   frame cannot walk back a cancellation. A cancel writes `cancelled` before
+   `findings`, `questions`, `report` and optional `evidence`. An evidence item has
+   `kind` (`image_before`, `image_after`, `diagram_before`, `diagram_after`,
+   `proof_before`, `proof_after`), `label`, and either a worktree-relative `path`
+   under `monkey-evidence/` (images) or inline `content` (mermaid diagrams and
+   proof excerpts). All four adapters carry the same evidence contract (strict
+   schema for omp/Claude/Codex, prompt plus parser for Grok) and refuse unknown
+   kinds or traversal paths. Every dispatch prompt asks for before/after evidence
+   when the work type calls for it; absent evidence is not an error. The adapter's
+   reader accepts a yield frame as the result even if the task delivery frame is
+   absent, checks the spawned agent is the requested bot, and rejects a result
+   without a summary. The record stores the result plus the engine's handles:
+   session, subagent id, session file, branch, artifact path and per-spawn dollar
+   cost.
+7. **Settling.** Before `drive_dispatch` writes the terminal state (`settled`,
+   `failed` or `cancelled`) through the store's compare-and-set
+   (`save_live_dispatch`) so a late frame cannot walk back a cancellation, the
+   daemon's `ObservedRun` intercepts the settled event and `monkeyd::evidence`
+   copies each named file artifact from the branch (`git cat-file`) or, when the
+   branch is gone, from the worktree into `dispatches/<id>/evidence/` and rewrites
+   its path to that state-relative location. Files over 10 MiB, a total over
+   50 MiB, and artifacts absent from both branch and worktree are not dropped
+   silently: each becomes a typed `note` item with the same label and a
+   `truncated:` or `missing:` reason. Symlinks in a worktree are not followed and
+   paths never escape the evidence directory. A cancel writes `cancelled` before
    stopping the engine. A daemon that stops while a dispatch is running fails it
    at next boot (`reconcile_dispatches`) and reconciles journal rows; it is never
    left looking alive.
@@ -746,5 +800,10 @@ alongside it.
    credentials, ensures an issue (reusing the tied one or filing one from the
    instruction with a marker that prevents duplicates on retry), opens a **draft**
    pull request with `gh pr create --draft`, and records the URL and number. Neither
-   route marks a PR ready or merges it. `GET /dispatches/:id/files` and `/diff` are
+   route marks a PR ready or merges it. `GET /dispatches/:id/evidence` lists a
+   dispatch's evidence (each item: `kind`, `label`, `size`, and `content` or the
+   state-relative `path`); `/evidence/:index` reads one item (inline `content`, or
+   `mime` and base64 for a file artifact); `/evidence/:index/raw` serves the file
+   bytes. Evidence paths are validated to stay inside that dispatch's evidence
+   directory. `GET /dispatches/:id/files` and `/diff` are
    read-only views of the same branch, capped at 512 KiB for a diff.

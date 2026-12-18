@@ -114,13 +114,14 @@ plan.
 | tool | arguments | what it does |
 |---|---|---|
 | `dispatches_file` | `bot*`, `project*`, `instruction*`, `thread`, `issue` | File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person; questions it yields become asks once it settles. If `issue` is given it is assigned to the executing bot and moved to `in_progress`. Returns the dispatch as it starts. |
-| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`), `branch`, `reason`, `cost`, `issue`, `pull`, `applied`. |
+| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `pull`, `applied`. Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
 | `dispatches_list` | `project`, `bot`, `thread`, `state` | List dispatches, newest first, filtered by any of the four. |
 | `dispatches_steer` | `dispatch*`, `text*` | Send a message to a running dispatch without stopping it. |
 | `dispatches_cancel` | `dispatch*`, `reason` | Cancel a dispatch, recording why. A cancelled dispatch cannot be landed. |
 | `dispatches_land` | `dispatch*`, `as*` (`apply`\|`pull`) | Land a settled dispatch. `apply` copies the branch's changes into the project folder; `pull` pushes the branch and opens a draft pull request through the machine's `gh` login. This is the only call that lands anything, and neither option merges or marks a pull request ready. |
 | `dispatches_files` | `dispatch*` | Read the paths the dispatch's branch changed against where it diverged: `{ status, path, from }`. Read-only. |
 | `dispatches_diff` | `dispatch*` | Read the unified diff of the dispatch's branch, capped at 512 KiB with `truncated` when cut. Read-only. |
+| `dispatches_evidence` | `dispatch*`, `index`, `path` | Read a dispatch's evidence: with no `index`/`path`, list `{ kind, label, size, content or path }`; with a zero-based `index` or a state-relative `path` from the list, read one item (inline `content`, or for an image `mime` and base64 `content_base64`). A path containing `..` or an absolute path is refused. Read-only. |
 
 ### pull requests
 
