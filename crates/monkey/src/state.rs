@@ -1824,9 +1824,17 @@ impl Snapshot {
 }
 
 enum Command {
-    Send(String),
+    Send {
+        text: String,
+        restore: (String, String),
+    },
     CreateProject(Option<String>, Option<String>),
-    SendToBot(String, Option<String>, String),
+    SendToBot {
+        bot: String,
+        thread: Option<String>,
+        text: String,
+        restore: (String, String),
+    },
     Dispatch {
         bot: String,
         project: String,
@@ -1862,7 +1870,12 @@ pub enum Message {
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
-    Failed { error: String, of_command: bool, ask: Option<String> },
+    Failed {
+        error: String,
+        of_command: bool,
+        ask: Option<String>,
+        restore: Option<(String, String)>,
+    },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
     /// A slash dispatch the person asked for, answered in the daemon's own words.
@@ -1972,16 +1985,27 @@ impl Link {
         let _ = self.commands.send(Command::Refresh);
     }
 
-    pub fn send(&self, text: String) {
-        let _ = self.commands.send(Command::Send(text));
+    pub fn send(&self, text: String, restore: (String, String)) {
+        let _ = self.commands.send(Command::Send { text, restore });
     }
 
     pub fn create_project(&self, repo: Option<String>, folder: Option<String>) {
         let _ = self.commands.send(Command::CreateProject(repo, folder));
     }
 
-    pub fn send_to_bot(&self, bot: String, thread: Option<String>, text: String) {
-        let _ = self.commands.send(Command::SendToBot(bot, thread, text));
+    pub fn send_to_bot(
+        &self,
+        bot: String,
+        thread: Option<String>,
+        text: String,
+        restore: (String, String),
+    ) {
+        let _ = self.commands.send(Command::SendToBot {
+            bot,
+            thread,
+            text,
+            restore,
+        });
     }
 
     /// Sends one slash dispatch. The restore pair is where its draft waits if the daemon
@@ -2139,9 +2163,9 @@ impl Link {
                         None
                     }
                     Ok(
-                        offloaded @ (Command::Send(_)
+                        offloaded @ (Command::Send { .. }
                         | Command::CreateProject(..)
-                        | Command::SendToBot(..)
+                        | Command::SendToBot { .. }
                         | Command::Dispatch { .. }
                         | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
@@ -2424,9 +2448,23 @@ fn offload(
             return;
         }
         let mut failed_ask = None;
+        let mut restore = None;
         let result = match command {
-            Command::Send(text) => backend.send(&text).map(|()| None),
-            Command::SendToBot(bot, thread, text) => backend.send_to_bot(&bot, thread.as_deref(), &text).map(|()| None),
+            Command::Send { text, restore: where_to } => {
+                restore = Some(where_to);
+                backend.send(&text).map(|()| None)
+            }
+            Command::SendToBot {
+                bot,
+                thread,
+                text,
+                restore: where_to,
+            } => {
+                restore = Some(where_to);
+                backend
+                    .send_to_bot(&bot, thread.as_deref(), &text)
+                    .map(|()| None)
+            }
             Command::AnswerAsk(ask, answer, decline) => {
                 let result = backend.answer_ask(&ask, answer.as_deref(), decline);
                 if result.is_err() {
@@ -2448,6 +2486,7 @@ fn offload(
                 error,
                 of_command: true,
                 ask: failed_ask,
+                restore,
             }),
         };
         if let Some(message) = message {
@@ -2471,6 +2510,7 @@ fn branch(
             error,
             of_command: true,
             ask: None,
+            restore: None,
         }),
     }
 }
@@ -2656,6 +2696,7 @@ fn read(backend: &dyn Backend) -> Option<Message> {
             error,
             of_command: false,
             ask: None,
+            restore: None,
         },
     })
 }
@@ -5389,10 +5430,18 @@ impl State {
                 };
                 changed || had_error || expired || diff_changed
             }
-            Some(Message::Failed { error, of_command, ask }) => {
+            Some(Message::Failed {
+                error,
+                of_command,
+                ask,
+                restore,
+            }) => {
                 let changed = self.error.as_deref() != Some(error.as_str());
                 if of_command {
                     self.awaiting_root_thread = false;
+                }
+                if let Some((key, text)) = restore {
+                    self.restore_draft(&key, text);
                 }
                 if let Some(ask) = ask {
                     self.ask_failures.insert(ask, error.clone());
@@ -5558,6 +5607,7 @@ impl State {
         if turn_state == Some(TurnState::Working) && !self.can_steer_mid_turn() {
             return;
         }
+        let restore = (self.conversation_key(), self.draft.text.clone());
         self.draft = TextEdit::default();
         self.dismiss_error();
         if self.scripted {
@@ -5575,9 +5625,9 @@ impl State {
                 self.awaiting_root_thread = true;
                 self.goto(Page::Thread);
             }
-            self.link.send_to_bot(bot, thread, text);
+            self.link.send_to_bot(bot, thread, text, restore);
         } else {
-            self.link.send(text);
+            self.link.send(text, restore);
         }
     }
 

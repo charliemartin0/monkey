@@ -36,6 +36,7 @@ struct Fake {
     filed: Mutex<Vec<(String, Option<String>, String, String)>>,
     dispatch_failure: Mutex<Option<String>>,
     issue_failure: Mutex<Option<String>>,
+    send_failure: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -150,6 +151,7 @@ impl Fake {
             filed: Mutex::new(Vec::new()),
             dispatch_failure: Mutex::new(None),
             issue_failure: Mutex::new(None),
+            send_failure: Mutex::new(None),
         }
     }
 
@@ -315,6 +317,7 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
             filed: Mutex::new(Vec::new()),
             dispatch_failure: Mutex::new(None),
             issue_failure: Mutex::new(None),
+            send_failure: Mutex::new(None),
         }
     }
 }
@@ -384,6 +387,9 @@ impl Backend for Fake {
 
     fn send(&self, text: &str) -> Result<(), String> {
         self.sent.lock().unwrap().push(text.to_string());
+        if let Some(refusal) = self.send_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
         if let Some(hold) = *self.send_hold.lock().unwrap() {
             std::thread::sleep(hold);
         }
@@ -2960,4 +2966,20 @@ fn mention_switches_to_the_bots_conversation_and_inserts_its_name() {
     assert_eq!(runtime.state.page, Page::Bot("c3".into()));
     assert_eq!(runtime.state.draft.text, "@release notes writer ");
     assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_send_keeps_the_drafts_words_and_shows_the_daemons_error() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    *fake.send_failure.lock().unwrap() = Some("POST /messages: connection reset".into());
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "keep these words");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    wait_for(&mut runtime.state, |state| {
+        state.error.as_deref() == Some("POST /messages: connection reset")
+    });
+    assert_eq!(runtime.state.draft.text, "keep these words");
 }
