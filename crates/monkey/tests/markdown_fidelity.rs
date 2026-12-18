@@ -60,6 +60,8 @@ fn entry(id: &str, role: &str, text: &str) -> EntryView {
         id: id.to_string(),
         role: role.to_string(),
         parts: vec![PartView::Text(text.to_string())],
+
+        route: None,
     }
 }
 
@@ -206,6 +208,8 @@ fn a_report_draws_its_own_markdown_and_keeps_unparsed_forms_literal() {
                     title: "Weekly throughput review".into(),
                     body: REPORT.into(),
                 }],
+
+                route: None,
             },
         ],
         (1280.0, 1000.0),

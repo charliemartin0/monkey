@@ -239,6 +239,8 @@ pub fn snapshot() -> Snapshot {
                         parts: vec![PartView::Text(
                             "Привет, проверь ретраи очереди до пятницы".to_string(),
                         )],
+
+                        route: None,
                     }],
                     live: LiveView::default(),
                 }],
@@ -266,6 +268,8 @@ fn worst_thread() -> Vec<EntryView> {
                 "Please analyse the queue processor throughput before the release on Friday, including the batch pipeline, the retry backoff, the dead-letter handling, and the nightly reconciliation sweep that Vera's team keeps pinned to the shared staging cluster at bartholomew.fitzgerald@northwind-industries-holdings.example.com"
                     .to_string(),
             )],
+
+            route: None,
         },
         EntryView {
             id: "e2".to_string(),
@@ -372,6 +376,8 @@ fn worst_thread() -> Vec<EntryView> {
                     body: "   ".to_string(),
                 },
             ],
+
+            route: None,
         },
         EntryView {
             id: "e3".to_string(),
@@ -380,16 +386,22 @@ fn worst_thread() -> Vec<EntryView> {
                 "queued the nightly sweep for 02:00 with a 90-minute lease and a dead-letter cap of three"
                     .to_string(),
             )],
+
+            route: None,
         },
         EntryView {
             id: "01m9j81scf000".to_string(),
             role: "person".to_string(),
             parts: vec![PartView::Text("What is the p99 of".to_string())],
+
+            route: None,
         },
         EntryView {
             id: "01m9j81va8001".to_string(),
             role: "person".to_string(),
             parts: vec![PartView::Text("What is the p99 of".to_string())],
+
+            route: None,
         },
     ]
 }
@@ -656,6 +668,8 @@ fn live_thread() -> ThreadView {
                     "Run the soak test against staging before Friday's release and tell me what breaks at 12,000 concurrent connections."
                         .to_string(),
                 )],
+
+                route: None,
             },
             EntryView {
                 id: "l2".to_string(),
@@ -670,6 +684,8 @@ fn live_thread() -> ThreadView {
                         line: "parked at 04:12 — 12,401 lines grounded".to_string(),
                     },
                 ],
+
+                route: None,
             },
         ],
         live: LiveView {
@@ -1427,9 +1443,13 @@ fn cli_dispatch_scene(state: &mut State, status: &str) {
         id: "monkey-thread".into(), title: String::new(),
         entries: vec![
             EntryView { id: "person".into(), role: "person".into(),
-                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
+                    route: None,
+                },
             EntryView { id: "turn".into(), role: "captain".into(),
-                parts: vec![PartView::Text("I’ll look at it after lunch.".into())] },
+                parts: vec![PartView::Text("I’ll look at it after lunch.".into())] ,
+                    route: None,
+                },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
     };
@@ -1474,17 +1494,23 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
             "cancelled" => Some("The work was stopped before it finished.".into()),
             _ => None,
         },
+
+        route: None,
     };
     let thread = ThreadView {
         id: "monkey-thread".into(), title: String::new(),
         entries: vec![
             EntryView { id: "person".into(), role: "person".into(),
-                parts: vec![PartView::Text("Review the queue worker before release.".into())] },
+                parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
+                    route: None,
+                },
             EntryView { id: "turn".into(), role: "captain".into(),
                 parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
                     call: "call-1".into(), name: "monkey.dispatch".into(), command: String::new(),
                     output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
-                }] },
+                }] ,
+                    route: None,
+                },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
     };
@@ -1516,6 +1542,8 @@ fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView
             output: output.iter().map(|line| line.to_string()).collect(),
             done: true,
         }],
+
+        route: None,
     }
 }
 
@@ -1531,6 +1559,8 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
         parts: vec![PartView::Text(
             "Why is the retry backoff still slipping before Friday's release?".into(),
         )],
+
+        route: None,
     }];
     for (id, name, summary, output) in [
         ("tool-1", "bash", "cargo test --workspace", &["test result: ok. 377 passed", "test result: ok. 112 passed"][..]),
@@ -1554,6 +1584,8 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
         parts: vec![PartView::Text(
             "The jitter window is uncapped when the queue restarts, so the retry backoff converges late. The fix is a ceiling on the backoff and one test for the restart path.".into(),
         )],
+
+        route: None,
     });
     let thread = ThreadView {
         id: "busy-tools-thread".into(),
@@ -1604,6 +1636,8 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
             id: "count-p1".into(),
             role: "person".into(),
             parts: vec![PartView::Text("Run the soak test against staging before Friday's release.".into())],
+
+            route: None,
         }],
         live: LiveView {
             streaming: true,
@@ -1662,11 +1696,15 @@ pub fn thinking_fixture_scene(state: &mut State) {
                 parts: vec![PartView::Text(
                     "Which limit gives way first, before Friday's release?".into(),
                 )],
+
+                route: None,
             },
             EntryView {
                 id: "c1".into(),
                 role: "captain".into(),
                 parts: vec![PartView::Text("Taking the connection table first.".into())],
+
+                route: None,
             },
         ],
         live: LiveView {
@@ -1735,6 +1773,8 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
             parts: vec![PartView::Text(
                 "Have the quality bot read the retry path before we ship.".into(),
             )],
+
+            route: None,
         }],
         live: LiveView {
             streaming: true,
@@ -1797,6 +1837,8 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
         parts: vec![PartView::Text("[Assignment redacted]".into()), PartView::WorkJournal {
             work: "journal-work".into(), state: None, result: None,
         }],
+
+        route: None,
     }];
     for (id, status, text) in [
         ("queued", "queued", "Dispatch queued"),
@@ -1809,6 +1851,8 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
             parts: vec![PartView::Text(text.into()), PartView::WorkJournal {
                 work: "journal-work".into(), state: Some(status.into()), result: None,
             }],
+
+            route: None,
         });
     }
     let thread = ThreadView {
@@ -1919,16 +1963,22 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
             id: "p1".into(),
             role: "person".into(),
             parts: vec![PartView::Text("Say hello".into())],
+
+            route: None,
         },
         EntryView {
             id: "c1".into(),
             role: "captain".into(),
             parts: vec![PartView::Text("Hello from the live stub.".into())],
+
+            route: None,
         },
         EntryView {
             id: "pending-1".into(),
             role: "person".into(),
             parts: vec![PartView::Text("Say hello".into())],
+
+            route: None,
         },
     ];
     thread.live.streaming = true;
@@ -1951,6 +2001,8 @@ pub fn streaming_settled_message_scene(state: &mut State) {
         id: "c2".into(),
         role: "captain".into(),
         parts: vec![PartView::Text("Hello from the live stub.".into())],
+
+        route: None,
     });
     thread.live = LiveView::default();
 }
@@ -2266,6 +2318,8 @@ pub fn turns_scene(state: &mut State) {
             summary: "Reviewed the queue worker and left the retry limit where the soak put it.".into(),
             ..ConversationResult::default()
         }),
+
+        route: None,
     };
     let mut thread = ThreadView {
         id: "turns-thread".into(),
@@ -2277,6 +2331,8 @@ pub fn turns_scene(state: &mut State) {
                 parts: vec![PartView::Text(
                     "Hold the soak at twelve thousand connections and tell me which limit gives way first, before Friday's release goes out.".into(),
                 )],
+
+                route: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -2293,6 +2349,8 @@ pub fn turns_scene(state: &mut State) {
                         done: true,
                     },
                 ],
+
+                route: None,
             },
         ],
         live: LiveView {
@@ -2419,6 +2477,8 @@ fn root_conversation(state: &mut State) {
                     parts: vec![PartView::Text(
                         "Write Friday's release note from what landed.".to_string(),
                     )],
+
+                    route: None,
                 },
                 EntryView {
                     id: "root-2".to_string(),
@@ -2428,6 +2488,8 @@ fn root_conversation(state: &mut State) {
                          be a bot's job rather than mine."
                             .to_string(),
                     )],
+
+                    route: None,
                 },
             ],
             live: LiveView::default(),
@@ -2626,6 +2688,8 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
                 id: "p1".into(),
                 role: "person".into(),
                 parts: vec![PartView::Text("Summarize this project in one line.".into())],
+
+                route: None,
             },
             EntryView {
                 id: "c1".into(),
@@ -2634,6 +2698,8 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
                     "A queue processor holding p50 under 15 ms, with one nightly job behind the p99."
                         .into(),
                 )],
+
+                route: None,
             },
         ];
         thread.live = LiveView::default();
@@ -2693,6 +2759,8 @@ pub fn dispatch_refusal_scene(state: &mut State) {
                 parts: vec![PartView::Text(
                     "Review the queue worker before release.".into(),
                 )],
+
+                route: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -2701,6 +2769,8 @@ pub fn dispatch_refusal_scene(state: &mut State) {
                     "The retry loop has no ceiling yet; a project dispatch can tighten it."
                         .into(),
                 )],
+
+                route: None,
             },
         ],
         live: LiveView::default(),
@@ -2724,6 +2794,8 @@ fn timeline_long_thread() -> ThreadView {
         id: "long-p0".into(),
         role: "person".into(),
         parts: vec![PartView::Text("Walk the soak log and tell me what breaks first at 12,000 connections.".into())],
+
+        route: None,
     }];
     for round in 0..40usize {
         entries.push(EntryView {
@@ -2732,6 +2804,8 @@ fn timeline_long_thread() -> ThreadView {
             parts: vec![PartView::Text(format!(
                 "Round {round}: which limit gives way first, and what does the log say about it?"
             ))],
+
+            route: None,
         });
         let prose = match round % 4 {
             0 => format!("Round {round}. The eviction pool saturates before the retry path does, and the keepalive reaper is two sweeps behind. That is one failing pool against 12,000 descriptors."),
@@ -2743,6 +2817,8 @@ fn timeline_long_thread() -> ThreadView {
             id: format!("long-a-{round}"),
             role: "captain".into(),
             parts: vec![PartView::Text(prose)],
+
+            route: None,
         });
         for (step, (name, summary)) in [
             ("bash", format!("tail -n 200 /var/log/queue/soak-{round}.err")),
@@ -2763,12 +2839,16 @@ fn timeline_long_thread() -> ThreadView {
                     output: vec![format!("output line for round {round} step {step}")],
                     done: true,
                 }],
+
+                route: None,
             });
         }
         entries.push(EntryView {
             id: format!("long-r-{round}"),
             role: "routine".into(),
             parts: vec![PartView::Text(format!("Routine · hourly soak sample {round} recorded"))],
+
+            route: None,
         });
     }
     ThreadView {
@@ -2824,6 +2904,8 @@ fn reply_fixture_thread(state: &mut State) {
             id: "reply-p".into(),
             role: "person".into(),
             parts: vec![PartView::Text("Which limit gives way first before Friday's release?".into())],
+
+            route: None,
         }],
         live: LiveView::default(),
     };
@@ -2893,6 +2975,8 @@ pub fn reply_settled_scene(state: &mut State) {
             id: "reply-live".into(),
             role: "captain".into(),
             parts: vec![PartView::Text(REPLY_FIXTURE_TEXT.into())],
+
+            route: None,
         });
         thread.live = LiveView {
             entry: "reply-live".into(),
@@ -3507,6 +3591,8 @@ impl Backend for DemoBackend {
             id: format!("sent-{next}"),
             role: "person".to_string(),
             parts: vec![PartView::Text(text.to_string())],
+
+            route: None,
         });
         Ok(())
     }
@@ -3579,4 +3665,108 @@ impl Backend for DemoBackend {
     fn tool_output(&self, call: &str) -> Result<crate::state::ToolOutput, String> {
         Err(format!("a scene has no output for {call}"))
     }
+}
+
+/// FIXTURE DATA: the non-degraded route decision a settled dispatch carries: the chosen model
+/// and the daemon's own reason, whole.
+pub fn route_fixture() -> crate::route::WorkRoute {
+    crate::route::WorkRoute {
+        model: Some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017".into()),
+        reason: "prefer_subscription: usage 12.3% leaves 47.7% above the 40.0% reserve; chose the strongest subscription-eligible model (burn 0.80)".into(),
+        backend: "rules".into(),
+        degraded: None,
+        abilities_version: Some("aa-coding-agents-2026-12-18".into()),
+        prices_version: Some("prices-2026-12-18".into()),
+    }
+}
+
+/// FIXTURE DATA: a degraded route decision: the daemon left the engine default and said why.
+pub fn degraded_route_fixture() -> crate::route::WorkRoute {
+    crate::route::WorkRoute {
+        model: None,
+        reason: "quota_unknown: no budget snapshot; left to the engine default".into(),
+        backend: "rules".into(),
+        degraded: Some("quota_unknown".into()),
+        ..crate::route::WorkRoute::default()
+    }
+}
+
+/// FIXTURE DATA: the `GET /config/route` body as the daemon writes it for an enabled
+/// subscription rules route with a readable quota.
+pub fn route_view_fixture() -> serde_json::Value {
+    serde_json::json!({
+        "config_version": 1,
+        "route": {
+            "enabled": true,
+            "mode": "subscription",
+            "backend": "rules",
+            "modes": ["subscription", "priced"],
+            "backends": ["rules", "jev"],
+            "reserve_pct": 40.0,
+            "spend_down_hours": 24.0,
+            "allow_overage": false,
+            "models": [
+                {
+                    "model": "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "strength": 0.7,
+                    "burn": 0.8,
+                    "subscription_eligible": true,
+                    "context_tokens": 128000,
+                    "ability": 0.72
+                }
+            ],
+            "ability_floor": 0.6,
+            "price_overrides": [],
+            "abilities": {
+                "snapshot_version": "aa-coding-agents-2026-12-18",
+                "source": "fixture",
+                "index_version": "1",
+                "fetched_at": "2026-12-18T00:00:00Z"
+            },
+            "prices": {
+                "snapshot_version": "prices-2026-12-18",
+                "source": "fixture",
+                "fetched_at": "2026-12-18T00:00:00Z"
+            },
+            "subscription": {
+                "provider": "synthetic",
+                "quota_base_url": "https://api.synthetic.new",
+                "key_file": "/home/otter/.local/share/monkey/model.key",
+                "key": "present",
+                "refresh_secs": 60
+            }
+        },
+        "quota": {
+            "state": "ok",
+            "budget": {
+                "usage_pct": 12.3,
+                "renews_at": "2027-01-01T00:00:00Z",
+                "limit": 100,
+                "source": "subscription",
+                "fetched_at": "2026-12-18T12:00:00Z"
+            },
+            "reason": null
+        }
+    })
+}
+
+/// FIXTURE DATA: a settled dispatch whose wire record carries a route decision.
+pub fn route_dispatch_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state).route = Some(route_fixture());
+}
+
+/// FIXTURE DATA: a settled dispatch whose route degraded to the engine default.
+pub fn route_degraded_fixture_scene(state: &mut State) {
+    dispatch_changes_dispatch(state).route = Some(degraded_route_fixture());
+}
+
+/// FIXTURE DATA: Settings with the read-only Route section showing the `/config/route` body.
+pub fn settings_route_fixture_scene(state: &mut State) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+    state.route = crate::route::Model {
+        loading: false,
+        reading: crate::route::RouteReading::from_json(&route_view_fixture()).ok(),
+        error: None,
+    };
 }

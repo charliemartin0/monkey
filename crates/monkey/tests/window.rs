@@ -69,6 +69,8 @@ impl Fake {
                         id: "e1".into(),
                         role: "person".into(),
                         parts: vec![PartView::Text("hello captain".into())],
+
+                        route: None,
                     },
                     EntryView {
                         id: "e2".into(),
@@ -94,11 +96,15 @@ impl Fake {
                                 body: "# Summary\n\nQuiet Monday.\n- three deploys\n\n```mermaid\ngraph TD\n  A[Ask] --> B[Plan]\n```\n".into(),
                             },
                         ],
+
+                        route: None,
                     },
                     EntryView {
                         id: "e3".into(),
                         role: "routine".into(),
                         parts: vec![PartView::Text("read the notes".into())],
+
+                        route: None,
                     },
                 ],
                         }],
@@ -408,6 +414,8 @@ impl Backend for Fake {
                 id: format!("sent-{next}"),
                 role: "person".into(),
                 parts: vec![PartView::Text(text.to_string())],
+
+                route: None,
             });
         }
         Ok(())
@@ -669,6 +677,8 @@ fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
                 call: "call".into(), name: "monkey.dispatch".into(), command: String::new(),
                 output: vec![r#"{"id":"d1","state":"queued"}"#.into()], done: true,
             }],
+
+            route: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(), bot: "c2".into(), project: "p1".into(), state: "running".into(),
@@ -1005,6 +1015,8 @@ fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
             title: "Weekly throughput review".into(),
             body: format!("## Summary\n\n{body}"),
         }],
+
+        route: None,
     };
 
     set_thread_entries(&mut state, vec![report("The p99 is 1.802 s. The cap is three.")]);
@@ -1721,6 +1733,8 @@ fn a_settle_holds_the_streamed_block_until_the_store_carries_it() {
                 id: "e77".into(),
                 role: "captain".into(),
                 parts: vec![PartView::Text("Three measurements, one break".into())],
+
+                route: None,
             });
     }
     runtime.state.link.refresh();
@@ -1921,6 +1935,8 @@ fn the_live_block_carries_the_entry_the_store_will_write_it_under() {
             id: "e77".into(),
             role: "captain".into(),
             parts: vec![PartView::Text("Three measurements, one break".into())],
+
+            route: None,
         });
     }
     runtime.state.link.refresh();
@@ -2021,6 +2037,8 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
                     output: (1..=40).map(|n| format!("stored {n}")).collect(),
                     done: true,
                 }],
+
+                route: None,
             });
     }
     {
@@ -2569,6 +2587,8 @@ fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() 
                 output: vec![r#"{"id":"d1","state":"settled"}"#.into()],
                 done: true,
             }],
+
+            route: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(),

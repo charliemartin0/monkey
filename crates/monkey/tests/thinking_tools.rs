@@ -361,12 +361,16 @@ fn settled_tool_counts_freeze_and_detail_opens() {
                     output: vec![format!("{name} line {index}")],
                     done: true,
                 }],
+
+                route: None,
             });
         }
         thread.entries.push(EntryView {
             id: "stored-answer".into(),
             role: "captain".into(),
             parts: vec![PartView::Text("The eviction pool gives way first.".into())],
+
+            route: None,
         });
         tx.instant();
     });
@@ -424,6 +428,8 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     output: vec!["ok".into()],
                     done: true,
                 }],
+
+                route: None,
             },
             EntryView {
                 id: format!("{id}-tool-2"),
@@ -435,11 +441,15 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     output: vec!["fn view".into()],
                     done: true,
                 }],
+
+                route: None,
             },
             EntryView {
                 id: format!("{id}-answer"),
                 role: "captain".into(),
                 parts: vec![PartView::Text("The answer.".into())],
+
+                route: None,
             },
         ],
         live: Default::default(),
