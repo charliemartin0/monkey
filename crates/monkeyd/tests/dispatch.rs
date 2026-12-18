@@ -466,24 +466,44 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
     assert_eq!(delivered["thread"], thread.as_str());
     let live = get(&api, &format!("{path}/live")).1;
     assert!(live["dispatches"].as_array().unwrap().iter().any(|d| d["id"] == id && d["result"]["summary"] == "done"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    // Contract update (2026-12-17): a child's dispatch questions now surface as
-    // asks in the root conversation, so the person's needs stay on the root bot.
-    // The executing bot's own transcript still keeps the journal and typed result.
-    loop {
-        let asks = use_cases::open_asks(&*api.store).unwrap();
-        if let Some(ask) = asks
-            .iter()
-            .find(|ask| ask.bot == *root.id() && ask.ask.title() == "Which option?")
-        {
-            let detail = ask.ask.detail().unwrap_or_default();
-            assert!(detail.contains(&format!("Dispatch: {id}")), "{detail}");
-            assert!(detail.contains(&format!("Bot: {}", fixture.bot)), "{detail}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "dispatch question did not become a root ask");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Contract update (2026-12-18): a child's dispatch question now goes to its
+    // parent first as a durable child question; it surfaces to the person as a
+    // root ask only when the parent cannot answer it. The executing bot's own
+    // transcript still keeps the journal and typed result.
+    assert!(
+        use_cases::open_asks(&*api.store).unwrap().is_empty(),
+        "a child question does not surface to the person before the parent tries"
+    );
+    let questions = use_cases::pending_child_questions(&*api.store).unwrap();
+    let question = questions
+        .iter()
+        .find(|question| question.question == "Which option?")
+        .expect("the settled result's question is a child question for the parent");
+    assert_eq!(question.parent_bot, *root.id());
+    assert_eq!(question.dispatch.as_ref(), Some(&monkey_domain::Id::parse(id.as_str()).unwrap()));
+    let outcome = use_cases::answer_child_question(
+        &*api.store,
+        &QuietEngine,
+        &SystemClock,
+        None,
+        None,
+        question,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, use_cases::ParentAnswer::Escalated { .. }),
+        "a parent turn that cannot open escalates: {outcome:?}"
+    );
+    let asks = use_cases::open_asks(&*api.store).unwrap();
+    let ask = asks
+        .iter()
+        .find(|ask| ask.bot == *root.id() && ask.ask.title() == "Which option?")
+        .expect("the escalation ask is in the root conversation");
+    let detail = ask.ask.detail().unwrap_or_default();
+    assert!(detail.contains(&format!("Dispatch: {id}")), "{detail}");
+    assert!(detail.contains(&format!("Bot: {}", fixture.bot)), "{detail}");
+    assert!(detail.contains("Parent attempt:"), "{detail}");
     let child_named = api
         .store
         .threads()

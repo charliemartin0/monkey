@@ -455,14 +455,50 @@ process holds the prompt at spawn time.
 A dispatch's handing thread identifies its parent; no additional parent field is
 stored. A terminal dispatch is recorded in that conversation with its typed
 result or failure reason, and reconciliation retries terminal reporting on
-daemon restart. Settlement questions become asks in the root conversation with
-the question text and dispatch/bot provenance. The app derives child reports
-added since the previous person message and feeds them, once, as input ahead of
-the parent's next turn. Isolated dispatch children and vendor engines expose no
-host tools, so a dispatch reports stuck by finishing with its question in the
-typed result's `questions`; conversational omp sessions can additionally call
-`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
-`finished`, which records a report without pausing work.
+daemon restart. The app derives child reports added since the previous person
+message and feeds them, once, as input ahead of the parent's next turn. Isolated
+dispatch children and vendor engines expose no host tools, so a dispatch reports
+stuck by finishing with its question in the typed result's `questions`;
+conversational omp sessions can additionally call `monkey.report_parent` for a
+dispatch owned by that bot, using status `stuck` or `finished`, which records a
+report without pausing work.
+
+#### Escalation ladder: child → parent → person
+
+Parents answer children's questions from their own knowledge and context when
+they can; only what needs the person reaches Home.
+
+- **A `ChildQuestion` is read from the parent's thread**, never stored as a new
+  record: the origin bot and dispatch/thread come from the durable parent-report
+  entries already there. Its three sources are (1) a settled dispatch result's
+  typed `questions`, (2) a `stuck` report recorded from a conversational child
+  (including `monkey.report_parent`), and (3) an ask filed inside a child
+  conversation, mirrored to the parent as a durable parent-report entry with the
+  child thread as its work id and `question` as its state. The question's id is
+  derived from the report entry and question text.
+- **One automatic parent turn per question.** The daemon's parent-answer worker
+  (a periodic worker like the routine scheduler, but it runs the turn itself
+  instead of only appending a wake-up entry) finds pending child questions,
+  atomically records a derived `parent-attempt` marker entry in the parent thread
+  via `append_entry_once`, and runs one turn on the parent's main thread with
+  the child's question and context. The parent answers with the existing tools
+  (`monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`, and so on)
+  and its answer is recorded in the parent thread. A hard slot table allows at most one
+  parent turn in flight per parent bot.
+- **Escalation is the only path to the person.** If the parent turn asks a
+  question back, fails, or times out, the daemon files one ask to the person in
+  the root conversation with the original question, its dispatch/bot/thread
+  provenance, and the parent's attempt attached. A question the parent answered
+  never produces a person-facing ask; asks filed in child conversations stay out
+  of `open_asks` and Home until they escalate. Prompt scenes for root, project
+  and specialist bots state this responsibility and that children ask their
+  parent, never the person directly.
+- **Loop safety.** One attempt per question is enforced by the durable attempt
+  marker (no retries, including after a failed answer); an attempt a previous
+  daemon left without an outcome is escalated at boot through
+  `reconcile_parent_answers` instead of re-run; one parent turn per parent is
+  enforced by `ParentSlots`; escalation ask and outcome ids are derived from the
+  question id, so retries or concurrent workers cannot duplicate them.
 
 ### Adapters today
 
