@@ -88,8 +88,10 @@ headless, isolated in a worktree of the project folder, ending in a typed result
 record (`summary`, `changed`, `findings`, `questions`, `report`). It is not a
 conversation thread: there is no transcript the person writes into, it cannot ask
 the person mid-work, and when it settles it never comes back to life. Questions
-only a person can decide go in `questions`; on settlement they become asks in the
-owning bot's thread.
+only a person can decide go in `questions`; on settlement they go to the parent
+bot first (through the handing thread when one is given, else mirrored by the
+daemon into the parent thread), and only a question the parent cannot answer
+becomes an ask for the person.
 
 A dispatch's changes stay on its branch (`omp/task/<dispatch id>`), with
 `task.isolation.apply: false`. Nothing lands on the project folder and no pull
@@ -125,8 +127,10 @@ gate, not a hidden prompt, not an automatic action.
 
 - Asks are durable records (`Ask`) with an answer or decline; they survive a
   restart and are listed open-first on Home.
-- A dispatch's questions become asks only after it settles; the dispatch itself
-  never blocks on the person.
+- A dispatch's questions reach its parent only after it settles — through the
+  handing thread when one is given, else mirrored by the daemon into the parent
+  thread — and only a question the parent cannot answer becomes an ask for the
+  person; the dispatch itself never blocks on the person.
 - A bot proposal is an ask with a resolution; accepting it creates the bot,
   dismissing it closes the ask and dismisses the pattern.
 - A tool-approval dialog is **not** an ask. The adapter auto-approves it with the
@@ -323,7 +327,7 @@ Built and verified against `main`:
   endpoint.
 - Issues with statuses, bot comments, assignee, linked pull request and poll asks.
 - Dispatches: worktree isolation, typed result, steering and cancellation, live
-  projection and bot-thread journal, questions becoming asks, apply/draft-pull
+  projection and bot-thread journal, questions answered by the parent before escalation, apply/draft-pull
   landing, issue tie-in, files/diff reads.
 - omp 19.6.1 adapter over RPC, process laws, idle parking and resume, host tools,
   recorded-frame tests; plain OpenAI-compatible model endpoint fallback.

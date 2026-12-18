@@ -1387,7 +1387,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "dispatches_file",
-        description: "File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person; questions it yields become asks once it settles. Returns the dispatch as it starts; poll dispatches_get for progress and the typed result.",
+        description: "File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person: questions in its typed result report through the handing thread when one is given, else the daemon mirrors the settled report into the parent bot's thread; the parent answers first and only a question it cannot answer escalates to the person as an ask. Returns the dispatch as it starts; poll dispatches_get for progress and the typed result.",
         schema: dispatches_file_schema,
         call: dispatches_file,
     },

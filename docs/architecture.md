@@ -833,10 +833,16 @@ alongside it.
    stopping the engine. A daemon that stops while a dispatch is running fails it
    at next boot (`reconcile_dispatches`) and reconciles journal rows; it is never
    left looking alive.
-8. **Questions become asks.** On settlement, each `questions` entry becomes an
-   `Ask` in the executing bot's own thread (the project thread if it has one, else
-   its first, else a newly started conversation). Journal entries carrying the work
-   id and state are appended to that thread. While it runs, the executing bot's
+8. **Questions go to the parent first.** On settlement, the typed result's
+   `questions` are read as child questions from the durable parent report: in the
+   handing thread when the dispatch named one, else mirrored once by the daemon
+   into the executing bot's parent thread (project bot to the root thread,
+   specialist to its project bot's thread). The parent answers first; only a
+   question it cannot answer escalates to the person as a root ask. A dispatch
+   without questions and without a handing thread is not mirrored. Journal entries
+   carrying the work id and state are appended to the executing bot's own thread
+   (the project thread if it has one, else its first, else a newly started
+   conversation). While it runs, the executing bot's
    `/live` route carries the work stream (text, tools) under `works`, and the
    dispatch record with its progress is listed on the handing thread's `/live` and
    `/home`. The child's whole session transcript is not copied into the store.

@@ -826,7 +826,7 @@ fn drive_turn(
                 store.save_ask(&id, thread.id(), &ask)?;
                 if !bot.is_root()
                     && let Some((parent_bot, parent_thread)) =
-                        parent_conversation(store, &bot, &thread)?
+                        parent_conversation(store, &bot, thread.project())?
                 {
                     record_child_question_to_parent(
                         store,
@@ -2310,8 +2310,10 @@ fn estimate_context_tokens(thread: &Thread, instruction: &str) -> u32 {
 ///
 /// A dispatch is one engine `task` item against the bot's own agent definition,
 /// run isolated in a worktree, with the typed result the record promises. It
-/// never asks the person: the questions it yields become asks in the bot's own
-/// thread once it has settled.
+/// never asks the person: the questions it yields in its typed result reach its
+/// parent through the durable parent report (the handing thread, or the parent
+/// thread mirrored by the daemon when there is no handing thread) and only a
+/// question the parent cannot answer becomes an ask for the person.
 #[allow(clippy::too_many_arguments)]
 pub fn create_dispatch(
     store: &dyn ProjectStore,
@@ -2573,10 +2575,12 @@ pub fn drive_dispatch(
     Ok(live)
 }
 
-/// What every terminal dispatch owes its handing conversation: a durable
-/// parent report. A settled dispatch's questions are read from that report as
-/// child questions and answered by the parent first; only a question the
-/// parent cannot answer is escalated to the person. Runs again at boot through
+/// What every terminal dispatch owes its conversation: a durable parent
+/// report. A settled dispatch's questions are read from that report as child
+/// questions and answered by the parent first; only a question the parent
+/// cannot answer is escalated to the person. A dispatch with no handing thread
+/// still mirrors its settled report into its parent's thread when it carries
+/// questions, so the same ladder sees them. Runs again at boot through
 /// reconciliation and does not write twice.
 fn finish_terminal_dispatch(
     store: &dyn ProjectStore,
@@ -2613,8 +2617,17 @@ fn report_terminal_at(
     if !dispatch.state().is_terminal() {
         return Ok(false);
     }
-    let Some((bot, thread)) = handing_thread(store, dispatch)? else {
-        return Ok(false);
+    let (bot, thread) = match handing_thread(store, dispatch)? {
+        Some(handing) => handing,
+        None => {
+            if !mirrors_settled_questions(dispatch) {
+                return Ok(false);
+            }
+            let Some(parent) = dispatch_parent_conversation(store, dispatch)? else {
+                return Ok(false);
+            };
+            parent
+        }
     };
     let record = store.thread(&bot, &thread)?;
     let state = dispatch.state().as_str();
@@ -2638,6 +2651,27 @@ fn report_terminal_at(
         .with_work_state(Some(state.to_string()))
         .with_dispatch_result(dispatch.result().cloned());
     Ok(store.append_entry_once(&bot, &thread, &entry)?)
+}
+
+/// A dispatch with no handing thread is only mirrored to its parent when it
+/// settled with at least one non-empty typed question; routine results and
+/// failures without a handing conversation stay out of the parent transcript.
+fn mirrors_settled_questions(dispatch: &Dispatch) -> bool {
+    dispatch.state() == DispatchState::Settled
+        && dispatch.result().is_some_and(|result| {
+            result
+                .questions()
+                .iter()
+                .any(|question| !question.trim().is_empty())
+        })
+}
+
+fn dispatch_parent_conversation(
+    store: &dyn ProjectStore,
+    dispatch: &Dispatch,
+) -> Result<Option<(Id, Id)>, UseCaseError> {
+    let bot = store.bot(dispatch.bot())?;
+    parent_conversation(store, &bot, dispatch.project())
 }
 
 fn terminal_report_id(dispatch: &Dispatch, state: &str) -> Result<Id, DomainError> {
@@ -3226,13 +3260,13 @@ fn record_child_question_to_parent(
 fn parent_conversation(
     store: &dyn ProjectStore,
     bot: &Bot,
-    thread: &Thread,
+    project: Option<&Id>,
 ) -> Result<Option<(Id, Id)>, UseCaseError> {
     match bot.kind() {
         BotKind::Root => Ok(None),
         BotKind::Project => Ok(root_thread(store)?),
         BotKind::Specialist => {
-            if let Some(project_id) = thread.project() {
+            if let Some(project_id) = project {
                 let project = store.project(project_id)?;
                 let parent_bot = project.default_bot().clone();
                 let parent_thread = store
