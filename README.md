@@ -98,6 +98,30 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   requests; `gh` authentication also lets the window clone a GitHub repository into
   a project.
 
+### Install in one command
+
+Linux or macOS with `git` and a shell — [scripts/install.sh](scripts/install.sh)
+does the whole thing:
+
+```sh
+git clone https://github.com/charliemartin0/monkey
+monkey/scripts/install.sh
+```
+
+It finds Cargo (offering to install Rust through `rustup` with your consent),
+uses the checkout it just cloned or one that is already there, builds `--release`
+inside that checkout, installs exactly `monkey` and `monkeyd` into `~/.local/bin`
+(atomically, and never over a binary that is not one of ours), creates the
+default state root with owner-only permissions, and prints the next steps. It
+needs no sudo, collects nothing, and stops with its own explanation at the first
+step that fails. `MONKEY_SRC`, `MONKEY_STATE` and `BIN_DIR` move where it works.
+
+After it, see what your machine has and fix what it names:
+
+```sh
+monkeyd doctor
+```
+
 ### Build and test
 
 ```sh

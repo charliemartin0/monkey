@@ -244,7 +244,7 @@ fn capabilities_json(kind: EngineKind) -> Value {
     })
 }
 
-fn engine_hints(kind: EngineKind) -> (&'static str, &'static str) {
+pub(crate) fn engine_hints(kind: EngineKind) -> (&'static str, &'static str) {
     match kind {
         EngineKind::Omp => (
             "Install omp 19.6.1 and make `omp` available (`$MONKEY_OMP` or PATH).",

@@ -148,6 +148,12 @@ impl Api {
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
             }))),
+            // The same checks `monkeyd doctor` prints, typed for the window's
+            // first-run wizard; the doctor writes nothing.
+            ("GET", ["doctor"]) => {
+                let report = crate::doctor::Doctor::new(self.store.root()).examine();
+                Ok(Response::ok(&report.json()))
+            }
             ("GET", ["bootstrap"]) => Ok(crate::onboarding::bootstrap(self)),
             ("POST", ["bootstrap", "restart"]) => {
                 let response = crate::onboarding::config(self);

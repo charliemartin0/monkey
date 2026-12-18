@@ -15,6 +15,7 @@ monkeyd - the Monkey daemon
 
 Usage:
   monkeyd [--state DIR] serve
+  monkeyd [--state DIR] doctor
   monkeyd [--state DIR] home
   monkeyd [--state DIR] bot list
   monkeyd [--state DIR] bot say [--bot ID] <text...>
@@ -90,6 +91,14 @@ fn run() -> Result<(), String> {
         }
         return monkeyd::mcp::serve(&state).map_err(|error| error.to_string());
     }
+    // The doctor examines a state root read-only and never opens the store:
+    // it must not create or upgrade a state root to report on it.
+    if words.first().map(String::as_str) == Some("doctor") {
+        if words.len() > 1 {
+            return Err("usage: monkeyd [--state DIR] doctor".into());
+        }
+        return doctor(&state);
+    }
     let store = FsStore::open(&state).map_err(|error| error.to_string())?;
     let client = Client::new(store.socket_path());
 
@@ -118,6 +127,19 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// The adoption doctor: what works on this machine, and what to fix next.
+/// The report prints even when checks fail; a non-zero exit then names the
+/// count for scripts.
+fn doctor(state: &Path) -> Result<(), String> {
+    let report = monkeyd::doctor::Doctor::new(state).examine();
+    println!("monkeyd doctor on {}", state.display());
+    print!("{}", report.text());
+    if report.failed() > 0 {
+        return Err(format!("{} failed check(s)", report.failed()));
+    }
+    Ok(())
 }
 
 /// The three bands of home, as the daemon serves them.
