@@ -275,7 +275,7 @@ route the API lacked (`issues_assign`). Routes with no tool, and why:
 | route | why no tool |
 |---|---|
 | `GET /health` | The MCP server is only reachable through the daemon; a tool call already proves it answers. |
-| `/bootstrap*`, `/config*` | Config reads and writes can carry credentials, key paths and endpoints. |
+| `/bootstrap*`, `/config*` | Config reads and writes can carry credentials, key paths and endpoints. That includes the per-engine settings routes: the settings carry no key bytes, but the write is still a config write. |
 | `GET|POST|DELETE /bots/:id/avatar`, `POST /bots` | Avatar bytes and generation are a window concern; a bot is created through its proposal ask, accepted with `asks_answer` (`Accept`). |
 | `POST /bots/:id/agents` | Writes a bot's AGENTS.md. |
 | `GET /projects/:id/threads/:t`, `POST .../messages`, `GET /projects/:id/live`, `GET /projects/:id/asks` | Project-scoped aliases of `bots_thread_get`, `bots_say`, `bots_thread_live` and `asks_list`. |

@@ -165,6 +165,10 @@ impl Api {
             ("POST", ["bootstrap", "engine", "kind"]) | ("POST", ["config", "engine", "kind"]) => {
                 Ok(crate::onboarding::save_engine_kind(self, &request.body))
             }
+            ("POST", ["bootstrap", "engine", "settings"])
+            | ("POST", ["config", "engine", "settings"]) => {
+                Ok(crate::onboarding::save_engine_settings(self, &request.body))
+            }
             ("POST", ["bootstrap", "image"]) | ("POST", ["config", "image"]) => Ok(
                 crate::onboarding::save_endpoint(self, "image", &request.body),
             ),

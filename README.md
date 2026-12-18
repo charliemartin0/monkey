@@ -418,8 +418,8 @@ the daemon creates 0700; there is no network listener and no authentication laye
 | Route | What it answers |
 | --- | --- |
 | `GET /health` | the daemon is up |
-| `GET /bootstrap`; `POST /bootstrap/restart`, `/bootstrap/engine`, `/bootstrap/image`, `/bootstrap/engine/probe`, `/bootstrap/image/probe`, `/bootstrap/image/skip`, `/bootstrap/project` | first-run setup and settings rerun |
-| `GET /config`, `POST /config/engine`, `POST /config/image` | the current configuration, with keys reported as a status, never a value |
+| `GET /bootstrap`; `POST /bootstrap/restart`, `/bootstrap/engine`, `/bootstrap/engine/kind`, `/bootstrap/engine/settings`, `/bootstrap/image`, `/bootstrap/engine/probe`, `/bootstrap/image/probe`, `/bootstrap/image/skip`, `/bootstrap/project` | first-run setup and settings rerun |
+| `GET /config`, `POST /config/engine`, `POST /config/engine/kind`, `POST /config/engine/settings`, `POST /config/image` | the current configuration, with keys reported as a status, never a value; the per-engine settings route saves the model, overlay and agent directory one engine kind supports |
 | `GET /home` | one read: the root bot's catch-up, what needs the person, what changed, projects with open issues, threads |
 | `GET /bots`, `POST /bots`, `GET /bots/:id` | bots, their rules and their threads |
 | `POST /bots/:id/rules`, `POST /bots/:id/agents` | the rules a turn is built from; explicit set of a bot's `AGENTS.md` |

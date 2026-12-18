@@ -265,9 +265,57 @@ fn engine_hints(kind: EngineKind) -> (&'static str, &'static str) {
     }
 }
 
+/// The settings one engine kind takes, as the window edits them. omp owns the
+/// model selector, the extra overlay, its own agent directory and the key's
+/// presence; a CLI engine takes an overlay only and never holds a key here.
+fn engine_settings_json(
+    kind: EngineKind,
+    root: &Path,
+    config: &toml::Value,
+    engine_key: &Path,
+) -> Value {
+    let configured = config.get("engine").is_some_and(|section| {
+        let raw = section
+            .get("kind")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("omp");
+        raw == kind.as_str()
+    });
+    let field = |name: &str| {
+        configured
+            .then(|| str_at(config, "engine", name))
+            .flatten()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let mut settings = json!({
+        "kind": kind.as_str(),
+        "label": kind.label(),
+        "bin": crate::engine::bin_for(kind).to_string_lossy(),
+        "model": field("model"),
+        "overlay": field("overlay").map(|value| path_for(root, Some(value), "")),
+    });
+    if kind == EngineKind::Omp {
+        let agent_dir = field("agent_dir")
+            .map(|value| path_for(root, Some(value), ""))
+            .unwrap_or_else(|| root.join("engine").join("omp"));
+        let key_meta = fs::metadata(engine_key).ok().filter(|meta| meta.is_file());
+        settings["agent_dir"] = json!(agent_dir.to_string_lossy());
+        settings["key_present"] = json!(key_meta.is_some());
+        settings["key_mode_ok"] =
+            json!(key_meta.is_some_and(|meta| meta.permissions().mode() & 0o777 == 0o600));
+    }
+    settings
+}
+
 fn engine_entries(
     selected: Option<EngineKind>,
     omp_version: crate::engine::VersionStatus,
+    root: &Path,
+    config: &toml::Value,
+    engine_key: &Path,
 ) -> (Value, Value) {
     let mut entries = Vec::new();
     let mut selected_entry = Value::Null;
@@ -304,6 +352,7 @@ fn engine_entries(
             "sign_in_hint": sign_in_hint,
             "model_required": kind.model_required(),
             "capabilities": capabilities_json(kind),
+            "settings": engine_settings_json(kind, root, config, engine_key),
         });
         if selected == Some(kind) {
             selected_entry = entry.clone();
@@ -350,7 +399,8 @@ pub fn config(api: &Api) -> Response {
         .as_ref()
         .map(|binding| binding.version())
         .unwrap_or(crate::engine::VersionStatus::Unchecked);
-    let (engine_entries_json, selected_entry) = engine_entries(engine_kind, version);
+    let (engine_entries_json, selected_entry) =
+        engine_entries(engine_kind, version, root, &config, &engine_key);
     let legacy = (!managed)
         .then(|| engine_model.and_then(|model| legacy_metadata(root, model)))
         .flatten()
@@ -670,6 +720,156 @@ pub fn save_engine_kind(api: &Api, body: &str) -> Response {
                 invalid("engine", "model", "required")
             }
             other => Response::error(400, other.to_string()),
+        };
+    }
+    let section = match crate::config::EngineConfig::load(root) {
+        Ok(Some(section)) => section,
+        Ok(None) => return config_response(api),
+        Err(error) => return Response::error(500, error.to_string()),
+    };
+    let started = if kind == EngineKind::Omp {
+        let checked = crate::engine::check_version();
+        binding.set_version(checked);
+        if checked != crate::engine::VersionStatus::Ok {
+            crate::engine::unavailable()
+        } else {
+            match crate::engine::start_section(root, section) {
+                Ok(started) => started,
+                Err(error) => crate::engine::unavailable_for(kind, EngineStatus::Error, error),
+            }
+        }
+    } else {
+        match crate::engine::start_section(root, section) {
+            Ok(started) => started,
+            Err(error) => crate::engine::unavailable_for(kind, EngineStatus::Error, error),
+        }
+    };
+    if let Some(omp) = started.omp.as_ref() {
+        crate::bots::project(api.store.as_ref(), omp);
+        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+    }
+    binding.replace(started);
+    config_response(api)
+}
+
+/// The nonempty value a settings field carries: absence and an explicit null
+/// (or an empty string) both mean "leave the setting alone" to the checks.
+fn trimmed_setting(value: &Option<Option<String>>) -> Option<&str> {
+    match value {
+        Some(Some(value)) => Some(value.trim()).filter(|value| !value.is_empty()),
+        _ => None,
+    }
+}
+
+/// A field that is absent keeps its stored value and a field that is `null`
+/// clears it, so `Option<Option<String>>` needs help telling the two apart:
+/// serde reads `null` as plain absence otherwise.
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineSettingsInput {
+    kind: String,
+    #[serde(default, deserialize_with = "double_option")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    overlay: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    agent_dir: Option<Option<String>>,
+}
+
+/// A path with `.` and `..` folded in, so containment does not depend on which
+/// parts of the state root exist yet.
+fn normalized(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn overlay_checked(root: &Path, raw: &str) -> Result<(), Response> {
+    let overlay = path_for(root, Some(raw), "");
+    match fs::metadata(&overlay) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(invalid("engine", "overlay", "overlay_not_found"))
+        }
+        Err(_) => Err(invalid("engine", "overlay", "overlay_unreadable")),
+        Ok(meta) if !meta.is_file() => Err(invalid("engine", "overlay", "overlay_unreadable")),
+        Ok(_) => fs::read_to_string(&overlay)
+            .map(|_| ())
+            .map_err(|_| invalid("engine", "overlay", "overlay_unreadable")),
+    }
+}
+
+/// Saves one engine kind's settings: omp's model selector, extra overlay and
+/// agent directory, or the overlay a CLI engine takes. The save persists even
+/// when the kind's binary is missing — availability is the picker's typed
+/// state — and posting a kind other than the stored one selects it, like
+/// `save_engine_kind`.
+pub fn save_engine_settings(api: &Api, body: &str) -> Response {
+    let input: EngineSettingsInput = match serde_json::from_str(body) {
+        Ok(input) => input,
+        Err(_) => return invalid("engine", "body", "invalid_fields"),
+    };
+    let Some(kind) = EngineKind::parse(&input.kind) else {
+        return invalid("engine", "kind", "invalid_kind");
+    };
+    for (field, value) in [("model", &input.model), ("agent_dir", &input.agent_dir)] {
+        if kind != EngineKind::Omp && trimmed_setting(value).is_some() {
+            return invalid("engine", field, "not_a_setting_for_kind");
+        }
+    }
+    if let Some(overlay) = trimmed_setting(&input.overlay)
+        && let Err(response) = overlay_checked(api.store.root(), overlay)
+    {
+        return response;
+    }
+    if let Some(agent_dir) = trimmed_setting(&input.agent_dir) {
+        let root = normalized(api.store.root());
+        if !normalized(&path_for(api.store.root(), Some(agent_dir), "")).starts_with(&root) {
+            return invalid("engine", "agent_dir", "agent_dir_outside_state_root");
+        }
+    }
+    let Some(binding) = &api.binding else {
+        return Response::error(503, "configuration unavailable");
+    };
+    let Ok(_guard) = binding.activity.try_write() else {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    };
+    if api.live.running() != 0 || api.dispatches.running() != 0 {
+        return Response::json(409, &json!({"reason":"active_turn"}));
+    }
+    let root = api.store.root();
+    if let Some(agent_dir) = trimmed_setting(&input.agent_dir)
+        && fs::create_dir_all(path_for(root, Some(agent_dir), "")).is_err()
+    {
+        return Response::error(500, "cannot create agent directory");
+    }
+    let settings = crate::config::EngineSettings {
+        kind,
+        model: input.model,
+        overlay: input.overlay,
+        agent_dir: input.agent_dir,
+    };
+    if let Err(error) = crate::config::save_engine_settings(root, settings) {
+        return match error {
+            crate::config::ConfigError::MissingField("engine.model", _) => {
+                invalid("engine", "model", "model_required")
+            }
+            other => Response::error(500, other.to_string()),
         };
     }
     let section = match crate::config::EngineConfig::load(root) {
