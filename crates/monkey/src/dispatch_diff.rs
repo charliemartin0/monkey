@@ -187,12 +187,24 @@ pub enum Load {
     Failed(String),
 }
 
+/// Which surface of the dispatch detail pane is showing: the branch's changes or the
+/// settled result's evidence. Evidence bytes are fetched only when the evidence surface is
+/// opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailTab {
+    #[default]
+    Changes,
+    Evidence,
+}
+
 /// One open dispatch diff pane. Only one is open at a time, matching the issues sidebar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pane {
     pub dispatch: String,
     /// The dispatch record fingerprint this pane last asked about.
     pub requested: String,
+    /// The detail tab the person is looking at.
+    pub tab: DetailTab,
     pub load: Load,
     /// The diff viewer's own state, present once a diff read succeeded (even an empty one).
     pub diff: Option<DiffState>,
@@ -260,6 +272,7 @@ impl Pane {
         Pane {
             dispatch: dispatch.to_string(),
             requested: requested.to_string(),
+            tab: DetailTab::Changes,
             load: Load::Pending,
             diff: None,
             selected_path: selected.map(str::to_string),
@@ -281,6 +294,7 @@ impl Pane {
         Pane {
             dispatch: dispatch.to_string(),
             requested: requested.to_string(),
+            tab: DetailTab::Changes,
             load: Load::Loaded { files, diff },
             diff: Some(state),
             selected_path: selected.map(str::to_string),
@@ -292,6 +306,7 @@ impl Pane {
         Pane {
             dispatch: dispatch.to_string(),
             requested: requested.to_string(),
+            tab: DetailTab::Changes,
             load: Load::Failed(error),
             diff: None,
             selected_path: selected.map(str::to_string),
@@ -331,12 +346,13 @@ pub fn record_fingerprint(dispatch: &crate::state::ConversationDispatch) -> Stri
         .as_ref()
         .map(|result| {
             format!(
-                "{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}",
                 result.summary,
                 result.changed.join("\u{1f}"),
                 result.findings.join("\u{1f}"),
                 result.questions.join("\u{1f}"),
-                result.report.as_deref().unwrap_or_default()
+                result.report.as_deref().unwrap_or_default(),
+                crate::evidence::fingerprint(&result.evidence)
             )
         })
         .unwrap_or_default();
@@ -390,10 +406,12 @@ pub fn pane(s: &State) -> El {
         return col().key("dispatch-diff-pane");
     };
     let id = open.dispatch.clone();
+    let has_evidence = !s.dispatch_evidence(&id).is_empty();
     let scope = scope_line(open);
     let scope_help = scope.clone();
 
-    let strip = row()
+    let changes_active = open.tab == DetailTab::Changes;
+    let mut strip = row()
         .key("dispatch-diff-tabs")
         .w_full()
         .h(44.0)
@@ -402,7 +420,7 @@ pub fn pane(s: &State) -> El {
         .gap(6.0)
         .center_y()
         .role("tablist")
-        .label("Dispatch changes")
+        .label("Dispatch details")
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
         .child(
             row()
@@ -413,8 +431,8 @@ pub fn pane(s: &State) -> El {
                 .radius(theme::RADIUS_CONTROL)
                 .role("tab")
                 .label(format!("All changes for {id}"))
-                .checked(true)
-                .fill(theme::raised())
+                .checked(changes_active)
+                .fill(if changes_active { theme::raised() } else { theme::clear() })
                 .focusable(true)
                 .tab_always(true)
                 .focus_ring(1.0, 2.0, theme::accent())
@@ -437,7 +455,47 @@ pub fn pane(s: &State) -> El {
                         .color(theme::text())
                         .shrink(),
                 ),
-        )
+        );
+    if has_evidence {
+        let evidence_active = open.tab == DetailTab::Evidence;
+        strip = strip.child(
+            row()
+                .key("dispatch-diff-evidence-tab")
+                .shrink()
+                .px(10.0)
+                .py(6.0)
+                .radius(theme::RADIUS_CONTROL)
+                .role("tab")
+                .label(format!("Evidence for {id}"))
+                .checked(evidence_active)
+                .fill(if evidence_active { theme::raised() } else { theme::clear() })
+                .focusable(true)
+                .tab_always(true)
+                .focus_ring(1.0, 2.0, theme::accent())
+                .hover_fill(theme::hover())
+                .on_press(|s: &mut State| {
+                    s.select_dispatch_evidence_tab();
+                })
+                .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.select_dispatch_evidence_tab();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text("Evidence")
+                        .key("dispatch-diff-evidence-tab-label")
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .shrink(),
+                ),
+        );
+    }
+    let strip = strip
         .child(rune::el().grow(1.0).min_w(0.0))
         .child(
             text(scope)
@@ -482,10 +540,14 @@ pub fn pane(s: &State) -> El {
                 ),
         );
 
-    let body = match &open.load {
-        Load::Pending => pending_view(),
-        Load::Failed(error) => error_view(error),
-        Load::Loaded { files, diff } => loaded_view(s, files, diff),
+    let body = if open.tab == DetailTab::Evidence && has_evidence {
+        crate::evidence::view(s, &id)
+    } else {
+        match &open.load {
+            Load::Pending => pending_view(),
+            Load::Failed(error) => error_view(error),
+            Load::Loaded { files, diff } => loaded_view(s, files, diff),
+        }
     };
 
     col().key("dispatch-diff-pane")

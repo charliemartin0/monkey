@@ -886,8 +886,16 @@ fn table_markdown(
         .child(body)
 }
 
+/// A plain excerpt of proof text on the window's code surface — the same raised block,
+/// mono cream lines and shared selection a fenced code block uses, with no language label.
+pub(crate) fn code_excerpt(key: &str, content: &str) -> El {
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let lines = if lines.is_empty() { vec![String::new()] } else { lines };
+    code_block(key, "", &lines, None)
+}
+
 /// A mermaid fence drawn, or the fence as code with the reason it could not be read.
-fn diagram(key: &str, source: &str, top: f32) -> El {
+pub(crate) fn diagram(key: &str, source: &str, top: f32) -> El {
     let drawing = match mermaid::parse(source) {
         Ok(diagram) => mermaid::draw(&diagram),
         Err(reason) => return preformatted(key, source, &reason, top),

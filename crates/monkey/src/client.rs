@@ -740,6 +740,26 @@ impl Backend for UnixBackend {
         crate::dispatch_diff::parse_diff(&value)
     }
 
+    /// One evidence artifact's raw bytes by array index. The route answers the image itself
+    /// with its `Content-Type`, or a JSON `{error}` refusal for a bad index, an inline item
+    /// or a file the daemon will not read; that refusal text is what the pane shows.
+    fn dispatch_evidence_raw(&self, id: &str, index: usize) -> Result<std::sync::Arc<[u8]>, String> {
+        let request = format!(
+            "GET /dispatches/{id}/evidence/{index}/raw HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+        );
+        let raw = unix_request(&self.socket, &request)?;
+        let (status, body) = split_bytes_response(&raw)?;
+        if status == 200 {
+            return Ok(std::sync::Arc::from(body));
+        }
+        let text = String::from_utf8_lossy(body);
+        let message = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| value.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| format!("monkeyd answered {status} for evidence {index}"));
+        Err(message)
+    }
+
     fn pull_overview(&self, url: &str) -> Result<crate::state::PullOverviewView, String> {
         let value = self.post("/pulls/get", &json!({ "url": url }))?;
         crate::state::parse_pull_overview(&value)
@@ -1042,6 +1062,7 @@ fn result_view(value: &Value) -> Option<crate::state::ConversationResult> {
         findings: strings(&value["findings"]),
         questions: strings(&value["questions"]),
         report: value["report"].as_str().map(str::to_string),
+        evidence: crate::evidence::parse_result_evidence(&value["evidence"]),
     })
 }
 
@@ -1297,6 +1318,12 @@ pub(crate) fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, Stri
 }
 
 pub(crate) fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
+    let (status, body) = split_bytes_response(raw)?;
+    Ok((status, String::from_utf8_lossy(body).to_string()))
+}
+
+/// Splits an HTTP answer without decoding its body, so binary artifacts keep every byte.
+pub(crate) fn split_bytes_response(raw: &[u8]) -> Result<(u16, &[u8]), String> {
     let end = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1307,10 +1334,7 @@ pub(crate) fn split_response(raw: &[u8]) -> Result<(u16, String), String> {
         .nth(1)
         .and_then(|status| status.parse().ok())
         .ok_or_else(|| "monkeyd answered without a status".to_string())?;
-    Ok((
-        status,
-        String::from_utf8_lossy(&raw[end + 4..]).to_string(),
-    ))
+    Ok((status, &raw[end + 4..]))
 }
 
 /// One ask from `GET /projects/:id/asks`: open first, then the settled record. Each carries
@@ -1577,6 +1601,33 @@ mod avatar_tests {
         assert_eq!(backend.dispatch_diff("d2").unwrap_err(), refused);
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn old_dispatch_results_without_evidence_load_unchanged_and_evidence_parses_typed() {
+        let old = conversation_dispatch(&json!({"id":"d1","bot":"b1","project":"p1","state":"settled",
+            "result":{"summary":"Done","changed":[],"findings":[],"questions":[],"report":null}}));
+        assert!(old.result.as_ref().unwrap().evidence.is_empty(),
+            "an old record without evidence loads with an empty list");
+
+        let fresh = conversation_dispatch(&json!({"id":"d2","bot":"b1","project":"p1","state":"settled",
+            "result":{"summary":"Done","changed":[],"findings":[],"questions":[],"report":null,
+                "evidence":[
+                    {"kind":"image_before","label":"Before","size":3,
+                     "path":"dispatches/d2/evidence/monkey-evidence/a.png"},
+                    {"kind":"diagram_after","label":"After","size":20,
+                     "content":"flowchart TD\n  A --> B"},
+                    {"kind":"proof_before","label":"Failing input","size":6,"content":"x -> 1"},
+                    {"kind":"note","label":"After","size":10,"content":"missing: a"},
+                    {"kind":"future_kind","label":"Ignored","content":"never drawn"}
+                ]}}));
+        let evidence = &fresh.result.as_ref().unwrap().evidence;
+        assert_eq!(evidence.len(), 4, "unknown kinds are skipped without failing the record");
+        assert_eq!(evidence.iter().map(|item| item.index).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(evidence[0].kind, crate::evidence::EvidenceKind::ImageBefore);
+        assert_eq!(evidence[1].kind, crate::evidence::EvidenceKind::DiagramAfter);
+        assert_eq!(evidence[2].kind, crate::evidence::EvidenceKind::ProofBefore);
+        assert_eq!(evidence[3].kind, crate::evidence::EvidenceKind::Note);
     }
 
     #[test]
