@@ -14,6 +14,9 @@ use monkey::theme;
 use monkey::view::view;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
+type DispatchCall = (String, String, String, Option<String>);
+type FileIssueCall = (String, Option<String>, String, String);
+
 struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
@@ -31,9 +34,9 @@ struct Fake {
     outputs: Mutex<std::collections::BTreeMap<String, ToolOutput>>,
     asked: Mutex<Vec<String>>,
     /// Slash dispatches that reached the dispatch route: bot, project, instruction, thread.
-    dispatched: Mutex<Vec<(String, String, String, Option<String>)>>,
+    dispatched: Mutex<Vec<DispatchCall>>,
     /// Issues that reached the issue route: project, bot, title, description.
-    filed: Mutex<Vec<(String, Option<String>, String, String)>>,
+    filed: Mutex<Vec<FileIssueCall>>,
     dispatch_failure: Mutex<Option<String>>,
     issue_failure: Mutex<Option<String>>,
     send_failure: Mutex<Option<String>>,

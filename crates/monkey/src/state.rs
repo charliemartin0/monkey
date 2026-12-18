@@ -5929,9 +5929,7 @@ impl State {
     /// Runs the command under the palette's selection and closes it. Returns the control that
     /// should take focus when the command opened a prefilled flow.
     pub fn run_palette(&mut self) -> Option<&'static str> {
-        let Some(command) = self.chosen() else {
-            return None;
-        };
+        let command = self.chosen()?;
         self.palette = None;
         match command.action {
             PaletteAction::Settings => {
