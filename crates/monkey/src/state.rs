@@ -2475,6 +2475,32 @@ fn branch(
     }
 }
 
+/// The words one entry copies: every prose-bearing part in reading order, separated the
+/// way the transcript lays them out. A tool-only or empty entry has nothing to copy.
+pub fn entry_copy_text(entry: &EntryView) -> String {
+    entry
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            PartView::Text(text) => Some(text.trim().to_string()),
+            PartView::Report { title, body } => {
+                let title = title.trim();
+                let body = body.trim();
+                match (title.is_empty(), body.is_empty()) {
+                    (true, true) => None,
+                    (true, false) => Some(body.to_string()),
+                    (false, true) => Some(title.to_string()),
+                    (false, false) => Some(format!("{title}\n\n{body}")),
+                }
+            }
+            PartView::Crew { name, line } => Some(format!("{name} · {line}")),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The words of one entry, when it is prose.
 fn entry_text(entry: &EntryView) -> String {
     entry
@@ -2779,6 +2805,18 @@ pub struct HeldLive {
 /// to cover a settle and the poll that follows it, short enough that a lost row cannot stick.
 pub const LIVE_HOLD: Duration = Duration::from_millis(1500);
 
+/// How long an entry's Copy control stays in its "Copied" state before settling back to
+/// "Copy". Brief enough to confirm the press, long enough to read.
+pub const COPIED_FEEDBACK: Duration = Duration::from_millis(1200);
+
+/// The entry whose Copy control is saying "Copied", and the frame-clock instant it returns
+/// to "Copy".
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopiedEntry {
+    pub entry: String,
+    pub until: f64,
+}
+
 /// The block the window draws while the engine writes: the words so far and the tool calls
 /// in flight. `running` is the daemon's `streaming`, which is also what the mark reads.
 #[derive(Debug, Clone, PartialEq)]
@@ -2978,6 +3016,9 @@ pub struct State {
     pub conversation_tabs: Vec<String>,
     pub conversation_drafts: std::collections::BTreeMap<String, TextEdit>,
     pub conversation_scrolls: std::collections::BTreeMap<String, rune::Live<f32>>,
+    /// Whether each conversation's transcript is showing its bottom. Missing reads as at the
+    /// bottom, so the jump-to-latest control never flashes on mount.
+    pub transcript_at_bottom: std::collections::BTreeMap<String, bool>,
     pub rail_open: bool,
     pub plan_open: bool,
     pub issues_open: bool,
@@ -3006,6 +3047,8 @@ pub struct State {
     pub fixture: bool,
     /// The run's clock as the last poll saw it. Cues armed by the person are timed from it.
     pub clock: f64,
+    /// The entry whose Copy control shows its brief "Copied" state, when one was just copied.
+    pub copied_entry: Option<CopiedEntry>,
     /// The streamed block being held across a settle, when there is one.
     pub held_live: Option<HeldLive>,
     /// Per-row paced reveal state for streaming reply text, keyed by (thread, row key).
@@ -3150,6 +3193,7 @@ impl State {
             conversation_tabs: Vec::new(),
             conversation_drafts: std::collections::BTreeMap::new(),
             conversation_scrolls: std::collections::BTreeMap::new(),
+            transcript_at_bottom: std::collections::BTreeMap::new(),
             rail_open: false,
             plan_open: false,
             issues_open: false,
@@ -3164,6 +3208,7 @@ impl State {
             scripted: false,
             fixture: false,
             clock: 0.0,
+            copied_entry: None,
             held_live: None,
             stream_pace: std::collections::BTreeMap::new(),
             avatar_cache,
@@ -3808,6 +3853,14 @@ impl State {
     pub fn advance(&mut self, clock: f64) -> bool {
         self.clock = clock.max(self.clock);
         let mut changed = false;
+        if self
+            .copied_entry
+            .as_ref()
+            .is_some_and(|copied| self.clock >= copied.until)
+        {
+            self.copied_entry = None;
+            changed = true;
+        }
         if self.scripted
             && let Some(mut cues) = self.cues.take()
         {
@@ -4540,6 +4593,38 @@ impl State {
 
     pub fn conversation_key(&self) -> String {
         if self.page == Page::Thread { self.thread.clone() } else { "__home".to_string() }
+    }
+
+    /// Whether the conversation's transcript is showing its bottom. A conversation not yet
+    /// measured reads as at the bottom: the jump-to-latest control never flashes on mount.
+    pub fn transcript_at_bottom(&self) -> bool {
+        self.transcript_at_bottom
+            .get(&self.conversation_key())
+            .copied()
+            .unwrap_or(true)
+    }
+
+    /// Records whether a conversation's transcript stands at its bottom; true when the
+    /// reading changed and the view must rebuild.
+    pub fn set_transcript_at_bottom(&mut self, key: &str, at_bottom: bool) -> bool {
+        let previous = self.transcript_at_bottom.get(key).copied().unwrap_or(true);
+        self.transcript_at_bottom.insert(key.to_string(), at_bottom);
+        previous != at_bottom
+    }
+
+    /// Whether an entry's Copy control is showing its brief "Copied" state.
+    pub fn copied_entry(&self, entry: &str) -> bool {
+        self.copied_entry
+            .as_ref()
+            .is_some_and(|copied| copied.entry == entry && self.clock < copied.until)
+    }
+
+    /// Marks an entry as just copied: its Copy control says "Copied" for a brief moment.
+    pub fn mark_copied(&mut self, entry: &str) {
+        self.copied_entry = Some(CopiedEntry {
+            entry: entry.to_string(),
+            until: self.clock + COPIED_FEEDBACK.as_secs_f64(),
+        });
     }
 
     pub fn open_thread(&mut self, id: &str) {

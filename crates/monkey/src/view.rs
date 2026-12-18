@@ -35,6 +35,12 @@ const TRANSCRIPT_OVERSCAN: f32 = 1.0;
 /// How close the viewport may come to the mounted window's edge before the window moves. Half
 /// a viewport leaves headroom without making every small wheel step commit.
 const TRANSCRIPT_OVERSCAN_EDGE: f32 = 0.5;
+/// How far above the transcript's bottom the jump-to-latest control sits: clear of the
+/// viewport's 20-point edge fade under it and the composer below it.
+const JUMP_BOTTOM: f32 = 28.0;
+/// The Copy control's fixed width: wide enough for "Copied", so the label swap moves neither
+/// the attribution's name nor the row's height.
+const COPY_WIDTH: f32 = 50.0;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
@@ -2174,12 +2180,16 @@ fn transcript(s: &State) -> El {
         .asks_here()
         .iter()
         .any(|ask| ask.resolution == crate::state::AskResolution::Open);
-    let scroll_key = format!("conversation-scroll-{}", s.conversation_key());
-    let scroll = s.conversation_scrolls.get(&s.conversation_key()).cloned();
+    let conversation = s.conversation_key();
+    let scroll_key = format!("conversation-scroll-{conversation}");
+    let scroll = s.conversation_scrolls.get(&conversation).cloned();
     let saved = scroll.as_ref().map(|value| value.get()).unwrap_or(-1.0);
     let restore_key = scroll_key.clone();
+    let bottom_key = conversation;
+    let glide_key = scroll_key.clone();
+    let instant_key = scroll_key.clone();
     let mut viewport = col()
-        .key(scroll_key)
+        .key(scroll_key.clone())
         .w_full()
         .grow(1.0)
         .shrink()
@@ -2188,6 +2198,9 @@ fn transcript(s: &State) -> El {
         .scroll(ScrollSpec::stick_bottom())
         .scroll_edge_fade(20.0)
         .scroll_margin(20.0)
+        .on_at_bottom_if(move |s: &mut State, at_bottom| {
+            s.set_transcript_at_bottom(&bottom_key, at_bottom)
+        })
         .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
             .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
                 .pb(if open_ask { 28.0 } else { 16.0 })
@@ -2202,16 +2215,72 @@ fn transcript(s: &State) -> El {
             }
         });
     }
+    let mut layers = col().key("transcript-scroll").w_full().grow(1.0).shrink().min_h(0.0);
+    // The jump control is mounted before the viewport so Tab reaches it without walking
+    // every entry's Copy control; its paint order lifts it above the transcript.
+    if !s.transcript_at_bottom() {
+        let jump = row()
+            .key("jump-to-latest")
+            .pin(None, None, Some(0.0), Some(JUMP_BOTTOM))
+            .role("button")
+            .label("Jump to latest")
+            .focusable(true)
+            .tab_always(true)
+            .px(10.0)
+            .py(5.0)
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::panel())
+            .border(1.0, theme::line())
+            .hover_fill(theme::hover())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press_tx(move |_: &mut State, tx: &mut rune::Tx| {
+                // The pointer press glides; Rune's glide honours reduced motion.
+                tx.scroll_to_bottom(glide_key.clone());
+            })
+            .on_key(move |_: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    // A keyboard action lands at once: motion belongs to pointer physics.
+                    tx.scroll_to_bottom_instant(instant_key.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(
+                text("Jump to latest")
+                    .key("jump-to-latest-label")
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
+            );
+        layers = layers.child(
+            row()
+                .key("transcript-jump-layer")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .paint_order(1)
+                .w_full()
+                .px(theme::MARGIN)
+                .justify_center()
+                .wheel_passes_below()
+                .child(
+                    col()
+                        .key("transcript-jump-column")
+                        .w_full()
+                        .max_w(theme::MEASURE)
+                        .shrink()
+                        .child(jump),
+                ),
+        );
+    }
+    layers = layers.child(viewport);
     col()
         .key("transcript")
         .grow(1.0)
         .shrink()
         .min_h(0.0)
         .min_w(0.0)
-        .child(
-            col().key("transcript-scroll").w_full().grow(1.0).shrink().min_h(0.0)
-                .child(viewport),
-        )
+        .child(layers)
 }
 
 /// One entry: the person's words are signed "You" in cream, with no sigil; the bot's words
@@ -2234,14 +2303,26 @@ fn entry_block(
     let live = shown.is_some_and(|thread| thread.live.entry == entry.id);
     let running = live && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
     let signed = person || captain;
+    // Settled entries only: a row still receiving the engine's stream has no Copy control,
+    // because its words are not final yet. The control rides the entry's hover group so the
+    // pointer over the entry, or keyboard focus on the control itself, shows it.
+    let copy = if signed && !entry_streaming(shown, entry) {
+        let text = crate::state::entry_copy_text(entry);
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
     let mut block = col().key(format!("entry-{}", entry.id)).w_full();
+    if copy.is_some() {
+        block = block.hover_group();
+    }
     if entry.parts.iter().any(|part| matches!(part, PartView::Tool { .. })) {
         block = block.fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
     }
     if captain {
-        block = block.child(attribution(s, entry, author, bot_id, live, running));
+        block = block.child(attribution(s, entry, author, bot_id, live, running, copy.as_deref()));
     } else if person {
-        block = block.child(you_line(&format!("entry-{}", entry.id)));
+        block = block.child(you_line(s, &format!("entry-{}", entry.id), &entry.id, copy.as_deref()));
     }
     let mut tools_drawn = false;
     for (index, part) in entry.parts.iter().enumerate() {
@@ -2648,15 +2729,28 @@ fn quiet_action(key: &str, label: &str) -> El {
         .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
 }
 
-/// The person's attribution: the word "You", in cream, on the column's edge. No sigil —
-/// the brighter ink is the mark, and a second mark would say the person is a bot.
-fn you_line(key: &str) -> El {
-    text("You")
-        .key(format!("{key}-author"))
-        .font(theme::YOU)
-        .color(theme::text())
+/// The person's attribution: the word "You", in cream, on the column's edge, and the quiet
+/// Copy control at the line's right end when the entry is settled. No sigil — the brighter
+/// ink is the mark, and a second mark would say the person is a bot.
+fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>) -> El {
+    let mut line = row()
+        .key(format!("{key}-attribution"))
         .w_full()
-        .wrap()
+        .gap(7.0)
+        .center_y()
+        .child(
+            text("You")
+                .key(format!("{key}-author"))
+                .font(theme::YOU)
+                .color(theme::text())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(text) = copy {
+        line = line.child(entry_copy(s, key, entry_id, text));
+    }
+    line
 }
 
 /// The bot's attribution line: its sigil, then who is speaking, and — when the entry is
@@ -2671,8 +2765,85 @@ fn attribution(
     bot_id: Option<&str>,
     live: bool,
     running: bool,
+    copy: Option<&str>,
 ) -> El {
-    activity_line(s, &format!("entry-{}", entry.id), author, bot_id, live, running)
+    let key = format!("entry-{}", entry.id);
+    let mut line = activity_line(s, &key, author, bot_id, live, running);
+    if let Some(text) = copy {
+        line = line.child(entry_copy(s, &key, &entry.id, text));
+    }
+    line
+}
+
+/// Whether an entry's words are still being written by the engine: the live row matching its
+/// id, or a work row streaming into it. Only settled entries carry a Copy control.
+fn entry_streaming(shown: Option<&ThreadView>, entry: &EntryView) -> bool {
+    shown.is_some_and(|thread| {
+        let live_row = thread.live.entry == entry.id
+            && (thread.live.state == TurnState::Working || thread.live.streaming);
+        let work_row = thread.live.works.iter().any(|work| {
+            work.work.is_none() && work.entry == entry.id && work.streaming && !work.settled
+        });
+        live_row || work_row
+    })
+}
+
+/// The quiet Copy control on a settled entry. It keeps a fixed width so "Copy" and the brief
+/// "Copied" state never resize it or move the row; it rests invisible until the entry is
+/// hovered or the control itself takes keyboard focus, and it is the entry's own clipboard
+/// action through Rune. The banana ring is the only mark, while it has focus.
+fn entry_copy(s: &State, key: &str, entry_id: &str, words: &str) -> El {
+    let copied = s.copied_entry(entry_id);
+    let label = if copied { "Copied" } else { "Copy" };
+    let press_id = entry_id.to_string();
+    let press_text = words.to_string();
+    let key_id = press_id.clone();
+    let key_text = press_text.clone();
+    row()
+        .key(format!("{key}-copy"))
+        .w(COPY_WIDTH)
+        .h(17.0)
+        .shrink()
+        .center_y()
+        .justify_center()
+        .radius(4.0)
+        .role("button")
+        .label(if copied { "Copied" } else { "Copy entry" })
+        .focusable(true)
+        .tab_always(true)
+        .group_opacity(0.0, 1.0)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            copy_entry(s, tx, &press_id, &press_text)
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                copy_entry(s, tx, &key_id, &key_text);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label)
+                .key(format!("{key}-copy-label"))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        )
+}
+
+/// Copies one settled entry's text with Rune's own clipboard action and holds the button's
+/// "Copied" label for a brief moment. The wake schedules the poll that returns it to "Copy".
+fn copy_entry(s: &mut State, tx: &mut rune::Tx, entry_id: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    tx.copy(text.to_string());
+    s.mark_copied(entry_id);
+    tx.wake_after(crate::state::COPIED_FEEDBACK);
 }
 
 /// An attribution line under a stable key: the bot's sigil, who is speaking, and — when
