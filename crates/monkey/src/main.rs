@@ -31,7 +31,10 @@ Usage:
   monkey --scene NAME --snap OUT.png
   monkey --scene NAME --script CASE.json --at 3.5 --snap OUT.png
 
-Scenes: captains, captains-open, thread, home, issue, palette — the live
+Scenes: captains, captains-open, thread, home, issue, palette — the keyboard
+selection scenes: palette-keyboard, palette-scroll-fixture,
+slash-suggestions-keyboard, mention-suggestions-keyboard,
+mention-suggestions-scroll-fixture — the live
 ones: live, live-out, settled, ask, answered — the proposal ones: proposal,
 proposal-more, proposal-more-open, proposal-accepted, proposal-declined,
 proposal-failed — the diff fixture scenes: diff-unified-fixture,
@@ -112,8 +115,13 @@ const SCENES: &[Scene] = &[
     ("captains", monkey::demo::captains_closed_scene),
     ("captains-open", monkey::demo::captains_open_scene),
     ("palette", monkey::demo::palette_scene),
+    ("palette-keyboard", monkey::demo::palette_keyboard_scene),
+    ("palette-scroll-fixture", monkey::demo::palette_scroll_fixture_scene),
     ("slash-suggestions", monkey::demo::slash_suggestions_scene),
+    ("slash-suggestions-keyboard", monkey::demo::slash_suggestions_keyboard_scene),
     ("mention-suggestions", monkey::demo::mention_suggestions_scene),
+    ("mention-suggestions-keyboard", monkey::demo::mention_suggestions_keyboard_scene),
+    ("mention-suggestions-scroll-fixture", monkey::demo::mention_suggestions_scroll_fixture_scene),
     ("dispatch-refusal", monkey::demo::dispatch_refusal_scene),
     ("mark", monkey::demo::mark_scene),
     ("live", monkey::demo::live_scene),

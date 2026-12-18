@@ -2106,6 +2106,75 @@ pub fn insert_mention(text: &str, name: &str) -> String {
     format!("{before}@{name} ")
 }
 
+/// One row of the composer's suggestion list: a slash verb or a bot mention. Both kinds share
+/// one keyboard highlight so the arrows move a single selection through the visible rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerSuggestion {
+    Slash { name: &'static str, hint: &'static str },
+    Mention { id: String, name: String },
+}
+
+impl ComposerSuggestion {
+    /// The element key the row draws under and `aria-activedescendant` names.
+    pub fn key(&self, index: usize) -> String {
+        match self {
+            ComposerSuggestion::Slash { .. } => format!("slash-suggestion-{index}"),
+            ComposerSuggestion::Mention { .. } => format!("mention-suggestion-{index}"),
+        }
+    }
+
+    /// The row's readable name for assistive technology.
+    pub fn label(&self) -> String {
+        match self {
+            ComposerSuggestion::Slash { name, hint } => format!("{name} — {hint}"),
+            ComposerSuggestion::Mention { name, .. } => format!("Mention {name}"),
+        }
+    }
+}
+
+/// Moves a highlighted row by `step` through `count` lines, skipping non-selectable lines
+/// (group headers, separators) and stopping at the first and last selectable row. The window
+/// clamps rather than wraps: the palette already clamped, and Rune's directional focus stays
+/// put at an edge.
+pub fn step_selectable(
+    current: usize,
+    count: usize,
+    step: isize,
+    selectable: impl Fn(usize) -> bool,
+) -> usize {
+    let rows: Vec<usize> = (0..count).filter(|&index| selectable(index)).collect();
+    if rows.is_empty() {
+        return 0;
+    }
+    if step == 0 {
+        return rows
+            .iter()
+            .copied()
+            .find(|&index| index >= current)
+            .unwrap_or(rows[rows.len() - 1]);
+    }
+    if let Some(at) = rows.iter().position(|&index| index == current) {
+        let next = if step > 0 {
+            (at + step as usize).min(rows.len() - 1)
+        } else {
+            at.saturating_sub((-step) as usize)
+        };
+        return rows[next];
+    }
+    if step > 0 {
+        rows.iter()
+            .copied()
+            .find(|&index| index > current)
+            .unwrap_or(rows[rows.len() - 1])
+    } else {
+        rows.iter()
+            .rev()
+            .copied()
+            .find(|&index| index < current)
+            .unwrap_or(rows[0])
+    }
+}
+
 /// Everything the window needs from the daemon.
 pub trait Backend: Send + Sync {
     fn setup_bootstrap(&self) -> Result<(serde_json::Value, serde_json::Value), crate::onboarding::Failure> {
@@ -3982,6 +4051,10 @@ pub struct State {
     pub setup_from: Option<(Page, String)>,
     /// The palette, when it is open over the page.
     pub palette: Option<Palette>,
+    /// Which row of the composer's suggestion list the keyboard has highlighted, and whether
+    /// Escape put the list away for the current draft.
+    pub suggestion_selected: usize,
+    pub suggestions_dismissed: bool,
     /// The issue compose, when the issues pane is filing a new issue.
     pub issue_compose: Option<IssueCompose>,
     /// A project the issue list is pinned to, when the palette opened "Issues in <project>".
@@ -4204,6 +4277,8 @@ impl State {
             route: crate::route::Model::default(),
             setup_from: None,
             palette: None,
+            suggestion_selected: 0,
+            suggestions_dismissed: false,
             issue_compose: None,
             issue_pin: None,
             issue_detail_error: None,
@@ -7799,13 +7874,24 @@ impl State {
             return;
         };
         let count = palette.items(&captains, &projects, places).len();
-        if count == 0 {
-            palette.selected = 0;
-            return;
-        }
-        let last = count - 1;
-        let next = palette.selected as isize + step;
-        palette.selected = next.clamp(0, last as isize) as usize;
+        palette.selected = step_selectable(palette.selected, count, step, |_| true);
+    }
+
+    /// The palette's effective selected row, clamped to the rows matching the query.
+    pub fn palette_selected_index(&self) -> Option<usize> {
+        let palette = self.palette.as_ref()?;
+        let projects = self.palette_projects();
+        let count = palette
+            .items(&self.snapshot.captains, &projects, self.places())
+            .len();
+        (count > 0).then(|| palette.selected.min(count - 1))
+    }
+
+    /// The key of the palette's selected row, for `aria-activedescendant` and scrolling it
+    /// into view.
+    pub fn palette_selected_key(&self) -> Option<String> {
+        self.palette_selected_index()
+            .map(|index| format!("palette-item-{index}"))
     }
 
     /// The command under the palette's selection, if the palette is open.
@@ -7989,6 +8075,80 @@ impl State {
     /// Completes a slash command into the composer, ready for its argument.
     pub fn complete_slash(&mut self, name: &str) {
         self.draft = TextEdit::new(format!("{name} "));
+        self.suggestions_changed();
+    }
+
+    /// The visible composer suggestion rows: slash verbs first, then bot mentions, and none
+    /// while Escape has put the list away for the current draft.
+    pub fn suggestion_rows(&self) -> Vec<ComposerSuggestion> {
+        if self.suggestions_dismissed {
+            return Vec::new();
+        }
+        let mut rows: Vec<ComposerSuggestion> = self
+            .slash_suggestions()
+            .into_iter()
+            .map(|(name, hint)| ComposerSuggestion::Slash { name, hint })
+            .collect();
+        rows.extend(
+            self.mention_suggestions()
+                .into_iter()
+                .map(|suggestion| ComposerSuggestion::Mention {
+                    id: suggestion.id,
+                    name: suggestion.name,
+                }),
+        );
+        rows
+    }
+
+    /// The highlighted row among the visible suggestion rows, clamped to the list that exists.
+    pub fn highlighted_suggestion(&self) -> Option<usize> {
+        let count = self.suggestion_rows().len();
+        (count > 0).then(|| self.suggestion_selected.min(count - 1))
+    }
+
+    /// The key of the highlighted suggestion row, for `aria-activedescendant` and scrolling it
+    /// into view.
+    pub fn highlighted_suggestion_key(&self) -> Option<String> {
+        let rows = self.suggestion_rows();
+        let index = self.highlighted_suggestion()?;
+        Some(rows[index].key(index))
+    }
+
+    /// Moves the highlighted suggestion row by `step`, clamped to the selectable rows.
+    pub fn move_suggestion(&mut self, step: isize) {
+        let count = self.suggestion_rows().len();
+        self.suggestion_selected = step_selectable(self.suggestion_selected, count, step, |_| true);
+    }
+
+    /// Accepts the highlighted suggestion row: completes the slash command or picks the
+    /// mention. False when no row is visible.
+    pub fn accept_suggestion(&mut self) -> bool {
+        let rows = self.suggestion_rows();
+        let Some(index) = self.highlighted_suggestion() else {
+            return false;
+        };
+        match rows[index].clone() {
+            ComposerSuggestion::Slash { name, .. } => {
+                self.complete_slash(name);
+                true
+            }
+            ComposerSuggestion::Mention { id, name } => {
+                self.pick_mention(&id, &name);
+                true
+            }
+        }
+    }
+
+    /// Escape puts the suggestion list away without touching the draft; typing opens it again.
+    pub fn dismiss_suggestions(&mut self) {
+        self.suggestions_dismissed = true;
+    }
+
+    /// The draft changed: the filtered list is a new list, so its first row leads and a
+    /// dismissed list opens again.
+    pub fn suggestions_changed(&mut self) {
+        self.suggestion_selected = 0;
+        self.suggestions_dismissed = false;
     }
 
     /// The bot names the active `@` fragment matches, from the bots read.
@@ -8029,6 +8189,7 @@ impl State {
             self.open_captain(id);
         }
         self.draft = TextEdit::new(inserted);
+        self.suggestions_changed();
         self.dismiss_error();
     }
 
@@ -8479,6 +8640,130 @@ mod tests {
         assert_eq!(active_mention("mail me at a@b"), None);
         assert_eq!(active_mention("done @reviewer now"), None);
         assert_eq!(insert_mention("please @rev", "reviewer"), "please @reviewer ");
+    }
+
+    fn demo_state() -> State {
+        let mut state =
+            State::new(Link::new(std::sync::Arc::new(crate::demo::DemoBackend::new())));
+        state.snapshot = crate::demo::snapshot();
+        state.page = Page::Thread;
+        state.thread = "worst-thread".to_string();
+        state.rail_open = false;
+        state.issues_open = false;
+        state
+    }
+
+    #[test]
+    fn a_keyboard_move_skips_headers_and_clamps_at_the_ends() {
+        let selectable = |index: usize| matches!(index, 1 | 2 | 4);
+        assert_eq!(step_selectable(1, 5, 1, selectable), 2);
+        assert_eq!(step_selectable(2, 5, 1, selectable), 4, "the header between rows is skipped");
+        assert_eq!(step_selectable(4, 5, 1, selectable), 4, "clamped at the last row");
+        assert_eq!(step_selectable(4, 5, -1, selectable), 2);
+        assert_eq!(step_selectable(2, 5, -1, selectable), 1, "up skips the header too");
+        assert_eq!(step_selectable(1, 5, -1, selectable), 1, "clamped at the first row");
+        assert_eq!(step_selectable(0, 5, 1, selectable), 1, "a header is never the highlight");
+        assert_eq!(step_selectable(3, 5, -1, selectable), 2, "up from a header lands on a row");
+        assert_eq!(step_selectable(0, 0, 1, selectable), 0, "an empty list has no highlight");
+        assert_eq!(step_selectable(0, 3, 1, |_| false), 0, "no selectable lines leaves 0");
+    }
+
+    #[test]
+    fn composer_suggestion_highlight_moves_accepts_resets_and_dismisses() {
+        let mut state = demo_state();
+        state.draft = TextEdit::new("/");
+        assert_eq!(state.suggestion_rows().len(), 2);
+        assert_eq!(state.highlighted_suggestion(), Some(0), "the first row leads by default");
+        assert_eq!(
+            state.highlighted_suggestion_key().as_deref(),
+            Some("slash-suggestion-0")
+        );
+        assert_eq!(
+            state.suggestion_rows()[0].label(),
+            "/dispatch — send a dispatch to this bot"
+        );
+
+        state.move_suggestion(1);
+        assert_eq!(
+            state.highlighted_suggestion_key().as_deref(),
+            Some("slash-suggestion-1")
+        );
+        state.move_suggestion(1);
+        assert_eq!(state.highlighted_suggestion(), Some(1), "no wrap past the last row");
+        state.move_suggestion(-5);
+        assert_eq!(state.highlighted_suggestion(), Some(0), "no wrap before the first row");
+        assert!(state.accept_suggestion());
+        assert_eq!(state.draft.text, "/dispatch ", "the highlighted row is accepted");
+        assert!(state.suggestion_rows().is_empty(), "the command waits for its argument");
+        assert!(!state.accept_suggestion(), "nothing is left to accept");
+
+        state.draft = TextEdit::new("@");
+        state.suggestions_changed();
+        assert_eq!(state.suggestion_rows().len(), 6);
+        state.move_suggestion(4);
+        assert_eq!(
+            state.highlighted_suggestion_key().as_deref(),
+            Some("mention-suggestion-4")
+        );
+        state.draft = TextEdit::new("@jo");
+        state.suggestions_changed();
+        assert_eq!(state.suggestion_rows().len(), 1);
+        assert_eq!(state.highlighted_suggestion(), Some(0), "typing resets to the first match");
+        assert_eq!(
+            state.highlighted_suggestion_key().as_deref(),
+            Some("mention-suggestion-0")
+        );
+        assert!(state.accept_suggestion());
+        assert_eq!(state.draft.text, "@Jo ");
+        assert_eq!(state.page, Page::Thread);
+        assert_eq!(state.thread, "empty-thread", "the picked bot's conversation opens");
+        assert!(state.suggestion_rows().is_empty());
+
+        state.draft = TextEdit::new("@");
+        state.suggestions_changed();
+        state.move_suggestion(5);
+        state.draft = TextEdit::new("@jo");
+        assert_eq!(
+            state.highlighted_suggestion(),
+            Some(0),
+            "a shrunk list clamps even when the edit hook did not run"
+        );
+
+        state.draft = TextEdit::new("/");
+        state.suggestions_changed();
+        state.move_suggestion(1);
+        state.dismiss_suggestions();
+        assert!(state.suggestion_rows().is_empty(), "Escape puts the list away");
+        assert_eq!(state.draft.text, "/", "without touching the typed text");
+        assert_eq!(state.highlighted_suggestion(), None);
+        assert!(!state.accept_suggestion());
+        state.suggestions_changed();
+        assert_eq!(state.suggestion_rows().len(), 2, "typing opens the list again");
+        assert_eq!(state.highlighted_suggestion(), Some(0));
+    }
+
+    #[test]
+    fn palette_selection_clamps_and_tracks_the_matching_rows() {
+        let mut state = demo_state();
+        state.open_palette();
+        assert_eq!(state.palette_selected_index(), Some(0));
+        assert_eq!(state.palette_selected_key().as_deref(), Some("palette-item-0"));
+        state.move_palette(-1);
+        assert_eq!(state.palette_selected_index(), Some(0), "clamped at the first row");
+        state.move_palette(100);
+        let projects = state.palette_projects();
+        let count = state
+            .palette
+            .as_ref()
+            .unwrap()
+            .items(&state.snapshot.captains, &projects, state.places())
+            .len();
+        assert!(count > 2);
+        assert_eq!(state.palette_selected_index(), Some(count - 1), "clamped at the last row");
+        assert_eq!(
+            state.palette_selected_key(),
+            Some(format!("palette-item-{}", count - 1))
+        );
     }
 
     #[test]

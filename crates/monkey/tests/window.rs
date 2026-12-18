@@ -3030,3 +3030,290 @@ fn a_refused_send_keeps_the_drafts_words_and_shows_the_daemons_error() {
     });
     assert_eq!(runtime.state.draft.text, "keep these words");
 }
+
+fn a11y_node<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if node.get("key").and_then(|value| value.as_str()) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")
+        .and_then(|children| children.as_array())
+        .into_iter()
+        .flatten()
+        .find_map(|child| a11y_node(child, key))
+}
+
+fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+    node.get("states")
+        .and_then(|states| states.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|state| state.as_str())
+        .collect()
+}
+
+#[test]
+fn composer_suggestion_arrows_move_the_highlight_and_enter_accepts_without_sending() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to reviewer");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/");
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(0), "the first row leads by default");
+    let first = element(&runtime, "slash-suggestion-0");
+    assert_eq!(first.role, "option");
+    assert_eq!(first.label.as_deref(), Some("/dispatch — send a dispatch to this bot"));
+    assert!(first.item_selected);
+    assert!(!element(&runtime, "slash-suggestion-1").item_selected);
+
+    let json = runtime.accessibility_json();
+    let input = a11y_node(&json, "draft").expect("the draft is in the accessibility tree");
+    assert_eq!(input["role"], "editable-combo-box");
+    assert_eq!(input["activeDescendant"], "slash-suggestion-0");
+    assert_eq!(input["hasPopup"], "listbox");
+    assert_eq!(input["autoComplete"], "list");
+    assert_eq!(input["controls"][0], "composer-suggestions");
+    assert!(a11y_states(input).contains(&"expanded"));
+    let list = a11y_node(&json, "composer-suggestions").expect("the suggestion list is drawn");
+    assert_eq!(list["role"], "list-box");
+    let option = a11y_node(&json, "slash-suggestion-0").expect("the first row is an option");
+    assert_eq!(option["role"], "list-box-option");
+    assert!(a11y_states(option).contains(&"selected"));
+    let other = a11y_node(&json, "slash-suggestion-1").expect("the second row is an option");
+    assert!(a11y_states(other).contains(&"unselected"));
+
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(1));
+    assert!(element(&runtime, "slash-suggestion-1").item_selected);
+    assert!(!element(&runtime, "slash-suggestion-0").item_selected);
+    let json = runtime.accessibility_json();
+    assert_eq!(a11y_node(&json, "draft").unwrap()["activeDescendant"], "slash-suggestion-1");
+    assert!(a11y_states(a11y_node(&json, "slash-suggestion-1").unwrap()).contains(&"selected"));
+
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.draft.text, "/issue ", "Enter accepts the highlighted row");
+    assert!(fake.sent.lock().unwrap().is_empty(), "accepting a suggestion never sends");
+    assert!(fake.filed.lock().unwrap().is_empty());
+    assert!(fake.dispatched.lock().unwrap().is_empty());
+    assert!(element(&runtime, "draft").focused);
+    assert!(!runtime
+        .elements()
+        .iter()
+        .any(|element| element.key.as_deref() == Some("composer-suggestions")));
+}
+
+#[test]
+fn composer_suggestion_filter_resets_and_escape_dismisses_without_editing() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to monkey");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "@");
+    assert_eq!(runtime.state.mention_suggestions().len(), 3);
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(2));
+    assert!(element(&runtime, "mention-suggestion-2").item_selected);
+
+    type_text(&mut runtime, "r");
+    assert_eq!(runtime.state.suggestion_rows().len(), 2);
+    assert_eq!(
+        runtime.state.highlighted_suggestion(),
+        Some(0),
+        "typing re-filters and resets the highlight to a valid row"
+    );
+    assert!(element(&runtime, "mention-suggestion-0").item_selected);
+    assert!(!element(&runtime, "mention-suggestion-1").item_selected);
+
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(1));
+    let before = runtime.state.draft.text.clone();
+    runtime.key(key(Key::Escape));
+    runtime.frame(0.0);
+    assert!(!runtime
+        .elements()
+        .iter()
+        .any(|element| element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("mention-suggestion-"))));
+    assert_eq!(runtime.state.draft.text, before, "Escape never edits the draft");
+    assert_eq!(runtime.state.highlighted_suggestion(), None);
+
+    type_text(&mut runtime, "e");
+    assert_eq!(runtime.state.suggestion_rows().len(), 2, "typing opens the list again");
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(0));
+    assert!(element(&runtime, "draft").focused);
+    runtime.key(key(Key::Tab));
+    runtime.frame(0.0);
+    assert!(!element(&runtime, "draft").focused, "Tab moves focus normally, never trapped");
+    assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn palette_rows_carry_selected_state_and_scroll_with_the_highlight() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.state.snapshot.captains.extend((1..=6).map(|index| CaptainView {
+        id: format!("helper-{index}"),
+        name: format!("Helper {index}"),
+        turn: TurnState::Idle,
+        threads: Vec::new(),
+    }));
+    runtime
+        .state
+        .snapshot
+        .project_names
+        .extend((1..=4).map(|index| (format!("p{index}"), format!("Project {index}"))));
+    runtime.invalidate();
+    runtime.frame(0.0);
+    open_palette(&mut runtime);
+    let count = palette_labels(&runtime).len();
+    assert!(count > 12, "enough commands to overflow the palette list: {count}");
+
+    let first = element(&runtime, "palette-item-0");
+    assert_eq!(first.role, "option");
+    assert_eq!(first.label.as_deref(), Some("Settings"));
+    assert!(first.item_selected);
+    let list = element(&runtime, "palette-list");
+    assert!(list.scroll_axes[1], "the palette list scrolls");
+    assert_eq!(list.rect[3], 320.0, "capped at the palette's tallest list");
+
+    let json = runtime.accessibility_json();
+    let query = a11y_node(&json, "palette-query").expect("the query field is drawn");
+    assert_eq!(query["role"], "editable-combo-box");
+    assert_eq!(query["activeDescendant"], "palette-item-0");
+    assert_eq!(query["controls"][0], "palette-list");
+    assert!(a11y_states(query).contains(&"expanded"));
+    let option = a11y_node(&json, "palette-item-0").expect("the first command is an option");
+    assert_eq!(option["role"], "list-box-option");
+    assert_eq!(option["name"], "Settings");
+    assert!(a11y_states(option).contains(&"selected"));
+
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.palette.as_ref().unwrap().selected, 1);
+    assert!(element(&runtime, "palette-item-1").item_selected);
+    for _ in 0..count + 5 {
+        runtime.key(key(Key::Down));
+        runtime.frame(0.0);
+    }
+    assert_eq!(
+        runtime.state.palette.as_ref().unwrap().selected,
+        count - 1,
+        "the selection clamps at the last command"
+    );
+    let selected_key = format!("palette-item-{}", count - 1);
+    let list = element(&runtime, "palette-list");
+    let selected = element(&runtime, &selected_key);
+    assert!(selected.item_selected);
+    assert!(
+        selected.rect[1] >= list.rect[1] - 0.5
+            && selected.rect[1] + selected.rect[3] <= list.rect[1] + list.rect[3] + 0.5,
+        "the selected row stays inside the palette viewport: row {selected:?}, list {list:?}"
+    );
+    let json = runtime.accessibility_json();
+    assert_eq!(a11y_node(&json, "palette-query").unwrap()["activeDescendant"], selected_key.as_str());
+    assert!(a11y_states(a11y_node(&json, &selected_key).unwrap()).contains(&"selected"));
+
+    for _ in 0..count + 5 {
+        runtime.key(key(Key::Up));
+        runtime.frame(0.0);
+    }
+    assert_eq!(runtime.state.palette.as_ref().unwrap().selected, 0, "clamped at the first command");
+
+    click(&mut runtime, "palette-query");
+    type_text(&mut runtime, "talk to");
+    assert_eq!(runtime.state.palette.as_ref().unwrap().selected, 0, "filtering resets to first match");
+    let json = runtime.accessibility_json();
+    assert_eq!(a11y_node(&json, "palette-query").unwrap()["activeDescendant"], "palette-item-0");
+    assert_eq!(element(&runtime, "palette-item-0").label.as_deref(), Some("Talk to monkey"));
+    let list = element(&runtime, "palette-list");
+    let first_match = element(&runtime, "palette-item-0");
+    assert!(
+        first_match.rect[1] >= list.rect[1] - 0.5
+            && first_match.rect[1] + first_match.rect[3] <= list.rect[1] + list.rect[3] + 0.5,
+        "filtering scrolls the first match back into view: row {first_match:?}, list {list:?}"
+    );
+
+    runtime.key(key(Key::Escape));
+    runtime.frame(0.0);
+    assert!(runtime.state.palette.is_none());
+    assert_eq!(runtime.state.draft.text, "", "Escape closes the palette without editing the draft");
+    assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn long_suggestion_list_scrolls_the_highlighted_row_into_view() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    runtime.state.snapshot.bots.extend((1..=8).map(|index| BotView {
+        id: format!("helper-bot-{index}"),
+        name: format!("Helper bot {index}"),
+        kind: BotKind::Specialist,
+        charter: String::new(),
+        project: None,
+        thread: None,
+        catch_up: String::new(),
+        updated_at: String::new(),
+        avatar: None,
+    }));
+    runtime.invalidate();
+    runtime.frame(0.0);
+    run_command(&mut runtime, "Talk to monkey");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "@");
+    let count = runtime.state.mention_suggestions().len();
+    assert!(count > 6, "more bots than the six visible rows: {count}");
+    let list = element(&runtime, "composer-suggestions");
+    assert_eq!(list.role, "listbox");
+    assert!(list.scroll_axes[1], "the suggestion list scrolls");
+
+    for _ in 0..count - 1 {
+        runtime.key(key(Key::Down));
+        runtime.frame(0.0);
+    }
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(count - 1));
+    let selected_key = runtime.state.highlighted_suggestion_key().unwrap();
+    let list = element(&runtime, "composer-suggestions");
+    let selected = element(&runtime, &selected_key);
+    assert!(selected.item_selected);
+    assert!(
+        selected.rect[1] >= list.rect[1] - 0.5
+            && selected.rect[1] + selected.rect[3] <= list.rect[1] + list.rect[3] + 0.5,
+        "the highlighted row stays inside the list viewport: row {selected:?}, list {list:?}"
+    );
+    let json = runtime.accessibility_json();
+    assert_eq!(a11y_node(&json, "draft").unwrap()["activeDescendant"], selected_key.as_str());
+    assert!(a11y_states(a11y_node(&json, &selected_key).unwrap()).contains(&"selected"));
+
+    type_text(&mut runtime, "h");
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(0), "typing resets to the first match");
+    let list = element(&runtime, "composer-suggestions");
+    let first_match = element(&runtime, "mention-suggestion-0");
+    assert!(
+        first_match.rect[1] >= list.rect[1] - 0.5
+            && first_match.rect[1] + first_match.rect[3] <= list.rect[1] + list.rect[3] + 0.5,
+        "typing scrolls the first match back into view: row {first_match:?}, list {list:?}"
+    );
+}
+
+#[test]
+fn clicking_a_suggestion_accepts_the_clicked_row_even_when_another_is_highlighted() {
+    let fake = Arc::new(Fake::railed());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    run_command(&mut runtime, "Talk to reviewer");
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/");
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(1));
+    click(&mut runtime, "slash-suggestion-0");
+    assert_eq!(runtime.state.draft.text, "/dispatch ", "the pointer accepts the row it clicked");
+    assert!(element(&runtime, "draft").focused);
+    assert!(fake.sent.lock().unwrap().is_empty());
+}

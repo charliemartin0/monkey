@@ -1,4 +1,5 @@
-//! The window's keys: Ctrl+K anywhere, and what the palette answers to.
+//! The window's keys: Ctrl+K anywhere, what the palette answers to, and the composer's
+//! suggestion rows while the draft field has focus.
 
 use rune::{Key, KeyEvent, Tx};
 
@@ -21,6 +22,59 @@ pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
     false
 }
 
+/// The composer's suggestion keys while the draft field holds focus: arrows move the
+/// highlight through the visible rows, Enter accepts the highlighted row instead of sending,
+/// and Escape puts the list away without changing the typed text. Tab is left alone so focus
+/// moves normally and is never trapped.
+pub fn composer_suggestions(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.palette.is_some() || state.suggestion_rows().is_empty() {
+        return false;
+    }
+    match event.key {
+        Key::Down => {
+            state.move_suggestion(1);
+            reveal_suggestion(state, tx);
+            true
+        }
+        Key::Up => {
+            state.move_suggestion(-1);
+            reveal_suggestion(state, tx);
+            true
+        }
+        Key::Enter => {
+            if !state.accept_suggestion() {
+                return false;
+            }
+            tx.instant();
+            tx.focus_when_shown("draft", true);
+            true
+        }
+        Key::Escape => {
+            state.dismiss_suggestions();
+            tx.instant();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Scrolls the composer's highlighted suggestion row into its list viewport. Keyboard moves
+/// land at once rather than gliding.
+pub fn reveal_suggestion(state: &State, tx: &mut Tx) {
+    if let Some(key) = state.highlighted_suggestion_key() {
+        tx.instant();
+        tx.scroll_into_view_in("composer-suggestions", key);
+    }
+}
+
+/// Scrolls the palette's selected row into its list viewport.
+pub fn reveal_palette(state: &State, tx: &mut Tx) {
+    if let Some(key) = state.palette_selected_key() {
+        tx.instant();
+        tx.scroll_into_view_in("palette-list", key);
+    }
+}
+
 /// The palette's own keys. The palette is a modal, so it answers for itself: nothing behind it
 /// sees a keystroke.
 pub fn palette(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -37,10 +91,12 @@ pub fn palette(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down => {
             state.move_palette(1);
+            reveal_palette(state, tx);
             true
         }
         Key::Up => {
             state.move_palette(-1);
+            reveal_palette(state, tx);
             true
         }
         Key::Command('k') if event.mods.primary() => {

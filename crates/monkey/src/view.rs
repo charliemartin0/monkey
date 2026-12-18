@@ -12,14 +12,18 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::tok::motion;
-use rune::{Align, Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
+use rune::{
+    Align, AutoComplete, Cx, El, GrowthSpec, HasPopup, LineCap, LoopSpec, ScrollSpec, Shape,
+    canvas_with, col, el, row, text, text_input,
+};
 
 use crate::state::short_issue_id;
 use crate::state::{
-    AskView, CaptainView, ComposePicker, CompletedIssue, EntryView, HomePullStatus, IssueCompose,
-    IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip, IssueView, Page,
-    PaletteAction, PartView, PrIssueRef, PullCheckView, PullCommentKind, PullCommentView,
-    PullOverviewView, PullPane, PullVerdict, State, Status, ThreadView, TurnState, UpdateNotice,
+    AskView, CaptainView, ComposerSuggestion, ComposePicker, CompletedIssue, EntryView,
+    HomePullStatus, IssueCompose, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
+    IssueView, Page, PaletteAction, PartView, PrIssueRef, PullCheckView, PullCommentKind,
+    PullCommentView, PullOverviewView, PullPane, PullVerdict, State, Status, ThreadView, TurnState,
+    UpdateNotice,
 };
 use crate::theme;
 
@@ -47,6 +51,17 @@ const COPY_WIDTH: f32 = 50.0;
 /// moves neither the row's height nor the name beside it, and a count never wraps.
 const UNREAD_SLOT_W: f32 = 28.0;
 const UNREAD_SLOT_H: f32 = 18.0;
+/// The composer suggestion rows: their height and gap, and how many rows show before the
+/// list scrolls the keyboard-highlighted row into view.
+const SUGGESTION_ROW_H: f32 = 28.0;
+const SUGGESTION_GAP: f32 = 2.0;
+const SUGGESTION_VISIBLE_ROWS: usize = 6;
+/// The palette's rows: height and gap, the breath before the destinations and actions groups,
+/// and the tallest list before it scrolls the selected row into view.
+const PALETTE_ROW_H: f32 = 30.0;
+const PALETTE_GAP: f32 = 2.0;
+const PALETTE_GROUP_GAP: f32 = 10.0;
+const PALETTE_MAX_H: f32 = 320.0;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
@@ -4491,130 +4506,164 @@ fn live_meta(s: &State) -> Option<El> {
     )
 }
 
-/// The composer's quiet suggestion lists: the two slash verbs while the command word is
-/// typed, or the bots the `@` fragment matches. No card, no fill, no entry motion — the list
-/// sits directly above the field it belongs to, and picking one either completes the command
-/// or opens that bot's conversation with the mention in the draft.
+/// The composer's quiet suggestion list: the two slash verbs while the command word is
+/// typed, or the bots the `@` fragment matches. No card and no entry motion — the list sits
+/// directly above the field it belongs to, the keyboard's highlighted row carries the
+/// palette's selection fill and banana mark, and picking one either completes the command or
+/// opens that bot's conversation with the mention in the draft.
 fn composer_suggestions(s: &State) -> Option<El> {
-    let slash = s.slash_suggestions();
-    let mentions = s.mention_suggestions();
-    if slash.is_empty() && mentions.is_empty() {
+    let rows = s.suggestion_rows();
+    if rows.is_empty() {
         return None;
     }
-    let mut list = col()
-        .key("composer-suggestions")
-        .w(theme::MEASURE)
-        .shrink()
-        .gap(2.0);
-    if !slash.is_empty() {
-        let mut rows = col().key("slash-suggestions").w_full().gap(2.0);
-        for (index, (name, hint)) in slash.into_iter().enumerate() {
+    let total = rows.len();
+    let selected = s.highlighted_suggestion().unwrap_or(0);
+    let content_h = total as f32 * SUGGESTION_ROW_H
+        + total.saturating_sub(1) as f32 * SUGGESTION_GAP;
+    let visible_h = SUGGESTION_VISIBLE_ROWS as f32 * SUGGESTION_ROW_H
+        + (SUGGESTION_VISIBLE_ROWS - 1) as f32 * SUGGESTION_GAP;
+    let split = rows
+        .iter()
+        .position(|row| matches!(row, ComposerSuggestion::Mention { .. }))
+        .unwrap_or(total);
+    let mut inner = col().w_full().gap(SUGGESTION_GAP);
+    if split > 0 {
+        let mut group = col().key("slash-suggestions").w_full().gap(SUGGESTION_GAP);
+        for (index, row) in rows[..split].iter().enumerate() {
+            group = group.child(composer_suggestion_row(index, total, row, index == selected));
+        }
+        inner = inner.child(group);
+    }
+    if split < total {
+        let mut group = col().key("mention-suggestions").w_full().gap(SUGGESTION_GAP);
+        for (offset, row) in rows[split..].iter().enumerate() {
+            let index = split + offset;
+            group = group.child(composer_suggestion_row(index, total, row, index == selected));
+        }
+        inner = inner.child(group);
+    }
+    Some(
+        col()
+            .key("composer-suggestions")
+            .w(theme::MEASURE)
+            .h(content_h.min(visible_h))
+            .gap(SUGGESTION_GAP)
+            .role("listbox")
+            .label("Suggestions")
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_mount(|s: &mut State, tx: &mut rune::Tx| {
+                crate::shortcuts::reveal_suggestion(s, tx);
+            })
+            .child(inner),
+    )
+}
+
+fn composer_suggestion_row(
+    index: usize,
+    total: usize,
+    suggestion: &ComposerSuggestion,
+    selected: bool,
+) -> El {
+    let key = suggestion.key(index);
+    let mut item = row()
+        .key(key.clone())
+        .w_full()
+        .h(SUGGESTION_ROW_H)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("option")
+        .label(suggestion.label())
+        .checked(selected)
+        .focus_selected(selected)
+        .position_in_set(index + 1, total)
+        .fill(if selected { theme::selected() } else { theme::clear() })
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::raised())
+        .focus_fill(theme::raised())
+        .focus_ring(1.0, 2.0, theme::accent());
+    if selected {
+        item = item.child(
+            el()
+                .key(format!("{key}-mark"))
+                .absolute(0.0, 8.0)
+                .size(2.0, 12.0)
+                .fill(theme::accent()),
+        );
+    }
+    match suggestion {
+        ComposerSuggestion::Slash { name, hint } => {
             let name_for_press = name.to_string();
             let name_for_key = name.to_string();
-            let label = format!("{name} — {hint}");
-            rows = rows.child(
-                row()
-                    .key(format!("slash-suggestion-{index}"))
-                    .w_full()
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(theme::RADIUS_CONTROL)
-                    .role("button")
-                    .label(label)
-                    .focusable(true)
-                    .tab_always(true)
-                    .hover_fill(theme::raised())
-                    .focus_fill(theme::raised())
-                    .focus_ring(1.0, 2.0, theme::accent())
-                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                        s.complete_slash(&name_for_press);
+            item = item
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.complete_slash(&name_for_press);
+                    tx.focus_when_shown("draft", true);
+                })
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.complete_slash(&name_for_key);
                         tx.focus_when_shown("draft", true);
-                    })
-                    .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
-                        if matches!(event.key, rune::Key::Enter)
-                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                        {
-                            s.complete_slash(&name_for_key);
-                            tx.focus_when_shown("draft", true);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .child(
-                        text(name.to_string())
-                            .key(format!("slash-suggestion-{index}-name"))
-                            .font(theme::LABEL)
-                            .color(theme::text())
-                            .shrink(),
-                    )
-                    .child(
-                        text(hint.to_string())
-                            .key(format!("slash-suggestion-{index}-hint"))
-                            .font(theme::SMALL)
-                            .color(theme::muted())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
-            );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text(name.to_string())
+                        .key(format!("{key}-name"))
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .shrink(),
+                )
+                .child(
+                    text(hint.to_string())
+                        .key(format!("{key}-hint"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
         }
-        list = list.child(rows);
-    }
-    if !mentions.is_empty() {
-        let mut rows = col().key("mention-suggestions").w_full().gap(2.0);
-        for (index, suggestion) in mentions.into_iter().enumerate() {
-            let id_for_press = suggestion.id.clone();
-            let name_for_press = suggestion.name.clone();
-            let id_for_key = suggestion.id;
-            let name_for_key = suggestion.name.clone();
-            let shown = format!("@{}", suggestion.name);
-            rows = rows.child(
-                row()
-                    .key(format!("mention-suggestion-{index}"))
-                    .w_full()
-                    .h(28.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(theme::RADIUS_CONTROL)
-                    .role("button")
-                    .label(format!("Mention {}", suggestion.name))
-                    .focusable(true)
-                    .tab_always(true)
-                    .hover_fill(theme::raised())
-                    .focus_fill(theme::raised())
-                    .focus_ring(1.0, 2.0, theme::accent())
-                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                        s.pick_mention(&id_for_press, &name_for_press);
+        ComposerSuggestion::Mention { id, name } => {
+            let id_for_press = id.clone();
+            let name_for_press = name.clone();
+            let id_for_key = id.clone();
+            let name_for_key = name.clone();
+            let shown = format!("@{name}");
+            item = item
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.pick_mention(&id_for_press, &name_for_press);
+                    tx.focus_when_shown("draft", true);
+                })
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.pick_mention(&id_for_key, &name_for_key);
                         tx.focus_when_shown("draft", true);
-                    })
-                    .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
-                        if matches!(event.key, rune::Key::Enter)
-                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                        {
-                            s.pick_mention(&id_for_key, &name_for_key);
-                            tx.focus_when_shown("draft", true);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .child(
-                        text(shown)
-                            .key(format!("mention-suggestion-{index}-name"))
-                            .font(theme::LABEL)
-                            .color(theme::text())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
-            );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text(shown)
+                        .key(format!("{key}-name"))
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
         }
-        list = list.child(rows);
     }
-    Some(list)
+    item
 }
 
 /// The composer: a field on the raised step, the width of the reading column and centred on
@@ -4626,7 +4675,7 @@ fn composer(s: &State) -> El {
         .filter(|name| !name.is_empty())
         .or_else(|| s.conversation_title())
         .unwrap_or_else(|| "monkey".to_string());
-    let field = text_input(&s.draft, theme::BODY)
+    let mut field = text_input(&s.draft, theme::BODY)
         .key("draft")
         .label_static("Message the captain")
         .placeholder(format!("Message {addressed}"), theme::muted())
@@ -4635,7 +4684,23 @@ fn composer(s: &State) -> El {
         .grow(1.0)
         .min_w(0.0)
         .on_edit(|s: &mut State| &mut s.draft)
+        .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+            s.suggestions_changed();
+            crate::shortcuts::reveal_suggestion(s, tx);
+        })
+        .on_key_preview(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            crate::shortcuts::composer_suggestions(s, event, tx)
+        })
         .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit());
+    if let Some(key) = s.highlighted_suggestion_key() {
+        field = field
+            .role("combobox")
+            .has_popup(HasPopup::Listbox)
+            .auto_complete(AutoComplete::List)
+            .controls("composer-suggestions")
+            .expanded(true)
+            .active_descendant(key);
+    }
 
     let working = !s.daemon_offline
         && s.shown_thread()
@@ -6346,6 +6411,8 @@ fn palette(s: &State) -> El {
     };
     let projects = s.palette_projects();
     let items = palette.items(&s.snapshot.captains, &projects, s.places());
+    let selected_index = (!items.is_empty()).then(|| palette.selected.min(items.len() - 1));
+    let selected_key = selected_index.map(|index| format!("palette-item-{index}"));
     // The destinations start after the two window controls, and the actions after a breath
     // of their own, so Settings and the sidebar toggle lead and the two prefilled flows read
     // as their own group.
@@ -6353,35 +6420,44 @@ fn palette(s: &State) -> El {
         .iter()
         .position(|command| command.action == PaletteAction::Home);
     let first_action = items.iter().position(|command| command.is_action());
+    let mut query = text_input(&palette.query, theme::BODY)
+        .key("palette-query")
+        .label_static("Command palette")
+        .placeholder("Search commands", theme::muted())
+        .color(theme::text())
+        .single_line()
+        .autofocus()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
+        .role("combobox")
+        .has_popup(HasPopup::Listbox)
+        .auto_complete(AutoComplete::List)
+        .on_edit_opt(|s: &mut State| s.palette_query_edit())
+        .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+            if let Some(palette) = &mut s.palette {
+                palette.selected = 0;
+            }
+            crate::shortcuts::reveal_palette(s, tx);
+        });
+    if let Some(key) = selected_key.clone() {
+        query = query
+            .controls("palette-list")
+            .expanded(true)
+            .active_descendant(key);
+    }
     let mut card = col()
         .key("palette")
         .w(520.0)
         .h_fit()
         .shrink()
         .padding(6.0)
-        .gap(2.0)
+        .gap(PALETTE_GAP)
         .radius(theme::RADIUS_CONTROL)
         .fill(theme::raised())
         .border(0.5, theme::line())
-        .child(
-            text_input(&palette.query, theme::BODY)
-                .key("palette-query")
-                .label_static("Command palette")
-                .placeholder("Search commands", theme::muted())
-                .color(theme::text())
-                .single_line()
-                .autofocus()
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
-                .on_edit_opt(|s: &mut State| s.palette_query_edit())
-                .on_input_change(|s: &mut State, _: &mut rune::Tx| {
-                    if let Some(palette) = &mut s.palette {
-                        palette.selected = 0;
-                    }
-                }),
-        );
+        .child(query);
 
     if items.is_empty() {
         card = card.child(
@@ -6392,56 +6468,78 @@ fn palette(s: &State) -> El {
                 .px(10.0)
                 .py(8.0),
         );
-    }
-    for (index, command) in items.iter().enumerate() {
-        let selected = index == palette.selected.min(items.len() - 1);
-        let mut item = row()
-            .key(format!("palette-item-{index}"))
+    } else {
+        let content_h = items.len() as f32 * PALETTE_ROW_H
+            + items.len().saturating_sub(1) as f32 * PALETTE_GAP
+            + if first_home.is_some_and(|index| index > 0) { PALETTE_GROUP_GAP } else { 0.0 }
+            + if first_action.is_some() { PALETTE_GROUP_GAP } else { 0.0 };
+        let mut list = col()
+            .key("palette-list")
             .w_full()
-            .h(30.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(theme::RADIUS_CONTROL)
-            .fill(if selected { theme::selected() } else { theme::clear() })
-            .hover_fill(theme::raised())
-            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                if let Some(palette) = &mut s.palette {
-                    palette.selected = index;
-                }
-                if let Some(focus) = s.run_palette() {
-                    tx.focus_when_shown(focus, true);
-                }
+            .h(content_h.min(PALETTE_MAX_H))
+            .gap(PALETTE_GAP)
+            .role("listbox")
+            .label("Commands")
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_mount(|s: &mut State, tx: &mut rune::Tx| {
+                crate::shortcuts::reveal_palette(s, tx);
             });
-        if (first_home == Some(index) && index > 0) || first_action == Some(index) {
-            item = item.mt(10.0);
-        }
-        if selected {
-            item = item.child(
-                el()
-                    .key(format!("palette-item-{index}-mark"))
-                    .absolute(0.0, 9.0)
-                    .size(2.0, 12.0)
-                    .fill(theme::accent()),
+        for (index, command) in items.iter().enumerate() {
+            let selected = selected_index == Some(index);
+            let mut item = row()
+                .key(format!("palette-item-{index}"))
+                .w_full()
+                .h(PALETTE_ROW_H)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(theme::RADIUS_CONTROL)
+                .role("option")
+                .label(command.label.clone())
+                .checked(selected)
+                .focus_selected(selected)
+                .position_in_set(index + 1, items.len())
+                .fill(if selected { theme::selected() } else { theme::clear() })
+                .hover_fill(theme::raised())
+                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    if let Some(palette) = &mut s.palette {
+                        palette.selected = index;
+                    }
+                    if let Some(focus) = s.run_palette() {
+                        tx.focus_when_shown(focus, true);
+                    }
+                });
+            if (first_home == Some(index) && index > 0) || first_action == Some(index) {
+                item = item.mt(PALETTE_GROUP_GAP);
+            }
+            if selected {
+                item = item.child(
+                    el()
+                        .key(format!("palette-item-{index}-mark"))
+                        .absolute(0.0, 9.0)
+                        .size(2.0, 12.0)
+                        .fill(theme::accent()),
+                );
+            }
+            list = list.child(
+                item.child(
+                    text(command.label.clone())
+                        .key(format!("palette-item-{index}-label"))
+                        .font(theme::BODY)
+                        .color(theme::text())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(if selected { "Enter" } else { "" })
+                        .key(format!("palette-item-{index}-hint"))
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                ),
             );
         }
-        card = card.child(
-            item.child(
-                text(command.label.clone())
-                    .key(format!("palette-item-{index}-label"))
-                    .font(theme::BODY)
-                    .color(theme::text())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(if selected { "Enter" } else { "" })
-                    .key(format!("palette-item-{index}-hint"))
-                    .font(theme::SMALL)
-                    .color(theme::muted()),
-            ),
-        );
+        card = card.child(list);
     }
 
     row()
