@@ -2906,6 +2906,12 @@ pub fn slash_suggestions_scene(state: &mut State) {
     state.draft = rune::TextEdit::new("/");
 }
 
+/// The slash suggestion list with the keyboard highlight on the second row.
+pub fn slash_suggestions_keyboard_scene(state: &mut State) {
+    slash_suggestions_scene(state);
+    state.suggestion_selected = 1;
+}
+
 /// The mention suggestion list while the person types `@` in a conversation.
 pub fn mention_suggestions_scene(state: &mut State) {
     state.page = Page::Thread;
@@ -2913,6 +2919,77 @@ pub fn mention_suggestions_scene(state: &mut State) {
     state.rail_open = false;
     state.issues_open = false;
     state.draft = rune::TextEdit::new("@");
+}
+
+/// The mention suggestion list with the keyboard highlight on a middle row.
+pub fn mention_suggestions_keyboard_scene(state: &mut State) {
+    mention_suggestions_scene(state);
+    state.suggestion_selected = 2;
+}
+
+/// FIXTURE DATA: enough bots that the mention list scrolls, with the keyboard highlight near
+/// its end so the list shows the highlighted row scrolled into view.
+pub fn mention_suggestions_scroll_fixture_scene(state: &mut State) {
+    mention_suggestions_scene(state);
+    state.snapshot.bots.extend((1..=8).map(|index| BotView {
+        id: format!("helper-bot-{index}"),
+        name: format!("Helper bot {index}"),
+        kind: BotKind::Specialist,
+        charter: String::new(),
+        project: None,
+        thread: None,
+        catch_up: String::new(),
+        updated_at: String::new(),
+        avatar: None,
+    }));
+    let count = state.mention_suggestions().len();
+    state.suggestion_selected = count.saturating_sub(2);
+}
+
+/// The palette with a middle row highlighted by the keyboard.
+pub fn palette_keyboard_scene(state: &mut State) {
+    state.open_palette();
+    let projects = state.palette_projects();
+    let selected = state
+        .palette
+        .as_ref()
+        .and_then(|palette| {
+            palette
+                .items(&state.snapshot.captains, &projects, state.places())
+                .iter()
+                .position(|command| command.label == "Talk to Jo")
+        });
+    if let (Some(selected), Some(palette)) = (selected, state.palette.as_mut()) {
+        palette.selected = selected;
+    }
+}
+
+/// FIXTURE DATA: enough captains and projects that the palette scrolls, with the selected
+/// row near the end so the list shows it scrolled into view.
+pub fn palette_scroll_fixture_scene(state: &mut State) {
+    state.open_palette();
+    state.snapshot.captains.extend((1..=5).map(|index| CaptainView {
+        id: format!("helper-{index}"),
+        name: format!("Helper {index}"),
+        turn: TurnState::Idle,
+        threads: Vec::new(),
+    }));
+    state.snapshot.project_names.extend(
+        (1..=6).map(|index| (format!("p{index}"), format!("Project {index}"))),
+    );
+    let projects = state.palette_projects();
+    let count = state
+        .palette
+        .as_ref()
+        .map(|palette| {
+            palette
+                .items(&state.snapshot.captains, &projects, state.places())
+                .len()
+        })
+        .unwrap_or(0);
+    if let Some(palette) = state.palette.as_mut() {
+        palette.selected = count.saturating_sub(2);
+    }
 }
 
 /// The typed refusal a `/dispatch` gets in a conversation with no project: the words sit in
