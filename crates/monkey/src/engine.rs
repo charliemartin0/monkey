@@ -96,6 +96,154 @@ impl EngineCapabilities {
     }
 }
 
+/// The key file's safe status as `engine.engines[].settings` reports it: whether the file is
+/// present and whether its mode is exactly 0600. Never bytes, never a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineKeyState {
+    pub present: bool,
+    pub mode_ok: bool,
+}
+
+/// One engine kind's settings as `engine.engines[].settings` carries them. Only the fields
+/// the kind takes are kept: omp owns the model, overlay, agent directory and key state; a
+/// CLI takes the overlay only. A stray field for a kind that does not take it is dropped so
+/// it can never become a ghost input or a ghost payload field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSettings {
+    pub kind: String,
+    pub label: String,
+    pub bin: Option<String>,
+    pub model: Option<String>,
+    pub overlay: Option<String>,
+    pub agent_dir: Option<String>,
+    pub key: Option<EngineKeyState>,
+}
+
+impl EngineSettings {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let kind = object.get("kind")?.as_str()?.trim();
+        if kind.is_empty() {
+            return None;
+        }
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let omp = kind == "omp";
+        let key = omp
+            .then(|| {
+                Some(EngineKeyState {
+                    present: object.get("key_present")?.as_bool()?,
+                    mode_ok: object.get("key_mode_ok")?.as_bool()?,
+                })
+            })
+            .flatten();
+        Some(Self {
+            kind: kind.to_string(),
+            label: text("label").unwrap_or_else(|| kind.to_string()),
+            bin: text("bin"),
+            model: if omp { text("model") } else { None },
+            overlay: text("overlay"),
+            agent_dir: if omp { text("agent_dir") } else { None },
+            key,
+        })
+    }
+
+    pub fn takes_model(&self) -> bool {
+        self.kind == "omp"
+    }
+
+    pub fn takes_overlay(&self) -> bool {
+        true
+    }
+
+    pub fn takes_agent_dir(&self) -> bool {
+        self.kind == "omp"
+    }
+
+    /// The plain key state omp's settings page shows. A missing file has no mode problem to
+    /// report; a present file says whether its mode is already 0600 or needs fixing.
+    pub fn key_status(&self) -> Option<&'static str> {
+        let key = self.key?;
+        Some(match (key.present, key.mode_ok) {
+            (false, _) => "missing",
+            (true, true) => "present · mode ok",
+            (true, false) => "present · needs 0600",
+        })
+    }
+}
+
+/// One settings save for `POST /config/engine/settings`. Each field is what the request says:
+/// `None` omits the field (the daemon keeps its stored value), `Some(None)` sends `null`
+/// (the daemon clears it back to its default), `Some(Some(value))` sets it. A kind's payload
+/// only ever names the fields that kind takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSave {
+    pub kind: String,
+    pub model: Option<Option<String>>,
+    pub overlay: Option<Option<String>>,
+    pub agent_dir: Option<Option<String>>,
+}
+
+impl SettingsSave {
+    pub fn from_edits(settings: &EngineSettings, model: &str, overlay: &str, agent_dir: &str) -> Self {
+        fn change(stored: Option<&str>, edited: &str) -> Option<Option<String>> {
+            let edited = edited.trim();
+            let stored = stored.map(str::trim).filter(|stored| !stored.is_empty());
+            match stored {
+                Some(stored) if stored == edited => None,
+                Some(_) if edited.is_empty() => Some(None),
+                _ if edited.is_empty() => None,
+                _ => Some(Some(edited.to_string())),
+            }
+        }
+        Self {
+            kind: settings.kind.clone(),
+            model: if settings.takes_model() {
+                change(settings.model.as_deref(), model)
+            } else {
+                None
+            },
+            overlay: if settings.takes_overlay() {
+                change(settings.overlay.as_deref(), overlay)
+            } else {
+                None
+            },
+            agent_dir: if settings.takes_agent_dir() {
+                change(settings.agent_dir.as_deref(), agent_dir)
+            } else {
+                None
+            },
+        }
+    }
+
+    pub fn body(&self) -> Value {
+        let mut body = serde_json::Map::new();
+        body.insert("kind".into(), Value::String(self.kind.clone()));
+        for (name, field) in [
+            ("model", &self.model),
+            ("overlay", &self.overlay),
+            ("agent_dir", &self.agent_dir),
+        ] {
+            if let Some(value) = field {
+                body.insert(
+                    name.into(),
+                    match value {
+                        Some(text) => Value::String(text.clone()),
+                        None => Value::Null,
+                    },
+                );
+            }
+        }
+        Value::Object(body)
+    }
+}
+
 /// One engine option as `engine.engines` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineOption {
@@ -109,6 +257,7 @@ pub struct EngineOption {
     pub sign_in_hint: Option<String>,
     pub model_required: bool,
     pub capabilities: Option<EngineCapabilities>,
+    pub settings: Option<EngineSettings>,
 }
 
 impl EngineOption {
@@ -140,6 +289,7 @@ impl EngineOption {
             sign_in_hint: text("sign_in_hint"),
             model_required: value["model_required"].as_bool().unwrap_or(false),
             capabilities: EngineCapabilities::from_json(&value["capabilities"]),
+            settings: EngineSettings::from_json(&value["settings"]),
         })
     }
 
@@ -241,6 +391,12 @@ impl EngineConfig {
     pub fn selected(&self) -> Option<&EngineOption> {
         let kind = self.kind.as_deref()?;
         self.engines.iter().find(|entry| entry.kind == kind)
+    }
+
+    /// The selected engine's editable settings, when the daemon sends them. A legacy reply
+    /// without a settings object simply has no settings page.
+    pub fn selected_settings(&self) -> Option<&EngineSettings> {
+        self.selected()?.settings.as_ref()
     }
 
     /// The selected engine's declared capabilities; absent on legacy model-endpoint installs.
@@ -384,6 +540,181 @@ mod tests {
                 ("sign-in-hint", "Run `codex login`".to_string()),
             ]
         );
+    }
+
+    fn omp_settings() -> Value {
+        json!({
+            "kind": "omp",
+            "label": "omp",
+            "bin": "/home/you/.bun/bin/omp",
+            "model": "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "overlay": "/home/you/.local/share/monkey/engine/extra-overlay.yml",
+            "agent_dir": "/home/you/.local/share/monkey/engine/managed/provider-x1y2",
+            "key_present": true,
+            "key_mode_ok": true
+        })
+    }
+
+    fn cli_settings(kind: &str) -> Value {
+        json!({
+            "kind": kind,
+            "label": "Claude Code",
+            "bin": "/home/you/.local/bin/claude",
+            "model": null,
+            "overlay": "/home/you/.local/share/monkey/engine/overlay.yml"
+        })
+    }
+
+    #[test]
+    fn settings_parse_per_kind_and_drop_fields_a_kind_does_not_take() {
+        let omp = EngineSettings::from_json(&omp_settings()).unwrap();
+        assert_eq!(omp.kind, "omp");
+        assert_eq!(omp.label, "omp");
+        assert_eq!(omp.bin.as_deref(), Some("/home/you/.bun/bin/omp"));
+        assert_eq!(omp.model.as_deref(), Some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(omp.overlay.as_deref(), Some("/home/you/.local/share/monkey/engine/extra-overlay.yml"));
+        assert_eq!(omp.agent_dir.as_deref(), Some("/home/you/.local/share/monkey/engine/managed/provider-x1y2"));
+        assert_eq!(omp.key, Some(EngineKeyState { present: true, mode_ok: true }));
+        assert_eq!(omp.key_status(), Some("present · mode ok"));
+        assert!(omp.takes_model() && omp.takes_overlay() && omp.takes_agent_dir());
+
+        for kind in ["claude-code", "codex", "grok-build"] {
+            let cli = EngineSettings::from_json(&cli_settings(kind)).unwrap();
+            assert_eq!(cli.kind, kind);
+            assert_eq!(cli.bin.as_deref(), Some("/home/you/.local/bin/claude"));
+            assert_eq!(cli.overlay.as_deref(), Some("/home/you/.local/share/monkey/engine/overlay.yml"));
+            assert_eq!(cli.model, None, "{kind} never takes a model");
+            assert_eq!(cli.agent_dir, None, "{kind} never takes an agent_dir");
+            assert_eq!(cli.key, None, "{kind} never carries key state");
+            assert_eq!(cli.key_status(), None);
+            assert!(!cli.takes_model() && cli.takes_overlay() && !cli.takes_agent_dir());
+        }
+
+        let mut stray = cli_settings("codex");
+        stray["model"] = json!("provider/model");
+        stray["agent_dir"] = json!("/state/engine/codex");
+        stray["key_present"] = json!(true);
+        stray["key_mode_ok"] = json!(true);
+        let cli = EngineSettings::from_json(&stray).unwrap();
+        assert_eq!(cli.model, None, "a stray model on a CLI is dropped");
+        assert_eq!(cli.agent_dir, None, "a stray agent_dir on a CLI is dropped");
+        assert_eq!(cli.key, None, "stray key flags on a CLI are dropped");
+        assert_eq!(EngineSettings::from_json(&json!({ "kind": "" })), None);
+        assert_eq!(EngineSettings::from_json(&Value::Null), None);
+    }
+
+    #[test]
+    fn omp_key_state_reports_present_missing_and_mode_without_a_path() {
+        let mut missing = omp_settings();
+        missing["key_present"] = json!(false);
+        missing["key_mode_ok"] = json!(false);
+        assert_eq!(EngineSettings::from_json(&missing).unwrap().key_status(), Some("missing"));
+        let mut mode = omp_settings();
+        mode["key_mode_ok"] = json!(false);
+        assert_eq!(EngineSettings::from_json(&mode).unwrap().key_status(), Some("present · needs 0600"));
+        let mut absent = omp_settings();
+        absent.as_object_mut().unwrap().remove("key_mode_ok");
+        assert_eq!(EngineSettings::from_json(&absent).unwrap().key, None);
+        assert_eq!(EngineSettings::from_json(&absent).unwrap().key_status(), None);
+        let text = EngineSettings::from_json(&omp_settings()).unwrap();
+        assert!(!format!("{text:?}").contains("key_file"), "no key path is ever parsed from settings");
+    }
+
+    #[test]
+    fn selected_settings_follow_the_selected_kind() {
+        let config = EngineConfig::from_config(&json!({
+            "kind": "claude-code",
+            "engines": [
+                { "kind": "omp", "label": "omp", "status": "ok", "settings": omp_settings() },
+                { "kind": "claude-code", "label": "Claude Code", "status": "missing_binary",
+                  "settings": cli_settings("claude-code") }
+            ]
+        }));
+        assert_eq!(config.selected_settings().unwrap().kind, "claude-code");
+        assert!(config.selected_settings().unwrap().takes_overlay());
+        assert!(!config.selected_settings().unwrap().takes_model());
+        let legacy = EngineConfig::from_config(&json!({
+            "kind": "omp", "engines": [{ "kind": "omp", "label": "omp", "status": "ok" }]
+        }));
+        assert_eq!(legacy.selected_settings(), None, "an older daemon has no settings page");
+    }
+
+    #[test]
+    fn settings_save_omits_unchanged_fields_and_null_clears() {
+        let omp = EngineSettings::from_json(&omp_settings()).unwrap();
+        let unchanged = SettingsSave::from_edits(
+            &omp,
+            "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "/home/you/.local/share/monkey/engine/extra-overlay.yml",
+            "/home/you/.local/share/monkey/engine/managed/provider-x1y2",
+        );
+        assert_eq!(unchanged.model, None);
+        assert_eq!(unchanged.overlay, None);
+        assert_eq!(unchanged.agent_dir, None);
+        assert_eq!(unchanged.body(), json!({ "kind": "omp" }));
+
+        let changed = SettingsSave::from_edits(
+            &omp,
+            " synthetic/hf:other ",
+            "",
+            "/home/you/.local/share/monkey/engine/managed/other",
+        );
+        assert_eq!(changed.model, Some(Some("synthetic/hf:other".into())));
+        assert_eq!(changed.overlay, Some(None), "empty clears back to the default");
+        assert_eq!(changed.agent_dir, Some(Some("/home/you/.local/share/monkey/engine/managed/other".into())));
+        assert_eq!(
+            changed.body(),
+            json!({
+                "kind": "omp",
+                "model": "synthetic/hf:other",
+                "overlay": null,
+                "agent_dir": "/home/you/.local/share/monkey/engine/managed/other"
+            })
+        );
+
+        let mut empty = omp.clone();
+        empty.model = None;
+        empty.overlay = None;
+        empty.agent_dir = None;
+        let untouched = SettingsSave::from_edits(&empty, "", "", "");
+        assert_eq!(untouched.body(), json!({ "kind": "omp" }), "clearing an unset field omits it");
+        let overlay = omp.overlay.clone().unwrap();
+        let agent_dir = omp.agent_dir.clone().unwrap();
+        let cleared_model = SettingsSave::from_edits(&omp, "", &overlay, &agent_dir);
+        assert_eq!(
+            cleared_model.body(),
+            json!({ "kind": "omp", "model": null }),
+            "an explicit null asks the daemon for its model_required refusal"
+        );
+    }
+
+    #[test]
+    fn cli_settings_save_never_sends_model_or_agent_dir() {
+        for kind in ["claude-code", "codex", "grok-build"] {
+            let cli = EngineSettings::from_json(&cli_settings(kind)).unwrap();
+            let same = SettingsSave::from_edits(
+                &cli,
+                "ghost/model",
+                "/home/you/.local/share/monkey/engine/overlay.yml",
+                "/state/ghost",
+            );
+            assert_eq!(same.model, None);
+            assert_eq!(same.agent_dir, None);
+            assert_eq!(same.overlay, None);
+            assert_eq!(same.body(), json!({ "kind": kind }), "{kind} sends only its kind when unchanged");
+
+            let cleared = SettingsSave::from_edits(&cli, "ghost/model", "", "/state/ghost");
+            assert_eq!(
+                cleared.body(),
+                json!({ "kind": kind, "overlay": null }),
+                "{kind} clears its overlay and never mentions model or agent_dir"
+            );
+            let set = SettingsSave::from_edits(&cli, "ghost/model", "/state/new-overlay.yml", "");
+            assert_eq!(
+                set.body(),
+                json!({ "kind": kind, "overlay": "/state/new-overlay.yml" })
+            );
+        }
     }
 
     #[test]

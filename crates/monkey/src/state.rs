@@ -3042,6 +3042,9 @@ pub struct State {
     pub engine_busy: Option<String>,
     /// A refusal from the engine-kind route, shown under the Settings picker.
     pub engine_error: Option<crate::onboarding::Failure>,
+    /// The selected engine kind's settings page in Settings: its draft, typed refusal and
+    /// save state, synced from `engine.engines[].settings` on every config read.
+    pub engine_settings: crate::engine_settings::Editor,
     /// The page and conversation the person was reading when they opened Settings. A rerun
     /// leaves and returns there: setup was entered to change a binding, not to be moved.
     pub setup_from: Option<(Page, String)>,
@@ -3168,7 +3171,7 @@ impl State {
     /// Saves one engine pick from Settings through the daemon's kind route. The response
     /// replaces the engine reading with its typed state, or the refusal is kept as typed.
     pub fn select_engine(&mut self, kind: &str) -> bool {
-        if self.engine_busy.is_some() {
+        if self.engine_busy.is_some() || self.engine_settings.saving {
             return false;
         }
         let Some(option) = self.engine.engines.iter().find(|option| option.kind == kind) else {
@@ -3190,9 +3193,25 @@ impl State {
         true
     }
 
+    /// Saves the selected engine kind's settings page through `POST /config/engine/settings`.
+    /// The draft stays put until the daemon answers; a refusal is kept typed by field.
+    pub fn save_engine_settings(&mut self) -> bool {
+        if self.engine_busy.is_some() {
+            return false;
+        }
+        let Some(payload) = self.engine_settings.save() else {
+            return false;
+        };
+        self.link.setup_request(SetupRequest::Action(
+            crate::onboarding::Action::SaveEngineSettings(payload),
+        ));
+        true
+    }
+
     fn absorb_engine(&mut self, reply: &serde_json::Value) {
         if reply.get("engine").is_some_and(serde_json::Value::is_object) {
             self.engine = crate::engine::EngineConfig::from_config(&reply["engine"]);
+            self.engine_settings.sync(&self.engine);
         }
     }
 
@@ -3225,6 +3244,7 @@ impl State {
             engine: crate::engine::EngineConfig::default(),
             engine_busy: None,
             engine_error: None,
+            engine_settings: crate::engine_settings::Editor::default(),
             setup_from: None,
             palette: None,
             issue_compose: None,
@@ -3812,6 +3832,17 @@ impl State {
                         Err(error) => flow.failed(error),
                     }
                     self.engine = flow.engine_config.clone();
+                    self.engine_settings.sync(&self.engine);
+                } else if matches!(action, crate::onboarding::Action::SaveEngineSettings(_)) {
+                    self.engine_settings.saving = false;
+                    match result {
+                        Ok(reply) => {
+                            self.engine_error = None;
+                            self.absorb_engine(&reply);
+                            self.engine_settings.saved = true;
+                        }
+                        Err(error) => self.engine_settings.failed(error),
+                    }
                 } else if matches!(action, crate::onboarding::Action::SelectEngine { .. }) {
                     self.engine_busy = None;
                     match result {

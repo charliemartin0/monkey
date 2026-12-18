@@ -60,7 +60,7 @@ pub struct Failure {
 impl Failure {
     fn response(value: &Value) -> Self {
         let field = match value["field"].as_str() {
-            Some("base_url" | "model" | "key_file" | "folder" | "context_window" | "max_output_tokens" | "kind") => {
+            Some("base_url" | "model" | "key_file" | "folder" | "context_window" | "max_output_tokens" | "kind" | "overlay" | "agent_dir") => {
                 value["field"].as_str().map(str::to_owned)
             }
             _ => None,
@@ -69,7 +69,8 @@ impl Failure {
             "invalid_url" | "invalid_model" | "invalid_kind" | "absolute_path_required" | "missing"
             | "insecure" | "empty" | "not_file" | "unreadable" | "invalid_fields"
             | "active_turn" | "overlap" | "required" | "must_be_positive"
-            | "exceeds_context_window")).unwrap_or_else(|| {
+            | "exceeds_context_window" | "not_a_setting_for_kind" | "overlay_not_found"
+            | "overlay_unreadable" | "agent_dir_outside_state_root" | "model_required")).unwrap_or_else(|| {
             if value["error"].as_str() == Some("configuration unavailable") {
                 "configuration_unavailable"
             } else {
@@ -92,6 +93,12 @@ impl Failure {
             "invalid_model" => "Enter a model name.",
             "invalid_kind" => "That engine isn't supported by this daemon.",
             "required" if self.field.as_deref() == Some("model") => "omp needs a model endpoint. Run setup again to enter it.",
+            "model_required" => "omp needs a model. Enter it as provider/model-id.",
+            "not_a_setting_for_kind" if self.field.as_deref() == Some("agent_dir") => "This engine doesn't take an agent directory.",
+            "not_a_setting_for_kind" => "This engine doesn't take a model setting.",
+            "overlay_not_found" => "The overlay path does not exist.",
+            "overlay_unreadable" => "The overlay must be a readable file.",
+            "agent_dir_outside_state_root" => "Enter an agent directory inside Monkey's state folder.",
             "configuration_unavailable" => "Engine configuration is unavailable. Check that monkeyd is running and try again.",
             "absolute_path_required" => "Enter an absolute path.",
             "missing" => "The key file does not exist.",
@@ -170,6 +177,12 @@ impl Client {
         self.call("POST", path, Some(body))
     }
 
+    /// Saves one engine kind's settings from Settings through `POST /config/engine/settings`.
+    /// The daemon answers with the full `/config` shape and the new settings in it.
+    pub fn save_engine_settings(&self, save: &crate::engine::SettingsSave) -> Result<Value, Failure> {
+        self.call("POST", "/config/engine/settings", Some(save.body()))
+    }
+
     pub fn skip_image(&self) -> Result<Value, Failure> {
         self.call("POST", "/bootstrap/image/skip", Some(json!({})))
     }
@@ -188,6 +201,7 @@ impl Client {
             Action::SelectBootstrapEngine { kind, model } => {
                 self.select_bootstrap_engine(kind, model.as_deref())
             }
+            Action::SaveEngineSettings(save) => self.save_engine_settings(save),
             Action::Cancel | Action::Complete => Ok(Value::Null),
         }
     }
@@ -260,6 +274,7 @@ pub enum Action {
     Probe(Section, Endpoint),
     SelectEngine { kind: String, model: Option<String> },
     SelectBootstrapEngine { kind: String, model: Option<String> },
+    SaveEngineSettings(crate::engine::SettingsSave),
     SkipImage,
     Project(String),
     Cancel,
@@ -517,7 +532,7 @@ impl Flow {
                 self.step = Step::Configured;
                 self.focus = self.first_focus();
             }
-            Action::Cancel | Action::Complete => {}
+            Action::SaveEngineSettings(_) | Action::Cancel | Action::Complete => {}
         }
         Ok(())
     }

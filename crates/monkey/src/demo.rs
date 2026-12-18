@@ -1812,6 +1812,173 @@ pub fn streaming_settled_message_scene(state: &mut State) {
     thread.live = LiveView::default();
 }
 
+fn engine_settings_fixture(
+    selected: &str,
+    omp_status: &str,
+    omp_detail: Option<&str>,
+    key_present: bool,
+    key_mode_ok: bool,
+    claude_status: &str,
+    claude_detail: Option<&str>,
+) -> serde_json::Value {
+    let caps = serde_json::json!({
+        "persistent_session": true,
+        "resume_by_id": true,
+        "mid_turn_steering": true,
+        "thinking_stream": true,
+        "tool_events": true,
+        "ask_person": selected == "omp",
+        "subagents": selected == "omp",
+        "worktree_fan_out": selected == "omp",
+        "host_tools": selected == "omp"
+    });
+    let restricted = serde_json::json!({
+        "persistent_session": true,
+        "resume_by_id": true,
+        "mid_turn_steering": false,
+        "thinking_stream": true,
+        "tool_events": true,
+        "ask_person": false,
+        "subagents": false,
+        "worktree_fan_out": false,
+        "host_tools": false
+    });
+    let omp_label_status = if selected == "omp" { omp_status } else { "ok" };
+    let claude_label_status = if selected == "claude-code" { claude_status } else { "missing_binary" };
+    let omp = serde_json::json!({
+        "kind": "omp",
+        "label": "omp",
+        "bin": "/home/otter/.bun/bin/omp",
+        "status": omp_label_status,
+        "detail": if selected == "omp" { omp_detail.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null },
+        "version": if omp_label_status == "ok" { serde_json::json!("omp/19.6.1") } else { serde_json::Value::Null },
+        "install_hint": "Install omp 19.6.1 and make `omp` available (`$MONKEY_OMP` or PATH).",
+        "sign_in_hint": "Configure a model key with `monkeyd config key` and models.yml in the agent directory.",
+        "model_required": true,
+        "capabilities": caps,
+        "settings": {
+            "kind": "omp",
+            "label": "omp",
+            "bin": "/home/otter/.bun/bin/omp",
+            "model": (selected == "omp").then_some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+            "overlay": (selected == "omp").then_some("/home/otter/.local/share/monkey/engine/extra-overlay.yml"),
+            "agent_dir": "/home/otter/.local/share/monkey/engine/managed/provider-x1y2",
+            "key_present": key_present,
+            "key_mode_ok": key_mode_ok
+        }
+    });
+    let claude = serde_json::json!({
+        "kind": "claude-code",
+        "label": "Claude Code",
+        "bin": "/home/otter/.local/bin/claude",
+        "status": claude_label_status,
+        "detail": if selected == "claude-code" { claude_detail.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null) } else { serde_json::json!("claude was not found on PATH") },
+        "version": null,
+        "install_hint": "Install Claude Code so `claude` is on PATH (`$MONKEY_CLAUDE` overrides it).",
+        "sign_in_hint": "Run `claude auth login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        "model_required": false,
+        "capabilities": restricted,
+        "settings": {
+            "kind": "claude-code",
+            "label": "Claude Code",
+            "bin": "/home/otter/.local/bin/claude",
+            "model": null,
+            "overlay": (selected == "claude-code").then_some("/home/otter/.local/share/monkey/engine/claude-overlay.yml")
+        }
+    });
+    let codex = serde_json::json!({
+        "kind": "codex",
+        "label": "Codex CLI",
+        "bin": "/home/otter/.local/bin/codex",
+        "status": "logged_out",
+        "detail": "Codex is not signed in; run `codex login`",
+        "version": null,
+        "install_hint": "Install the Codex CLI so `codex` is on PATH (`$MONKEY_CODEX` overrides it).",
+        "sign_in_hint": "Run `codex login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        "model_required": false,
+        "capabilities": restricted,
+        "settings": { "kind": "codex", "label": "Codex CLI", "bin": "/home/otter/.local/bin/codex", "model": null, "overlay": null }
+    });
+    let grok = serde_json::json!({
+        "kind": "grok-build",
+        "label": "Grok Build",
+        "bin": "/home/otter/.local/bin/grok",
+        "status": "not_supported",
+        "detail": "Monkey's Grok Build adapter has not shipped yet.",
+        "version": null,
+        "install_hint": "Install Grok Build so `grok` is on PATH (`$MONKEY_GROK` overrides it).",
+        "sign_in_hint": "Run `grok login`; Monkey uses the CLI's own sign-in and never stores a key.",
+        "model_required": false,
+        "capabilities": restricted,
+        "settings": { "kind": "grok-build", "label": "Grok Build", "bin": "/home/otter/.local/bin/grok", "model": null, "overlay": null }
+    });
+    let (label, status, detail, version) = match selected {
+        "omp" => ("omp", omp_status, omp_detail, (omp_status == "ok").then_some("omp/19.6.1")),
+        "claude-code" => ("Claude Code", claude_status, claude_detail, None),
+        "codex" => ("Codex CLI", "logged_out", Some("Codex is not signed in; run `codex login`"), None),
+        _ => ("Grok Build", "not_supported", Some("Monkey's Grok Build adapter has not shipped yet."), None),
+    };
+    serde_json::json!({
+        "kind": selected,
+        "label": label,
+        "status": status,
+        "detail": detail,
+        "version": version,
+        "capabilities": if selected == "omp" { caps } else { restricted },
+        "engines": [omp, claude, codex, grok],
+        "model": if selected == "omp" { serde_json::json!("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017") } else { serde_json::Value::Null }
+    })
+}
+
+fn engine_settings_scene(state: &mut State, engine: serde_json::Value) {
+    state.engine = crate::engine::EngineConfig::from_config(&engine);
+    state.engine_settings.sync(&state.engine);
+    state.page = Page::Settings;
+}
+
+/// omp's settings page: model, overlay, agent directory, key present and mode 0600.
+pub fn settings_engine_omp_scene(state: &mut State) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+}
+
+/// omp's key file exists but its mode still needs fixing (not 0600).
+pub fn settings_engine_omp_key_mode_scene(state: &mut State) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, false, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+}
+
+/// A CLI engine's settings page: overlay only, while its typed missing-binary state and hints
+/// stay visible and its settings stay editable.
+pub fn settings_engine_cli_scene(state: &mut State) {
+    let engine = engine_settings_fixture("claude-code", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+}
+
+/// omp's overlay check refused with the typed `overlay_not_found` next to the overlay field;
+/// the draft stays as edited.
+pub fn settings_engine_overlay_error_scene(state: &mut State) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+    state.engine_settings.overlay = rune::TextEdit::new("/home/otter/.local/share/monkey/engine/missing-overlay.yml");
+    state.engine_settings.failed(crate::onboarding::Failure {
+        field: Some("overlay".into()),
+        reason: "overlay_not_found".into(),
+    });
+}
+
+/// omp's agent directory refused with the typed `agent_dir_outside_state_root` next to its
+/// field; nothing typed is cleared.
+pub fn settings_engine_agent_dir_error_scene(state: &mut State) {
+    let engine = engine_settings_fixture("omp", "ok", None, true, true, "missing_binary", Some("claude was not found on PATH"));
+    engine_settings_scene(state, engine);
+    state.engine_settings.agent_dir = rune::TextEdit::new("../outside-state/agents");
+    state.engine_settings.failed(crate::onboarding::Failure {
+        field: Some("agent_dir".into()),
+        reason: "agent_dir_outside_state_root".into(),
+    });
+}
+
 pub fn setup_settings_rerun_scene(state: &mut State) {
     state.setup = Some(crate::onboarding::Flow::new(
         &serde_json::json!({"state":"rerun","step":"engine"}),
