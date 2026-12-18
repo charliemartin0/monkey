@@ -31,7 +31,56 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
             command, output, ..
         } => tool(key, command, output, false, false),
         PartView::Crew { name, line } => crew_line(key, name, line),
+        PartView::File { name, size, path } => file_chip(key, name, *size, path),
         PartView::WorkJournal { .. } => col().key(key).w_full(),
+    }
+}
+
+/// A file attached to the person's message: a quiet raised pill with its display name and
+/// human-readable size, the stored path in the tooltip and accessible name. No download
+/// route exists in this slice, so the chip is not a button.
+fn file_chip(key: &str, name: &str, size: u64, path: &str) -> El {
+    let size_label = human_size(size);
+    row()
+        .key(key.to_string())
+        .w_fit()
+        .shrink()
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(theme::raised())
+        .border(1.0, theme::line())
+        .label(format!("File {name}, {size_label}, stored at {path}"))
+        .help(format!("{name} · {size_label}\n{path}"))
+        .child(
+            text(name.to_string())
+                .key(format!("{key}-name"))
+                .font(theme::LABEL)
+                .color(theme::text())
+                .max_w(360.0)
+                .truncate(),
+        )
+        .child(
+            text(size_label)
+                .key(format!("{key}-size"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        )
+}
+
+/// Bytes in a human-readable size: `512 B`, `1.5 KB`, `2.4 MB`.
+pub fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
     }
 }
 

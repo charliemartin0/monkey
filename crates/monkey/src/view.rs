@@ -47,6 +47,7 @@ const JUMP_BOTTOM: f32 = 28.0;
 /// The Copy control's fixed width: wide enough for "Copied", so the label swap moves neither
 /// the attribution's name nor the row's height.
 const COPY_WIDTH: f32 = 50.0;
+const REPLY_WIDTH: f32 = 44.0;
 /// The unread badge's reserved slot: wide enough for "99+", so a badge appearing or clearing
 /// moves neither the row's height nor the name beside it, and a count never wraps.
 const UNREAD_SLOT_W: f32 = 28.0;
@@ -3148,27 +3149,57 @@ fn entry_block(
     let live = shown.is_some_and(|thread| thread.live.entry == entry.id);
     let running = live && shown.is_some_and(|thread| thread.live.state == TurnState::Working);
     let signed = person || captain;
-    // Settled entries only: a row still receiving the engine's stream has no Copy control,
-    // because its words are not final yet. The control rides the entry's hover group so the
-    // pointer over the entry, or keyboard focus on the control itself, shows it.
-    let copy = if signed && !entry_streaming(shown, entry) {
+    // Settled entries only: a row still receiving the engine's stream has no Copy or Reply
+    // control, because its words are not final yet and its id is not stored. The controls
+    // ride the entry's hover group so the pointer over the entry, or keyboard focus on the
+    // control itself, shows them.
+    let settled = !entry_streaming(shown, entry);
+    let copy = if signed && settled {
         let text = crate::state::entry_copy_text(entry);
         (!text.is_empty()).then_some(text)
     } else {
         None
     };
+    let reply = signed && settled && !entry.id.starts_with("pending-");
     let mut block = col().key(format!("entry-{}", entry.id)).w_full();
-    if copy.is_some() {
+    if copy.is_some() || reply {
         block = block.hover_group();
     }
     if entry.parts.iter().any(|part| matches!(part, PartView::Tool { .. })) {
         block = block.fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
     }
     if captain {
-        block = block.child(attribution(s, entry, author, bot_id, live, running, copy.as_deref()));
+        block = block.child(attribution(
+            s,
+            entry,
+            author,
+            bot_id,
+            live,
+            running,
+            EntryActions {
+                copy: copy.as_deref(),
+                reply,
+            },
+        ));
     } else if person {
-        block = block.child(you_line(s, &format!("entry-{}", entry.id), &entry.id, copy.as_deref()));
+        block = block.child(you_line(
+            s,
+            &format!("entry-{}", entry.id),
+            &entry.id,
+            copy.as_deref(),
+            reply,
+        ));
     }
+    let has_context = entry.reply_to.is_some();
+    if let Some(target) = entry.reply_to.as_deref() {
+        let context = reply_context(s, shown, target, author, &format!("entry-{}", entry.id));
+        block = block.child(if signed {
+            context.mt(theme::ATTR_GAP)
+        } else {
+            context
+        });
+    }
+    let first_gap = if has_context { 4.0 } else { theme::ATTR_GAP };
     let mut tools_drawn = false;
     for (index, part) in entry.parts.iter().enumerate() {
         if matches!(part, PartView::WorkJournal { .. }) {
@@ -3232,12 +3263,16 @@ fn entry_block(
         };
         let upper = if filed {
             theme::TURN_GAP
-        } else if signed && index == 0 {
-            theme::ATTR_GAP
-        } else if index > 0 {
-            theme::PART_GAP
+        } else if index == 0 {
+            if signed {
+                first_gap
+            } else if has_context {
+                4.0
+            } else {
+                0.0
+            }
         } else {
-            0.0
+            theme::PART_GAP
         };
         block = block.child(if upper > 0.0 { drawn.mt(upper) } else { drawn });
     }
@@ -3645,7 +3680,7 @@ fn quiet_action(key: &str, label: &str) -> El {
 /// The person's attribution: the word "You", in cream, on the column's edge, and the quiet
 /// Copy control at the line's right end when the entry is settled. No sigil — the brighter
 /// ink is the mark, and a second mark would say the person is a bot.
-fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>) -> El {
+fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>, reply: bool) -> El {
     let mut line = row()
         .key(format!("{key}-attribution"))
         .w_full()
@@ -3660,6 +3695,9 @@ fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>) -> El {
                 .min_w(0.0)
                 .wrap(),
         );
+    if reply {
+        line = line.child(entry_reply(key, entry_id));
+    }
     if let Some(text) = copy {
         line = line.child(entry_copy(s, key, entry_id, text));
     }
@@ -3671,6 +3709,13 @@ fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>) -> El {
 /// while the stream writes into this block and goes still the moment the turn settles.
 /// The dot rides inside the line's own height, so mounting it moves nothing above or below
 /// it, holding it still moves nothing either, and the line's left edge never travels.
+/// The quiet controls a settled entry's attribution line carries: its copied words and
+/// whether it offers Reply.
+struct EntryActions<'a> {
+    copy: Option<&'a str>,
+    reply: bool,
+}
+
 fn attribution(
     s: &State,
     entry: &EntryView,
@@ -3678,14 +3723,183 @@ fn attribution(
     bot_id: Option<&str>,
     live: bool,
     running: bool,
-    copy: Option<&str>,
+    actions: EntryActions<'_>,
 ) -> El {
     let key = format!("entry-{}", entry.id);
     let mut line = activity_line(s, &key, author, bot_id, live, running);
-    if let Some(text) = copy {
+    if actions.reply {
+        line = line.child(entry_reply(&key, &entry.id));
+    }
+    if let Some(text) = actions.copy {
         line = line.child(entry_copy(s, &key, &entry.id, text));
     }
     line
+}
+
+/// The quiet Reply control on a settled entry: it sets the composer's reply target and puts
+/// the keyboard back in the field. Like Copy it rests invisible until the entry is hovered
+/// or the control takes focus, and fixes its width so showing it moves nothing.
+fn entry_reply(key: &str, entry_id: &str) -> El {
+    let press_id = entry_id.to_string();
+    let key_id = press_id.clone();
+    row()
+        .key(format!("{key}-reply"))
+        .w(REPLY_WIDTH)
+        .h(17.0)
+        .shrink()
+        .center_y()
+        .justify_center()
+        .radius(4.0)
+        .role("button")
+        .label("Reply to entry")
+        .focusable(true)
+        .tab_always(true)
+        .group_opacity(0.0, 1.0)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            s.set_reply_target(&press_id);
+            tx.focus_when_shown("draft", true);
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.set_reply_target(&key_id);
+                tx.focus_when_shown("draft", true);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Reply")
+                .key(format!("{key}-reply-label"))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        )
+}
+
+/// The role-led name a reply line gives an entry: "You" for the person, the bot's own name
+/// for a captain, and the wire's role word otherwise.
+fn entry_speaker(s: &State, entry: &EntryView, captain: Option<&str>) -> String {
+    match entry.role.as_str() {
+        "person" => "You".to_string(),
+        "captain" => captain
+            .map(str::to_string)
+            .or_else(|| s.shown_bot().map(|bot| bot.name.clone()))
+            .or_else(|| s.shown_captain().map(|known| known.name.clone()))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "the captain".to_string()),
+        "routine" => "routine".to_string(),
+        other if other.trim().is_empty() => "entry".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One short single-line excerpt of an entry for a reply context line: its prose folded to
+/// whitespace, or the first attached file's name when it has no prose.
+fn entry_excerpt(entry: &EntryView, limit: usize) -> String {
+    let mut words = crate::state::entry_copy_text(entry);
+    if words.trim().is_empty()
+        && let Some(PartView::File { name, .. }) = entry
+            .parts
+            .iter()
+            .find(|part| matches!(part, PartView::File { .. }))
+    {
+        words = format!("attached {name}");
+    }
+    let folded = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.is_empty() {
+        return String::new();
+    }
+    if folded.chars().count() <= limit {
+        return folded;
+    }
+    let cut: String = folded.chars().take(limit.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// Scrolls the transcript to the entry a reply refers to, when that entry is in the thread.
+fn jump_to_entry(s: &State, tx: &mut rune::Tx, target: &str, instant: bool) {
+    let scope = format!("conversation-scroll-{}", s.conversation_key());
+    if instant {
+        tx.instant();
+    }
+    tx.scroll_into_view_in(scope, format!("entry-{target}"));
+}
+
+/// The quiet reply context line above an entry that carries `reply_to`: who and what it
+/// replies to, with a short excerpt. When the target is present in the thread the line is a
+/// quiet button that reveals it; when the target is absent the line names the entry id and
+/// invents nothing.
+fn reply_context(
+    s: &State,
+    shown: Option<&ThreadView>,
+    target_id: &str,
+    author: Option<&str>,
+    key: &str,
+) -> El {
+    let target = shown.and_then(|thread| {
+        thread
+            .entries
+            .iter()
+            .find(|entry| entry.id == target_id && !entry.id.starts_with("pending-"))
+    });
+    let Some(target) = target else {
+        return text(format!("Replying to entry {target_id}"))
+            .key(format!("{key}-reply-context"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full()
+            .truncate();
+    };
+    let who = entry_speaker(s, target, author);
+    let excerpt = entry_excerpt(target, 80);
+    let line = if excerpt.is_empty() {
+        format!("Replying to {who}")
+    } else {
+        format!("Replying to {who} · {excerpt}")
+    };
+    let target_id = target.id.clone();
+    let press_id = target_id.clone();
+    row()
+        .key(format!("{key}-reply-context"))
+        .w_full()
+        .h(18.0)
+        .shrink()
+        .gap(4.0)
+        .center_y()
+        .radius(4.0)
+        .role("button")
+        .label(format!("Jump to the entry this replies to: {who}"))
+        .help("Jump to the entry this replies to")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+            jump_to_entry(s, tx, &press_id, false);
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                jump_to_entry(s, tx, &target_id, true);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(line)
+                .key(format!("{key}-reply-context-label"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 /// Whether an entry's words are still being written by the engine: the live row matching its
@@ -4666,6 +4880,303 @@ fn composer_suggestion_row(
     item
 }
 
+/// The composer's reply bar: the target's speaker and a one-line excerpt, with a quiet
+/// Cancel control. It names the entry an unknown id refers to without inventing content.
+fn composer_reply_bar(s: &State) -> Option<El> {
+    let target_id = s.reply_to.as_deref()?;
+    let (who, excerpt) = match s.reply_target_entry() {
+        Some(entry) => (
+            entry_speaker(s, entry, s.shown_captain().map(|captain| captain.name.as_str())),
+            entry_excerpt(entry, 72),
+        ),
+        None => (format!("entry {target_id}"), String::new()),
+    };
+    let prefix = format!("Replying to {who}");
+    let line = if excerpt.is_empty() {
+        prefix.clone()
+    } else {
+        format!("{prefix} · {excerpt}")
+    };
+    let spans = if excerpt.is_empty() {
+        vec![]
+    } else {
+        vec![
+            rune::Span::new(0, prefix.len()).color(theme::muted()),
+            rune::Span::new(prefix.len(), line.len()).color(theme::text()),
+        ]
+    };
+    let cancel = row()
+        .key("reply-cancel")
+        .h(22.0)
+        .shrink()
+        .px(8.0)
+        .center_y()
+        .radius(4.0)
+        .role("button")
+        .label("Cancel reply")
+        .help("Cancel reply")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.clear_reply_target())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.clear_reply_target();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Cancel")
+                .key("reply-cancel-label")
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
+    Some(
+        row()
+            .key("composer-reply-bar")
+            .w_full()
+            .max_w(theme::MEASURE)
+            .shrink()
+            .gap(8.0)
+            .center_y()
+            .pl(10.0)
+            .pr(4.0)
+            .py(4.0)
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::panel())
+            .border(1.0, theme::line())
+            .child(
+                rune::rich(line, spans)
+                    .key("composer-reply-label")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(cancel),
+    )
+}
+
+/// The composer's pending file chips: each a quiet raised pill naming the file, with a
+/// path tooltip and a small removable × button. They wrap into rows so a long list never
+/// runs past the reading measure.
+fn composer_pending_chips(s: &State) -> Option<El> {
+    if s.pending_attachments.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut width = 0.0f32;
+    for (index, file) in s.pending_attachments.iter().enumerate() {
+        let chip_w = 62.0 + (file.name.chars().count() as f32 * 7.0).min(180.0);
+        if !current.is_empty() && width + chip_w + 6.0 > theme::MEASURE {
+            rows.push(std::mem::take(&mut current));
+            width = 0.0;
+        }
+        width += chip_w + 6.0;
+        current.push(index);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    let mut list = col()
+        .key("composer-attachments")
+        .w_full()
+        .max_w(theme::MEASURE)
+        .shrink()
+        .gap(6.0);
+    for (row_index, indices) in rows.into_iter().enumerate() {
+        let mut line = row()
+            .key(format!("composer-attachments-row-{row_index}"))
+            .w_full()
+            .shrink()
+            .gap(6.0)
+            .center_y();
+        for index in indices {
+            let file = &s.pending_attachments[index];
+            let name = file.name.clone();
+            let path = file.path.clone();
+            let remove_index = index;
+            let remove = row()
+                .key(format!("pending-attachment-{index}-remove"))
+                .size(20.0, 20.0)
+                .shrink()
+                .center_y()
+                .justify_center()
+                .radius(4.0)
+                .role("button")
+                .label(format!("Remove attachment {name}"))
+                .help(format!("Remove {name}\n{path}"))
+                .focusable(true)
+                .tab_always(true)
+                .hover_fill(theme::hover())
+                .focus_ring(1.0, 2.0, theme::accent())
+                .on_press(move |s: &mut State| s.remove_attachment(remove_index))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.remove_attachment(remove_index);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text("×")
+                        .key(format!("pending-attachment-{index}-remove-label"))
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                );
+            let chip = row()
+                .key(format!("pending-attachment-{index}"))
+                .w_fit()
+                .h(24.0)
+                .shrink()
+                .gap(4.0)
+                .pl(8.0)
+                .pr(2.0)
+                .center_y()
+                .radius(theme::RADIUS_CONTROL)
+                .fill(theme::raised())
+                .border(1.0, theme::line())
+                .label(format!("Attachment {name} at {path}"))
+                .help(format!("{name}\n{path}"))
+                .child(
+                    text(name)
+                        .key(format!("pending-attachment-{index}-name"))
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .max_w(180.0)
+                        .truncate(),
+                )
+                .child(remove);
+            line = line.child(chip);
+        }
+        list = list.child(line);
+    }
+    Some(list)
+}
+
+/// The inline path field the Attach control opens: an absolute path, or one relative to the
+/// thread's project root. Enter adds a chip and keeps the field open for the next file;
+/// Escape closes it and returns the keyboard to the message field.
+fn composer_attach_field(s: &State) -> Option<El> {
+    if !s.attach_open {
+        return None;
+    }
+    let input = text_input(&s.attach_path, theme::BODY)
+        .key("attach-path")
+        .label_static("Path to a file to attach")
+        .placeholder("Absolute path, or relative to the project root", theme::muted())
+        .color(theme::text())
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut State| &mut s.attach_path)
+        .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+            if s.attach_pending() {
+                tx.focus_when_shown("attach-path", true);
+            }
+        })
+        .on_input_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Escape) {
+                s.close_attach_field();
+                tx.focus_when_shown("draft", true);
+                true
+            } else {
+                false
+            }
+        });
+    let can_add = !s.attach_path.text.trim().is_empty();
+    let add = row()
+        .key("attach-add")
+        .h(24.0)
+        .shrink()
+        .px(10.0)
+        .center_y()
+        .radius(4.0)
+        .role("button")
+        .label("Add attachment")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| {
+            s.attach_pending();
+        })
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.attach_pending();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Add")
+                .key("attach-add-label")
+                .font(theme::SMALL)
+                .color(if can_add { theme::text() } else { theme::muted() }),
+        );
+    let cancel = row()
+        .key("attach-cancel")
+        .h(24.0)
+        .shrink()
+        .px(8.0)
+        .center_y()
+        .radius(4.0)
+        .role("button")
+        .label("Close attach field")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.close_attach_field())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.close_attach_field();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Close")
+                .key("attach-cancel-label")
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
+    Some(
+        row()
+            .key("composer-attach-field")
+            .w_full()
+            .max_w(theme::MEASURE)
+            .shrink()
+            .gap(6.0)
+            .center_y()
+            .pl(12.0)
+            .pr(4.0)
+            .py(5.0)
+            .radius(theme::RADIUS_FIELD)
+            .fill(theme::raised())
+            .border(1.0, theme::line())
+            .child(input)
+            .child(add)
+            .child(cancel),
+    )
+}
+
 /// The composer: a field on the raised step, the width of the reading column and centred on
 /// it, with the send control inside its right edge. No border, no box — it belongs to the
 /// column, and under it runs the one meta line the engine's own state earns.
@@ -4706,7 +5217,55 @@ fn composer(s: &State) -> El {
         && s.shown_thread()
             .is_some_and(|thread| thread.live.state == TurnState::Working);
     let can_steer = !working || s.can_steer_mid_turn();
-    let ready = !s.draft.text.trim().is_empty() && can_steer && !s.send_busy();
+    let ready = s.has_composer_content() && can_steer && !s.send_busy();
+    let attach = row()
+        .key("composer-attach")
+        .h(26.0)
+        .shrink()
+        .px(8.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label("Attach a file")
+        .help("Attach a file")
+        .expanded(s.attach_open)
+        .controls("composer-attach-field")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+            let opening = !s.attach_open;
+            s.toggle_attach_field();
+            if opening {
+                tx.focus_when_shown("attach-path", true);
+            } else {
+                tx.focus_when_shown("draft", true);
+            }
+        })
+        .on_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                let opening = !s.attach_open;
+                s.toggle_attach_field();
+                if opening {
+                    tx.focus_when_shown("attach-path", true);
+                } else {
+                    tx.focus_when_shown("draft", true);
+                }
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("Attach")
+                .key("composer-attach-label")
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        );
     let send = row()
         .key("send")
         .h(26.0)
@@ -4727,13 +5286,14 @@ fn composer(s: &State) -> El {
     let wide = matches!(s.page, Page::Home | Page::Triage);
     let field_row = row()
         .key("composer-field")
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
-        .pl(14.0)
+        .pl(6.0)
         .pr(6.0)
         .py(7.0)
         .radius(theme::RADIUS_FIELD)
         .fill(theme::raised())
+        .child(attach)
         .child(field)
         .child(send);
     let field_row = if wide { field_row.w_full() } else { field_row.w_full().max_w(theme::MEASURE) };
@@ -4744,6 +5304,9 @@ fn composer(s: &State) -> El {
         .gap(8.0)
         .children(strips)
         .children(composer_suggestions(s))
+        .children(composer_reply_bar(s))
+        .children(composer_pending_chips(s))
+        .children(composer_attach_field(s))
         .child(field_row)
         .children(live_meta(s));
     let mut content = content;

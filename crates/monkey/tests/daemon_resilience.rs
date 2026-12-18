@@ -105,6 +105,7 @@ impl Backend for Fake {
                 parts: vec![PartView::Text(text.to_string())],
 
                 route: None,
+                reply_to: None,
             });
         }
         Ok(())
@@ -173,6 +174,7 @@ fn healthy() -> Snapshot {
                         parts: vec![PartView::Text("hello captain".into())],
 
                         route: None,
+                        reply_to: None,
                     },
                     EntryView {
                         id: "e2".into(),
@@ -180,6 +182,7 @@ fn healthy() -> Snapshot {
                         parts: vec![PartView::Text("the answer".into())],
 
                         route: None,
+                        reply_to: None,
                     },
                 ],
                 live: LiveView::default(),

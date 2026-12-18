@@ -86,6 +86,7 @@ fn fake_snapshot() -> Snapshot {
                         done: true,
                     }],
                     route: None,
+                    reply_to: None,
                 }],
                 live: LiveView {
                     dispatches: BTreeMap::from([("d1".into(), fixture_dispatch())]),
