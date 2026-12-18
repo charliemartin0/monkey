@@ -411,6 +411,10 @@ impl Backend for UnixBackend {
         crate::onboarding::Client::new(&self.socket).execute(action)
     }
 
+    fn doctor(&self) -> Result<Value, String> {
+        self.get("/doctor")
+    }
+
     fn generate_avatar(&self, bot: &str) -> Result<(), String> {
         self.post(&format!("/bots/{bot}/avatar"), &json!({})).map(|_| ())
     }
