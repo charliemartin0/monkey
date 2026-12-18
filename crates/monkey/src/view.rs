@@ -99,6 +99,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             .fill(theme::panel())
             .child(title_bar(s))
             .children(update_strip(s))
+            .children(daemon_banner(s))
             .child(page_with_sidebar(s)),
     );
     if s.add_project_open {
@@ -618,6 +619,43 @@ fn update_strip(s: &State) -> Option<El> {
             .pb(4.0)
             .justify_center()
             .child(col().key("update-column").w(theme::MEASURE).shrink().child(body)),
+    )
+}
+
+/// The window-level state while monkeyd cannot be read: one slim hairline row that rides
+/// above every page, survives failed refreshes, and goes away on the first read that works.
+/// Muted, not danger: danger does not clear AA on the raised page surface. One banner, never
+/// one per failure, and no motion — it is a condition, not an event.
+fn daemon_banner(s: &State) -> Option<El> {
+    if !s.daemon_offline {
+        return None;
+    }
+    Some(
+        row()
+            .key("daemon-banner")
+            .w_full()
+            .shrink()
+            .px(theme::MARGIN)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
+            .child(
+                text("Daemon disconnected")
+                    .key("daemon-banner-state")
+                    .font(theme::CAPTION)
+                    .color(theme::muted())
+                    .shrink(),
+            )
+            .child(
+                text("Live updates paused — showing the last reading.")
+                    .key("daemon-banner-detail")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
     )
 }
 
@@ -2857,6 +2895,8 @@ fn copy_entry(s: &mut State, tx: &mut rune::Tx, entry_id: &str, text: &str) {
 /// which has no entry id yet). The body under this line starts at the same left edge as
 /// the sigil, not under the name.
 fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str>, live: bool, running: bool) -> El {
+    let stale = s.daemon_offline;
+    let running = running && !stale;
     let mut line = row()
         .key(format!("{key}-attribution"))
         .w_full()
@@ -2875,6 +2915,15 @@ fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str
             .wrap(),
     );
     if live {
+        if stale {
+            line = line.child(
+                text("Unconfirmed")
+                    .key(format!("{key}-unconfirmed"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            );
+        }
         let mut mark = canvas_with(move |size, _scale| {
             let [width, height] = size;
             let radius = width.min(height) * 0.5;
@@ -3285,11 +3334,16 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
             false,
         ),
     };
+    let state = if s.daemon_offline {
+        "unconfirmed"
+    } else {
+        dispatch_state(state)
+    };
     let mut head = col()
         .key(format!("{base}-head"))
         .w_full()
         .gap(theme::ATTR_GAP)
-        .child(dispatch_eyebrow(s, base, bot, project, dispatch_state(state), danger, true));
+        .child(dispatch_eyebrow(s, base, bot, project, state, danger && !s.daemon_offline, !s.daemon_offline));
     if let Some(dispatch) = &row.dispatch
         && let Some(meta) = dispatch_meta(dispatch, base)
     {
@@ -3650,11 +3704,11 @@ fn composer(s: &State) -> El {
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _: &mut rune::Tx| s.submit());
 
-    let working = s
-        .shown_thread()
-        .is_some_and(|thread| thread.live.state == TurnState::Working);
+    let working = !s.daemon_offline
+        && s.shown_thread()
+            .is_some_and(|thread| thread.live.state == TurnState::Working);
     let can_steer = !working || s.can_steer_mid_turn();
-    let ready = !s.draft.text.trim().is_empty() && can_steer;
+    let ready = !s.draft.text.trim().is_empty() && can_steer && !s.send_busy();
     let send = row()
         .key("send")
         .h(26.0)
@@ -4304,14 +4358,19 @@ fn home_work_block(s: &State, work: &crate::state::HomeWork, index: usize) -> El
                 None,
             ),
         };
+        let state = if s.daemon_offline {
+            "unconfirmed"
+        } else {
+            dispatch_state(state)
+        };
         head = head.child(dispatch_eyebrow(
             s,
             &base,
             bot,
             project,
-            dispatch_state(state),
+            state,
             false,
-            true,
+            !s.daemon_offline,
         ));
         if let Some(record) = record
             && let Some(meta) = dispatch_meta(record, &base)

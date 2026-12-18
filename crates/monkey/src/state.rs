@@ -1926,6 +1926,7 @@ pub struct Link {
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    completed_sends: Arc<Mutex<Vec<(String, String)>>>,
     setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
 }
 
@@ -1952,6 +1953,7 @@ impl Link {
             wake,
             commands,
             avatar_failures: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            completed_sends: Arc::new(Mutex::new(Vec::new())),
             setup_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         };
         link.start_worker(receiver);
@@ -2111,6 +2113,7 @@ impl Link {
         let wake = Arc::clone(&self.wake);
         let commands_for_tasks = self.commands.clone();
         let avatar_failures = Arc::clone(&self.avatar_failures);
+        let completed_sends = Arc::clone(&self.completed_sends);
         let _worker = thread::spawn(move || {
             let mut last: Option<Snapshot> = None;
             let mut wait = POLL_QUIET;
@@ -2182,6 +2185,7 @@ impl Link {
                             Arc::clone(&wake),
                             commands_for_tasks.clone(),
                             Arc::clone(&avatar_failures),
+                            Arc::clone(&completed_sends),
                             offloaded,
                         );
                         None
@@ -2270,6 +2274,21 @@ fn tick(
             owner.threads.iter().any(|thread| thread.id == reading.thread)
         }) && !held.home.threads.iter().any(|brief| brief.id == reading.thread)
     }) {
+        return read(backend);
+    }
+    // A live route that no longer names a thread this window holds working work for is an
+    // empty/settled reading: read the store once so the stale row cannot outlive the restart.
+    let live_work_missing = held
+        .captains
+        .iter()
+        .flat_map(|captain| captain.threads.iter())
+        .any(|thread| {
+            (thread.live.streaming
+                || !thread.live.works.is_empty()
+                || thread.live.state == TurnState::Working)
+                && !live.threads.iter().any(|reading| reading.thread == thread.id)
+        });
+    if live_work_missing {
         return read(backend);
     }
     let was_streaming = held
@@ -2390,6 +2409,7 @@ fn offload(
     wake: Arc<Mutex<Option<Waker>>>,
     commands: Sender<Command>,
     avatar_failures: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    completed_sends: Arc<Mutex<Vec<(String, String)>>>,
     command: Command,
 ) {
     thread::spawn(move || {
@@ -2449,8 +2469,10 @@ fn offload(
         }
         let mut failed_ask = None;
         let mut restore = None;
+        let mut sent = None;
         let result = match command {
             Command::Send { text, restore: where_to } => {
+                sent = Some(where_to.clone());
                 restore = Some(where_to);
                 backend.send(&text).map(|()| None)
             }
@@ -2460,6 +2482,7 @@ fn offload(
                 text,
                 restore: where_to,
             } => {
+                sent = Some(where_to.clone());
                 restore = Some(where_to);
                 backend
                     .send_to_bot(&bot, thread.as_deref(), &text)
@@ -2481,7 +2504,15 @@ fn offload(
             _ => Ok(None),
         };
         let message = match result {
-            Ok(answer) => answer,
+            Ok(answer) => {
+                if let Some(restore) = sent {
+                    completed_sends.lock().expect("completed sends lock").push(restore);
+                    if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+                        wake();
+                    }
+                }
+                answer
+            }
             Err(error) => Some(Message::Failed {
                 error,
                 of_command: true,
@@ -3031,6 +3062,12 @@ pub struct State {
     /// starts working again clears its own complaint; a refused answer does not, because the
     /// decision was never recorded and the person has to know it.
     pub error_of_command: bool,
+    /// Whether the last read failed, so the window shows the window-level disconnected
+    /// banner and marks held live work unconfirmed. Only a read that succeeds clears it.
+    pub daemon_offline: bool,
+    /// Composer sends that reached the worker and have not answered yet, as the draft they
+    /// were sent from. A second press with the same words is the same send, not another.
+    send_in_flight: Vec<(String, String)>,
     pub page: Page,
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
@@ -3237,6 +3274,8 @@ impl State {
             awaiting_root_thread: false,
             error: None,
             error_of_command: false,
+            daemon_offline: false,
+            send_in_flight: Vec::new(),
             page: Page::default(),
             setup: None,
             setup_loading: false,
@@ -5364,6 +5403,15 @@ impl State {
         let failures = std::mem::take(&mut *self.link.avatar_failures.lock().expect("avatar failures lock"));
         let avatar_changed = decoded || !failures.is_empty();
         self.avatar_errors.extend(failures);
+        let completed = std::mem::take(&mut *self.link.completed_sends.lock().expect("completed sends lock"));
+        let sends_settled = if completed.is_empty() {
+            false
+        } else {
+            let before = self.send_in_flight.len();
+            self.send_in_flight
+                .retain(|known| !completed.iter().any(|done| done == known));
+            before != self.send_in_flight.len()
+        };
         // A held block outlives its turn by a bounded window even if no reading arrives to
         // release it: a row that can stick forever is worse than a hard cut.
         let expired = match &self.held_live {
@@ -5373,7 +5421,7 @@ impl State {
             }
             _ => false,
         };
-        let expired = expired || avatar_changed || setup_changed || self.apply_update();
+        let expired = expired || avatar_changed || setup_changed || sends_settled || self.apply_update();
         if self.fixture {
             return self.refresh_dispatch_diff() || expired;
         }
@@ -5396,6 +5444,8 @@ impl State {
             }
             Some(Message::Snapshot(snapshot)) => {
                 let snapshot = *snapshot;
+                let was_offline = self.daemon_offline;
+                self.daemon_offline = false;
                 let changed = snapshot != self.snapshot;
                 // What the stream had written before this reading, so a settle can hold the
                 // block on screen for the poll the store needs to carry the same words.
@@ -5459,7 +5509,7 @@ impl State {
                 } else {
                     self.error.take().is_some()
                 };
-                changed || had_error || expired || diff_changed
+                changed || had_error || was_offline || expired || diff_changed
             }
             Some(Message::Failed {
                 error,
@@ -5467,21 +5517,37 @@ impl State {
                 ask,
                 restore,
             }) => {
-                let changed = self.error.as_deref() != Some(error.as_str());
-                if of_command {
+                let offline_changed = if of_command {
                     self.awaiting_root_thread = false;
-                }
+                    false
+                } else {
+                    let was = self.daemon_offline;
+                    self.daemon_offline = true;
+                    !was
+                };
+                let mut changed = offline_changed;
                 if let Some((key, text)) = restore {
+                    self.send_in_flight.retain(|known| known.0 != key || known.1 != text);
+                    self.drop_pending(&text);
                     self.restore_draft(&key, text);
+                    changed = true;
                 }
                 if let Some(ask) = ask {
                     self.ask_failures.insert(ask, error.clone());
+                    changed = true;
                 }
+                // A read failure is the banner's news; it never replaces a refusal the
+                // person still has to see or answer.
+                if !of_command && self.error_of_command {
+                    return changed || expired;
+                }
+                changed |= self.error.as_deref() != Some(error.as_str());
                 self.error = Some(error);
                 self.error_of_command = of_command;
                 changed || expired
             }
             Some(Message::DispatchFiled { result, restore }) => {
+                self.send_in_flight.retain(|known| known != &restore);
                 if let Err(error) = result {
                     self.restore_draft(&restore.0, restore.1);
                     self.error = Some(error);
@@ -5494,6 +5560,9 @@ impl State {
                 result,
                 restore,
             }) => {
+                if let Some(restore) = &restore {
+                    self.send_in_flight.retain(|known| known != restore);
+                }
                 match result {
                     Ok(issue) => {
                         self.issue_compose = None;
@@ -5635,16 +5704,23 @@ impl State {
             .flat_map(|captain| captain.threads.iter())
             .find(|thread| thread.id == thread_id)
             .map(|thread| thread.live.state);
-        if turn_state == Some(TurnState::Working) && !self.can_steer_mid_turn() {
+        if !self.daemon_offline
+            && turn_state == Some(TurnState::Working)
+            && !self.can_steer_mid_turn()
+        {
             return;
         }
         let restore = (self.conversation_key(), self.draft.text.clone());
+        if self.send_in_flight.contains(&restore) {
+            return;
+        }
         self.draft = TextEdit::default();
         self.dismiss_error();
         if self.scripted {
             self.submit_scripted(&text);
             return;
         }
+        self.send_in_flight.push(restore.clone());
         // The row is the window's until the store's own row arrives. A streaming snapshot that
         // does not carry it yet must not be the frame where it disappears.
         self.show_pending(&text);
@@ -5694,8 +5770,14 @@ impl State {
             return true;
         }
         let restore = (self.conversation_key(), self.draft.text.clone());
+        if self.send_in_flight.contains(&restore) {
+            return true;
+        }
         self.draft = TextEdit::default();
         self.dismiss_error();
+        if !self.scripted {
+            self.send_in_flight.push(restore.clone());
+        }
         if word == "/dispatch" {
             self.link
                 .dispatch(target.bot, project, rest.to_string(), target.thread, restore);
@@ -5715,6 +5797,28 @@ impl State {
     fn refuse_in_composer(&mut self, words: &str) {
         self.error = Some(words.to_string());
         self.error_of_command = true;
+    }
+
+    /// Whether the composer's current draft is already on its way to the daemon. The send
+    /// control reads this so a failing send cannot be pressed twice.
+    pub fn send_busy(&self) -> bool {
+        let draft = (self.conversation_key(), self.draft.text.clone());
+        self.send_in_flight.contains(&draft)
+    }
+
+    /// Takes back the optimistic person row a failed send was drawing: the daemon never
+    /// stored it, so it must not outlive the failure.
+    fn drop_pending(&mut self, text: &str) {
+        let text = text.trim();
+        for captain in &mut self.snapshot.captains {
+            for thread in &mut captain.threads {
+                thread.entries.retain(|entry| {
+                    !(entry.id.starts_with("pending-")
+                        && entry.role == "person"
+                        && entry_text(entry) == text)
+                });
+            }
+        }
     }
 
     /// Puts a refused draft back where it was typed, if the person has not already written
