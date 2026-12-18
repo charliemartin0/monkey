@@ -124,7 +124,7 @@ fn the_status_menu_closes_on_a_press_outside_and_keeps_the_pane() {
 }
 
 #[test]
-fn a_pane_status_change_reaches_home_and_the_daemon_snapshot() {
+fn a_pane_status_change_reaches_the_work_page_and_the_daemon_snapshot() {
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
     state.snapshot = demo::snapshot();
     state.fixture = true;
@@ -152,7 +152,9 @@ fn a_pane_status_change_reaches_home_and_the_daemon_snapshot() {
     assert_eq!(runtime.state.snapshot.home.projects[0].issues[0].status, "done",
         "Home reads the same change without waiting for a poll");
     assert_eq!(element(&runtime, "issues-detail-status").label.as_deref(), Some("Change status, Done"));
-    assert!(shown(&runtime).contains("Done"), "the home row says the new state");
+    runtime.update(|state, _| state.page = Page::Work);
+    runtime.frame(0.0);
+    assert!(shown(&runtime).contains("Done"), "the Work row says the new state");
 }
 
 #[test]

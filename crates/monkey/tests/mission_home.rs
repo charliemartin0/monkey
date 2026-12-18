@@ -81,10 +81,11 @@ fn dashboard_uses_available_width_while_conversation_stays_centered() {
     let rect = |runtime: &Runtime<State>, key: &str| runtime.elements().into_iter()
         .find(|element| !element.exiting && element.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("{key} is drawn")).rect;
-    assert!(rect(&runtime, "work-issue-fixture-issue")[2] > 1000.0);
+    assert!(rect(&runtime, "ask-fixture-idle")[2] > 1000.0, "the inbox card uses the dashboard width");
     assert!(rect(&runtime, "composer-field")[2] > 1000.0);
-    assert!(shown(&runtime).contains("Unassigned"));
-    assert!(shown(&runtime).contains("Not running"));
+    assert!(shown(&runtime).contains("The linked check failed."), "open asks are Home's person items");
+    assert!(!shown(&runtime).contains("Unassigned"), "project issue status is not mirrored on Home");
+    assert!(runtime.elements().iter().all(|element| element.exiting || element.key.as_deref() != Some("work-issue-fixture-issue")));
     let rail_name = runtime.elements().into_iter()
         .find(|element| !element.exiting && element.key.as_deref() == Some("bot-quality-lead-name"))
         .expect("project bot name is drawn");

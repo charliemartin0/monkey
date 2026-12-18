@@ -299,6 +299,12 @@ impl ConversationDispatch {
         self.state == "settled" && self.result.is_some()
     }
 
+    /// Whether a settlement is still waiting on a person: it can land, and at least one
+    /// of the two landings (apply or draft) has not happened yet.
+    pub fn awaiting_landing(&self) -> bool {
+        self.offers_landing() && (!self.applied || self.pull.is_none())
+    }
+
     /// A dispatch with a terminal state: settled, failed or cancelled.
     pub fn terminal(&self) -> bool {
         matches!(self.state.as_str(), "settled" | "failed" | "cancelled")
@@ -892,6 +898,9 @@ pub enum AskResolution {
     #[default]
     Open,
     Answered { answer: String, at: String },
+    /// The wire's own decline, kept distinct from an answer that happened to spell a no so
+    /// the settled card can say it was declined instead of quoting the word back.
+    Declined { at: String },
 }
 
 /// One ask the engine put to the person: a question at body size, its detail a line of code,
@@ -951,6 +960,17 @@ impl AskView {
                     (true, _) => format!("Approved · {}{when}", self.subject()),
                     (false, typed) => format!("“{typed}”{when}"),
                 })
+            }
+            AskResolution::Declined { at } => {
+                let when = if at.is_empty() { String::new() } else { format!(" · {at}") };
+                if let Some(proposal) = &self.proposal {
+                    return Some(format!("{}{when}", proposal.state.label()));
+                }
+                if self.approval {
+                    Some(format!("Denied{when}"))
+                } else {
+                    Some(format!("Declined{when}"))
+                }
             }
         }
     }
@@ -3120,6 +3140,9 @@ pub struct State {
     pub expanded: Vec<String>,
     pub conversation_tabs: Vec<String>,
     pub conversation_drafts: std::collections::BTreeMap<String, TextEdit>,
+    /// The inline answers Home's free-text ask cards hold, by ask id. Kept across a refused
+    /// answer so the person's words stay where they typed them.
+    pub home_ask_drafts: std::collections::BTreeMap<String, TextEdit>,
     pub conversation_scrolls: std::collections::BTreeMap<String, rune::Live<f32>>,
     /// Whether each conversation's transcript is showing its bottom. Missing reads as at the
     /// bottom, so the jump-to-latest control never flashes on mount.
@@ -3317,6 +3340,7 @@ impl State {
             expanded: Vec::new(),
             conversation_tabs: Vec::new(),
             conversation_drafts: std::collections::BTreeMap::new(),
+            home_ask_drafts: std::collections::BTreeMap::new(),
             conversation_scrolls: std::collections::BTreeMap::new(),
             transcript_at_bottom: std::collections::BTreeMap::new(),
             rail_open: false,
@@ -4206,9 +4230,13 @@ impl State {
         else {
             return;
         };
-        ask.resolution = AskResolution::Answered {
-            answer: answer.to_string(),
-            at,
+        ask.resolution = if decline {
+            AskResolution::Declined { at }
+        } else {
+            AskResolution::Answered {
+                answer: answer.to_string(),
+                at,
+            }
         };
         // A proposal resolves with the ask it rides: accepting makes the bot, declining
         // makes nothing, and either way the record reads as the decision, not the verb.
@@ -4716,6 +4744,25 @@ impl State {
             self.open_captain(&id);
         }
         self.draft = TextEdit::new(format!("On “{quote}” — "));
+    }
+
+    /// The inline answer a free-text Home card is holding, by ask id.
+    pub fn home_ask_draft_mut(&mut self, ask: &str) -> &mut TextEdit {
+        self.home_ask_drafts.entry(ask.to_string()).or_default()
+    }
+
+    /// Submits the inline answer a free-text Home card holds through the ask's own answer
+    /// route. Blank text sends nothing; a refusal leaves the draft in place to retry.
+    pub fn submit_home_ask_answer(&mut self, ask: &str) {
+        let answer = self
+            .home_ask_drafts
+            .get(ask)
+            .map(|draft| draft.text.trim().to_string())
+            .unwrap_or_default();
+        if answer.is_empty() {
+            return;
+        }
+        self.answer_ask(ask, &answer);
     }
 
     /// Answers an ask by typing: the ask's own words quoted into the composer on the
@@ -5615,6 +5662,14 @@ impl State {
                     changed = true;
                 }
                 if let Some(ask) = ask {
+                    // The optimistic decision was never recorded: put the card back to open so
+                    // the controls stay as they were and the daemon's words can be retried.
+                    if let Some(open) = self.snapshot.asks.iter_mut().find(|known| known.id == ask) {
+                        open.resolution = AskResolution::Open;
+                        if let Some(proposal) = open.proposal.as_mut() {
+                            proposal.state = ProposalState::Open;
+                        }
+                    }
                     self.ask_failures.insert(ask, error.clone());
                     changed = true;
                 }
