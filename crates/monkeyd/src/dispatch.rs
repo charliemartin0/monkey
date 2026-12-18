@@ -6,6 +6,7 @@
 //! losing a handle (a restart, a finished run) never loses the dispatch.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -42,12 +43,34 @@ struct ObservedRun<'a> {
     bot: &'a Id,
     thread: &'a Id,
     work: &'a Id,
+    root: PathBuf,
+    project_roots: Vec<String>,
 }
 
 impl DispatchRun for ObservedRun<'_> {
     fn session(&self) -> String { self.run.session() }
     fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
         let event = self.run.next(wait)?;
+        let event = match event {
+            Some(DispatchEvent::Settled {
+                result,
+                branch,
+                artifact,
+                cost,
+            }) => Some(DispatchEvent::Settled {
+                result: crate::evidence::capture(
+                    &self.root,
+                    self.work.as_str(),
+                    &self.project_roots,
+                    branch.as_deref(),
+                    result,
+                ),
+                branch,
+                artifact,
+                cost,
+            }),
+            other => other,
+        };
         if let (Some(live), Some(DispatchEvent::Progress(progress))) = (&self.live, &event) {
             live.observe_work(self.bot, self.thread, self.work, progress, self.clock.now());
         }
@@ -263,7 +286,21 @@ impl Dispatches {
                 locations.insert(dispatch.id().to_string(), (dispatch.bot().clone(), thread.clone()));
             }
         }
-        let observed = ObservedRun { run, live: live.clone(), clock: &*self.clock, bot: dispatch.bot(), thread: &thread, work: dispatch.id() };
+        let project_roots = dispatch
+            .project()
+            .and_then(|project| self.store.project(project).ok())
+            .map(|project| project.roots().to_vec())
+            .unwrap_or_default();
+        let observed = ObservedRun {
+            run,
+            live: live.clone(),
+            clock: &*self.clock,
+            bot: dispatch.bot(),
+            thread: &thread,
+            work: dispatch.id(),
+            root: self.store.root().to_path_buf(),
+            project_roots,
+        };
         let result = use_cases::drive_dispatch(&*self.store, &*self.clock, &current, &observed, use_cases::DISPATCH_TIMEOUT);
         if let Some(live) = &live {
             live.end_work(dispatch.bot(), &thread, dispatch.id());

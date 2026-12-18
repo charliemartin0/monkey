@@ -424,6 +424,59 @@ fn a_dispatch_moves_only_along_the_states_it_has() {
 }
 
 #[test]
+fn dispatch_evidence_is_typed_and_stays_relative() {
+    use monkey_domain::{DispatchEvidence, EvidenceContent, EvidenceKind};
+
+    assert_eq!(EvidenceKind::parse("image_before"), Some(EvidenceKind::ImageBefore));
+    assert_eq!(EvidenceKind::parse("proof_after"), Some(EvidenceKind::ProofAfter));
+    assert_eq!(EvidenceKind::parse("note"), Some(EvidenceKind::Note));
+    assert_eq!(EvidenceKind::parse("selfie"), None);
+    assert_eq!(EvidenceKind::ImageAfter.as_str(), "image_after");
+
+    let image = DispatchEvidence::file(
+        EvidenceKind::ImageBefore,
+        "Before the change",
+        "dispatches/d1/evidence/monkey-evidence/before.png",
+    )
+    .unwrap();
+    assert_eq!(image.kind(), EvidenceKind::ImageBefore);
+    assert_eq!(image.label(), "Before the change");
+    assert_eq!(
+        image.content(),
+        &EvidenceContent::File(
+            "dispatches/d1/evidence/monkey-evidence/before.png".to_string()
+        )
+    );
+
+    let diagram = DispatchEvidence::text(
+        EvidenceKind::DiagramAfter,
+        "After",
+        "flowchart LR\n  a --> b",
+    )
+    .unwrap();
+    assert!(matches!(diagram.content(), EvidenceContent::Text(_)));
+
+    // Traversal and absolute paths are refused outright.
+    for bad in ["../secret.png", "monkey-evidence/../../secret.png", "/etc/passwd", "", "a\\b"] {
+        assert!(
+            DispatchEvidence::file(EvidenceKind::ImageBefore, "bad", bad).is_err(),
+            "refused {bad:?}"
+        );
+    }
+    // A kind takes the content shape it promises.
+    assert!(DispatchEvidence::file(EvidenceKind::DiagramBefore, "x", "a.png").is_err());
+    assert!(DispatchEvidence::text(EvidenceKind::ImageBefore, "x", "diagram").is_err());
+    assert!(DispatchEvidence::text(EvidenceKind::ProofAfter, "  ", "text").is_err());
+    assert!(DispatchEvidence::text(EvidenceKind::ProofAfter, "label", "   ").is_err());
+
+    let result = DispatchResult::new("did it", vec![], vec![], vec![], None)
+        .unwrap()
+        .with_evidence(vec![image.clone(), diagram.clone()]);
+    assert_eq!(result.evidence(), [image, diagram]);
+    assert!(DispatchResult::new("plain", vec![], vec![], vec![], None).unwrap().evidence().is_empty());
+}
+
+#[test]
 fn a_result_is_a_record_not_prose() {
     assert!(DispatchResult::new("  ", vec![], vec![], vec![], None).is_err());
 

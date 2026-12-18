@@ -9,6 +9,7 @@ pub mod config;
 pub mod dispatch;
 pub mod doctor;
 pub mod engine;
+pub mod evidence;
 pub mod github;
 pub mod http;
 pub mod image;

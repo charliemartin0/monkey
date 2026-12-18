@@ -36,8 +36,9 @@ it never starts, stops, configures or deletes anything. Start with home_get to s
 attention, projects_list and bots_list for what exists, and issues_list or dispatches_list for \
 work in flight. A dispatch runs in the background and never asks the person: poll \
 dispatches_get for its state and progress, read its typed result once it settles, read \
-dispatches_files and dispatches_diff to review what it changed, and land it only through \
-dispatches_land — landing is never a side effect of another call.";
+dispatches_evidence to view its before/after evidence, read dispatches_files and dispatches_diff \
+to review what it changed, and land it only through dispatches_land — landing is never a side \
+effect of another call.";
 
 /// One MCP server bound to a state root's daemon.
 pub struct Server {

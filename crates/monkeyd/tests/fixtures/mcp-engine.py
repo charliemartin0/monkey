@@ -50,6 +50,11 @@ def settle(item):
         "changed": ["notes.txt"],
         "findings": ["retry backoff is unbounded"],
         "questions": [],
+        "evidence": [
+            {"kind": "image_before", "label": "Before screenshot", "path": "monkey-evidence/before.png"},
+            {"kind": "diagram_before", "label": "Before", "content": "flowchart LR\n  a --> b"},
+            {"kind": "proof_after", "label": "After proof", "content": "input -> ok"},
+        ],
     }
     result = {
         "branchName": "omp/task/" + task["name"],
