@@ -233,20 +233,22 @@ fn home_control(s: &State) -> El {
 
 /// One unread badge: a quiet cream count on the raised step, or a small cream dot when the
 /// wire says unread without a count. Banana is not used: it stays on send, the open item's
-/// mark and focus. The badge is always placed inside a fixed-size slot so its presence never
-/// moves or wraps the row it belongs to.
-fn unread_slot(key: &str, unread: crate::attention::Unread) -> El {
-    let mut slot = row()
-        .key(format!("{key}-slot"))
-        .w(UNREAD_SLOT_W)
-        .h(UNREAD_SLOT_H)
-        .shrink()
-        .justify_end()
-        .center_y();
-    if unread.is_unread() {
-        slot = slot.child(unread_badge(key, unread));
+/// mark and focus. An unread row reserves a fixed-size slot so changing count never moves or
+/// wraps its name; a read row has no slot and keeps the row's full width.
+fn unread_slot(key: &str, unread: crate::attention::Unread) -> Option<El> {
+    if !unread.is_unread() {
+        return None;
     }
-    slot
+    Some(
+        row()
+            .key(format!("{key}-slot"))
+            .w(UNREAD_SLOT_W)
+            .h(UNREAD_SLOT_H)
+            .shrink()
+            .justify_end()
+            .center_y()
+            .child(unread_badge(key, unread)),
+    )
 }
 
 fn unread_badge(key: &str, unread: crate::attention::Unread) -> El {
@@ -338,10 +340,12 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
             .min_w(0.0)
             .truncate(),
     );
-    item = item.child(unread_slot(
+    if let Some(slot) = unread_slot(
         &format!("captain-{}-unread", captain.id),
         s.bot_unread(&captain.id),
-    ));
+    ) {
+        item = item.child(slot);
+    }
     if active {
         item = item.child(
             el()
@@ -401,10 +405,12 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
             .min_w(0.0)
             .truncate(),
     );
-    item = item.child(unread_slot(
+    if let Some(slot) = unread_slot(
         &format!("bot-{}-unread", bot.id),
         s.bot_unread(&bot.id),
-    ));
+    ) {
+        item = item.child(slot);
+    }
     if active {
         item = item.child(
             el()
@@ -964,13 +970,16 @@ fn title_bar(s: &State) -> El {
         let open = id.clone();
         let close = id.clone();
         let close_key = close.clone();
+        let mut tab = issue_tab(&format!("conversation-tab-{id}"), &name,
+            label, selected,
+            move |s: &mut State| s.open_thread(&open));
+        if let Some(slot) = unread_slot(&format!("conversation-tab-{id}-unread"), unread) {
+            tab = tab.child(slot);
+        }
         tabs = tabs.child(row().key(format!("conversation-tab-group-{id}"))
             .shrink().center_y().radius(theme::RADIUS_CONTROL)
             .fill(if selected { theme::raised() } else { theme::clear() })
-            .child(issue_tab(&format!("conversation-tab-{id}"), &name,
-                label, selected,
-                move |s: &mut State| s.open_thread(&open))
-                .child(unread_slot(&format!("conversation-tab-{id}-unread"), unread)))
+            .child(tab)
             .child(row().key(format!("conversation-tab-close-{id}"))
                 .px(6.0).py(6.0).role("button")
                 .label(format!("Close {name} tab"))
@@ -5237,7 +5246,7 @@ fn work_contents(s: &State) -> El {
             let unread = s.thread_unread(&brief.id);
             let label = crate::attention::with_unread(&name, unread);
             let avatar = bot_avatar(s, &brief.bot, 20.0);
-            body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
+            let mut item = row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
                 .role("button").label(label).focusable(true).tab_always(true)
                 .hover_fill(theme::raised()).focus_fill(theme::raised())
                 .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
@@ -5248,8 +5257,11 @@ fn work_contents(s: &State) -> El {
                     } else { false }
                 })
                 .child(avatar)
-                .child(text(name).font(theme::BODY).color(theme::text()).grow(1.0).min_w(0.0).truncate())
-                .child(unread_slot(&format!("work-thread-{}-unread", brief.id), unread)));
+                .child(text(name).font(theme::BODY).color(theme::text()).grow(1.0).min_w(0.0).truncate());
+            if let Some(slot) = unread_slot(&format!("work-thread-{}-unread", brief.id), unread) {
+                item = item.child(slot);
+            }
+            body = body.child(item);
         }
     }
     body

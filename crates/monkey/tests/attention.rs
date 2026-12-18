@@ -40,6 +40,23 @@ fn drawn(runtime: &Runtime<State>, key: &str) -> bool {
         .any(|element| !element.exiting && element.key.as_deref() == Some(key))
 }
 
+fn descendants(runtime: &Runtime<State>, key: &str) -> Vec<ElementInfo> {
+    let parent = element(runtime, key);
+    let prefix = format!("{}/", parent.path);
+    runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting && element.path.starts_with(&prefix))
+        .collect()
+}
+
+fn truncated_label(runtime: &Runtime<State>, key: &str) -> ElementInfo {
+    descendants(runtime, key)
+        .into_iter()
+        .find(|element| element.truncate)
+        .unwrap_or_else(|| panic!("{key} has a truncated label"))
+}
+
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(1.0 / 60.0);
@@ -111,13 +128,17 @@ fn the_rail_rolls_unread_across_a_bots_threads_and_keeps_working_marks_distinct(
         Some("1")
     );
 
-    // PyLines is working with nothing unread: its working mark stays, with no badge.
+    // PyLines is working with nothing unread: its working mark stays, with no badge and no
+    // reserved slot, so a read row keeps the row's full width.
     assert_eq!(
         element(&runtime, "bot-py-lines-turn").label.as_deref(),
         Some("Working")
     );
     assert!(!drawn(&runtime, "bot-py-lines-unread"));
-    assert!(drawn(&runtime, "bot-py-lines-unread-slot"), "the slot stays reserved");
+    assert!(
+        !drawn(&runtime, "bot-py-lines-unread-slot"),
+        "a read row does not reserve a badge slot"
+    );
 
     // Root's thread shows on the Home control: working mark and unread count both readable.
     assert_eq!(
@@ -185,33 +206,28 @@ fn an_unread_thread_with_no_count_draws_its_quiet_dot_and_a_large_count_stays_in
 }
 
 #[test]
-fn a_badge_never_moves_or_wraps_the_row_it_belongs_to() {
+fn unread_rows_keep_their_badge_slot_stable_while_read_rows_take_the_full_width() {
     let mut runtime = scene((1440.0, 1000.0), demo::attention_rail_fixture_scene);
     let row_before = element(&runtime, "bot-quality-lead").rect;
-    let name_before = element(&runtime, "bot-quality-lead-name").rect;
+    let name_unread = element(&runtime, "bot-quality-lead-name").rect;
     let turn_before = element(&runtime, "bot-quality-lead-turn").rect;
     let slot_before = element(&runtime, "bot-quality-lead-unread-slot").rect;
+    assert!(!drawn(&runtime, "bot-py-lines-unread-slot"));
+
+    // A count change on an unread row never moves or wraps its name or working mark.
     runtime.update(|state, tx| {
-        state.snapshot.unread.remove("worst-thread");
+        state.snapshot.unread.insert("worst-thread".into(), Unread::new(true, 12));
         tx.instant();
     });
     runtime.frame(0.0);
-    assert!(!drawn(&runtime, "bot-quality-lead-unread"), "the badge clears when read");
     assert_eq!(element(&runtime, "bot-quality-lead").rect, row_before);
-    assert_eq!(element(&runtime, "bot-quality-lead-name").rect, name_before);
+    assert_eq!(element(&runtime, "bot-quality-lead-name").rect, name_unread);
     assert_eq!(element(&runtime, "bot-quality-lead-turn").rect, turn_before);
     assert_eq!(element(&runtime, "bot-quality-lead-unread-slot").rect, slot_before);
-
-    runtime.update(|state, tx| {
-        state
-            .snapshot
-            .unread
-            .insert("worst-thread".into(), Unread::new(true, 12));
-        tx.instant();
-    });
-    runtime.frame(0.0);
-    assert_eq!(element(&runtime, "bot-quality-lead").rect, row_before);
-    assert_eq!(element(&runtime, "bot-quality-lead-name").rect, name_before);
+    assert_eq!(
+        element(&runtime, "bot-quality-lead-unread-count").text.as_deref(),
+        Some("12")
+    );
     let badge = element(&runtime, "bot-quality-lead-unread");
     let slot = element(&runtime, "bot-quality-lead-unread-slot");
     assert!(
@@ -223,12 +239,45 @@ fn a_badge_never_moves_or_wraps_the_row_it_belongs_to() {
         badge.rect,
         slot.rect
     );
+
+    // Clearing unread collapses the slot: the row keeps its height and the name takes the
+    // full width again.
+    runtime.update(|state, tx| {
+        state.snapshot.unread.remove("worst-thread");
+        tx.instant();
+    });
+    runtime.frame(0.0);
+    assert!(!drawn(&runtime, "bot-quality-lead-unread"), "the badge clears when read");
+    assert!(
+        !drawn(&runtime, "bot-quality-lead-unread-slot"),
+        "the collapsed read row has no slot"
+    );
+    assert_eq!(element(&runtime, "bot-quality-lead").rect, row_before);
+    assert_eq!(element(&runtime, "bot-quality-lead-turn").rect, turn_before);
+    let name_read = element(&runtime, "bot-quality-lead-name").rect;
+    assert!(
+        name_read[2] > name_unread[2] + 20.0,
+        "a read row's name gets the slot's width back: {:?} vs {:?}",
+        name_read,
+        name_unread
+    );
+
+    // Becoming unread again restores the same slot and the same truncated name width, with
+    // no row height change.
+    runtime.update(|state, tx| {
+        state.snapshot.unread.insert("worst-thread".into(), Unread::new(true, 2));
+        tx.instant();
+    });
+    runtime.frame(0.0);
+    assert_eq!(element(&runtime, "bot-quality-lead").rect, row_before);
+    assert_eq!(element(&runtime, "bot-quality-lead-name").rect, name_unread);
+    assert_eq!(element(&runtime, "bot-quality-lead-unread-slot").rect, slot_before);
     // The rail keeps its settled geometry.
     assert_eq!(element(&runtime, "rail").rect[2], theme::RAIL_W);
 }
 
 #[test]
-fn thread_rows_show_unread_on_tabs_and_sessions_without_shifting() {
+fn thread_rows_show_unread_and_collapse_the_slot_when_read() {
     let mut runtime = scene((1440.0, 900.0), demo::attention_threads_fixture_scene);
     assert_eq!(
         element(&runtime, "conversation-tab-worst-thread-unread-count")
@@ -243,6 +292,10 @@ fn thread_rows_show_unread_on_tabs_and_sessions_without_shifting() {
         Some("1")
     );
     assert!(!drawn(&runtime, "conversation-tab-live-thread-unread"));
+    assert!(
+        !drawn(&runtime, "conversation-tab-live-thread-unread-slot"),
+        "a read tab does not reserve a badge slot"
+    );
     assert!(
         element(&runtime, "conversation-tab-worst-thread")
             .label
@@ -264,6 +317,10 @@ fn thread_rows_show_unread_on_tabs_and_sessions_without_shifting() {
     );
     assert!(!drawn(&runtime, "work-thread-py-thread-unread"));
     assert!(
+        !drawn(&runtime, "work-thread-py-thread-unread-slot"),
+        "a read session row does not reserve a badge slot"
+    );
+    assert!(
         element(&runtime, "work-thread-empty-thread")
             .label
             .as_deref()
@@ -271,16 +328,49 @@ fn thread_rows_show_unread_on_tabs_and_sessions_without_shifting() {
     );
 
     let tab_before = element(&runtime, "conversation-tab-worst-thread").rect;
+    let tab_label_unread = truncated_label(&runtime, "conversation-tab-worst-thread").rect;
     let row_before = element(&runtime, "work-thread-worst-thread").rect;
+    let row_name_unread = truncated_label(&runtime, "work-thread-worst-thread").rect;
+    let unread_tab_group = element(&runtime, "conversation-tab-worst-thread").rect;
+
+    // Changing the count on an unread row keeps its badge slot and label width stable.
+    runtime.update(|state, tx| {
+        state.snapshot.unread.insert("worst-thread".into(), Unread::new(true, 12));
+        tx.instant();
+    });
+    runtime.frame(0.0);
+    assert_eq!(element(&runtime, "conversation-tab-worst-thread").rect, unread_tab_group);
+    assert_eq!(truncated_label(&runtime, "conversation-tab-worst-thread").rect, tab_label_unread);
+    assert_eq!(element(&runtime, "work-thread-worst-thread").rect, row_before);
+    assert_eq!(truncated_label(&runtime, "work-thread-worst-thread").rect, row_name_unread);
+
+    // Clearing unread collapses both slots: the row stays put and the labels take the full
+    // width back.
     runtime.update(|state, tx| {
         state.snapshot.unread.clear();
         tx.instant();
     });
     runtime.frame(0.0);
     assert!(!drawn(&runtime, "conversation-tab-worst-thread-unread"));
+    assert!(!drawn(&runtime, "conversation-tab-worst-thread-unread-slot"));
     assert!(!drawn(&runtime, "work-thread-worst-thread-unread"));
+    assert!(!drawn(&runtime, "work-thread-worst-thread-unread-slot"));
     assert_eq!(element(&runtime, "conversation-tab-worst-thread").rect, tab_before);
     assert_eq!(element(&runtime, "work-thread-worst-thread").rect, row_before);
+    let tab_label_read = truncated_label(&runtime, "conversation-tab-worst-thread").rect;
+    assert!(
+        tab_label_read[2] > tab_label_unread[2] + 8.0,
+        "a read tab's label gets the slot's width back: {:?} vs {:?}",
+        tab_label_read,
+        tab_label_unread
+    );
+    let row_name_read = truncated_label(&runtime, "work-thread-worst-thread").rect;
+    assert!(
+        row_name_read[2] > row_name_unread[2] + 20.0,
+        "a read session row's label gets the slot's width back: {:?} vs {:?}",
+        row_name_read,
+        row_name_unread
+    );
 
     runtime.update(|state, tx| {
         state
@@ -294,8 +384,10 @@ fn thread_rows_show_unread_on_tabs_and_sessions_without_shifting() {
         tx.instant();
     });
     runtime.frame(0.0);
-    assert_eq!(element(&runtime, "conversation-tab-worst-thread").rect, tab_before);
+    assert_eq!(element(&runtime, "conversation-tab-worst-thread").rect, unread_tab_group);
+    assert_eq!(truncated_label(&runtime, "conversation-tab-worst-thread").rect, tab_label_unread);
     assert_eq!(element(&runtime, "work-thread-worst-thread").rect, row_before);
+    assert_eq!(truncated_label(&runtime, "work-thread-worst-thread").rect, row_name_unread);
 }
 
 #[test]
@@ -571,6 +663,15 @@ fn a_refused_seen_mark_puts_the_badge_back_to_the_daemon_truth() {
         runtime.frame(1.0 / 60.0);
     }
     assert_eq!(fake.calls().len(), 1, "a refusal is not retried every frame");
+    // A fresh open by the person does try again for the same unread revision.
+    runtime.update(|state, tx| {
+        state.open_thread("worst-thread");
+        tx.instant();
+    });
+    pump(&mut runtime, |state| {
+        fake.calls().len() == 2 && state.thread_unread("worst-thread").is_unread()
+    });
+    assert_eq!(fake.calls()[1].1, "worst-thread");
 }
 
 #[test]

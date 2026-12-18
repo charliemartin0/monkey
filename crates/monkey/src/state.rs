@@ -3522,6 +3522,9 @@ pub struct State {
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
     seen_in_flight: std::collections::BTreeSet<(String, String)>,
+    /// Unread revisions the daemon refused to mark, so a live snapshot beside the same open
+    /// conversation does not hammer the endpoint; a fresh open or a new revision tries again.
+    seen_refused: std::collections::BTreeSet<(String, String)>,
     /// A landing already in flight, so a second press does not post twice. The action
     /// stays; it is the retry once the answer is back.
     landing_busy: std::collections::BTreeSet<String>,
@@ -3705,6 +3708,7 @@ impl State {
             landing_notices: std::collections::BTreeMap::new(),
             ask_failures: std::collections::BTreeMap::new(),
             seen_in_flight: std::collections::BTreeSet::new(),
+            seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
             dispatch_diff: None,
@@ -5442,6 +5446,7 @@ impl State {
         self.draft = self.conversation_drafts.get(id).cloned().unwrap_or_default();
         self.page = Page::Thread;
         self.status_menu = false;
+        self.seen_refused.retain(|(known, _)| known != id);
         let _ = self.note_thread_opened(id);
     }
 
@@ -5579,7 +5584,7 @@ impl State {
         };
         let signature = self.unread_signature(thread);
         let key = (thread.to_string(), signature.clone());
-        if self.seen_in_flight.contains(&key) {
+        if self.seen_in_flight.contains(&key) || self.seen_refused.contains(&key) {
             return false;
         }
         let entry = self.thread_last_entry_id(thread);
@@ -6660,6 +6665,7 @@ impl State {
                         Ok(reply) => {
                             // The daemon's answer is authoritative for the revision that was
                             // marked; if newer activity already arrived, the snapshot keeps it.
+                            self.seen_refused.retain(|(known, _)| known != &thread);
                             if self.unread_signature(&thread) == signature {
                                 self.snapshot.unread.insert(thread, reply.unread());
                             }
@@ -6667,7 +6673,9 @@ impl State {
                         }
                         Err(_) => {
                             // Nothing was recorded: the optimistic clear is dropped so the
-                            // badge returns to what the daemon still says.
+                            // badge returns to what the daemon still says, and the same open
+                            // revision is not retried on every snapshot until reopened.
+                            self.seen_refused.insert(key);
                         }
                     }
                 }
