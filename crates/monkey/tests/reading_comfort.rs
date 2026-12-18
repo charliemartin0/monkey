@@ -310,7 +310,7 @@ fn jump_to_latest_appears_only_when_scrolled_away_and_returns_in_a_long_virtual_
     let label = element(&runtime, "jump-to-latest-label").expect("the label");
     assert_eq!(label.text_color, Some(theme::muted()), "muted ink, not accent");
     assert_eq!(jump.border_color, Some(theme::line()), "a hairline border");
-    assert_eq!(jump.fill, theme::panel(), "no banana fill");
+    assert_eq!(jump.fill, theme::panel(), "no accent fill");
     assert_ne!(jump.fill, theme::accent());
     assert!((jump.rect[0] + jump.rect[2] - (column[0] + column[2])).abs() < 1.5,
         "the control sits at the transcript column's right edge: {:?} vs {:?}", jump.rect, column);

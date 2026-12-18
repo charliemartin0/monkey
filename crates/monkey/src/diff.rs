@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Align, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune::{Align, Cx, El, GrowthSpec, ScrollSpec, Span, col, el, row, text};
 
 use crate::theme;
 
@@ -1417,7 +1417,7 @@ fn stats_row<S: DiffHost>(diff: &DiffState, stats: DiffStats) -> El {
             text(format!("+{}", stats.additions))
                 .key("diff-stat-adds")
                 .font(theme::CODE)
-                .color(theme::text()),
+                .color(theme::success()),
         )
         .child(
             text(format!("-{}", stats.deletions))
@@ -1685,7 +1685,7 @@ fn file_row<S: DiffHost>(
         .py(5.0)
         .gap(6.0)
         .center_y()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .fill(if selected {
             theme::selected()
         } else {
@@ -2028,7 +2028,7 @@ fn file_header(diff: &DiffState, file_index: usize, file: &DiffFile, key: &str) 
                 text(format!("+{adds}"))
                     .key(format!("{key}-adds"))
                     .font(theme::CODE)
-                    .color(theme::text())
+                    .color(theme::success())
                     .shrink_by(0.0),
             )
             .child(
@@ -2044,16 +2044,16 @@ fn file_header(diff: &DiffState, file_index: usize, file: &DiffFile, key: &str) 
 
 fn line_fill(kind: LineKind) -> rune::Color {
     match kind {
-        LineKind::Added => theme::text().alpha(0.04),
-        LineKind::Removed => theme::danger().alpha(0.08),
+        LineKind::Added => theme::diff_added(),
+        LineKind::Removed => theme::diff_removed(),
         LineKind::Context => theme::clear(),
     }
 }
 
 fn line_bar(kind: LineKind) -> rune::Color {
     match kind {
-        LineKind::Added => theme::text(),
-        LineKind::Removed => theme::danger(),
+        LineKind::Added => theme::diff_added_edge(),
+        LineKind::Removed => theme::diff_removed_edge(),
         LineKind::Context => theme::clear(),
     }
 }
@@ -2075,10 +2075,86 @@ fn sign(kind: LineKind) -> &'static str {
 
 fn sign_color(kind: LineKind) -> rune::Color {
     match kind {
-        LineKind::Added => theme::text(),
-        LineKind::Removed => theme::danger(),
+        LineKind::Added => theme::diff_added_edge(),
+        LineKind::Removed => theme::diff_removed_edge(),
         LineKind::Context => theme::muted(),
     }
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "else" | "enum"
+            | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod"
+            | "move" | "mut" | "pub" | "ref" | "return" | "self" | "static" | "struct" | "super"
+            | "trait" | "true" | "type" | "use" | "where" | "while" | "None" | "Some" | "Ok"
+            | "Err"
+    )
+}
+
+/// Syntax colour spans from the measured diff sample: comments muted, strings teal, keywords
+/// pink, types/numbers violet. The base line colour supplies everything else.
+fn syntax_spans(line: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    let bytes = line.as_bytes();
+    while at < bytes.len() {
+        if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'/') {
+            spans.push(Span::new(at, line.len()).color(theme::syntax_muted()));
+            break;
+        }
+        if bytes[at] == b'"' {
+            let start = at;
+            at += 1;
+            while at < bytes.len() {
+                if bytes[at] == b'\\' {
+                    at += 1;
+                    if at < bytes.len() {
+                        at += line[at..].chars().next().expect("cursor on char").len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[at] == b'"' {
+                    at += 1;
+                    break;
+                }
+                at += 1;
+            }
+            spans.push(Span::new(start, at.min(line.len())).color(theme::syntax_teal()));
+            continue;
+        }
+        let ch = line[at..].chars().next().expect("cursor on char");
+        if ch.is_ascii_alphabetic() || ch == b'_' as char {
+            let start = at;
+            at += ch.len_utf8();
+            while at < bytes.len() {
+                let next = line[at..].chars().next().expect("cursor on char");
+                if !(next.is_ascii_alphanumeric() || next == '_') {
+                    break;
+                }
+                at += next.len_utf8();
+            }
+            let word = &line[start..at];
+            let after = line[at..].trim_start().chars().next();
+            if is_keyword(word) {
+                spans.push(Span::new(start, at).color(theme::syntax_pink()));
+            } else if word.chars().next().is_some_and(char::is_uppercase) || after == Some('(') {
+                spans.push(Span::new(start, at).color(theme::syntax_violet()));
+            }
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let start = at;
+            at += ch.len_utf8();
+            while at < bytes.len() && line[at..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                at += line[at..].chars().next().expect("cursor on char").len_utf8();
+            }
+            spans.push(Span::new(start, at).color(theme::syntax_violet()));
+            continue;
+        }
+        at += ch.len_utf8();
+    }
+    spans
 }
 
 fn unified_line_row(
@@ -2106,7 +2182,7 @@ fn unified_line_row(
             text(old)
                 .key(format!("{key}-old"))
                 .font(theme::CODE)
-                .color(theme::muted())
+                .color(theme::diff_number())
                 .w(width)
                 .shrink_by(0.0)
                 .align(Align::End)
@@ -2116,7 +2192,7 @@ fn unified_line_row(
             text(new)
                 .key(format!("{key}-new"))
                 .font(theme::CODE)
-                .color(theme::muted())
+                .color(theme::diff_number())
                 .w(width)
                 .shrink_by(0.0)
                 .align(Align::End)
@@ -2131,15 +2207,22 @@ fn unified_line_row(
                 .shrink_by(0.0)
                 .align(Align::Center),
         )
-        .child(
-            text(line.text.clone())
+        .child({
+            let mut code = text(line.text.clone())
                 .key(format!("{key}-text"))
                 .font(theme::CODE)
                 .color(code_color(line.kind))
                 .grow(1.0)
                 .min_w(0.0)
-                .wrap_anywhere(),
-        )
+                .wrap_anywhere();
+            if line.kind != LineKind::Context {
+                let spans = syntax_spans(&line.text);
+                if !spans.is_empty() {
+                    code = code.spans(spans);
+                }
+            }
+            code
+        })
 }
 
 fn split_cell(
@@ -2180,7 +2263,7 @@ fn split_cell(
         text(number)
             .key(format!("{key}-{side}-num"))
             .font(theme::CODE)
-            .color(theme::muted())
+            .color(theme::diff_number())
             .w(width)
             .shrink_by(0.0)
             .align(Align::End)
@@ -2195,15 +2278,23 @@ fn split_cell(
             .shrink_by(0.0)
             .align(Align::Center),
     )
-    .child(
-        text(words)
+    .child({
+        let ink = line.map(|line| code_color(line.kind)).unwrap_or_else(theme::muted);
+        let mut code = text(words.clone())
             .key(format!("{key}-{side}-text"))
             .font(theme::CODE)
-            .color(line.map(|line| code_color(line.kind)).unwrap_or_else(theme::muted))
+            .color(ink)
             .grow(1.0)
             .min_w(0.0)
-            .wrap_anywhere(),
-    )
+            .wrap_anywhere();
+        if let Some(line) = line && line.kind != LineKind::Context {
+            let spans = syntax_spans(&words);
+            if !spans.is_empty() {
+                code = code.spans(spans);
+            }
+        }
+        code
+    })
 }
 
 fn split_row(

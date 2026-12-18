@@ -4,14 +4,13 @@
 //! No header bar and no borders on the chrome: the rail is a whisper on the ground, the page
 //! is the window itself with one centred column of prose in it, and the composer belongs to
 //! the column — the same width, the same centre. Who is speaking is an attribution line,
-//! never a badge or a card: the person's is "You" in cream, with no sigil; the bot's leads
-//! with its own sigil and a muted name. The body stays cream on the one column edge.
+//! never a badge or a card: the person's is "You" in text ink, with no sigil; the bot's leads
+//! with its own sigil and a muted name. The body stays text ink on the one column edge.
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::tok::motion;
 use rune::{
     Align, AutoComplete, Cx, El, GrowthSpec, HasPopup, LineCap, LoopSpec, ScrollSpec, Shape,
     canvas_with, col, el, row, text, text_input,
@@ -138,7 +137,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
 
 /// The rail: the mark and the wordmark, then the conversations — a whisper of names on the
 /// ground, one step below the conversation, with a hairline between them. The open item
-/// carries a graphite step and the banana mark.
+/// carries the raised step and the accent mark.
 fn rail(s: &State) -> El {
     let mut rows = col()
         .key("rail-rows")
@@ -248,8 +247,8 @@ fn home_control(s: &State) -> El {
     control
 }
 
-/// One unread badge: a quiet cream count on the raised step, or a small cream dot when the
-/// wire says unread without a count. Banana is not used: it stays on send, the open item's
+/// One unread badge: a quiet text-ink count on the raised step, or a small text-ink dot when
+/// the wire says unread without a count. Accent is not used: it stays on send, the open item's
 /// mark and focus. An unread row reserves a fixed-size slot so changing count never moves or
 /// wraps its name; a read row has no slot and keeps the row's full width.
 fn unread_slot(key: &str, unread: crate::attention::Unread) -> Option<El> {
@@ -293,7 +292,7 @@ fn unread_badge(key: &str, unread: crate::attention::Unread) -> El {
         .px(3.0)
         .center_y()
         .justify_center()
-        .radius(9.0)
+        .radius(theme::RADIUS_PILL)
         .fill(theme::raised())
         .role("status")
         .label(accessible.clone())
@@ -893,20 +892,20 @@ fn mark_page() -> El {
     }
     body = body.child(sizes);
 
-    let mut cream = row()
-        .key("mark-cream")
+    let mut light = row()
+        .key("mark-light")
         .w_full()
         .pt(24.0)
         .gap(20.0)
         .center_y()
         .fill(theme::text())
-        .radius(10.0)
+        .radius(theme::RADIUS_CARD)
         .px(18.0)
         .py(16.0);
     for size in [96.0, 64.0, 32.0, 16.0] {
-        cream = cream.child(mark::compact(size, Surface::Cream).key(format!("mark-cream-{size}")));
+        light = light.child(mark::compact(size, Surface::Light).key(format!("mark-light-{size}")));
     }
-    body = body.child(cream);
+    body = body.child(light);
 
     let mut words = col().key("mark-wordmarks").w_full().pt(28.0).gap(10.0);
     for height in [40.0, 28.0, 18.0] {
@@ -1188,7 +1187,7 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
                             if compose.title.focused {
                                 theme::accent()
                             } else {
-                                theme::line()
+                                theme::border_strong()
                             },
                         )
                         .on_edit_opt(|s: &mut State| s.issue_compose_title_mut()),
@@ -1218,7 +1217,7 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
                             if compose.body.focused {
                                 theme::accent()
                             } else {
-                                theme::line()
+                                theme::border_strong()
                             },
                         )
                         .on_edit_opt(|s: &mut State| s.issue_compose_body_mut()),
@@ -1553,7 +1552,7 @@ where
     let keys = action;
     row().key(key.to_string()).w_full().shrink().px(8.0).py(6.0)
         .gap(6.0).center_y().radius(theme::RADIUS_CONTROL)
-        .fill(theme::raised()).border_sides([0.5, 0.5, 0.5, 0.5], theme::line())
+        .fill(theme::raised()).border_sides([0.5, 0.5, 0.5, 0.5], theme::border())
         .role("button").label(label.to_string()).expanded(open)
         .focusable(true).tab_always(true).hover_fill(theme::hover())
         .focus_ring(1.0, 2.0, theme::accent())
@@ -1590,7 +1589,7 @@ fn compose_text_field(
         .placeholder(placeholder.to_string(), theme::muted())
         .border_sides(
             [0.0, 0.0, 1.0, 0.0],
-            if value.focused { theme::accent() } else { theme::line() },
+            if value.focused { theme::accent() } else { theme::border_strong() },
         )
         .on_edit_opt(edit);
     if single_line {
@@ -1638,7 +1637,7 @@ where
             .shrink().min_w(0.0).truncate())
 }
 
-/// A quiet text action: muted cream words, no fill, banana only as the focus ring. Fixed
+/// A quiet text action: muted words, no fill, accent only as the focus ring. Fixed
 /// label and padding so pressing it never moves what is beside it.
 fn quiet_button<A>(key: &str, label: &str, action: A) -> El
 where
@@ -1804,7 +1803,7 @@ fn pull_editor(pane: &PullPane, url: &str) -> El {
                 .w_full().h(36.0).color(theme::text())
                 .placeholder("Pull request title", theme::muted())
                 .border_sides([0.0, 0.0, 1.0, 0.0],
-                    if pane.edit_title.focused { theme::accent() } else { theme::line() })
+                    if pane.edit_title.focused { theme::accent() } else { theme::border_strong() })
                 .on_edit_opt(move |s: &mut State| s.pull_mut(&title_url).map(|pane| &mut pane.edit_title))))
         .child(col().key("pr-edit-body-group").w_full().gap(4.0)
             .child(text("Description").key("pr-edit-body-caption").font(theme::SMALL).color(theme::muted()))
@@ -1813,7 +1812,7 @@ fn pull_editor(pane: &PullPane, url: &str) -> El {
                 .w_full().min_h(96.0).color(theme::text())
                 .placeholder("Describe the pull request", theme::muted())
                 .border_sides([0.0, 0.0, 1.0, 0.0],
-                    if pane.edit_body.focused { theme::accent() } else { theme::line() })
+                    if pane.edit_body.focused { theme::accent() } else { theme::border_strong() })
                 .on_edit_opt(move |s: &mut State| s.pull_mut(&body_url).map(|pane| &mut pane.edit_body))));
     if let Some(error) = &pane.edit_error {
         form = form.child(text(error.clone()).key("pr-edit-error")
@@ -1858,7 +1857,7 @@ fn pull_checks(pane: &PullPane, url: &str) -> El {
     }
     for (index, check) in checks.pending.iter().enumerate() {
         section = section.child(pull_check_row(
-            &format!("pr-check-pending-{index}"), check, theme::muted()));
+            &format!("pr-check-pending-{index}"), check, theme::warning()));
     }
     section
 }
@@ -1959,7 +1958,7 @@ fn pull_reply(pane: &PullPane, url: &str) -> El {
             } else { false }
         })
         .child(text("Post comment").key("pr-reply-send-label")
-            .font(theme::SMALL).color(if ready { theme::ground() } else { theme::muted() }));
+            .font(theme::SMALL).color(if ready { theme::on_accent() } else { theme::muted() }));
     let mut reply = col().key("pr-reply").w_full().pt(22.0).gap(6.0)
         .child(text("REPLY").key("pr-reply-caption")
             .font(theme::CAPTION).color(theme::muted()))
@@ -1988,7 +1987,7 @@ fn issue_list(s: &State) -> El {
         let label = format!("{} · {count}", status.label());
         let section_key = format!("issues-section-{}", status.as_str());
         list = list.child(row().key(section_key).w_full().h(28.0).px(8.0).gap(6.0).center_y()
-            .fill(theme::panel()).radius(4.0).role("button").label(label.clone())
+            .fill(theme::panel()).radius(theme::RADIUS_SM).role("button").label(label.clone())
             .expanded(open).focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
             .on_press(move |s: &mut State| toggle_issue_group(s, status))
             .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
@@ -2412,7 +2411,7 @@ fn sidebar_control(
 }
 
 /// A sidebar in miniature: its frame, and its first column filled when it is open. Muted ink
-/// only; focus is the one banana mark, and it belongs to the control, not the glyph.
+/// only; focus is the one accent mark, and it belongs to the control, not the glyph.
 fn sidebar_glyph(open: bool, right_side: bool) -> El {
     canvas_with(move |size, _scale| {
         let [width, height] = size;
@@ -3128,7 +3127,7 @@ fn transcript(s: &State) -> El {
         .child(layers)
 }
 
-/// One entry: the person's words are signed "You" in cream, with no sigil; the bot's words
+/// One entry: the person's words are signed "You" in text ink, with no sigil; the bot's words
 /// are signed with its sigil and a muted name, the way a letter is signed at the start; a
 /// routine is one muted line. The name sits in the body's own margin. A dispatch filed from
 /// the turn takes the same air above it as a turn, so it never reads as another paragraph.
@@ -3162,7 +3161,7 @@ fn entry_block(
         block = block.hover_group();
     }
     if entry.parts.iter().any(|part| matches!(part, PartView::Tool { .. })) {
-        block = block.fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
+        block = block.fold_glide(theme::SPRING_BASE).fold_feather(FOLD_FEATHER);
     }
     if captain {
         block = block.child(attribution(s, entry, author, bot_id, live, running, copy.as_deref()));
@@ -3273,7 +3272,7 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
     // The status line and, once settled, the summary stay tight. Each later group — paths,
     // findings, the report, where the questions went — is separated by air, not a mark.
     let mut block = col().key(key.to_string()).w_full().gap(16.0)
-        .fold_glide(motion::SNAP).fold_feather(FOLD_FEATHER);
+        .fold_glide(theme::SPRING_BASE).fold_feather(FOLD_FEATHER);
     let danger = matches!(dispatch.state.as_str(), "failed" | "cancelled");
     let mut lead = col().key(format!("{key}-lead")).w_full().gap(4.0)
         .child(dispatch_eyebrow(s, key, &dispatch.bot, &dispatch.project,
@@ -3390,7 +3389,7 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
     block
 }
 
-/// One changed path in a settled result: the same muted dir / cream file ink, now a quiet
+/// One changed path in a settled result: the same muted dir / text file ink, now a quiet
 /// button that opens the dispatch's diff pane at that file.
 fn dispatch_change_path(key: &str, path: &str, id: &str) -> El {
     let press_id = id.to_string();
@@ -3533,7 +3532,7 @@ fn toggle_dispatch_evidence(s: &mut State, id: &str) {
 }
 
 /// Apply and Open draft, under the settled groups. Two quiet text actions, the same
-/// weight, neither a fill and neither banana. A landing that has happened is a muted
+/// weight, neither a fill and neither accent. A landing that has happened is a muted
 /// line in the action's place. A refusal sits under the actions; the action is the retry.
 fn landing_group(key: &str, id: &str, landing: &crate::state::LandingPaint) -> El {
     let mut group = col().key(format!("{key}-landing")).w_full().gap(4.0);
@@ -3596,7 +3595,7 @@ fn refusal_line(key: &str, error: &str) -> El {
     text(error.to_string()).key(key.to_string()).font(theme::SMALL).color(theme::muted()).w_full().wrap()
 }
 
-/// A landing verb: muted cream, no fill, the banana ring only while it has focus.
+/// A landing verb: muted text, no fill, the accent ring only while it has focus.
 fn landing_action(key: &str, label: &str, id: &str, kind: crate::state::LandingKind) -> El {
     let press_id = id.to_string();
     let key_id = press_id.clone();
@@ -3622,7 +3621,7 @@ fn land(s: &mut State, id: &str, kind: crate::state::LandingKind) {
     }
 }
 
-/// A quiet action: muted cream, no fill, no mark of its own. The banana ring appears only
+/// A quiet action: muted text, no fill, no mark of its own. The accent ring appears only
 /// while it has focus, the same way the window's other text actions do.
 fn quiet_action(key: &str, label: &str) -> El {
     let press = key.to_string();
@@ -3642,7 +3641,7 @@ fn quiet_action(key: &str, label: &str) -> El {
         .child(text(label.to_string()).font(theme::SMALL).color(theme::muted()))
 }
 
-/// The person's attribution: the word "You", in cream, on the column's edge, and the quiet
+/// The person's attribution: the word "You", in text ink, on the column's edge, and the quiet
 /// Copy control at the line's right end when the entry is settled. No sigil — the brighter
 /// ink is the mark, and a second mark would say the person is a bot.
 fn you_line(s: &State, key: &str, entry_id: &str, copy: Option<&str>) -> El {
@@ -3704,7 +3703,7 @@ fn entry_streaming(shown: Option<&ThreadView>, entry: &EntryView) -> bool {
 /// The quiet Copy control on a settled entry. It keeps a fixed width so "Copy" and the brief
 /// "Copied" state never resize it or move the row; it rests invisible until the entry is
 /// hovered or the control itself takes keyboard focus, and it is the entry's own clipboard
-/// action through Rune. The banana ring is the only mark, while it has focus.
+/// action through Rune. The accent ring is the only mark, while it has focus.
 fn entry_copy(s: &State, key: &str, entry_id: &str, words: &str) -> El {
     let copied = s.copied_entry(entry_id);
     let label = if copied { "Copied" } else { "Copy" };
@@ -3719,7 +3718,7 @@ fn entry_copy(s: &State, key: &str, entry_id: &str, words: &str) -> El {
         .shrink()
         .center_y()
         .justify_center()
-        .radius(4.0)
+        .radius(theme::RADIUS_SM)
         .role("button")
         .label(if copied { "Copied" } else { "Copy entry" })
         .focusable(true)
@@ -3967,7 +3966,7 @@ fn fold_row(key: &str) -> El {
     col()
         .key(key.to_string())
         .w_full()
-        .fold_glide(motion::SNAP)
+        .fold_glide(theme::SPRING_BASE)
         .fold_feather(FOLD_FEATHER)
 }
 
@@ -4170,7 +4169,7 @@ fn tool_group_block(
     let mut block = col()
         .key(group_key.clone())
         .w_full()
-        .fold_glide(motion::SNAP)
+        .fold_glide(theme::SPRING_BASE)
         .fold_feather(FOLD_FEATHER)
         .child(activity_line(s, &group_key, author, bot_id, live, running));
     if !counts.is_empty() {
@@ -4244,7 +4243,7 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
     let mut block = col()
         .key(base.to_string())
         .w_full()
-        .fold_glide(motion::SNAP)
+        .fold_glide(theme::SPRING_BASE)
         .fold_feather(FOLD_FEATHER)
         .child(activity_line(s, base, author.as_deref(), bot_id.as_deref(), true, row.running));
     if !rows.is_empty() {
@@ -4363,7 +4362,7 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
     let mut block = col()
         .key(base.to_string())
         .w_full()
-        .fold_glide(motion::SNAP)
+        .fold_glide(theme::SPRING_BASE)
         .fold_feather(FOLD_FEATHER)
         .child(head);
     if !rows.is_empty() {
@@ -4509,7 +4508,7 @@ fn live_meta(s: &State) -> Option<El> {
 /// The composer's quiet suggestion list: the two slash verbs while the command word is
 /// typed, or the bots the `@` fragment matches. No card and no entry motion — the list sits
 /// directly above the field it belongs to, the keyboard's highlighted row carries the
-/// palette's selection fill and banana mark, and picking one either completes the command or
+/// palette's selection fill and accent mark, and picking one either completes the command or
 /// opens that bot's conversation with the mention in the draft.
 fn composer_suggestions(s: &State) -> Option<El> {
     let rows = s.suggestion_rows();
@@ -4715,13 +4714,13 @@ fn composer(s: &State) -> El {
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .fill(if ready { theme::accent() } else { theme::clear() })
-        .motion(motion::SNAPPY)
+        .motion(theme::SPRING_FAST)
         .on_press(|s: &mut State| s.submit())
         .child(
             text("Send")
                 .key("send-label")
                 .font(theme::SMALL)
-                .color(if ready { theme::ground() } else { theme::muted() }),
+                .color(if ready { theme::on_accent() } else { theme::muted() }),
         );
 
     let wide = matches!(s.page, Page::Home | Page::Triage);
@@ -5001,7 +5000,7 @@ fn home_inbox_row(id: &str, card: El) -> El {
     col()
         .key(format!("home-inbox-item-{id}"))
         .w_full()
-        .fold_glide(motion::SNAP)
+        .fold_glide(theme::SPRING_BASE)
         .fold_feather(FOLD_FEATHER)
         .child(card)
 }
@@ -5132,14 +5131,17 @@ fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str, at_full: Opti
     head
 }
 
-/// A card's body on the graphite ground, bounded by the one hairline.
+/// A card's body on the ground, bounded by the card outline and the card elevation.
 fn home_card_shell(key: &str) -> El {
+    let [ring, drop] = theme::card_shadow();
     col()
         .key(key.to_string())
         .w_full()
         .fill(theme::ground())
-        .border(1.0, theme::line())
-        .radius(theme::RADIUS_CONTROL)
+        .border(1.0, theme::border())
+        .radius(theme::RADIUS_CARD)
+        .box_shadow(ring)
+        .box_shadow(drop)
 }
 
 fn home_card_footer(base: &str) -> El {
@@ -5164,9 +5166,9 @@ fn home_card_error(key: &str, error: &str) -> El {
         .child(home_ask_error(key, error))
 }
 
-/// A card's option: the first option (or Accept) is the one banana-filled primary action with
-/// a graphite label; the rest sit on the raised step with cream ink. Both are real buttons,
-/// keyboard-reachable with a banana focus ring.
+/// A card's option: the first option (or Accept) is the one accent-filled primary action with
+/// a white label; the rest sit on the raised step with text ink. Both are real buttons,
+/// keyboard-reachable with an accent focus ring.
 fn home_card_button(
     key: &str,
     label: &str,
@@ -5189,7 +5191,7 @@ fn home_card_button(
         .focusable(true)
         .tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
-        .motion(motion::SNAPPY)
+        .motion(theme::SPRING_FAST)
         .on_press(move |s: &mut State| press(s))
         .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Enter)
@@ -5216,14 +5218,14 @@ fn home_card_button(
         text(label.to_string())
             .key(format!("{key}-label"))
             .font(theme::LABEL)
-            .color(if primary { theme::ground() } else { theme::text() })
+            .color(if primary { theme::on_accent() } else { theme::text() })
             .grow(1.0)
             .min_w(0.0)
             .wrap(),
     )
 }
 
-/// A quiet secondary action: muted cream words, no surface, hover and focus visible.
+/// A quiet secondary action: muted words, no surface, hover and focus visible.
 fn home_card_quiet_button(
     key: &str,
     label: &str,
@@ -5245,7 +5247,7 @@ fn home_card_quiet_button(
         .tab_always(true)
         .hover_fill(theme::hover())
         .focus_ring(1.0, 2.0, theme::accent())
-        .motion(motion::SNAPPY)
+        .motion(theme::SPRING_FAST)
         .on_press(move |s: &mut State| press(s))
         .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Enter)
@@ -5409,7 +5411,7 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
                 .px(10.0)
                 .radius(theme::RADIUS_CONTROL)
                 .fill(theme::raised())
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::border_strong())
                 .focus_border(theme::accent())
                 .on_edit_opt(move |s: &mut State| Some(s.home_ask_draft_mut(&edit_id)))
                 .on_submit(move |s: &mut State, _: &mut rune::Tx| {
@@ -5467,7 +5469,7 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
 }
 
 /// A proposal ask as a Home card: its name is the card's title, its charter the body, its
-/// citations the evidence, and Accept / Decline its footer options. Accept is the one banana
+/// citations the evidence, and Accept / Decline its footer options. Accept is the one accent
 /// primary; deciding collapses the card to its muted title and one-line record.
 fn home_proposal_card(
     s: &State,
@@ -5859,12 +5861,11 @@ fn home_pr_status(key: &str, status: Option<&HomePullStatus>) -> El {
 }
 
 fn pull_verdict_ink(verdict: PullVerdict) -> rune::Color {
-    if verdict == PullVerdict::Failing {
-        theme::danger()
-    } else if verdict == PullVerdict::None {
-        theme::muted()
-    } else {
-        theme::text()
+    match verdict {
+        PullVerdict::Failing => theme::danger(),
+        PullVerdict::Pending => theme::warning(),
+        PullVerdict::Passing => theme::success(),
+        PullVerdict::None => theme::muted(),
     }
 }
 
@@ -5889,10 +5890,11 @@ fn home_verdict_glyph(key: &str, verdict: PullVerdict) -> El {
         let [width, height] = size;
         let (x, y) = (width * 0.5, height * 0.5);
         let radius = width.min(height) * 0.5 - 0.45;
-        let ink = if verdict == PullVerdict::Failing {
-            theme::danger()
-        } else {
-            theme::muted()
+        let ink = match verdict {
+            PullVerdict::Failing => theme::danger(),
+            PullVerdict::Pending => theme::warning(),
+            PullVerdict::Passing => theme::success(),
+            PullVerdict::None => theme::muted(),
         };
         match verdict {
             PullVerdict::Passing => Shape::new().fill(disc(x, y, radius), ink),
@@ -5936,22 +5938,26 @@ fn project_control(s: &State) -> El {
 }
 
 fn project_modal(s: &State) -> El {
+    let [ring, drop] = theme::overlay_shadow();
     let mut card = col().key("project-modal").w(520.0).shrink().padding(24.0).gap(0.0)
-        .radius(theme::RADIUS_CONTROL).fill(theme::raised()).border(0.5, theme::line())
+        .radius(theme::RADIUS_CARD).fill(theme::popover()).border(1.0, theme::border())
+        .box_shadow(ring).box_shadow(drop)
         .child(text("Add a project").key("project-modal-title").font(theme::TITLE).color(theme::text()))
         .child(text("GitHub repository").font(theme::SMALL).color(theme::muted()).pt(20.0))
             .child(text_input(&s.project_repo, theme::BODY).key("project-repo").label_static("GitHub repository")
                 .single_line().autofocus().w_full().h(36.0).color(theme::text()).placeholder("owner/repo", theme::muted())
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line()).focus_border(theme::accent())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::border_strong()).focus_border(theme::accent())
                 .on_edit(|s: &mut State| &mut s.project_repo))
             .child(text("Or local folder").font(theme::SMALL).color(theme::muted()).pt(16.0))
             .child(text_input(&s.project_folder, theme::BODY).key("project-folder").label_static("Local folder")
                 .single_line().w_full().h(36.0).color(theme::text()).placeholder("/absolute/path", theme::muted())
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::line()).focus_border(theme::accent())
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme::border_strong()).focus_border(theme::accent())
                 .on_edit(|s: &mut State| &mut s.project_folder));
     if let Some(error) = &s.error {
-        card = card.child(text(error.clone()).key("project-add-error").font(theme::SMALL)
-            .color(theme::danger()).pt(12.0).w_full().wrap());
+        card = card.child(row().key("project-add-error-row").w_full().pt(12.0).px(8.0).py(6.0)
+            .radius(theme::RADIUS_SM).fill(theme::raised())
+            .child(text(error.clone()).key("project-add-error").font(theme::SMALL)
+                .color(theme::danger()).w_full().wrap()));
     }
     card = card.child(row().key("project-modal-actions").pt(20.0).gap(16.0).center_y()
             .child(row().key("project-add-submit").px(12.0).py(8.0).fill(theme::panel())
@@ -5972,7 +5978,7 @@ fn project_modal(s: &State) -> El {
                     } else { false }
                 }).child(text("Cancel").font(theme::LABEL).color(theme::muted()))));
     row().key("project-modal-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .justify_center().center_y().fill(theme::ground().alpha(0.6))
+        .justify_center().center_y().fill(theme::overlay())
         .modal(true, |s: &mut State| s.add_project_open = false)
         .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Escape) {
@@ -6128,10 +6134,10 @@ fn triage(s: &State) -> El {
 }
 
 /// A proposal, in the ask's own grammar: the name the bot would carry as the headline, in
-/// cream; the charter it would hold as body prose under it; and the citations that make it
+/// text ink; the charter it would hold as body prose under it; and the citations that make it
 /// worth believing, muted, the first three in the open and the rest behind one quiet count.
-/// The verbs sit where an ask's answers sit — Accept on the raised step with cream ink,
-/// Decline as quiet text. Banana is nowhere here: it belongs to send, the open item's mark
+/// The verbs sit where an ask's answers sit — Accept on the raised step with text ink,
+/// Decline as quiet text. Accent is nowhere here: it belongs to send, the open item's mark
 /// and focus.
 ///
 /// The decision does not move the block: the ask keeps its place and says in one muted line
@@ -6247,9 +6253,9 @@ fn citation_row(
     line
 }
 
-/// A verb in an ask's row: Accept on the raised step with cream ink, Decline as quiet text.
+/// A verb in an ask's row: Accept on the raised step with text ink, Decline as quiet text.
 /// Both are focusable controls carrying the one accent as a focus ring — the same ring the
-/// window's other text actions have, and the only banana either of them wears.
+/// window's other text actions have, and the only accent either of them wears.
 fn ask_verb(key: &str, label: &str, verb: &str, ask: &str, raised: bool) -> El {
     let action = (ask.to_string(), verb.to_string());
     let typed = action.clone();
@@ -6430,7 +6436,7 @@ fn palette(s: &State) -> El {
         .w_full()
         .px(10.0)
         .py(8.0)
-        .border_sides([0.0, 0.0, 0.5, 0.0], theme::line())
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::border_strong())
         .role("combobox")
         .has_popup(HasPopup::Listbox)
         .auto_complete(AutoComplete::List)
@@ -6454,9 +6460,9 @@ fn palette(s: &State) -> El {
         .shrink()
         .padding(6.0)
         .gap(PALETTE_GAP)
-        .radius(theme::RADIUS_CONTROL)
-        .fill(theme::raised())
-        .border(0.5, theme::line())
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::popover())
+        .border(1.0, theme::border())
         .child(query);
 
     if items.is_empty() {
@@ -6547,7 +6553,7 @@ fn palette(s: &State) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .pt(84.0)
         .justify_center()
-        .fill(theme::ground().alpha(0.6))
+        .fill(theme::overlay())
         .modal(true, |s: &mut State| s.close_palette())
         .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
             crate::shortcuts::palette(s, event, tx)

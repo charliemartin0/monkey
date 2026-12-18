@@ -6,8 +6,8 @@
 //! the top of the rail; the larger mark is the empty state's; the wordmark is paths too, so a
 //! machine with a different sans installed still draws the product's name.
 //!
-//! Two inks are fixed by the brand: banana is the terminal's outline and the prompt, and the
-//! monkey is the surface's own text ink (cream on the graphite ground, graphite on cream).
+//! Two inks are fixed by the brand: the accent draws the terminal's outline and the prompt, and
+//! the monkey is the surface's own text ink (text on the ground, ground on the light surface).
 
 use rune::{Color, El, Shape, canvas_with};
 
@@ -71,12 +71,12 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32, steps: usize) -> Ve
     points
 }
 
-/// Which side of the exchange the mark is drawn on. The brand fixes both: cream monkey on
-/// graphite, graphite monkey on cream, banana outline either way.
+/// Which side of the exchange the mark is drawn on. The brand fixes both: text monkey on the
+/// ground, ground monkey on the light surface, accent outline either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     Ground,
-    Cream,
+    Light,
 }
 
 impl Surface {
@@ -85,16 +85,16 @@ impl Surface {
     fn ink(self) -> Color {
         match self {
             Surface::Ground => theme::text(),
-            Surface::Cream => theme::ground(),
+            Surface::Light => theme::ground(),
         }
     }
 
     /// The eyes and the smile: the ink the face's own surface carries, so the features are cut
-    /// out of the monkey on the ground and printed on it on cream.
+    /// out of the monkey on the ground and printed on it on the light surface.
     fn features(self) -> Color {
         match self {
             Surface::Ground => theme::ground(),
-            Surface::Cream => theme::text(),
+            Surface::Light => theme::text(),
         }
     }
 
@@ -171,12 +171,12 @@ pub fn compact(size: f32, surface: Surface) -> El {
             feature,
         );
 
-        // The terminal: a banana outline with the ground inside, so the box reads as a frame
+        // The terminal: an accent outline with the ground inside, so the box reads as a frame
         // rather than a filled panel.
         shape = shape.fill(scaled(rounded_rect(18.0, 55.0, 64.0, 35.0, 10.0, 6)), accent);
         shape = shape.fill(scaled(rounded_rect(24.0, 61.0, 52.0, 23.0, 6.0, 6)), box_fill);
 
-        // The prompt: a banana chevron and the underscore beside it.
+        // The prompt: an accent chevron and the underscore beside it.
         shape = shape.stroke(
             scaled(vec![[35.0, 66.0], [42.0, 72.0], [35.0, 78.0]]),
             4.6 * unit,

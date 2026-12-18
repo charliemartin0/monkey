@@ -3296,12 +3296,12 @@ index 2222222..3333333 100644
 --- a/crates/monkey/src/theme.rs
 +++ b/crates/monkey/src/theme.rs
 @@ -119,5 +119,6 @@ pub fn line() -> Color {
-     Color::WHITE.alpha(0.08)
+     Color::WHITE.alpha(0.09)
  }
 
-+/// Additions use a quiet cream wash.
++/// Additions use the green-tinted diff surface.
  pub fn ground() -> Color {
-     ink("#17191C")
+     ink("#09090A")
 diff --git a/docs/diff-viewer.md b/docs/diff-viewer.md
 new file mode 100644
 index 0000000..4444444

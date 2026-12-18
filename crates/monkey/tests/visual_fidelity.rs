@@ -38,7 +38,7 @@ fn click(runtime: &mut Runtime<State>, key: &str) {
 const ASK: &str = "ask-15f4503e91d50e6e";
 
 #[test]
-fn an_open_ask_gives_each_decision_its_own_line_and_its_cream_ink() {
+fn an_open_ask_gives_each_decision_its_own_line_and_its_text_ink() {
     let runtime = scene((1080.0, 720.0), demo::ask_scene);
     let options = element(&runtime, &format!("{ASK}-options"));
     let words = ["Approve", "Approve bash for this session", "Deny"];
@@ -55,7 +55,7 @@ fn an_open_ask_gives_each_decision_its_own_line_and_its_cream_ink() {
         }
         let label = element(&runtime, &format!("{ASK}-opt-{index}-label"));
         assert_eq!(label.text_color, Some(theme::text()),
-            "the decision's own word carries the window's cream ink");
+            "the decision's own word carries the window's text ink");
         assert_eq!(label.text.as_deref(), Some(*word));
         previous = option;
     }
@@ -128,20 +128,20 @@ fn an_answered_ask_keeps_its_muted_record() {
 }
 
 #[test]
-fn the_composer_keeps_its_accessible_name_and_cream_ink() {
+fn the_composer_keeps_its_accessible_name_and_text_ink() {
     let runtime = scene((1080.0, 720.0), demo::bot_conversation_closed_scene);
     let draft = element(&runtime, "draft");
     assert_eq!(draft.label.as_deref(), Some("Message the captain"),
         "the field's accessible name survives the visible placeholder");
     assert_eq!(draft.text_color, Some(theme::text()),
-        "what the person types is cream, like every other word in the window");
+        "what the person types is text ink, like every other word in the window");
 }
 
 #[test]
 fn the_palette_floats_one_step_above_the_page() {
     let mut runtime = scene((1080.0, 720.0), |state| state.open_palette());
     let palette = element(&runtime, "palette");
-    assert_eq!(palette.fill, theme::raised(), "the floating layer sits above the page");
+    assert_eq!(palette.fill, theme::popover(), "the floating layer sits on the popover step");
     assert!(palette.border_color.is_some(), "and is outlined");
     let query = element(&runtime, "palette-query");
     assert_eq!(query.label.as_deref(), Some("Command palette"));
@@ -158,7 +158,7 @@ fn a_live_dispatch_reads_at_the_answers_weight() {
     assert_eq!(state_word.text_color, Some(theme::text()),
         "the live state word is as loud as the mark beside the attribution");
     let streamed = element(&runtime, "live-dispatch-dispatch-live-text");
-    assert_eq!(streamed.text_color, Some(theme::text()), "words being said are cream");
+    assert_eq!(streamed.text_color, Some(theme::text()), "words being said are text ink");
     let thinking = element(&runtime, "live-dispatch-dispatch-live-thinking-caption");
     assert_eq!(thinking.text_color, Some(theme::muted()), "collapsed thinking stays a quiet pre-answer hint");
     assert!(

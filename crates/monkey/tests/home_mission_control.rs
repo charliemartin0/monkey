@@ -138,7 +138,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
         "a proposal in needs.asks and needs.proposals is drawn once"
     );
     assert_eq!(element(&runtime, "ask-mission-decided-resolution").text.as_deref(), Some("“Leave it” · 14:14"));
-    assert!(ink(&runtime, "ask-mission-decided-resolution").starts_with("#a29d8f"));
+    assert!(ink(&runtime, "ask-mission-decided-resolution").starts_with(&theme::muted().hex()[..7]));
     assert_eq!(element(&runtime, "ask-mission-decided-question").text_color, Some(theme::muted()));
     assert!(!drawn(&runtime, "ask-mission-decided-opt-0"), "decided asks have no verbs");
     assert_eq!(element(&runtime, "ask-mission-check-question").text_color, Some(theme::text()));
@@ -209,7 +209,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
     );
     let verdict = element(&runtime, "home-completed-fixture-done-7f3a-pr-verdict");
     assert_eq!(verdict.text.as_deref(), Some("Failing · 1 of 6 checks"));
-    assert!(ink(&runtime, "home-completed-fixture-done-7f3a-pr-verdict").starts_with("#e5484d"));
+    assert!(ink(&runtime, "home-completed-fixture-done-7f3a-pr-verdict").starts_with(&theme::danger().hex()[..7]));
     let verdict_glyph = element(&runtime, "home-completed-fixture-done-7f3a-pr-glyph");
     assert_eq!([verdict_glyph.rect[2], verdict_glyph.rect[3]], [10.0, 10.0]);
 
@@ -232,7 +232,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
     );
     assert!(!drawn(&runtime, "home-completed-fixture-done-c9d1-pr"));
 
-    // Row 4: linked PR #81, open, passing checks in cream text.
+    // Row 4: linked PR #81, open, passing checks in success ink.
     assert_eq!(element(&runtime, "home-completed-fixture-done-d4e5-short").text.as_deref(), Some("D4E5"));
     assert_eq!(
         element(&runtime, "home-completed-fixture-done-d4e5-pr-number").text.as_deref(),
@@ -248,7 +248,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
     );
     assert_eq!(
         element(&runtime, "home-completed-fixture-done-d4e5-pr-verdict").text_color,
-        Some(theme::text())
+        Some(theme::success())
     );
 
     assert!(!text.contains("github.com"), "a linked pull request is its repo#number, never the URL");

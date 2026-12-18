@@ -606,7 +606,7 @@ impl FlowHost for Flow {
 
 fn control<S: FlowHost>(key: &'static str, title: &'static str, action: fn(&mut Flow)) -> El {
     let primary = key == "setup-save";
-    row().key(key).px(12.0).py(8.0).fill(if primary { theme::raised() } else { theme::clear() })
+    row().key(key).px(12.0).py(8.0).fill(if primary { theme::accent() } else { theme::clear() })
         .role("button").label(title).focusable(true).tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press(move |s: &mut S| { action(s.flow()); s.flow_changed(); })
@@ -618,7 +618,7 @@ fn control<S: FlowHost>(key: &'static str, title: &'static str, action: fn(&mut 
             } else { false }
         })
         .child(text(title).key(format!("{key}-label")).font(theme::LABEL)
-            .color(if key == "setup-cancel" { theme::muted() } else { theme::text() }))
+            .color(if primary { theme::on_accent() } else if key == "setup-cancel" { theme::muted() } else { theme::text() }))
 }
 
 fn field<S: FlowHost>(key: &'static str, title: &'static str, edit: &TextEdit, bind: fn(&mut Flow) -> &mut TextEdit) -> El {
@@ -635,7 +635,7 @@ fn field<S: FlowHost>(key: &'static str, title: &'static str, edit: &TextEdit, b
         .child(text_input(edit, theme::BODY).key(key).label_static(title).single_line()
             .w_full().h(36.0).color(theme::text()).placeholder(placeholder, theme::muted())
             .input_mode(if matches!(key, "setup-context" | "setup-output") { rune::InputMode::Numeric } else { rune::InputMode::Text })
-            .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::line() })
+            .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::border_strong() })
             .on_edit(move |s: &mut S| bind(s.flow())))
 }
 

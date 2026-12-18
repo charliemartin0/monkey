@@ -432,9 +432,9 @@ fn checks_verdict_rows_keep_danger_for_failing_only() {
     let mut runtime = scene((1440.0, 900.0), demo::pr_detail_fixture_scene);
     assert_eq!(element(&runtime, "pr-checks-verdict").text.as_deref(),
         Some("Failing · 1 of 6 checks"));
-    assert!(ink(&runtime, "pr-checks-verdict").starts_with("#e5484d"),
+    assert!(ink(&runtime, "pr-checks-verdict").starts_with(&theme::danger().hex()[..7]),
         "failing is real failure ink");
-    assert!(ink(&runtime, "pr-check-failing-0-detail").starts_with("#e5484d"));
+    assert!(ink(&runtime, "pr-check-failing-0-detail").starts_with(&theme::danger().hex()[..7]));
 
     runtime.update(|state, tx| {
         if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
@@ -449,9 +449,9 @@ fn checks_verdict_rows_keep_danger_for_failing_only() {
     settle(&mut runtime);
     assert_eq!(element(&runtime, "pr-checks-verdict").text.as_deref(),
         Some("Pending · 2 of 6 checks"));
-    assert!(!ink(&runtime, "pr-checks-verdict").starts_with("#e5484d"),
+    assert!(!ink(&runtime, "pr-checks-verdict").starts_with(&theme::danger().hex()[..7]),
         "pending is not a failure");
-    assert!(!ink(&runtime, "pr-check-pending-0-detail").starts_with("#e5484d"));
+    assert_eq!(ink(&runtime, "pr-check-pending-0-detail").matches(&theme::warning().hex()[..7]).count(), 1);
     assert!(has(&runtime, "pr-check-pending-1"));
 
     runtime.update(|state, tx| {
@@ -469,8 +469,8 @@ fn checks_verdict_rows_keep_danger_for_failing_only() {
     settle(&mut runtime);
     assert_eq!(element(&runtime, "pr-checks-verdict").text.as_deref(),
         Some("Passing · 6 checks"));
-    assert!(ink(&runtime, "pr-checks-verdict").starts_with("#fff5dc"),
-        "passing reads in cream");
+    assert!(ink(&runtime, "pr-checks-verdict").starts_with(&theme::success().hex()[..7]),
+        "passing reads in success ink");
 
     runtime.update(|state, tx| {
         if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
@@ -489,7 +489,7 @@ fn checks_verdict_rows_keep_danger_for_failing_only() {
     runtime.frame(0.0);
     settle(&mut runtime);
     assert_eq!(element(&runtime, "pr-checks-verdict").text.as_deref(), Some("No checks"));
-    assert!(ink(&runtime, "pr-checks-verdict").starts_with("#a29d8f"), "none is muted");
+    assert!(ink(&runtime, "pr-checks-verdict").starts_with(&theme::muted().hex()[..7]), "none is muted");
 }
 
 #[test]
@@ -560,7 +560,7 @@ fn a_refused_reply_keeps_the_draft_and_shows_the_daemons_words() {
     }
     let error_el = element(&runtime, "pr-reply-error");
     assert_eq!(error_el.text.as_deref(), Some(error));
-    assert!(ink(&runtime, "pr-reply-error").starts_with("#e5484d"), "a refusal is danger ink");
+    assert!(ink(&runtime, "pr-reply-error").starts_with(&theme::danger().hex()[..7]), "a refusal is danger ink");
     assert!(shown(&runtime).contains(error));
 
     *fake.post_result.lock().unwrap() = Ok(());
@@ -616,7 +616,7 @@ fn editing_title_and_body_posts_pull_edit_and_surfaces_a_refusal() {
     assert!(pane.editing, "a refused edit stays open with the typed fields");
     let error_el = element(&runtime, "pr-edit-error");
     assert_eq!(error_el.text.as_deref(), Some(error));
-    assert!(ink(&runtime, "pr-edit-error").starts_with("#e5484d"));
+    assert!(ink(&runtime, "pr-edit-error").starts_with(&theme::danger().hex()[..7]));
 }
 
 #[test]

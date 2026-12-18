@@ -242,7 +242,7 @@ fn the_evidence_surface_renders_pairs_labels_note_and_draws_nothing_when_empty()
     assert!(before.rect[0] + before.rect[2] <= after.rect[0] + 0.5,
         "the two sides sit side by side: {:?} {:?}", before.rect, after.rect);
     assert!((before.rect[2] / before.rect[3] - 1.6).abs() < 0.02, "16:10 frame: {:?}", before.rect);
-    assert_eq!(before.fill, theme::ground(), "images sit on the graphite ground");
+    assert_eq!(before.fill, theme::ground(), "images sit on the ground");
     assert_eq!(before.border_color, Some(theme::line()), "a hairline edge frames the image");
     assert_eq!(shown(&runtime, "dispatch-evidence-0-label"), "Before");
     assert_eq!(shown(&runtime, "dispatch-evidence-1-label"), "After");

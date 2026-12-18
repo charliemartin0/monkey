@@ -1149,7 +1149,7 @@ fn the_persons_words_sit_on_a_quiet_step_and_the_captains_do_not() {
     assert_eq!(you.text.as_deref(), Some("You"), "the person is named, not badged");
     assert!(
         you.text_color.is_some_and(|color| color.hex().eq_ignore_ascii_case(&theme::text().hex())),
-        "You is cream, the brighter step"
+        "You is text ink, the brighter step"
     );
     assert!(
         runtime.elements().into_iter().all(|element| element.key.as_deref() != Some("entry-e1-sigil")),
@@ -2251,10 +2251,10 @@ fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
         Some("release-notes writer"),
         "the draft's own name, never the ask's title"
     );
-    assert_eq!(name.text_color, Some(theme::text()), "in cream");
+    assert_eq!(name.text_color, Some(theme::text()), "in text ink");
     let style = name.text_style.clone().expect("type");
     assert_eq!(style.size, 15.0, "the headline sits above the ask's body size");
-    assert_eq!(style.weight, 600.0, "and carries the heading's weight");
+    assert_eq!(style.weight, theme::HEADING.weight, "and carries the heading's weight");
 
     let shown = shown(&runtime);
     assert!(
@@ -2280,7 +2280,7 @@ fn a_proposal_reads_in_the_conversation_and_keeps_its_record() {
     assert_eq!(
         element(&runtime, "proposal-prop-1-accept-label").text_color,
         Some(theme::text()),
-        "with a cream label"
+        "with a text-ink label"
     );
     assert_eq!(
         element(&runtime, "proposal-prop-1-decline").fill.a,

@@ -129,9 +129,9 @@ fn a_markdown_reply_draws_blocks_with_chips_scales_lists_code_and_a_table() {
         h2.text_style.expect("h2 style"),
         h3.text_style.expect("h3 style"),
     );
-    assert_eq!((s1.size, s1.weight), (18.0, 600.0), "h1 on the title step");
-    assert_eq!((s2.size, s2.weight), (15.0, 600.0), "h2 on the heading step");
-    assert_eq!((s3.size, s3.weight), (13.0, 500.0), "h3 on the label step");
+    assert_eq!((s1.size, s1.weight), (theme::TITLE.size, theme::TITLE.weight), "h1 on the title step");
+    assert_eq!((s2.size, s2.weight), (theme::HEADING.size, theme::HEADING.weight), "h2 on the heading step");
+    assert_eq!((s3.size, s3.weight), (theme::LABEL.size, theme::LABEL.weight), "h3 on the label step");
     assert!(s1.size > s2.size && s2.size > s3.size, "three distinct heading scales");
     assert_eq!(h1.text_color, Some(theme::text()));
     assert_eq!(h2.text_color, Some(theme::text()));
@@ -139,7 +139,7 @@ fn a_markdown_reply_draws_blocks_with_chips_scales_lists_code_and_a_table() {
 
     let paragraph = element(&runtime, "part-reply-0-3");
     assert_eq!(clean(paragraph.text), Some("The queue caps retries at three attempts with jittered backoff.".to_string()));
-    assert_eq!(paragraph.text_color, Some(theme::text()), "a reply paragraph is cream");
+    assert_eq!(paragraph.text_color, Some(theme::text()), "a reply paragraph is text ink");
 
     assert_eq!(element(&runtime, "part-reply-0-4-mark").text.as_deref(), Some("•"));
     assert_eq!(clean(element(&runtime, "part-reply-0-4-text").text).as_deref(), Some("Ingest stays flat at 1.28 M requests"));
@@ -149,13 +149,13 @@ fn a_markdown_reply_draws_blocks_with_chips_scales_lists_code_and_a_table() {
 
     let code = element(&runtime, "part-reply-0-8");
     assert_eq!(code.fill, theme::raised(), "fenced code sits on the raised step");
-    assert_eq!(code.radius, 8.0);
+    assert_eq!(code.radius, theme::RADIUS_CONTROL);
     let language = element(&runtime, "part-reply-0-8-lang");
     assert_eq!(language.text.as_deref(), Some("rust"));
     assert_eq!(language.text_color, Some(theme::muted()));
     let line = element(&runtime, "part-reply-0-8-line-0");
     assert_eq!(line.text.as_deref(), Some("let cap = 3;"));
-    assert_eq!(line.text_color, Some(theme::text()), "code lines read in cream");
+    assert_eq!(line.text_color, Some(theme::text()), "code lines read in text ink");
     let code_style = line.text_style.expect("code style");
     assert_eq!(code_style.size, 12.0);
     assert_eq!(code_style.line_height, 18.0);
@@ -220,12 +220,12 @@ fn a_report_draws_its_own_markdown_and_keeps_unparsed_forms_literal() {
     }
     let title = element(&runtime, "part-report-0-title");
     let title_style = title.text_style.expect("report title style");
-    assert_eq!(title_style.size, 18.0);
-    assert_eq!(title_style.weight, 600.0);
+    assert_eq!(title_style.size, theme::TITLE.size);
+    assert_eq!(title_style.weight, theme::TITLE.weight);
 
     let h2 = element(&runtime, "part-report-0-prose-0");
     assert_eq!(h2.text.as_deref(), Some("Summary"));
-    assert_eq!(h2.text_style.expect("h2 style").size, 15.0);
+    assert_eq!(h2.text_style.expect("h2 style").size, theme::HEADING.size);
     let paragraph = element(&runtime, "part-report-0-prose-1");
     assert_eq!(
         clean(paragraph.text).as_deref(),
@@ -233,7 +233,7 @@ fn a_report_draws_its_own_markdown_and_keeps_unparsed_forms_literal() {
     );
     let h3 = element(&runtime, "part-report-0-prose-2");
     assert_eq!(h3.text.as_deref(), Some("Measurements"));
-    assert_eq!(h3.text_style.expect("h3 style").size, 13.0);
+    assert_eq!(h3.text_style.expect("h3 style").size, theme::LABEL.size);
 
     let table = element(&runtime, "part-report-0-prose-3");
     assert!(table.rect[2] <= theme::MEASURE + 0.5);
@@ -358,7 +358,7 @@ fn a_streamed_markdown_reply_shows_blocks_and_settles_to_the_same_layout() {
     assert!(!text_now.contains("# Heading"), "streamed markdown is rendered, not raw: {text_now}");
     let live_heading = element(&runtime, "part-reply-md-0-0");
     assert_eq!(live_heading.text.as_deref(), Some("Heading"));
-    assert_eq!(live_heading.text_style.expect("live heading style").size, 18.0);
+    assert_eq!(live_heading.text_style.expect("live heading style").size, theme::TITLE.size);
     assert_eq!(clean(element(&runtime, "part-reply-md-0-1").text).as_deref(),
         Some("The queue caps retries at three."));
 

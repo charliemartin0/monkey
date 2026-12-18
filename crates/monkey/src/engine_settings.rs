@@ -140,7 +140,7 @@ fn field(
                 .h(36.0)
                 .color(theme::text())
                 .placeholder(placeholder, theme::muted())
-                .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::line() })
+                .border_sides([0.0, 0.0, 1.0, 0.0], if edit.focused { theme::accent() } else { theme::border_strong() })
                 .on_edit(move |s: &mut State| bind(s)),
         )
 }
@@ -151,7 +151,7 @@ fn save_control(saving: bool) -> El {
         .px(12.0)
         .py(8.0)
         .radius(theme::RADIUS_CONTROL)
-        .fill(theme::raised())
+        .fill(theme::accent())
         .role("button")
         .label("Save settings")
         .focusable(true)
@@ -177,7 +177,7 @@ fn save_control(saving: bool) -> El {
         text("Save settings")
             .key("settings-save-label")
             .font(theme::LABEL)
-            .color(theme::text()),
+            .color(theme::on_accent()),
     )
 }
 

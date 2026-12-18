@@ -1,97 +1,286 @@
-//! The window's paint: the approved brand's surfaces and type — the quietest window of the
-//! three directions.
+//! The window's paint: Capy's measured dark token ladder — surfaces, text tiers, borders,
+//! accents, states, radii, motion and type.
 //!
-//! Elevation is lightness, nothing else: the ground under the chrome, the panel that holds
-//! a floating layer, the raised step for a field. One accent, used by the send control and
-//! the mark beside the open item, and nowhere else.
+//! Elevation is lightness, nothing else: the app/sidebar ground, the panel that holds the
+//! page, the raised step for a field or a card, and the popover that floats above both. One
+//! accent, used by the send control, focus rings, active marks and selected rows.
 //!
-//! The inks are the brand pack's, exactly: graphite `#17191C` ground, cream `#FFF5DC` text,
-//! banana `#F7CA45` accent, danger `#E5484D`. Panel and raised are graphite stepped up one
-//! visible notch each; muted is cream at 60% over the ground. Every pair the window draws is
-//! measured in the tests below, because a palette is a claim about contrast and a claim is
-//! worth nothing unmeasured.
+//! The inks are the measured ladder's, exactly: ground `#09090a`, panel `#121213`, raised
+//! `#1a1a1b`, popover `#222223`, text `#ebebec`, muted `#a3a3a6`/`#8e8e93`/`#5d5d60`,
+//! accent `#456af6`, link ink `#7699fb`, success `#3fb950`, warning `#e8c547`, danger
+//! `#e5534b`, info `#4aa3f5`. Every pair the window draws is measured in the tests below,
+//! because a palette is a claim about contrast and a claim is worth nothing unmeasured.
 //!
-//! Banana is an accent, never a fill behind cream: cream on banana is 1.43:1. A control
-//! filled with banana carries graphite ink (11.31:1).
+//! An accent fill carries white (`#ffffff`, 4.52:1), never `#ebebec` (3.79:1). Links on the
+//! dark surfaces use the link ink, not the fill accent (which clears the 3:1 UI bar but not
+//! the 4.5:1 text bar on the main surfaces).
 //!
 //! The type is one family on a set ramp. Every size has a reason and every line height is
-//! set, so prose reads at arm's length instead of Whatever the glyph box defaults to.
+//! set, so prose reads at arm's length instead of whatever the glyph box defaults to. UI
+//! copy uses Rune's bundled Inter; code keeps the window's mono slot.
 
-use rune::Color;
-use rune::tok::{Family, TextStyle};
+use rune::{Color, Shadow};
+use rune::tok::Family;
+use rune::tok::TextStyle;
+use rune::{Curve, Easing, Spring};
 
 fn ink(hex: &str) -> Color {
     rune::color::hex(hex).expect("a palette entry is #rrggbb")
 }
 
-/// The window and the chrome: rail and ground, and the ground under the page too — the page
-/// is not a panel you sit on, it is the window itself.
+// ---- surfaces --------------------------------------------------------------------------
+
+/// The app and sidebar ground: the window itself, and the recessed card surface on the page.
 pub fn ground() -> Color {
-    ink("#17191C")
+    ink("#09090a")
 }
 
-/// The page a floating layer sits on: the palette, a plan kept beside the thread.
+/// The main pane and content panel.
 pub fn panel() -> Color {
-    ink("#1D2024")
+    ink("#121213")
 }
 
-/// A field, and a block of code.
+/// The raised step: fields, the composer, code blocks, raised cards and hover fills.
 pub fn raised() -> Color {
-    ink("#24272C")
+    ink("#1a1a1b")
 }
 
-/// The fill under the open item in the rail: the ground, one shade up.
+/// The floating layer: palette, modal inner and toasts.
+pub fn popover() -> Color {
+    ink("#222223")
+}
+
+/// The fill under a selected row or active tab: the accent at a light step, so the row reads
+/// as chosen while text and muted ink stay above AA on it.
 pub fn selected() -> Color {
-    ink("#FFF5DC").alpha(0.06)
+    accent().alpha(0.18)
 }
 
-/// The fill under a row the pointer is on: half of a selection.
+/// The fill under a row the pointer is on: the raised step.
 pub fn hover() -> Color {
-    ink("#FFF5DC").alpha(0.03)
+    raised()
+}
+
+/// The text selection highlight behind selected prose: a light accent wash.
+pub fn selection() -> Color {
+    accent().alpha(0.28)
 }
 
 /// Nothing at all, for a mark that is not drawn.
 pub fn clear() -> Color {
-    Color::WHITE.alpha(0.0)
+    Color::TRANSPARENT
 }
+
+// ---- text ------------------------------------------------------------------------------
 
 /// Primary ink.
 pub fn text() -> Color {
-    ink("#FFF5DC")
+    ink("#ebebec")
 }
 
 /// Secondary ink: meta, ids, statuses, the project's name, a reply's author.
 pub fn muted() -> Color {
-    ink("#A29D8F")
+    ink("#a3a3a6")
 }
 
-/// The one hairline: white at eight percent.
+/// The second muted step: quieter metadata, still above AA on the dark surfaces except the
+/// popover where it only clears AA for UI marks.
+pub fn muted_2() -> Color {
+    ink("#8e8e93")
+}
+
+/// The third muted step: placeholders and non-essential marks; below AA for small text.
+pub fn muted_3() -> Color {
+    ink("#5d5d60")
+}
+
+/// The label that sits on an accent fill. White clears AA (4.52:1) on `#456af6`; `#ebebec`
+/// does not (3.79:1), so an accent fill never carries primary text ink.
+pub fn on_accent() -> Color {
+    ink("#ffffff")
+}
+
+/// Link ink on the dark surfaces: lighter than the fill accent so it clears AA for text.
+pub fn link() -> Color {
+    ink("#7699fb")
+}
+
+// ---- borders ---------------------------------------------------------------------------
+
+/// The hairline: white at nine percent.
 pub fn line() -> Color {
-    Color::WHITE.alpha(0.08)
+    Color::WHITE.alpha(0.09)
 }
 
-/// The one accent: the send control, and the mark beside the open item.
+/// The outline of cards, pills and the floating popover: white at fourteen percent.
+pub fn border() -> Color {
+    Color::WHITE.alpha(0.14)
+}
+
+/// The input outline: white at twenty percent.
+pub fn border_strong() -> Color {
+    Color::WHITE.alpha(0.20)
+}
+
+// ---- accent and states -----------------------------------------------------------------
+
+/// The one accent: send, focus rings, active marks, selected rows and primary buttons.
 pub fn accent() -> Color {
-    ink("#F7CA45")
+    ink("#456af6")
 }
 
-/// An error the daemon reported.
-pub fn danger() -> Color {
-    ink("#E5484D")
+/// A passing or added state's ink and edge.
+pub fn success() -> Color {
+    ink("#3fb950")
 }
+
+/// A warning state's ink.
+pub fn warning() -> Color {
+    ink("#e8c547")
+}
+
+/// An error or destructive ink.
+pub fn danger() -> Color {
+    ink("#e5534b")
+}
+
+/// An informational state's ink.
+pub fn info() -> Color {
+    ink("#4aa3f5")
+}
+
+/// The modal backdrop: black at sixty-five percent.
+pub fn overlay() -> Color {
+    Color::BLACK.alpha(0.65)
+}
+
+// ---- diff viewer -----------------------------------------------------------------------
+
+/// Added-line surface: the green-tinted dark step.
+pub fn diff_added() -> Color {
+    ink("#212721")
+}
+
+/// The edge beside an added line, and the added sign ink.
+pub fn diff_added_edge() -> Color {
+    success()
+}
+
+/// Removed-line surface: danger at a quiet step over the dark ground.
+pub fn diff_removed() -> Color {
+    danger().alpha(0.16)
+}
+
+/// The edge beside a removed line, and the removed sign ink.
+pub fn diff_removed_edge() -> Color {
+    danger()
+}
+
+/// Diff line numbers: the catalogued muted ink.
+pub fn diff_number() -> Color {
+    ink("#6a737d")
+}
+
+/// Code syntax from the measured diff sample: teal.
+pub fn syntax_teal() -> Color {
+    ink("#5ab7ae")
+}
+
+/// Code syntax from the measured diff sample: violet.
+pub fn syntax_violet() -> Color {
+    ink("#b392f0")
+}
+
+/// Code syntax from the measured diff sample: pink.
+pub fn syntax_pink() -> Color {
+    ink("#f97583")
+}
+
+/// Code syntax from the measured diff sample: muted comments.
+pub fn syntax_muted() -> Color {
+    ink("#6a737d")
+}
+
+// ---- shadows ---------------------------------------------------------------------------
+
+/// The card elevation: a light half-pixel ring and a short soft drop.
+pub fn card_shadow() -> [Shadow; 2] {
+    [
+        Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 0.5,
+            color: Color::WHITE.alpha(0.07),
+            inset: false,
+        },
+        Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 2.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.3),
+            inset: false,
+        },
+    ]
+}
+
+/// The overlay elevation: a border-2 half-pixel ring and a deep soft drop.
+pub fn overlay_shadow() -> [Shadow; 2] {
+    [
+        Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 0.5,
+            color: border(),
+            inset: false,
+        },
+        Shadow {
+            x: 0.0,
+            y: 8.0,
+            blur: 24.0,
+            spread: 0.0,
+            color: Color::BLACK.alpha(0.5),
+            inset: false,
+        },
+    ]
+}
+
+// ---- motion ----------------------------------------------------------------------------
+
+/// Fast motion: 150 ms.
+pub const FAST_MS: f32 = 150.0;
+/// Base motion: 200 ms.
+pub const BASE_MS: f32 = 200.0;
+/// Fast motion in seconds, the unit Rune's curves take.
+pub const DURATION_FAST: f32 = FAST_MS / 1000.0;
+/// Base motion in seconds, the unit Rune's curves take.
+pub const DURATION_BASE: f32 = BASE_MS / 1000.0;
+/// The ladder's ease-out quint: `cubic-bezier(.23,1,.32,1)`.
+pub const EASE_OUT_QUINT: Easing = Easing::cubic(0.23, 1.0, 0.32, 1.0);
+/// A timed fast move on the ladder's curve.
+pub const MOTION_FAST: Curve = Curve::tween(DURATION_FAST, EASE_OUT_QUINT);
+/// A timed base move on the ladder's curve.
+pub const MOTION_BASE: Curve = Curve::tween(DURATION_BASE, EASE_OUT_QUINT);
+/// Rune's `El::motion` and `fold_glide` take a spring, not a timed curve: the fast duration
+/// with no bounce is the closest match.
+pub const SPRING_FAST: Spring = Spring::new(DURATION_FAST, 0.0);
+/// The base-duration spring for disclosures and folds.
+pub const SPRING_BASE: Spring = Spring::new(DURATION_BASE, 0.0);
 
 // ---- the type --------------------------------------------------------------------------
 
-const SANS: Family = Family::Named("Noto Sans");
+const SANS: Family = Family::Named("Inter");
 const MONO: Family = Family::Mono;
 
 /// Body text: 14 on 22 — a line and a half of leading, set rather than inherited.
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).family(SANS).lh(22.0);
-/// The step above every other line: one page's title, the issue's title. 18/600 on 26.
-pub const TITLE: TextStyle = TextStyle::new(18.0, 600.0).family(SANS).lh(26.0);
-/// A heading inside prose: 15/600 on 22.
-pub const HEADING: TextStyle = TextStyle::new(15.0, 600.0).family(SANS).lh(22.0);
-/// A control, a composer's placeholder: 13/500 on 18.
+/// The step above every other line: one page's title, the issue's title. 22/560 on 30.
+pub const TITLE: TextStyle = TextStyle::new(22.0, 560.0).family(SANS).lh(30.0);
+/// A heading inside prose and a card/section title: 15/560 on 22.
+pub const HEADING: TextStyle = TextStyle::new(15.0, 560.0).family(SANS).lh(22.0);
+/// A control, a composer's placeholder, a row title: 13/500 on 18.
 pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(18.0);
 /// Meta: an author's name, a section word, a hint: 12/400 on 17.
 pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).family(SANS).lh(17.0);
@@ -100,8 +289,8 @@ pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0).family(SANS).lh(17.0);
 pub const YOU: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(17.0);
 /// Code, whether fenced or degraded from a diagram: 12 on 18, the mono family the app carries.
 pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
-/// A section word: 12/500 with a tracking step, so a caption reads apart from a body line.
-pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.6);
+/// A section word: 12/500 with a small tracking step, so a caption reads apart from a body line.
+pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.4);
 /// The unread count in a badge: 12/600 on an 18-point pill, set to fit a fixed slot.
 pub const BADGE: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(16.0);
 /// Home's lead line: the catch-up is 15/400 on 23 — a paragraph with presence, not a heading.
@@ -144,10 +333,18 @@ pub const TOOL_TAIL: usize = 3;
 /// is the fold: enough to see the pattern, short enough to keep the ask's rhythm.
 pub const EVIDENCE_FOLD: usize = 3;
 
-/// The composer field's corners.
-pub const RADIUS_FIELD: f32 = 12.0;
-/// The send control's corners, and the palette's.
-pub const RADIUS_CONTROL: f32 = 8.0;
+// ---- the radii -------------------------------------------------------------------------
+
+/// The small radius: inline chips and compact rows.
+pub const RADIUS_SM: f32 = 4.0;
+/// A control's corners: buttons and pickers sit on the 6 step.
+pub const RADIUS_CONTROL: f32 = 6.0;
+/// A card, floating popover or modal's corners: the 10 step.
+pub const RADIUS_CARD: f32 = 10.0;
+/// The composer field's corners: the 10 step.
+pub const RADIUS_FIELD: f32 = 10.0;
+/// A pill or icon chip: fully rounded.
+pub const RADIUS_PILL: f32 = 999.0;
 
 #[cfg(test)]
 mod tests {
@@ -156,20 +353,43 @@ mod tests {
     #[test]
     fn every_colour_is_the_hex_it_names() {
         for (colour, named) in [
-            (ground(), "#17191C"),
-            (panel(), "#1D2024"),
-            (raised(), "#24272C"),
-            (text(), "#FFF5DC"),
-            (muted(), "#A29D8F"),
-            (accent(), "#F7CA45"),
-            (danger(), "#E5484D"),
+            (ground(), "#09090a"),
+            (panel(), "#121213"),
+            (raised(), "#1a1a1b"),
+            (popover(), "#222223"),
+            (text(), "#ebebec"),
+            (muted(), "#a3a3a6"),
+            (muted_2(), "#8e8e93"),
+            (muted_3(), "#5d5d60"),
+            (on_accent(), "#ffffff"),
+            (link(), "#7699fb"),
+            (accent(), "#456af6"),
+            (success(), "#3fb950"),
+            (warning(), "#e8c547"),
+            (danger(), "#e5534b"),
+            (info(), "#4aa3f5"),
+            (diff_added(), "#212721"),
+            (diff_number(), "#6a737d"),
+            (syntax_teal(), "#5ab7ae"),
+            (syntax_violet(), "#b392f0"),
+            (syntax_pink(), "#f97583"),
+            (syntax_muted(), "#6a737d"),
         ] {
+            let hex = colour.hex().to_lowercase();
             assert!(
-                colour.hex().to_lowercase().starts_with(&named.to_lowercase()),
-                "{named} reads back as {}",
-                colour.hex()
+                hex.starts_with(named),
+                "{named} reads back as {hex}"
             );
+            assert_eq!(colour.a, 1.0, "{named} is opaque");
         }
+        assert_eq!(line().a, 0.09);
+        assert_eq!(border().a, 0.14);
+        assert_eq!(border_strong().a, 0.20);
+        assert_eq!(selected().a, 0.18);
+        assert_eq!(overlay().a, 0.65);
+        assert_eq!(diff_removed().a, 0.16);
+        assert_eq!(hover().hex(), raised().hex());
+        assert_eq!(clear(), Color::TRANSPARENT);
     }
 
     /// WCAG relative luminance of an `#rrggbb` string.
@@ -192,67 +412,155 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Every pair the window actually draws, measured. This is the palette's contract: text
-    /// and meta ink clear WCAG AA (4.5:1) on every surface they sit on, the accent clears it
-    /// on the ground it is drawn against, and nothing puts cream on banana.
+    fn channels(hex: &str) -> [u8; 3] {
+        let hex = hex.trim_start_matches('#');
+        [
+            u8::from_str_radix(&hex[0..2], 16).expect("hex"),
+            u8::from_str_radix(&hex[2..4], 16).expect("hex"),
+            u8::from_str_radix(&hex[4..6], 16).expect("hex"),
+        ]
+    }
+
+    fn blend(fg: &str, bg: &str, alpha: f32) -> String {
+        let (fg, bg) = (channels(fg), channels(bg));
+        let out: Vec<u8> = (0..3)
+            .map(|i| (fg[i] as f32 * alpha + bg[i] as f32 * (1.0 - alpha)).round() as u8)
+            .collect();
+        format!("#{:02x}{:02x}{:02x}", out[0], out[1], out[2])
+    }
+
+    /// Every pair the window actually draws, measured. Text and meta ink clear WCAG AA
+    /// (4.5:1) on every surface they sit on; the accent clears the 3:1 UI bar on every
+    /// surface; white on the accent fill clears AA and primary text on it does not.
     #[test]
     fn every_pair_the_window_draws_clears_contrast() {
         let surfaces = [
-            ("ground", "#17191C"),
-            ("panel", "#1D2024"),
-            ("raised", "#24272C"),
+            ("ground", "#09090a"),
+            ("panel", "#121213"),
+            ("raised", "#1a1a1b"),
+            ("popover", "#222223"),
         ];
         for (name, surface) in surfaces {
-            let text = contrast("#FFF5DC", surface);
+            let text = contrast("#ebebec", surface);
             assert!(text >= 4.5, "text on {name}: {text:.2}");
-            let muted = contrast("#A29D8F", surface);
+            let muted = contrast("#a3a3a6", surface);
             assert!(muted >= 4.5, "muted on {name}: {muted:.2}");
-            let accent = contrast("#F7CA45", surface);
-            assert!(accent >= 4.5, "accent on {name}: {accent:.2}");
+            let second = contrast("#8e8e93", surface);
+            assert!(second >= 4.5, "muted 2 on {name}: {second:.2}");
+            let link = contrast("#7699fb", surface);
+            assert!(link >= 4.5, "link on {name}: {link:.2}");
+            let success = contrast("#3fb950", surface);
+            assert!(success >= 4.5, "success on {name}: {success:.2}");
+            let warning = contrast("#e8c547", surface);
+            assert!(warning >= 4.5, "warning on {name}: {warning:.2}");
+            let info = contrast("#4aa3f5", surface);
+            assert!(info >= 4.5, "info on {name}: {info:.2}");
+            let accent = contrast("#456af6", surface);
+            assert!(accent >= 3.0, "accent UI mark on {name}: {accent:.2}");
+            let accent_text = contrast("#456af6", surface);
+            assert!(
+                accent_text < 4.5,
+                "if accent ink clears AA as text on {name}, links may use it"
+            );
+            let danger = contrast("#e5534b", surface);
+            if name == "popover" {
+                assert!(danger < 4.5, "danger on popover must stay below AA, or this rule is stale");
+            } else {
+                assert!(danger >= 4.5, "danger on {name}: {danger:.2}");
+            }
         }
-        // Danger is drawn on the ground and nowhere else: the error strip sits on the page,
-        // not on a layer. It clears AA there by a hair (4.50) and fails on a step up, so the
-        // measurement stays here as the reason a floating layer never carries error ink.
-        assert!(contrast("#E5484D", "#17191C") >= 4.5);
+        // The third muted step is for non-essential marks, not readable text.
+        assert!(contrast("#5d5d60", "#121213") < 4.5);
+        // A white label on an accent fill clears AA; primary text ink does not.
+        let on_accent = contrast("#ffffff", "#456af6");
+        assert!(on_accent >= 4.5, "white on accent: {on_accent:.2}");
         assert!(
-            contrast("#E5484D", "#1D2024") < 4.5,
-            "if danger ever clears AA on the panel, this rule can go"
+            contrast("#ebebec", "#456af6") < 4.5,
+            "primary ink on accent must stay below AA, or this rule is stale"
         );
-        // A banana fill carries graphite, never cream: cream on banana is the one pair the
-        // pack forbids and the measurement says why.
-        let on_banana = contrast("#17191C", "#F7CA45");
-        assert!(on_banana >= 4.5, "graphite on banana: {on_banana:.2}");
-        assert!(
-            contrast("#FFF5DC", "#F7CA45") < 4.5,
-            "cream on banana must stay below AA, or this rule is stale"
-        );
-        // The three pack inks against the ground, as the brand states them.
-        assert!(contrast("#FFF5DC", "#17191C") > 15.0);
-        assert!(contrast("#F7CA45", "#17191C") > 10.0);
+        // A selected row carries the accent wash; text and muted ink still clear AA on it.
+        for (name, surface) in surfaces {
+            let selected = blend("#456af6", surface, 0.18);
+            let text = contrast("#ebebec", &selected);
+            assert!(text >= 4.5, "text on selected {name}: {text:.2}");
+            let muted = contrast("#a3a3a6", &selected);
+            assert!(muted >= 4.5, "muted on selected {name}: {muted:.2}");
+            let selection = blend("#456af6", surface, 0.28);
+            let text = contrast("#ebebec", &selection);
+            assert!(text >= 4.5, "text on selection {name}: {text:.2}");
+        }
+        // Diff surfaces: added text and the syntax sample clear AA; line numbers follow the
+        // catalogued muted ink and sit below AA, so they stay supplementary metadata.
+        assert!(contrast("#ebebec", "#212721") >= 4.5);
+        assert!(contrast("#a3a3a6", "#212721") >= 4.5);
+        for syntax in ["#5ab7ae", "#b392f0", "#f97583"] {
+            let ratio = contrast(syntax, "#212721");
+            assert!(ratio >= 4.5, "syntax {syntax} on added: {ratio:.2}");
+        }
+        assert!(contrast("#6a737d", "#212721") < 4.5, "line numbers are supplementary");
         // Elevation is one visible step, and never a jump.
-        assert!(contrast("#1D2024", "#17191C") > 1.05);
-        assert!(contrast("#24272C", "#1D2024") > 1.05);
+        assert!(contrast("#121213", "#09090a") > 1.05);
+        assert!(contrast("#1a1a1b", "#121213") > 1.05);
+        assert!(contrast("#222223", "#1a1a1b") > 1.05);
     }
 
     #[test]
-    fn elevation_is_lightness_and_a_hairline_is_almost_nothing() {
+    fn elevation_is_lightness_and_the_borders_step_up() {
         assert!(ground().luminance() < panel().luminance());
         assert!(panel().luminance() < raised().luminance());
-        assert!(hover().a < selected().a, "hover is quieter than selection");
-        assert!(selected().a < 0.1, "a selection is a fill, not a block");
-        assert!(line().a < 0.1, "a hairline is white at eight percent");
+        assert!(raised().luminance() < popover().luminance());
+        assert_eq!(hover().hex(), raised().hex(), "hover is the raised step");
+        assert!(line().a < border().a, "hairline is quieter than a card border");
+        assert!(border().a < border_strong().a, "card border is quieter than an input outline");
+        assert_eq!(RADIUS_SM, 4.0);
+        assert_eq!(RADIUS_CONTROL, 6.0);
+        assert_eq!(RADIUS_CARD, 10.0);
+        assert_eq!(RADIUS_FIELD, 10.0);
+        assert!(RADIUS_PILL > RADIUS_CARD, "pills are fully rounded");
     }
 
     #[test]
-    fn the_type_is_one_sans_with_its_line_heights_set() {
+    fn motion_is_the_ladder_durations_and_curve() {
+        assert_eq!(FAST_MS, 150.0);
+        assert_eq!(BASE_MS, 200.0);
+        assert_eq!(DURATION_FAST, 0.15);
+        assert_eq!(DURATION_BASE, 0.20);
+        assert_eq!(EASE_OUT_QUINT, Easing::cubic(0.23, 1.0, 0.32, 1.0));
+        assert_eq!(MOTION_FAST, Curve::tween(0.15, EASE_OUT_QUINT));
+        assert_eq!(MOTION_BASE, Curve::tween(0.20, EASE_OUT_QUINT));
+        assert_eq!(SPRING_FAST, Spring::new(0.15, 0.0));
+        assert_eq!(SPRING_BASE, Spring::new(0.20, 0.0));
+    }
+
+    #[test]
+    fn the_type_is_inter_with_its_line_heights_set() {
         assert_eq!(BODY.size, 14.0);
         assert_eq!(BODY.weight, 400.0);
         assert_eq!(SMALL.size, 12.0);
+        assert_eq!(TITLE.size, 22.0);
+        assert_eq!(TITLE.weight, 560.0);
+        assert_eq!(HEADING.size, 15.0);
+        assert_eq!(HEADING.weight, 560.0);
+        assert_eq!(LABEL.size, 13.0);
         assert_eq!(BODY.line_height, 22.0, "body prose is led, not defaulted");
-        assert_eq!(TITLE.line_height, 26.0);
+        assert_eq!(TITLE.line_height, 30.0);
         assert_eq!(CODE.line_height, 18.0);
-        assert!(matches!(BODY.family, Family::Named("Noto Sans")));
-        assert!(matches!(TITLE.family, Family::Named("Noto Sans")));
+        assert!(matches!(BODY.family, Family::Named("Inter")));
+        assert!(matches!(TITLE.family, Family::Named("Inter")));
         assert!(matches!(CODE.family, Family::Mono));
+    }
+
+    #[test]
+    fn shadows_are_the_measured_elevations() {
+        let [ring, drop] = card_shadow();
+        assert_eq!((ring.y, ring.blur, ring.spread), (0.0, 0.0, 0.5));
+        assert_eq!(ring.color.a, 0.07);
+        assert_eq!((drop.y, drop.blur, drop.spread), (1.0, 2.0, 0.0));
+        assert_eq!(drop.color.a, 0.3);
+        let [ring, drop] = overlay_shadow();
+        assert_eq!((ring.y, ring.blur, ring.spread), (0.0, 0.0, 0.5));
+        assert_eq!(ring.color.a, 0.14);
+        assert_eq!((drop.y, drop.blur, drop.spread), (8.0, 24.0, 0.0));
+        assert_eq!(drop.color.a, 0.5);
     }
 }
