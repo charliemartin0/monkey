@@ -1123,7 +1123,7 @@ warnings` green. No merge/ready without Charlie.
 | **1. Quota + subscription rules on dispatch (small)** — **built** | `Budget`/quota port and `SyntheticQuota` adapter (GET `/v2/quotas`, engine key 0600, tolerant documented-shape parser, cache/stale/unknown); deterministic rules module for `subscription` mode within configured engine; apply model override to the dispatch spawn (`--model`/agent model); `RouteRecord` on `Dispatch` (domain, DTO, API JSON); minimal `[route]` config (`enabled`, `mode`, subscription settings) and key reuse; tests with local HTTP fixture (no live key) for quota normalization, rules policy, failure → `LeaveToEngineDefault` with reason | `monkey-domain`, `monkey-app`, `monkey-fs`, `monkey-omp`, `monkeyd` | A dispatch in subscription mode chooses and records a subscription-aware model and reason; exhausted/unknown quota degrades safely; no secrets in logs/argv; dispatch route visible in API JSON |
 | **2. Session routing, config wire, preview** — **built** | Route on thread session (re)open with sticky previous route; per-turn `RouteRecord` on thread entries; `GET /config` route section; `POST /config/route/settings`; `POST /route/preview` typed request/response; Jev key storage endpoint/CLI if config declares it; refresh/quota view | `monkey-app`, `monkey-fs`, `monkeyd` (+ tests) | Preview explains rules decisions and shows candidates/budget; config saves/rejects like #88; reopened sessions stick to their model while eligible |
 | **3. Priced mode + snapshots** — **built** | Deterministic priced scorer; price table keyed `(model, engine kind)` with harness rows and config overrides; embed abilities + Synthetic prices snapshots with provenance tests; snapshot version on `/config` and `RouteRecord`; refresh script documented/committed | `monkey-app` (data module), `monkeyd`, `scripts/` | Priced mode picks lowest expected cost above ability floor, including harness-discount rows; missing ability/price never invents values; provenance test passes |
-| **4. Engine-kind selection** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
+| **4. Engine-kind selection** — **built** | Engine registry keyed by `EngineKind` with independent probes; candidates across kinds with capability/context filtering; per-dispatch and new-session engine kind routing; document/handle resume constraints; stickiness within kind | `monkeyd` (`engine.rs`), `monkey-app`, engine adapters (route target in requests) | Router can choose among available engines; missing/logged-out kinds never chosen; `LeaveToEngineDefault` preserves current behavior |
 | **5. Jev backend** | `JevClient` adapter over `/v1/systemone` with pinned model, timeout, error mapping; typed question builder over rules shortlist (Choice + companion Noul); probability/confidence thresholds and degradation matrix; minimal opt-in state; `backend = "jev"` config/key handling; route record Jev metadata; tests against local HTTP fixture (success, low confidence, invalid JSON, 401/429/529, timeout) — never live network | `monkeyd` (`jev.rs`), `monkey-app`, `monkey-fs` | Jev answers refine valid candidates only; every failure/low-confidence path returns rules result with reason recorded; no fabricated Jev data; preview shows degradation |
 | **6. Window/Home reason display (separate Frontend handoff)** | Read `route` from dispatch/thread/config/preview; show “why this model” in dispatch detail/Home and route settings controls if Frontend picks it up | `crates/monkey` (window owner, not this slice) | No product rule in the window; renders daemon-provided route fields |
 
@@ -1191,6 +1191,40 @@ dispatch ignore quota and make no HTTP request. `GET /config` reports
 `abilities_version` and `prices_version`. `scripts/refresh-abilities.py` is the
 offline manual refresh tool (`abilities`, `prices`, `check`) and makes no
 network calls. Engine-kind selection and Jev remain for later slices.
+
+Slice 4 status (2026-12-18): engine-kind selection is built in
+`monkey-app` (`route.rs`, `use_cases.rs`), `monkeyd` (`engine.rs`,
+`dispatch.rs`, `server.rs`, `config.rs`, `onboarding.rs`), `monkey-domain` and
+`monkey-fs`. A `[[route.models]]` row accepts an optional `engine_kind`; an
+untagged row belongs to the configured engine kind and a tagged row can only be
+used on that kind. `build_engines` spreads the policy's models over
+`EngineKind::ALL`; a kind with no configured models is not a candidate. The
+daemon's `EngineRegistry` probes every kind independently through the existing
+probe machinery (binary presence, sign-in, omp version pin) with a 60 s cache;
+a missing, logged-out, incompatible or unchecked kind is never a candidate.
+Capability filtering checks the work-class baseline (`tool_events` for a
+dispatch, `persistent_session` or `tool_events` for a turn) plus `WorkNeeds`
+(`host_tools`, `subagents`, `worktree_fan_out`), and context fit is checked per
+model. Subscription and priced scorers compare eligible candidates across kinds
+deterministically (`EngineKind::ALL` order then model id); stickiness compares
+both engine kind and model. Dispatches and new (empty) thread sessions may
+choose any eligible kind; an existing thread is locked to its recorded engine
+kind (or the configured kind when legacy entries carry none), and the chosen
+kind rides on `SessionRequest` and `RouteRecord.engine` (domain, DTO and
+`/dispatches` / thread-entry JSON). The daemon passes the kind to `Binding`,
+which lazily starts a non-configured kind through the same `start_section`
+switch the engine picker uses (`start_kind`) and delegates dispatch spawns to
+that kind's dispatcher; the model override reaches the adapter as before.
+`/route/preview` reports the chosen `engine`, every `kind_candidates` entry
+with status/eligibility/notes, and `engine_kind` on each model candidate. A
+decision with no eligible candidate, no models, unknown/exhausted quota or an
+unavailable backend stays `LeaveToEngineDefault` (`engine: null`, `model:
+null`) and keeps today's configured behaviour; an existing thread's session
+still reopens on its prior kind. `[route] enabled = false` remains the default
+and kind selection is inactive while routing is disabled. Resume constraint:
+engine-native history (omp session id, Claude `--resume`, Codex thread id, Grok
+session id) is bound to the kind that created it, so a parked thread never
+switches kind; only new threads and dispatches can. Jev remains slice 5.
 ---
 
 ## 5. Out of scope for v1

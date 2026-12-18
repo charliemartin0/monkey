@@ -32,6 +32,7 @@ impl RouteBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRecord {
     model: Option<String>,
+    engine: Option<String>,
     reason: String,
     backend: RouteBackend,
     degraded: Option<String>,
@@ -65,12 +66,23 @@ impl RouteRecord {
             .filter(|value| !value.is_empty());
         Ok(RouteRecord {
             model,
+            engine: None,
             reason,
             backend,
             degraded,
             abilities_version: None,
             prices_version: None,
         })
+    }
+
+    /// Records the engine kind the chosen model runs on; absent or blank leaves
+    /// the configured engine kind in place.
+    pub fn with_engine(mut self, engine: impl Into<String>) -> RouteRecord {
+        let engine = engine.into().trim().to_string();
+        if !engine.is_empty() {
+            self.engine = Some(engine);
+        }
+        self
     }
 
     /// Records which embedded ability and price snapshots the decision used.
@@ -92,6 +104,10 @@ impl RouteRecord {
 
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    pub fn engine(&self) -> Option<&str> {
+        self.engine.as_deref()
     }
 
     pub fn reason(&self) -> &str {
@@ -131,6 +147,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(record.model(), Some("synthetic/strong"));
+        assert_eq!(record.engine(), None);
+        let with_engine = record.clone().with_engine(" claude-code ");
+        assert_eq!(with_engine.engine(), Some("claude-code"));
+        assert_eq!(record.clone().with_engine("  ").engine(), None);
         assert_eq!(record.reason(), "prefer_subscription");
         assert_eq!(record.backend().as_str(), "rules");
         assert_eq!(record.degraded(), None);

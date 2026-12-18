@@ -23,10 +23,11 @@ pub use data::{
 };
 pub use route::{
     Budget, BudgetError, CandidateAssessment, DEFAULT_DISPATCH_ABILITY_FLOOR, DEFAULT_RESERVE_PCT,
-    DEFAULT_SPEND_DOWN_HOURS, DEFAULT_TURN_ABILITY_FLOOR, ModelCandidate, QuotaProvider,
-    RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, RulesEvaluation, RulesRouter,
-    WorkClass, assess_candidates, assess_priced_candidates, effective_ability_floor,
-    evaluate_rules, expected_cost_usd, route_by_rules,
+    DEFAULT_SPEND_DOWN_HOURS, DEFAULT_TURN_ABILITY_FLOOR, EngineAssessment, EngineCandidate,
+    ModelCandidate, QuotaProvider, RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router,
+    RulesEvaluation, RulesRouter, WorkClass, WorkNeeds, assess_candidates, assess_engines,
+    assess_priced_candidates, build_engines, effective_ability_floor, evaluate_rules,
+    expected_cost_usd, route_by_rules,
 };
 pub use ports::{
     AskDraft, AskKind, BotRules, CatchUp, ChangedPath, CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead,

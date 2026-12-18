@@ -39,6 +39,7 @@ fn request<'a>(bot: &'a Bot, thread: &'a Thread, prompt: &'a Prompt) -> SessionR
         thread,
         prompt,
         model: None,
+        engine: None,
     }
 }
 
