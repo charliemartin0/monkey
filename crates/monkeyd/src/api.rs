@@ -2157,10 +2157,10 @@ impl<'a> IssueView<'a> {
 
     fn linked_dispatches(&self, project: &str, issue: &Issue) -> Vec<monkey_domain::Dispatch> {
         let mut out: Vec<monkey_domain::Dispatch> = Vec::new();
-        if let Some(explicit) = issue.dispatch() {
-            if let Some(found) = self.dispatches.iter().find(|dispatch| dispatch.id() == explicit) {
-                out.push(found.clone());
-            }
+        if let Some(explicit) = issue.dispatch()
+            && let Some(found) = self.dispatches.iter().find(|dispatch| dispatch.id() == explicit)
+        {
+            out.push(found.clone());
         }
         let mut tied: Vec<&monkey_domain::Dispatch> = self
             .dispatches
@@ -2280,25 +2280,22 @@ impl<'a> IssueView<'a> {
             ids.push(thread.clone());
         }
         for dispatch in dispatches {
-            if let Some(thread) = dispatch.thread() {
-                if !ids.contains(thread) {
-                    ids.push(thread.clone());
-                }
+            if let Some(thread) = dispatch.thread()
+                && !ids.contains(thread)
+            {
+                ids.push(thread.clone());
             }
         }
         for comment in issue.comments() {
-            if let Some(dispatch_id) = comment.dispatch() {
-                if let Some(dispatch) = self
+            if let Some(dispatch_id) = comment.dispatch()
+                && let Some(dispatch) = self
                     .dispatches
                     .iter()
                     .find(|dispatch| dispatch.id() == dispatch_id)
-                {
-                    if let Some(thread) = dispatch.thread() {
-                        if !ids.contains(thread) {
-                            ids.push(thread.clone());
-                        }
-                    }
-                }
+                && let Some(thread) = dispatch.thread()
+                && !ids.contains(thread)
+            {
+                ids.push(thread.clone());
             }
         }
         ids.iter().map(|id| self.thread_chip(id)).collect()
