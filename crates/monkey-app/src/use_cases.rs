@@ -2656,7 +2656,7 @@ pub fn answer_child_question(
                 let asked = turn
                     .asks
                     .iter()
-                    .map(|ask| ask_question_text(ask))
+                    .map(ask_question_text)
                     .collect::<Vec<_>>()
                     .join("\n");
                 let reason = format!("the parent asked a question back: {asked}");
