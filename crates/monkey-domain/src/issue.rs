@@ -58,6 +58,50 @@ impl IssueStatus {
     }
 }
 
+/// How urgent an issue is. Unset is not a level: an issue without one reads
+/// `priority: null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuePriority {
+    Urgent,
+    High,
+    Medium,
+    Low,
+}
+
+impl IssuePriority {
+    /// The word the wire and the store write.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssuePriority::Urgent => "urgent",
+            IssuePriority::High => "high",
+            IssuePriority::Medium => "medium",
+            IssuePriority::Low => "low",
+        }
+    }
+
+    /// The word a person reads.
+    pub fn label(self) -> &'static str {
+        match self {
+            IssuePriority::Urgent => "Urgent",
+            IssuePriority::High => "High",
+            IssuePriority::Medium => "Medium",
+            IssuePriority::Low => "Low",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<IssuePriority, DomainError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "urgent" => Ok(IssuePriority::Urgent),
+            "high" => Ok(IssuePriority::High),
+            "medium" => Ok(IssuePriority::Medium),
+            "low" => Ok(IssuePriority::Low),
+            other => Err(DomainError::invalid(format!(
+                "{other:?} is not an issue priority: urgent, high, medium or low"
+            ))),
+        }
+    }
+}
+
 /// One comment a bot appended. There is no person comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueComment {
@@ -243,6 +287,13 @@ pub struct Issue {
     /// `external_ticket`. Nothing here calls Jira.
     external: Option<String>,
     pull_request: Option<String>,
+    /// How urgent the issue is. Absent on legacy files.
+    priority: Option<IssuePriority>,
+    labels: Vec<String>,
+    /// The dispatch linked at compose or edit time, when one was named.
+    dispatch: Option<Id>,
+    /// The thread linked at compose or edit time, when one was named.
+    thread: Option<Id>,
     /// When the issue moved to Done. Absent on legacy files and never set for
     /// an issue that did not complete.
     completed_at: Option<Timestamp>,
@@ -268,6 +319,10 @@ impl Issue {
             assignee: None,
             external: None,
             pull_request: None,
+            priority: None,
+            labels: Vec::new(),
+            dispatch: None,
+            thread: None,
             completed_at: None,
             comments: Vec::new(),
             notices: Vec::new(),
@@ -292,6 +347,10 @@ impl Issue {
             assignee: None,
             external: None,
             pull_request: None,
+            priority: None,
+            labels: Vec::new(),
+            dispatch: None,
+            thread: None,
             completed_at: None,
             comments: Vec::new(),
             notices: Vec::new(),
@@ -343,6 +402,28 @@ impl Issue {
     /// own draft lives on the dispatch, not here.
     pub fn pull_request(&self) -> Option<&str> {
         self.pull_request.as_deref()
+    }
+
+    /// How urgent the issue is, when set.
+    pub fn priority(&self) -> Option<IssuePriority> {
+        self.priority
+    }
+
+    /// The labels on the issue, in the order they were given, trimmed and
+    /// de-duplicated.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// The dispatch linked on the issue itself, separate from dispatches tied
+    /// to the issue through their own `issue` field.
+    pub fn dispatch(&self) -> Option<&Id> {
+        self.dispatch.as_ref()
+    }
+
+    /// The thread linked on the issue itself.
+    pub fn thread(&self) -> Option<&Id> {
+        self.thread.as_ref()
     }
 
     /// When the issue moved to Done. A legacy Done issue, loaded without the
@@ -402,6 +483,50 @@ impl Issue {
         self.assignee = Some(bot);
     }
 
+    /// Sets or clears the bot working the issue.
+    pub fn set_assignee(&mut self, bot: Option<Id>) {
+        self.assignee = bot;
+    }
+
+    /// Replaces the title; a blank one is refused and the old title stays.
+    pub fn set_title(&mut self, title: impl Into<String>) -> Result<(), DomainError> {
+        self.title = checked(title.into())?;
+        Ok(())
+    }
+
+    /// Replaces the description (the body on the wire).
+    pub fn set_description(&mut self, description: impl Into<String>) {
+        self.body = description.into();
+    }
+
+    /// Sets or clears the priority.
+    pub fn set_priority(&mut self, priority: Option<IssuePriority>) {
+        self.priority = priority;
+    }
+
+    /// Replaces the labels: trimmed, empty labels dropped, duplicates dropped,
+    /// order kept.
+    pub fn set_labels(&mut self, labels: impl IntoIterator<Item = impl Into<String>>) {
+        let mut clean: Vec<String> = Vec::new();
+        for label in labels {
+            let label = label.into().trim().to_string();
+            if !label.is_empty() && !clean.iter().any(|known| known == &label) {
+                clean.push(label);
+            }
+        }
+        self.labels = clean;
+    }
+
+    /// Sets or clears the dispatch linked directly on the issue.
+    pub fn set_dispatch(&mut self, dispatch: Option<Id>) {
+        self.dispatch = dispatch;
+    }
+
+    /// Sets or clears the thread linked directly on the issue.
+    pub fn set_thread(&mut self, thread: Option<Id>) {
+        self.thread = thread;
+    }
+
     /// Stores a ticket key. Empty clears it. This does not call anything.
     pub fn set_external_ticket(&mut self, ticket: Option<String>) {
         self.external = ticket
@@ -414,6 +539,11 @@ impl Issue {
     pub fn link_pull_request(&mut self, url: &str) -> Result<(), DomainError> {
         self.pull_request = Some(pull_url(url)?.url);
         Ok(())
+    }
+
+    /// Clears the linked pull request URL.
+    pub fn clear_pull_request(&mut self) {
+        self.pull_request = None;
     }
 
     /// Appends a bot comment. The same comment id cannot be appended twice.
@@ -594,5 +724,68 @@ mod tests {
         assert!(issue.noticed("check:build"));
         assert_eq!(issue.notices().len(), 1);
         assert_eq!(issue.notices()[0].ask(), &id("a1"));
+    }
+
+    #[test]
+    fn priority_labels_links_and_assignee_are_optional_and_clearable() {
+        let mut issue = Issue::new(id("i1"), id("c1"), "Draw", "body").unwrap();
+        assert!(issue.priority().is_none());
+        assert!(issue.labels().is_empty());
+        assert!(issue.dispatch().is_none());
+        assert!(issue.thread().is_none());
+
+        for priority in [
+            IssuePriority::Urgent,
+            IssuePriority::High,
+            IssuePriority::Medium,
+            IssuePriority::Low,
+        ] {
+            assert_eq!(IssuePriority::parse(priority.as_str()).unwrap(), priority);
+            assert!(!priority.label().is_empty());
+        }
+        assert!(IssuePriority::parse("urgent").is_ok());
+        assert_eq!(
+            IssuePriority::parse(" HIGH ").unwrap(),
+            IssuePriority::High
+        );
+        assert!(IssuePriority::parse("none").is_err());
+
+        issue.set_priority(Some(IssuePriority::High));
+        assert_eq!(issue.priority(), Some(IssuePriority::High));
+        issue.set_priority(None);
+        assert!(issue.priority().is_none());
+
+        issue.set_labels([" bug ", "ui", "bug", "", "  ", "ui"]);
+        assert_eq!(issue.labels(), ["bug", "ui"]);
+        issue.set_labels(Vec::<String>::new());
+        assert!(issue.labels().is_empty());
+
+        issue.set_dispatch(Some(id("d1")));
+        assert_eq!(issue.dispatch(), Some(&id("d1")));
+        issue.set_dispatch(None);
+        assert!(issue.dispatch().is_none());
+
+        issue.set_thread(Some(id("t1")));
+        assert_eq!(issue.thread(), Some(&id("t1")));
+        issue.set_thread(None);
+        assert!(issue.thread().is_none());
+
+        issue.assign(id("bot"));
+        assert_eq!(issue.assignee(), Some(&id("bot")));
+        issue.set_assignee(None);
+        assert!(issue.assignee().is_none());
+
+        issue.set_title("  Renamed  ").unwrap();
+        assert_eq!(issue.title(), "Renamed");
+        assert!(issue.set_title("   ").is_err());
+        assert_eq!(issue.title(), "Renamed");
+        issue.set_description("new body");
+        assert_eq!(issue.description(), "new body");
+
+        issue
+            .link_pull_request("https://github.com/acme/demo/pull/3")
+            .unwrap();
+        issue.clear_pull_request();
+        assert!(issue.pull_request().is_none());
     }
 }

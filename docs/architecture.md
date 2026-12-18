@@ -109,7 +109,7 @@ The rule is layering, not preference:
   marks ready or approves. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
-  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 42 typed tools
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 43 typed tools
   that sends one request per tool to the same socket the CLI uses; it opens no
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
@@ -395,11 +395,15 @@ the daemon is asked. Daemon failures return `isError: true` with
 `daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
 socket and the command to start it.
 
-The 42 tools are grouped by noun:
+The 43 tools are grouped by noun:
 
 - **projects (3):** `projects_list`, `projects_create`, `projects_get`.
-- **issues (7):** `issues_file`, `issues_list`, `issues_get`,
+- **issues (8):** `issues_file`, `issues_update`, `issues_list`, `issues_get`,
   `issues_set_status`, `issues_assign`, `issues_link_pull`, `issues_comment`.
+  Issues carry optional `priority`, `labels` and explicit PR/dispatch/thread
+  links, and their payloads expose linked `pulls`, `dispatches` and `threads`
+  chips; `GET /issues` and the `/issues/:project/:issue` family address issues
+  across projects while `/projects/:id/issues` stays as an alias.
 - **bots (8):** `bots_list`, `bots_get`, `bots_rules`, `bots_threads`,
   `bots_threads_start`, `bots_thread_get`, `bots_thread_live`, `bots_say`.
 - **dispatches (9):** `dispatches_file`, `dispatches_get`, `dispatches_list`,

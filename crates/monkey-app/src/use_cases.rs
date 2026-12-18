@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
-    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssueStatus, Part,
+    DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssuePriority,
+    IssueStatus, Part,
     Plan, Project, Proposal, ProposalState, Role, RouteBackend, RouteRecord, Routine, SessionId,
     Thread, Timestamp,
 };
@@ -1543,8 +1544,85 @@ pub fn issues(store: &dyn ProjectStore, project: &str) -> Result<Vec<Issue>, Use
     Ok(store.issues(&Id::parse(project)?)?)
 }
 
+/// Every issue across every project, oldest first, each with the project that
+/// holds it.
+pub fn all_issues(store: &dyn ProjectStore) -> Result<Vec<(Id, Issue)>, UseCaseError> {
+    let mut out = Vec::new();
+    for project in store.projects()? {
+        for issue in store.issues(project.id())? {
+            out.push((project.id().clone(), issue));
+        }
+    }
+    out.sort_by(|(left_project, left), (right_project, right)| {
+        left.id()
+            .cmp(right.id())
+            .then_with(|| left_project.cmp(right_project))
+    });
+    Ok(out)
+}
+
+/// Every issue filed by one bot, across every project, oldest first.
+pub fn issues_for_bot(
+    store: &dyn ProjectStore,
+    bot: &str,
+) -> Result<Vec<(Id, Issue)>, UseCaseError> {
+    let bot = Id::parse(bot)?;
+    Ok(all_issues(store)?
+        .into_iter()
+        .filter(|(_, issue)| issue.captain() == &bot)
+        .collect())
+}
+
 pub fn issue(store: &dyn ProjectStore, project: &str, issue: &str) -> Result<Issue, UseCaseError> {
     Ok(store.issue(&Id::parse(project)?, &Id::parse(issue)?)?)
+}
+
+/// Everything a create can carry besides its project and filing bot.
+#[derive(Debug, Clone)]
+pub struct NewIssue {
+    pub title: String,
+    pub description: String,
+    pub status: IssueStatus,
+    pub external_ticket: Option<String>,
+    pub priority: Option<IssuePriority>,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub pull_request: Option<String>,
+    pub dispatch: Option<String>,
+    pub thread: Option<String>,
+}
+
+impl NewIssue {
+    pub fn new(title: impl Into<String>, description: impl Into<String>) -> NewIssue {
+        NewIssue {
+            title: title.into(),
+            description: description.into(),
+            status: IssueStatus::Todo,
+            external_ticket: None,
+            priority: None,
+            labels: Vec::new(),
+            assignee: None,
+            pull_request: None,
+            dispatch: None,
+            thread: None,
+        }
+    }
+}
+
+/// A partial edit. The outer `None` means "leave this alone"; `Some(None)`
+/// clears a nullable field.
+#[derive(Debug, Clone, Default)]
+pub struct IssueChanges {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<IssueStatus>,
+    pub external_ticket: Option<Option<String>>,
+    pub priority: Option<Option<IssuePriority>>,
+    pub labels: Option<Vec<String>>,
+    pub assignee: Option<Option<String>>,
+    pub pull_request: Option<Option<String>>,
+    pub dispatch: Option<Option<String>>,
+    pub thread: Option<Option<String>>,
 }
 
 /// An issue is filed by a bot that may act in the project, and starts in Todo.
@@ -1570,6 +1648,21 @@ pub fn file_issue(
     description: &str,
     status: IssueStatus,
 ) -> Result<Issue, UseCaseError> {
+    let mut new = NewIssue::new(title, description);
+    new.status = status;
+    file_issue_with(store, clock, project, bot, new)
+}
+
+/// Files an issue with every field the domain can carry. The bot that files it
+/// must be allowed in the project; every link is resolved before anything is
+/// stored, so a bad link leaves no issue behind.
+pub fn file_issue_with(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &str,
+    bot: &str,
+    new: NewIssue,
+) -> Result<Issue, UseCaseError> {
     let project_id = Id::parse(project)?;
     let bot_id = Id::parse(bot)?;
     let stored = store.project(&project_id)?;
@@ -1581,10 +1674,144 @@ pub fn file_issue(
         }
         .into());
     }
-    let mut issue = Issue::new(new_id(clock)?, bot_id, title, description)?;
-    issue.set_status(status, clock.now());
+    let mut issue = Issue::new(new_id(clock)?, bot_id, &new.title, &new.description)?;
+    issue.set_status(new.status, clock.now());
+    issue.set_external_ticket(new.external_ticket);
+    issue.set_priority(new.priority);
+    issue.set_labels(new.labels);
+    if let Some(assignee) = nonempty(new.assignee.as_deref()) {
+        let assignee = may_act_in(store, &stored, assignee)?;
+        issue.set_assignee(Some(assignee));
+    }
+    if let Some(url) = nonempty(new.pull_request.as_deref()) {
+        issue.link_pull_request(url)?;
+    }
+    if let Some(dispatch) = nonempty(new.dispatch.as_deref()) {
+        let dispatch = linked_dispatch(store, &project_id, dispatch)?;
+        issue.set_dispatch(Some(dispatch));
+    }
+    if let Some(thread) = nonempty(new.thread.as_deref()) {
+        let thread = linked_thread(store, thread)?;
+        issue.set_thread(Some(thread));
+    }
     store.save_issue(&project_id, &issue)?;
     Ok(issue)
+}
+
+/// Edits an issue in place. Only the named fields change; validation happens
+/// before the single save, so a refused edit changes nothing.
+pub fn update_issue(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    project: &str,
+    issue: &str,
+    changes: &IssueChanges,
+) -> Result<Issue, UseCaseError> {
+    let project_id = Id::parse(project)?;
+    let stored = store.project(&project_id)?;
+    let mut found = store.issue(&project_id, &Id::parse(issue)?)?;
+    if let Some(title) = &changes.title {
+        found.set_title(title)?;
+    }
+    if let Some(description) = &changes.description {
+        found.set_description(description);
+    }
+    if let Some(status) = changes.status {
+        found.set_status(status, clock.now());
+    }
+    if let Some(ticket) = &changes.external_ticket {
+        found.set_external_ticket(ticket.clone());
+    }
+    if let Some(priority) = changes.priority {
+        found.set_priority(priority);
+    }
+    if let Some(labels) = &changes.labels {
+        found.set_labels(labels.clone());
+    }
+    if let Some(assignee) = &changes.assignee {
+        match nonempty(assignee.as_deref()) {
+            Some(bot) => {
+                let bot = may_act_in(store, &stored, bot)?;
+                found.set_assignee(Some(bot));
+            }
+            None => found.set_assignee(None),
+        }
+    }
+    if let Some(pull) = &changes.pull_request {
+        match nonempty(pull.as_deref()) {
+            Some(url) => found.link_pull_request(url)?,
+            None => found.clear_pull_request(),
+        }
+    }
+    if let Some(dispatch) = &changes.dispatch {
+        match nonempty(dispatch.as_deref()) {
+            Some(id) => {
+                let id = linked_dispatch(store, &project_id, id)?;
+                found.set_dispatch(Some(id));
+            }
+            None => found.set_dispatch(None),
+        }
+    }
+    if let Some(thread) = &changes.thread {
+        match nonempty(thread.as_deref()) {
+            Some(id) => {
+                let id = linked_thread(store, id)?;
+                found.set_thread(Some(id));
+            }
+            None => found.set_thread(None),
+        }
+    }
+    store.save_issue(&project_id, &found)?;
+    Ok(found)
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn may_act_in(
+    store: &dyn ProjectStore,
+    project: &Project,
+    bot: &str,
+) -> Result<Id, UseCaseError> {
+    let bot_id = Id::parse(bot)?;
+    let record = store.bot(&bot_id)?;
+    if !record.may_act_in(project) {
+        return Err(StoreError::NotFound {
+            kind: "bot",
+            id: bot_id.to_string(),
+        }
+        .into());
+    }
+    Ok(bot_id)
+}
+
+fn linked_dispatch(
+    store: &dyn ProjectStore,
+    project: &Id,
+    dispatch: &str,
+) -> Result<Id, UseCaseError> {
+    let id = Id::parse(dispatch)?;
+    let record = store.dispatch(&id)?;
+    if record.project() != Some(project) {
+        return Err(DomainError::Invalid(format!(
+            "dispatch {id} is not in project {project}"
+        ))
+        .into());
+    }
+    Ok(id)
+}
+
+fn linked_thread(store: &dyn ProjectStore, thread: &str) -> Result<Id, UseCaseError> {
+    let id = Id::parse(thread)?;
+    if !store.threads()?.iter().any(|named| named.thread == id) {
+        return Err(StoreError::NotFound {
+            kind: "thread",
+            id: id.to_string(),
+        }
+        .into());
+    }
+    Ok(id)
 }
 
 /// Files an issue from the root bot's own thread. A project bot's turn cannot
