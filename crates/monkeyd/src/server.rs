@@ -102,6 +102,8 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         Some(Arc::clone(&binding) as Arc<dyn monkey_app::Dispatcher>),
     ));
     dispatches.bind_live(Arc::clone(&live));
+    dispatches.bind_engines(Arc::new(crate::engine::EngineRegistry::new(state_root)));
+    binding.set_state(state_root);
     binding.set_dispatches(&dispatches);
     let github: Arc<dyn monkey_app::GitHub> = Arc::new(crate::github::GhCli::new());
     binding.set_github(Arc::clone(&github));

@@ -20,13 +20,16 @@ use monkey_app::ports::{
     DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, EngineEvent,
     Session, SessionRequest,
 };
-use monkey_app::{Budget, BudgetError, Clock, ProjectStore, QuotaProvider, use_cases};
+use monkey_app::{
+    Budget, BudgetError, Clock, EngineKind, EngineStatus, ProjectStore, QuotaProvider, use_cases,
+};
 use monkey_domain::{DispatchResult, Timestamp};
 use monkey_fs::FsStore;
 use monkeyd::Dispatches;
 use monkeyd::SystemClock;
 use monkeyd::api::Api;
 use monkeyd::http::Request;
+use monkeyd::engine::{EngineRegistry, Probe};
 use monkeyd::quota::{SyntheticQuota, parse_budget};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -265,6 +268,7 @@ impl Engine for QuietEngine {
 
 struct CapturedDispatch {
     model: Option<String>,
+    engine: Option<String>,
 }
 
 struct ImmediateRun {
@@ -309,6 +313,11 @@ impl Dispatcher for RecordingDispatcher {
     fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
         self.captured.lock().unwrap().push(CapturedDispatch {
             model: request.model_override().map(str::to_string),
+            engine: request
+                .dispatch
+                .route()
+                .and_then(|route| route.engine())
+                .map(str::to_string),
         });
         Ok(Arc::new(ImmediateRun {
             finished: AtomicBool::new(false),
@@ -1042,6 +1051,7 @@ impl Session for ReplySession {
 
 struct CapturingEngine {
     models: Mutex<Vec<Option<String>>>,
+    engines: Mutex<Vec<Option<EngineKind>>>,
 }
 
 impl Engine for CapturingEngine {
@@ -1050,6 +1060,7 @@ impl Engine for CapturingEngine {
             .lock()
             .unwrap()
             .push(request.model.map(str::to_string));
+        self.engines.lock().unwrap().push(request.engine);
         Ok(Arc::new(ReplySession {
             events: Mutex::new(Vec::new()),
         }))
@@ -1079,6 +1090,7 @@ fn turn_fixture(tmp: &TempDir, quota_url: &str, enabled: bool) -> TurnFixture {
     dispatches.bind_live(Arc::clone(&live));
     let engine = Arc::new(CapturingEngine {
         models: Mutex::new(Vec::new()),
+        engines: Mutex::new(Vec::new()),
     });
     let api = Arc::new(Api {
         store,
@@ -1960,4 +1972,324 @@ fn config_route_settings_saves_priced_overrides_and_ability_floor() {
     daemon.stop();
 }
 
+const CROSS_KIND_MODELS: &str = r#"[[route.models]]
+model = "synthetic/cheap-model"
+strength = 1.0
+burn = 0.5
+subscription_eligible = true
+context_tokens = 512000
+
+[[route.models]]
+engine_kind = "claude-code"
+model = "claude/strong-model"
+strength = 10.0
+burn = 1.0
+subscription_eligible = true
+context_tokens = 512000"#;
+
+const SWAP_KIND_MODELS: &str = r#"[[route.models]]
+model = "synthetic/strong-model"
+strength = 20.0
+burn = 0.5
+subscription_eligible = true
+context_tokens = 512000
+
+[[route.models]]
+engine_kind = "claude-code"
+model = "claude/weaker-model"
+strength = 5.0
+burn = 1.0
+subscription_eligible = true
+context_tokens = 512000"#;
+
+fn fake_registry(state: &Path, claude: EngineStatus, codex: EngineStatus) -> Arc<EngineRegistry> {
+    let statuses = [
+        (EngineKind::Omp, EngineStatus::Ok),
+        (EngineKind::ClaudeCode, claude),
+        (EngineKind::Codex, codex),
+        (EngineKind::GrokBuild, EngineStatus::Ok),
+    ];
+    Arc::new(EngineRegistry::with_probe(
+        state,
+        Duration::ZERO,
+        move |kind| {
+            let status = statuses
+                .iter()
+                .find(|(probed, _)| *probed == kind)
+                .map(|(_, status)| *status)
+                .unwrap_or(EngineStatus::Unchecked);
+            Probe {
+                status,
+                version: None,
+                detail: None,
+            }
+        },
+    ))
+}
+
+#[test]
+fn dispatch_routes_to_an_eligible_cross_kind_engine_and_model() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    server.set_response(200, &documented(20));
+    let state = tmp.path().join("state");
+    write_config_with_models(&state, server.url(), true, CROSS_KIND_MODELS);
+    let fixture = fixture_at(&tmp, state);
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::Ok, EngineStatus::Ok));
+
+    let filed = post_dispatch(&fixture);
+    let done = wait_terminal(&fixture.api, filed["id"].as_str().unwrap());
+    assert_eq!(done["route"]["engine"], "claude-code", "{done}");
+    assert_eq!(done["route"]["model"], "claude/strong-model", "{done}");
+    assert!(
+        done["route"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("prefer_subscription"),
+        "{done}"
+    );
+    let captured = fixture.dispatcher.captured.lock().unwrap();
+    assert_eq!(captured[0].engine.as_deref(), Some("claude-code"));
+    assert_eq!(captured[0].model.as_deref(), Some("claude/strong-model"));
+}
+
+#[test]
+fn dispatch_never_chooses_a_missing_logged_out_or_modelless_kind() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    server.set_response(200, &documented(20));
+    let state = tmp.path().join("state");
+    write_config_with_models(&state, server.url(), true, CROSS_KIND_MODELS);
+    let fixture = fixture_at(&tmp, state);
+
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::MissingBinary, EngineStatus::Ok));
+    let filed = post_dispatch(&fixture);
+    let done = wait_terminal(&fixture.api, filed["id"].as_str().unwrap());
+    assert_eq!(done["route"]["engine"], "omp", "{done}");
+    assert_eq!(done["route"]["model"], "synthetic/cheap-model", "{done}");
+
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::LoggedOut, EngineStatus::Ok));
+    let filed = post_dispatch(&fixture);
+    let done = wait_terminal(&fixture.api, filed["id"].as_str().unwrap());
+    assert_eq!(done["route"]["engine"], "omp", "{done}");
+    assert_eq!(done["route"]["model"], "synthetic/cheap-model", "{done}");
+
+    // No claude-code models configured: the kind is not a candidate even when
+    // its probe is ok.
+    write_config_with_models(&fixture.state, server.url(), true, ONLY_CHEAP_MODEL);
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::Ok, EngineStatus::Ok));
+    let filed = post_dispatch(&fixture);
+    let done = wait_terminal(&fixture.api, filed["id"].as_str().unwrap());
+    assert_eq!(done["route"]["engine"], "omp", "{done}");
+    assert_eq!(done["route"]["model"], "synthetic/cheap-model", "{done}");
+
+    // No candidate clears the bar: LeaveToEngineDefault records no kind or model.
+    write_config_with_models(&fixture.state, server.url(), true, CROSS_KIND_MODELS);
+    server.set_response(200, &documented(100));
+    let filed = post_dispatch(&fixture);
+    let done = wait_terminal(&fixture.api, filed["id"].as_str().unwrap());
+    assert_eq!(done["route"]["engine"], Value::Null, "{done}");
+    assert_eq!(done["route"]["model"], Value::Null, "{done}");
+    assert_eq!(done["route"]["degraded"], "quota_exhausted", "{done}");
+}
+
+#[test]
+fn new_session_routes_kind_and_an_existing_thread_never_switches_kind() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    server.set_response(200, &documented(20));
+    let fixture = turn_fixture(&tmp, server.url(), true);
+    write_config_with_models(&fixture.state, server.url(), true, CROSS_KIND_MODELS);
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::Ok, EngineStatus::Ok));
+
+    let first = post_message(&fixture, "hello there");
+    let answer = &first["entries"][1];
+    assert_eq!(answer["route"]["engine"], "claude-code", "{first}");
+    assert_eq!(answer["route"]["model"], "claude/strong-model", "{first}");
+    assert_eq!(
+        fixture.engine.engines.lock().unwrap()[0],
+        Some(EngineKind::ClaudeCode),
+        "a new session opens on the routed engine kind"
+    );
+    assert_eq!(
+        fixture.engine.models.lock().unwrap()[0].as_deref(),
+        Some("claude/strong-model")
+    );
+
+    // A fresh preview would now pick the stronger omp model, but the existing
+    // thread stays on claude-code because its session lives there.
+    write_config_with_models(&fixture.state, server.url(), true, SWAP_KIND_MODELS);
+    let (status, preview) = call(
+        &fixture.api,
+        "POST",
+        "/route/preview",
+        &json!({"work": "dispatch", "instruction": "fix tests"}).to_string(),
+    );
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["engine"], "omp", "{preview}");
+    assert_eq!(preview["model"], "synthetic/strong-model", "{preview}");
+
+    let second = post_message(&fixture, "follow up");
+    let answer = &second["entries"][1];
+    assert_eq!(answer["route"]["engine"], "claude-code", "{second}");
+    assert_eq!(answer["route"]["model"], "claude/weaker-model", "{second}");
+    assert_eq!(
+        fixture.engine.engines.lock().unwrap()[1],
+        Some(EngineKind::ClaudeCode),
+        "an existing thread keeps its engine kind"
+    );
+
+    // Even when no claude-code candidate remains, the session keeps its kind
+    // and leaves only the model to the engine default.
+    write_config_with_models(&fixture.state, server.url(), true, STRONG_MODEL);
+    let third = post_message(&fixture, "one more");
+    let answer = &third["entries"][1];
+    assert_eq!(answer["route"]["engine"], Value::Null, "{third}");
+    assert_eq!(answer["route"]["model"], Value::Null, "{third}");
+    assert_eq!(answer["route"]["degraded"], "no_eligible_candidate", "{third}");
+    assert_eq!(
+        fixture.engine.engines.lock().unwrap()[2],
+        Some(EngineKind::ClaudeCode),
+        "the existing thread's session stays on its kind"
+    );
+    assert_eq!(fixture.engine.models.lock().unwrap()[2], None);
+}
+
+#[test]
+fn route_preview_shows_kind_candidates_with_statuses_and_choice() {
+    let tmp = TempDir::new().unwrap();
+    let server = QuotaServer::start();
+    server.set_response(200, &documented(20));
+    let state = tmp.path().join("state");
+    write_config_with_models(&state, server.url(), true, CROSS_KIND_MODELS);
+    let fixture = fixture_at(&tmp, state);
+
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::LoggedOut, EngineStatus::Ok));
+    let (status, value) = call(
+        &fixture.api,
+        "POST",
+        "/route/preview",
+        &json!({
+            "work": "dispatch",
+            "instruction": "Fix the failing test",
+            "context_tokens": 18000
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["engine"], "omp", "{value}");
+    assert_eq!(value["model"], "synthetic/cheap-model", "{value}");
+    let kinds = value["kind_candidates"].as_array().unwrap();
+    assert_eq!(kinds.len(), 4);
+    let claude = kinds.iter().find(|kind| kind["kind"] == "claude-code").unwrap();
+    assert_eq!(claude["status"], "logged_out");
+    assert_eq!(claude["eligible"], false);
+    assert_eq!(claude["models"], 1);
+    assert!(
+        claude["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().starts_with("engine_unavailable: logged_out"))
+    );
+    let omp = kinds.iter().find(|kind| kind["kind"] == "omp").unwrap();
+    assert_eq!(omp["status"], "ok");
+    assert_eq!(omp["configured_default"], true);
+    assert_eq!(omp["eligible"], true);
+    assert!(
+        value["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate["engine_kind"].is_string())
+    );
+
+    fixture
+        .api
+        .dispatches
+        .bind_engines(fake_registry(&fixture.state, EngineStatus::Ok, EngineStatus::Ok));
+    let (status, value) = call(
+        &fixture.api,
+        "POST",
+        "/route/preview",
+        &json!({
+            "work": "dispatch",
+            "instruction": "Fix the failing test",
+            "context_tokens": 18000
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["engine"], "claude-code", "{value}");
+    assert_eq!(value["model"], "claude/strong-model", "{value}");
+    let claude = value["kind_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|kind| kind["kind"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude["status"], "ok");
+    assert_eq!(claude["eligible"], true);
+    let chosen: Vec<&Value> = value["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|candidate| candidate["chosen"] == true)
+        .collect();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0]["engine_kind"], "claude-code");
+
+    // Work that needs host tools skips the CLI kind by its declared capabilities.
+    let (status, needs) = call(
+        &fixture.api,
+        "POST",
+        "/route/preview",
+        &json!({
+            "work": "dispatch",
+            "instruction": "Fix the failing test",
+            "context_tokens": 18000,
+            "needs": ["host_tools"]
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 200, "{needs}");
+    assert_eq!(needs["engine"], "omp", "{needs}");
+    assert_eq!(needs["model"], "synthetic/cheap-model", "{needs}");
+    assert_eq!(needs["needs"]["host_tools"], true);
+    let claude = needs["kind_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|kind| kind["kind"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude["eligible"], false, "{needs}");
+    assert!(
+        claude["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("host_tools")),
+        "{needs}"
+    );
+    println!("EVIDENCE kind preview = {value}");
+    println!("EVIDENCE needs preview = {needs}");
+}
 

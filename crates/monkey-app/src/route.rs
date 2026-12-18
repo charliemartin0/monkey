@@ -1,14 +1,14 @@
 //! Budget and model routing ports and the deterministic rules backend.
 //!
-//! Routing is opt-in and model-only: the rules choose a model string for the
-//! configured engine, or leave the engine default with a recorded reason. They
-//! never invent quota percentages, ability or price values; every input is
-//! either read from the quota provider or configured by the person.
+//! Routing is opt-in: the rules choose an engine kind and a model string among
+//! the configured candidates, or leave the engine default with a recorded
+//! reason. They never invent quota percentages, ability or price values; every
+//! input is either read from the quota provider or configured by the person.
 
 use monkey_domain::{DomainError, RouteBackend, RouteRecord, Timestamp};
 
 use crate::data::{AbilityTable, PriceOverride, PriceRow, PriceTable};
-use crate::ports::{EngineCapabilities, EngineKind};
+use crate::ports::{EngineCapabilities, EngineKind, EngineStatus};
 
 /// Default tail reserve: below this percentage remaining, a dispatch prefers the
 /// lowest-burn eligible model rather than draining the allowance.
@@ -140,6 +140,9 @@ impl RouteMode {
 /// burn numbers here; an absent model list produces no override.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelCandidate {
+    /// Which engine kind this model is routed on; `None` binds it to the
+    /// configured engine kind.
+    pub engine_kind: Option<EngineKind>,
     /// The model string the engine takes (for omp, `provider/model-id`).
     pub model: String,
     /// Higher means more capable; used to spend an allowance down on the
@@ -154,6 +157,65 @@ pub struct ModelCandidate {
     /// Optional user ability override for priced mode (Artificial Analysis
     /// index scale). When absent, only an embedded ability row counts.
     pub ability: Option<f64>,
+}
+
+/// One engine kind as the rules see it: its probed availability, declared
+/// capabilities and the models the person configured for that kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineCandidate {
+    pub kind: EngineKind,
+    pub status: EngineStatus,
+    pub capabilities: EngineCapabilities,
+    pub configured_default: bool,
+    pub default_model: Option<String>,
+    pub models: Vec<ModelCandidate>,
+}
+
+/// Extra capabilities some work needs beyond the baseline of every work class.
+/// Today's conversation turns and dispatches need none of these; a caller that
+/// knows its work needs host tools, subagents or worktree fan-out sets them so
+/// an engine kind without them is filtered out before scoring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkNeeds {
+    pub host_tools: bool,
+    pub subagents: bool,
+    pub worktree_fan_out: bool,
+}
+
+/// Spreads the route policy's configured models across the probed engine kinds,
+/// in deterministic [`EngineKind::ALL`] order. Untagged rows belong to the
+/// configured kind; a row tagged with an engine kind belongs to that kind only.
+/// Only a kind with at least one configured model can be a candidate.
+pub fn build_engines(
+    policy: &RoutePolicy,
+    configured: EngineKind,
+    status: impl Fn(EngineKind) -> EngineStatus,
+) -> Vec<EngineCandidate> {
+    EngineKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let configured_default = kind == configured;
+            let models = policy
+                .models
+                .iter()
+                .filter(|model| match model.engine_kind {
+                    Some(target) => target == kind,
+                    None => configured_default,
+                })
+                .cloned()
+                .collect();
+            EngineCandidate {
+                kind,
+                status: status(kind),
+                capabilities: EngineCapabilities::for_kind(kind),
+                configured_default,
+                default_model: configured_default
+                    .then(|| policy.default_model.clone())
+                    .flatten(),
+                models,
+            }
+        })
+        .collect()
 }
 
 /// The `[route]` section as the use cases consume it.
@@ -190,7 +252,8 @@ impl Default for RoutePolicy {
     }
 }
 
-/// Everything the rules need to choose a model for one piece of work.
+/// Everything the rules need to choose an engine kind and model for one piece
+/// of work.
 pub struct RouteRequest<'a> {
     pub work: WorkClass,
     /// A bounded excerpt of the instruction. Rules do not inspect it today, but
@@ -198,34 +261,38 @@ pub struct RouteRequest<'a> {
     pub instruction: &'a str,
     /// Estimated context size when known.
     pub context_tokens: Option<u32>,
-    pub capabilities: EngineCapabilities,
-    pub models: &'a [ModelCandidate],
+    /// Extra capability needs beyond the work class baseline.
+    pub needs: WorkNeeds,
+    /// Every engine kind with its probed status, capabilities and configured
+    /// models, in deterministic kind order.
+    pub engines: Vec<EngineCandidate>,
     pub budget: Option<&'a Budget>,
     /// Why reading the budget failed, when it did.
     pub budget_error: Option<&'a BudgetError>,
     pub reserve_pct: f32,
     pub spend_down_hours: f32,
     pub now: Timestamp,
-    pub default_model: Option<&'a str>,
     /// The thread's last recorded route on a session (re)open; None for a
     /// fresh decision such as a dispatch.
     pub previous: Option<&'a RouteRecord>,
     /// The active budget mode; priced mode ignores quota.
     pub mode: RouteMode,
-    /// The engine kind the candidates would run on; keys harness prices and abilities.
-    pub engine_kind: EngineKind,
     /// Effective price table (embedded snapshot plus user overrides).
     pub prices: &'a PriceTable,
     /// Embedded ability table.
     pub abilities: &'a AbilityTable,
     /// Ability floor override for priced mode; None uses the work-class default.
     pub ability_floor: Option<f64>,
+    /// When set, only this engine kind may be chosen: an existing thread is
+    /// bound to the engine kind its session and native resume history live on.
+    pub locked_engine: Option<EngineKind>,
 }
 
 /// One configured candidate as the rules saw it, with the notes explaining why
 /// it was eligible, ineligible or chosen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateAssessment {
+    pub engine_kind: EngineKind,
     pub model: String,
     pub strength: f64,
     pub burn: f64,
@@ -245,18 +312,34 @@ pub struct CandidateAssessment {
     pub price_source: Option<String>,
 }
 
+/// One engine kind as the rules assessed it for a preview: the probed status,
+/// whether it is the configured default, how many models it carries and why it
+/// can or cannot be chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineAssessment {
+    pub kind: EngineKind,
+    pub status: EngineStatus,
+    pub configured_default: bool,
+    pub models: usize,
+    pub eligible: bool,
+    pub notes: Vec<String>,
+}
+
 /// The rules decision together with the candidate list and per-candidate
 /// notes that explain it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RulesEvaluation {
     pub decision: RouteDecision,
     pub candidates: Vec<CandidateAssessment>,
+    pub engines: Vec<EngineAssessment>,
 }
 
-/// What routing decides for one request. `model: None` leaves the model to the
-/// engine's configured default; the reason always says why.
+/// What routing decides for one request. `engine: None` and `model: None` leave
+/// the configured engine kind and its default in place; the reason always says
+/// why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDecision {
+    pub engine: Option<EngineKind>,
     pub model: Option<String>,
     pub reason: String,
     pub backend: RouteBackend,
@@ -264,8 +347,13 @@ pub struct RouteDecision {
 }
 
 impl RouteDecision {
-    pub fn chosen(model: impl Into<String>, reason: impl Into<String>) -> RouteDecision {
+    pub fn chosen(
+        engine: EngineKind,
+        model: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> RouteDecision {
         RouteDecision {
+            engine: Some(engine),
             model: Some(model.into()),
             reason: reason.into(),
             backend: RouteBackend::Rules,
@@ -278,6 +366,7 @@ impl RouteDecision {
         degraded: impl Into<String>,
     ) -> RouteDecision {
         RouteDecision {
+            engine: None,
             model: None,
             reason: reason.into(),
             backend: RouteBackend::Rules,
@@ -286,7 +375,13 @@ impl RouteDecision {
     }
 
     pub fn into_record(self) -> Result<RouteRecord, DomainError> {
-        RouteRecord::new(self.model, self.reason, self.backend, self.degraded)
+        let engine = self.engine;
+        let record =
+            RouteRecord::new(self.model, self.reason, self.backend, self.degraded)?;
+        Ok(match engine {
+            Some(kind) => record.with_engine(kind.as_str()),
+            None => record,
+        })
     }
 }
 
@@ -322,7 +417,11 @@ pub fn route_by_rules(request: &RouteRequest<'_>) -> RouteDecision {
 /// Runs the rules and returns the decision with the candidate assessments that
 /// explain it. Pure and offline: the only inputs are the request fields.
 pub fn evaluate_rules(request: &RouteRequest<'_>) -> RulesEvaluation {
-    match request.mode {
+    let RulesEvaluation {
+        decision,
+        candidates,
+        mut engines,
+    } = match request.mode {
         RouteMode::Subscription => evaluate_subscription(request),
         RouteMode::Priced => evaluate_priced(request),
         RouteMode::Unsupported => RulesEvaluation {
@@ -331,35 +430,164 @@ pub fn evaluate_rules(request: &RouteRequest<'_>) -> RulesEvaluation {
                 "mode_unavailable",
             ),
             candidates: assess_subscription_candidates(request),
+            engines: assess_engines(request),
         },
+    };
+    fit_engine_assessments(&mut engines, &candidates);
+    RulesEvaluation {
+        decision,
+        candidates,
+        engines,
     }
 }
 
-fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
-    let mut candidates = assess_subscription_candidates(request);
-    if !capable(request) {
-        return RulesEvaluation {
-            decision: RouteDecision::leave_default(
-                "no_eligible_candidate: the engine lacks the capability this work needs",
-                "no_eligible_candidate",
-            ),
-            candidates,
-        };
-    }
-
-    let eligible: Vec<&ModelCandidate> = request
-        .models
+fn engine_rank(kind: EngineKind) -> usize {
+    EngineKind::ALL
         .iter()
-        .zip(candidates.iter())
-        .filter_map(|(candidate, row)| row.eligible.then_some(candidate))
-        .collect();
-    if eligible.is_empty() {
+        .position(|candidate| *candidate == kind)
+        .unwrap_or(usize::MAX)
+}
+
+fn capability_gap(engine: &EngineCandidate, request: &RouteRequest<'_>) -> Option<&'static str> {
+    let caps = engine.capabilities;
+    match request.work {
+        WorkClass::Dispatch if !caps.tool_events => return Some("tool_events"),
+        WorkClass::ConversationTurn if !(caps.persistent_session || caps.tool_events) => {
+            return Some("persistent_session or tool_events");
+        }
+        _ => {}
+    }
+    if request.needs.host_tools && !caps.host_tools {
+        return Some("host_tools");
+    }
+    if request.needs.subagents && !caps.subagents {
+        return Some("subagents");
+    }
+    if request.needs.worktree_fan_out && !caps.worktree_fan_out {
+        return Some("worktree_fan_out");
+    }
+    None
+}
+
+fn engine_blockers(engine: &EngineCandidate, request: &RouteRequest<'_>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if engine.status != EngineStatus::Ok {
+        notes.push(format!(
+            "engine_unavailable: {} ({})",
+            engine.status.as_str(),
+            engine.kind.as_str()
+        ));
+    }
+    if let Some(locked) = request.locked_engine
+        && engine.kind != locked
+    {
+        notes.push(format!(
+            "engine_locked: existing thread is bound to {}",
+            locked.as_str()
+        ));
+    }
+    if let Some(missing) = capability_gap(engine, request) {
+        notes.push(format!(
+            "engine_lacks_capability: the engine lacks the capability this work needs ({missing})"
+        ));
+    }
+    notes
+}
+
+/// Assesses every engine kind without choosing one, so a preview can explain
+/// why a kind is or is not a candidate.
+pub fn assess_engines(request: &RouteRequest<'_>) -> Vec<EngineAssessment> {
+    request
+        .engines
+        .iter()
+        .map(|engine| {
+            let mut notes = engine_blockers(engine, request);
+            let mut eligible = notes.is_empty();
+            if engine.models.is_empty() {
+                eligible = false;
+                notes.push(
+                    "no_configured_models: no [[route.models]] entry targets this engine kind"
+                        .to_string(),
+                );
+            }
+            if eligible {
+                notes.push("eligible".to_string());
+            }
+            EngineAssessment {
+                kind: engine.kind,
+                status: engine.status,
+                configured_default: engine.configured_default,
+                models: engine.models.len(),
+                eligible,
+                notes,
+            }
+        })
+        .collect()
+}
+
+/// A kind the request cannot use (context too large, price or ability unknown,
+/// quote or capability missing) is not an eligible kind candidate even when
+/// its probe is ok and it carries configured models.
+pub(crate) fn fit_engine_assessments(
+    engines: &mut [EngineAssessment],
+    candidates: &[CandidateAssessment],
+) {
+    for engine in engines.iter_mut() {
+        if engine.eligible
+            && !candidates
+                .iter()
+                .any(|row| row.engine_kind == engine.kind && row.eligible)
+        {
+            engine.eligible = false;
+            engine.notes.push(
+                "no_eligible_model: no configured model on this engine fits the request"
+                    .to_string(),
+            );
+        }
+    }
+}
+
+fn configured_kind(request: &RouteRequest<'_>) -> Option<EngineKind> {
+    request
+        .engines
+        .iter()
+        .find(|engine| engine.configured_default)
+        .map(|engine| engine.kind)
+}
+
+fn previous_kind(request: &RouteRequest<'_>) -> Option<EngineKind> {
+    match request.previous.and_then(|previous| previous.engine()) {
+        Some(engine) => EngineKind::parse(engine),
+        None => configured_kind(request),
+    }
+}
+
+fn has_usable_engine(request: &RouteRequest<'_>) -> bool {
+    request.engines.iter().any(|engine| {
+        !engine.models.is_empty()
+            && engine.status == EngineStatus::Ok
+            && request.locked_engine.is_none_or(|locked| locked == engine.kind)
+            && capability_gap(engine, request).is_none()
+    })
+}
+
+fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
+    let engines = assess_engines(request);
+    let mut candidates = assess_subscription_candidates(request);
+    if !candidates.iter().any(|row| row.eligible) {
+        let reason = if !has_usable_engine(request)
+            && request.engines.iter().any(|engine| {
+                !engine.models.is_empty() && capability_gap(engine, request).is_some()
+            })
+        {
+            "no_eligible_candidate: the engine lacks the capability this work needs"
+        } else {
+            "no_eligible_candidate: no subscription-eligible model fits the engine and context"
+        };
         return RulesEvaluation {
-            decision: RouteDecision::leave_default(
-                "no_eligible_candidate: no subscription-eligible model fits the engine and context",
-                "no_eligible_candidate",
-            ),
+            decision: RouteDecision::leave_default(reason, "no_eligible_candidate"),
             candidates,
+            engines,
         };
     }
 
@@ -368,12 +596,17 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
         .and_then(|previous| previous.model())
         .map(str::trim)
         .filter(|model| !model.is_empty());
+    let sticky_kind = previous_kind(request);
 
-    let leave = |reason: String, degraded: &str, candidates: &mut Vec<CandidateAssessment>| {
+    let leave = |reason: String,
+                 degraded: &str,
+                 candidates: &mut Vec<CandidateAssessment>,
+                 engines: Vec<EngineAssessment>| {
         mark_not_chosen(candidates, degraded);
         RulesEvaluation {
             decision: RouteDecision::leave_default(reason, degraded),
             candidates: candidates.clone(),
+            engines,
         }
     };
 
@@ -382,6 +615,7 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
             format!("quota_unavailable: {error}; left to the engine default"),
             "quota_unavailable",
             &mut candidates,
+            engines,
         );
     }
     let Some(budget) = request.budget else {
@@ -389,6 +623,7 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
             "quota_unknown: no budget snapshot; left to the engine default".to_string(),
             "quota_unknown",
             &mut candidates,
+            engines,
         );
     };
     let Some(usage_pct) = budget.usage_pct.filter(|usage| usage.is_finite()) else {
@@ -397,6 +632,7 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
                 .to_string(),
             "quota_unknown",
             &mut candidates,
+            engines,
         );
     };
     let usage_pct = usage_pct.clamp(0.0, 100.0);
@@ -408,25 +644,29 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
             ),
             "quota_exhausted",
             &mut candidates,
+            engines,
         );
     }
 
     if let Some(previous) = previous_model
-        && let Some(index) = candidates
-            .iter()
-            .position(|row| row.eligible && row.model.trim() == previous)
+        && let Some(index) = candidates.iter().position(|row| {
+            row.eligible && row.model.trim() == previous && Some(row.engine_kind) == sticky_kind
+        })
     {
         let model = candidates[index].model.trim().to_string();
+        let kind = candidates[index].engine_kind;
         let decision = RouteDecision::chosen(
+            kind,
             model.clone(),
             format!(
                 "sticky_kept: kept previous model {model} while it remains eligible (usage {usage_pct:.1}%, remaining {remaining:.1}%)"
             ),
         );
-        mark_chosen(&mut candidates, &model, &decision.reason);
+        mark_chosen(&mut candidates, kind, &model, &decision.reason);
         return RulesEvaluation {
             decision,
             candidates,
+            engines,
         };
     }
 
@@ -436,10 +676,13 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
     } else {
         DEFAULT_RESERVE_PCT
     };
-    let (chosen_model, reason) = if remaining <= reserve {
+    let eligible: Vec<&CandidateAssessment> =
+        candidates.iter().filter(|row| row.eligible).collect();
+    let (chosen_model, chosen_kind, reason) = if remaining <= reserve {
         let chosen = cheapest(&eligible);
         (
             chosen.model.trim().to_string(),
+            chosen.engine_kind,
             format!(
                 "reserve_low_burn: remaining {remaining:.1}% is at or below the {reserve:.1}% reserve (usage {usage_pct:.1}%); chose the lowest-burn eligible model (burn {:.2})",
                 chosen.burn
@@ -456,9 +699,11 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
             renews_at.millis().saturating_sub(request.now.millis()) <= horizon_ms
         });
         let chosen = strongest(&eligible);
+        let kind = chosen.engine_kind;
         if near_renewal {
             (
                 chosen.model.trim().to_string(),
+                kind,
                 format!(
                     "spend_down_before_renewal: renewal is within {horizon_hours:.1}h; spend the remaining {remaining:.1}% allowance (usage {usage_pct:.1}%) on the strongest eligible model (burn {:.2})",
                     chosen.burn
@@ -467,6 +712,7 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
         } else {
             (
                 chosen.model.trim().to_string(),
+                kind,
                 format!(
                     "prefer_subscription: usage {usage_pct:.1}% leaves {remaining:.1}% above the {reserve:.1}% reserve; chose the strongest subscription-eligible model (burn {:.2})",
                     chosen.burn
@@ -480,11 +726,12 @@ fn evaluate_subscription(request: &RouteRequest<'_>) -> RulesEvaluation {
         ),
         None => reason,
     };
-    let decision = RouteDecision::chosen(chosen_model.clone(), reason);
-    mark_chosen(&mut candidates, &chosen_model, &decision.reason);
+    let decision = RouteDecision::chosen(chosen_kind, chosen_model.clone(), reason);
+    mark_chosen(&mut candidates, chosen_kind, &chosen_model, &decision.reason);
     RulesEvaluation {
         decision,
         candidates,
+        engines,
     }
 }
 
@@ -524,11 +771,10 @@ pub fn expected_cost_usd(row: &PriceRow, context_tokens: Option<u32>) -> f64 {
 }
 
 fn assess_subscription_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAssessment> {
-    let capable = capable(request);
-    request
-        .models
-        .iter()
-        .map(|candidate| {
+    let mut rows = Vec::new();
+    for engine in &request.engines {
+        let blockers = engine_blockers(engine, request);
+        for candidate in &engine.models {
             let model = candidate.model.trim();
             let mut eligible = true;
             let mut notes = Vec::new();
@@ -536,12 +782,9 @@ fn assess_subscription_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAs
                 eligible = false;
                 notes.push("invalid_model: model is empty".to_string());
             }
-            if !capable {
+            for blocker in &blockers {
                 eligible = false;
-                notes.push(
-                    "engine_lacks_capability: the engine lacks the capability this work needs"
-                        .to_string(),
-                );
+                notes.push(blocker.clone());
             }
             if !candidate.subscription_eligible {
                 eligible = false;
@@ -567,7 +810,7 @@ fn assess_subscription_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAs
                         ));
                     }
                     None => {
-                        if request.default_model.is_some_and(|default| default == model) {
+                        if engine.default_model.as_deref() == Some(model) {
                             notes.push(
                                 "context_limit_unknown: kept because it is the configured default"
                                     .to_string(),
@@ -586,7 +829,8 @@ fn assess_subscription_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAs
             if eligible {
                 notes.push("eligible".to_string());
             }
-            CandidateAssessment {
+            rows.push(CandidateAssessment {
+                engine_kind: engine.kind,
                 model: candidate.model.clone(),
                 strength: candidate.strength,
                 burn: candidate.burn,
@@ -603,20 +847,20 @@ fn assess_subscription_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAs
                 cached_input_usd_per_mtok: None,
                 output_usd_per_mtok: None,
                 price_source: None,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    rows
 }
 
 /// Assesses every configured candidate for priced mode: ability floor,
 /// effective (model, engine kind) price, context fit and expected cost.
 pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAssessment> {
-    let capable = capable(request);
     let floor = effective_ability_floor(request);
-    request
-        .models
-        .iter()
-        .map(|candidate| {
+    let mut rows = Vec::new();
+    for engine in &request.engines {
+        let blockers = engine_blockers(engine, request);
+        for candidate in &engine.models {
             let model = candidate.model.trim();
             let mut eligible = true;
             let mut notes = Vec::new();
@@ -624,12 +868,9 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                 eligible = false;
                 notes.push("invalid_model: model is empty".to_string());
             }
-            if !capable {
+            for blocker in &blockers {
                 eligible = false;
-                notes.push(
-                    "engine_lacks_capability: the engine lacks the capability this work needs"
-                        .to_string(),
-                );
+                notes.push(blocker.clone());
             }
             let mut ability = None;
             let mut ability_source = None;
@@ -647,7 +888,7 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                     );
                 }
             } else if !model.is_empty() {
-                match request.abilities.lookup(request.engine_kind, model) {
+                match request.abilities.lookup(engine.kind, model) {
                     Some(found) => {
                         ability = Some(found.ability);
                         wall_time_sec = found.wall_time_sec_per_task;
@@ -665,7 +906,7 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                 eligible = false;
                 notes.push(format!(
                     "ability_unknown: no ability snapshot row or override for {model} on engine {}; excluded",
-                    request.engine_kind.as_str()
+                    engine.kind.as_str()
                 ));
             } else if let Some(value) = ability
                 && value < floor
@@ -681,7 +922,7 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
             let mut output_rate = None;
             let mut price_source = None;
             if !model.is_empty() {
-                match request.prices.lookup(model, request.engine_kind) {
+                match request.prices.lookup(model, engine.kind) {
                     Some(found) => {
                         let row = found.row;
                         let rates_valid = row.rates.input.is_finite()
@@ -708,10 +949,7 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                                         ));
                                     }
                                     None => {
-                                        if request
-                                            .default_model
-                                            .is_some_and(|default| default == model)
-                                        {
+                                        if engine.default_model.as_deref() == Some(model) {
                                             notes.push(
                                                 "context_limit_unknown: kept because it is the configured default"
                                                     .to_string(),
@@ -746,7 +984,7 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                         eligible = false;
                         notes.push(format!(
                             "price_unknown: no price override or snapshot row for {model} on engine {} or base; excluded",
-                            request.engine_kind.as_str()
+                            engine.kind.as_str()
                         ));
                     }
                 }
@@ -754,7 +992,8 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
             if eligible {
                 notes.push("eligible".to_string());
             }
-            CandidateAssessment {
+            rows.push(CandidateAssessment {
+                engine_kind: engine.kind,
                 model: candidate.model.clone(),
                 strength: candidate.strength,
                 burn: candidate.burn,
@@ -771,29 +1010,37 @@ pub fn assess_priced_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAsse
                 cached_input_usd_per_mtok: cached_rate,
                 output_usd_per_mtok: output_rate,
                 price_source,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    rows
 }
 
 fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
+    let engines = assess_engines(request);
     let mut candidates = assess_priced_candidates(request);
-    if request.models.is_empty() {
+    if candidates.is_empty() {
         return RulesEvaluation {
             decision: RouteDecision::leave_default(
                 "priced_without_models: priced mode needs at least one configured model; left to the engine default",
                 "priced_without_models",
             ),
             candidates,
+            engines,
         };
     }
-    if !capable(request) {
+    let any_capable = request
+        .engines
+        .iter()
+        .any(|engine| !engine.models.is_empty() && capability_gap(engine, request).is_none());
+    if !any_capable {
         return RulesEvaluation {
             decision: RouteDecision::leave_default(
                 "no_eligible_candidate: the engine lacks the capability this work needs",
                 "no_eligible_candidate",
             ),
             candidates,
+            engines,
         };
     }
     let eligible: Vec<usize> = candidates
@@ -809,6 +1056,7 @@ fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
                 "no_priced_candidate",
             ),
             candidates,
+            engines,
         };
     }
     let previous_model = request
@@ -816,23 +1064,28 @@ fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
         .and_then(|previous| previous.model())
         .map(str::trim)
         .filter(|model| !model.is_empty());
+    let sticky_kind = previous_kind(request);
     if let Some(previous) = previous_model
-        && let Some(&index) = eligible
-            .iter()
-            .find(|&&index| candidates[index].model.trim() == previous)
+        && let Some(&index) = eligible.iter().find(|&&index| {
+            candidates[index].model.trim() == previous
+                && Some(candidates[index].engine_kind) == sticky_kind
+        })
     {
         let model = candidates[index].model.trim().to_string();
+        let kind = candidates[index].engine_kind;
         let cost = candidates[index].expected_cost_usd.unwrap_or(0.0);
         let decision = RouteDecision::chosen(
+            kind,
             model.clone(),
             format!(
                 "sticky_kept: kept previous model {model} while it remains eligible in priced mode (expected ${cost:.6})"
             ),
         );
-        mark_chosen(&mut candidates, &model, &decision.reason);
+        mark_chosen(&mut candidates, kind, &model, &decision.reason);
         return RulesEvaluation {
             decision,
             candidates,
+            engines,
         };
     }
     let reroute_from = previous_model.map(str::to_string);
@@ -842,6 +1095,7 @@ fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
         .expect("eligible priced candidates are non-empty");
     let chosen = &candidates[best];
     let model = chosen.model.trim().to_string();
+    let kind = chosen.engine_kind;
     let cost = chosen.expected_cost_usd.unwrap_or(f64::INFINITY);
     let ability = chosen.ability.unwrap_or(0.0);
     let floor = effective_ability_floor(request);
@@ -851,7 +1105,7 @@ fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
         chosen.input_usd_per_mtok.unwrap_or(0.0),
         chosen.cached_input_usd_per_mtok.unwrap_or(0.0),
         chosen.output_usd_per_mtok.unwrap_or(0.0),
-        request.engine_kind.as_str()
+        kind.as_str()
     );
     let reason = match reroute_from {
         Some(previous) => format!(
@@ -859,11 +1113,12 @@ fn evaluate_priced(request: &RouteRequest<'_>) -> RulesEvaluation {
         ),
         None => base,
     };
-    let decision = RouteDecision::chosen(model.clone(), reason);
-    mark_chosen(&mut candidates, &model, &decision.reason);
+    let decision = RouteDecision::chosen(kind, model.clone(), reason);
+    mark_chosen(&mut candidates, kind, &model, &decision.reason);
     RulesEvaluation {
         decision,
         candidates,
+        engines,
     }
 }
 
@@ -883,24 +1138,20 @@ fn compare_priced(a: &CandidateAssessment, b: &CandidateAssessment) -> std::cmp:
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         })
+        .then_with(|| engine_rank(a.engine_kind).cmp(&engine_rank(b.engine_kind)))
         .then_with(|| a.model.cmp(&b.model))
 }
 
-fn capable(request: &RouteRequest<'_>) -> bool {
-    match request.work {
-        WorkClass::Dispatch => request.capabilities.tool_events,
-        WorkClass::ConversationTurn => {
-            request.capabilities.persistent_session || request.capabilities.tool_events
-        }
-    }
-}
-
-fn mark_chosen(candidates: &mut [CandidateAssessment], model: &str, reason: &str) {
+fn mark_chosen(
+    candidates: &mut [CandidateAssessment],
+    engine_kind: EngineKind,
+    model: &str,
+    reason: &str,
+) {
     let code = reason.split(':').next().unwrap_or(reason).trim();
-    if let Some(index) = candidates
-        .iter()
-        .position(|row| row.eligible && row.model.trim() == model)
-    {
+    if let Some(index) = candidates.iter().position(|row| {
+        row.eligible && row.engine_kind == engine_kind && row.model.trim() == model
+    }) {
         candidates[index].chosen = true;
         candidates[index].notes.push(format!("chosen: {code}"));
     }
@@ -912,7 +1163,7 @@ fn mark_not_chosen(candidates: &mut [CandidateAssessment], degraded: &str) {
     }
 }
 
-fn cheapest<'a>(candidates: &[&'a ModelCandidate]) -> &'a ModelCandidate {
+fn cheapest<'a>(candidates: &[&'a CandidateAssessment]) -> &'a CandidateAssessment {
     candidates
         .iter()
         .copied()
@@ -920,12 +1171,13 @@ fn cheapest<'a>(candidates: &[&'a ModelCandidate]) -> &'a ModelCandidate {
             a.burn
                 .total_cmp(&b.burn)
                 .then_with(|| b.strength.total_cmp(&a.strength))
+                .then_with(|| engine_rank(a.engine_kind).cmp(&engine_rank(b.engine_kind)))
                 .then_with(|| a.model.cmp(&b.model))
         })
         .expect("eligible candidates are non-empty")
 }
 
-fn strongest<'a>(candidates: &[&'a ModelCandidate]) -> &'a ModelCandidate {
+fn strongest<'a>(candidates: &[&'a CandidateAssessment]) -> &'a CandidateAssessment {
     candidates
         .iter()
         .copied()
@@ -933,6 +1185,7 @@ fn strongest<'a>(candidates: &[&'a ModelCandidate]) -> &'a ModelCandidate {
             a.strength
                 .total_cmp(&b.strength)
                 .then_with(|| b.burn.total_cmp(&a.burn))
+                .then_with(|| engine_rank(b.engine_kind).cmp(&engine_rank(a.engine_kind)))
                 .then_with(|| b.model.cmp(&a.model))
         })
         .expect("eligible candidates are non-empty")
@@ -955,6 +1208,7 @@ mod tests {
     fn models() -> Vec<ModelCandidate> {
         vec![
             ModelCandidate {
+                engine_kind: None,
                 model: "synthetic/strong".to_string(),
                 strength: 10.0,
                 burn: 2.0,
@@ -963,6 +1217,7 @@ mod tests {
                 ability: None,
             },
             ModelCandidate {
+                engine_kind: None,
                 model: "synthetic/cheap".to_string(),
                 strength: 1.0,
                 burn: 0.5,
@@ -973,29 +1228,43 @@ mod tests {
         ]
     }
 
+    fn engine_ok(
+        kind: EngineKind,
+        models: &[ModelCandidate],
+        default_model: Option<&str>,
+    ) -> EngineCandidate {
+        EngineCandidate {
+            kind,
+            status: EngineStatus::Ok,
+            capabilities: EngineCapabilities::for_kind(kind),
+            configured_default: true,
+            default_model: default_model.map(str::to_string),
+            models: models.to_vec(),
+        }
+    }
+
     fn request<'a>(
         budget: Option<&'a Budget>,
-        models: &'a [ModelCandidate],
+        models: &[ModelCandidate],
     ) -> RouteRequest<'a> {
         let data = crate::data::snapshots();
         RouteRequest {
             work: WorkClass::Dispatch,
             instruction: "fix the test",
             context_tokens: Some(12_000),
-            capabilities: EngineCapabilities::for_kind(crate::ports::EngineKind::Omp),
-            models,
+            needs: WorkNeeds::default(),
+            engines: vec![engine_ok(EngineKind::Omp, models, Some("synthetic/cheap"))],
             budget,
             budget_error: None,
             reserve_pct: DEFAULT_RESERVE_PCT,
             spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
             now: Timestamp::from_millis(1_000_000),
-            default_model: Some("synthetic/cheap"),
             previous: None,
             mode: RouteMode::Subscription,
-            engine_kind: EngineKind::Omp,
             prices: &data.prices,
             abilities: &data.abilities,
             ability_floor: None,
+            locked_engine: None,
         }
     }
 
@@ -1084,7 +1353,7 @@ mod tests {
         let models = models();
         let quota = budget(20.0, None);
         let mut input = request(Some(&quota), &models);
-        input.capabilities = EngineCapabilities::default();
+        input.engines[0].capabilities = EngineCapabilities::default();
         let decision = route_by_rules(&input);
         assert_eq!(decision.model, None);
         assert_eq!(decision.degraded.as_deref(), Some("no_eligible_candidate"));
@@ -1199,6 +1468,7 @@ mod tests {
 
     fn priced_model(model: &str, ability: Option<f64>) -> ModelCandidate {
         ModelCandidate {
+            engine_kind: None,
             model: model.to_string(),
             strength: 1.0,
             burn: 1.0,
@@ -1228,30 +1498,31 @@ mod tests {
     }
 
     fn priced_request<'a>(
-        models: &'a [ModelCandidate],
+        models: &[ModelCandidate],
         prices: &'a PriceTable,
         abilities: &'a AbilityTable,
         engine_kind: EngineKind,
         context_tokens: Option<u32>,
     ) -> RouteRequest<'a> {
+        let mut engine = engine_ok(engine_kind, models, None);
+        engine.configured_default = true;
         RouteRequest {
             work: WorkClass::Dispatch,
             instruction: "fix the test",
             context_tokens,
-            capabilities: EngineCapabilities::for_kind(engine_kind),
-            models,
+            needs: WorkNeeds::default(),
+            engines: vec![engine],
             budget: None,
             budget_error: None,
             reserve_pct: DEFAULT_RESERVE_PCT,
             spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
             now: Timestamp::from_millis(1_000_000),
-            default_model: None,
             previous: None,
             mode: RouteMode::Priced,
-            engine_kind,
             prices,
             abilities,
             ability_floor: None,
+            locked_engine: None,
         }
     }
 
@@ -1551,5 +1822,439 @@ mod tests {
                 .any(|note| note.starts_with("context_unknown:"))
         );
         assert_eq!(evaluation.candidates[0].expected_cost_usd, Some(6.0));
+    }
+
+    fn model_on(kind: EngineKind, model: &str, strength: f64, burn: f64) -> ModelCandidate {
+        ModelCandidate {
+            engine_kind: Some(kind),
+            model: model.to_string(),
+            strength,
+            burn,
+            subscription_eligible: true,
+            context_tokens: Some(512_000),
+            ability: None,
+        }
+    }
+
+    fn multi_request<'a>(
+        engines: Vec<EngineCandidate>,
+        budget: Option<&'a Budget>,
+    ) -> RouteRequest<'a> {
+        let data = crate::data::snapshots();
+        RouteRequest {
+            work: WorkClass::Dispatch,
+            instruction: "fix the test",
+            context_tokens: Some(12_000),
+            needs: WorkNeeds::default(),
+            engines,
+            budget,
+            budget_error: None,
+            reserve_pct: DEFAULT_RESERVE_PCT,
+            spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
+            now: Timestamp::from_millis(1_000_000),
+            previous: None,
+            mode: RouteMode::Subscription,
+            prices: &data.prices,
+            abilities: &data.abilities,
+            ability_floor: None,
+            locked_engine: None,
+        }
+    }
+
+    fn cross_policy(models: Vec<ModelCandidate>) -> RoutePolicy {
+        RoutePolicy {
+            models,
+            default_model: Some("synthetic/cheap".to_string()),
+            ..RoutePolicy::default()
+        }
+    }
+
+    #[test]
+    fn cross_kind_candidates_require_ok_status_and_configured_models() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "synthetic/cheap".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(512_000),
+                ability: None,
+            },
+            model_on(EngineKind::ClaudeCode, "claude/strong", 10.0, 1.0),
+        ]);
+        let quota = budget(20.0, None);
+
+        let missing = build_engines(&policy, EngineKind::Omp, |kind| {
+            if kind == EngineKind::ClaudeCode {
+                EngineStatus::MissingBinary
+            } else {
+                EngineStatus::Ok
+            }
+        });
+        let evaluation = evaluate_rules(&multi_request(missing, Some(&quota)));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("synthetic/cheap"));
+        let claude = &evaluation.candidates[1];
+        assert_eq!(claude.engine_kind, EngineKind::ClaudeCode);
+        assert!(!claude.eligible);
+        assert!(claude.notes.iter().any(|note| note.starts_with("engine_unavailable: missing_binary")));
+        let claude_kind = evaluation
+            .engines
+            .iter()
+            .find(|engine| engine.kind == EngineKind::ClaudeCode)
+            .unwrap();
+        assert!(!claude_kind.eligible);
+        assert!(claude_kind.notes.iter().any(|note| note.starts_with("engine_unavailable:")));
+
+        let logged_out = build_engines(&policy, EngineKind::Omp, |kind| {
+            if kind == EngineKind::ClaudeCode {
+                EngineStatus::LoggedOut
+            } else {
+                EngineStatus::Ok
+            }
+        });
+        let evaluation = evaluate_rules(&multi_request(logged_out, Some(&quota)));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .any(|note| note.starts_with("engine_unavailable: logged_out"))
+        );
+
+        let ok = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let evaluation = evaluate_rules(&multi_request(ok, Some(&quota)));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("claude/strong"));
+        assert!(evaluation.candidates[1].chosen);
+
+        // A kind with no configured models is never a candidate, even when ready.
+        let no_claude_models = cross_policy(vec![ModelCandidate {
+            engine_kind: None,
+            model: "synthetic/cheap".to_string(),
+            strength: 1.0,
+            burn: 0.5,
+            subscription_eligible: true,
+            context_tokens: Some(512_000),
+            ability: None,
+        }]);
+        let engines = build_engines(&no_claude_models, EngineKind::Omp, |_| EngineStatus::Ok);
+        let evaluation = evaluate_rules(&multi_request(engines, Some(&quota)));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        let claude_kind = evaluation
+            .engines
+            .iter()
+            .find(|engine| engine.kind == EngineKind::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude_kind.models, 0);
+        assert!(!claude_kind.eligible);
+        assert!(
+            claude_kind
+                .notes
+                .iter()
+                .any(|note| note.starts_with("no_configured_models:"))
+        );
+    }
+
+    #[test]
+    fn work_needing_host_tools_or_subagents_skips_cli_engines() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "synthetic/cheap".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(512_000),
+                ability: None,
+            },
+            model_on(EngineKind::ClaudeCode, "claude/strong", 10.0, 1.0),
+        ]);
+        let quota = budget(20.0, None);
+
+        let engines = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let mut request = multi_request(engines.clone(), Some(&quota));
+        request.needs.host_tools = true;
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("synthetic/cheap"));
+        assert!(!evaluation.candidates[1].eligible);
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .any(|note| note.starts_with("engine_lacks_capability:") && note.contains("host_tools"))
+        );
+        assert!(!evaluation.engines[1].eligible);
+
+        let mut request = multi_request(engines.clone(), Some(&quota));
+        request.needs.subagents = true;
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .any(|note| note.starts_with("engine_lacks_capability:") && note.contains("subagents"))
+        );
+
+        let mut request = multi_request(engines, Some(&quota));
+        request.needs.worktree_fan_out = true;
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+
+        let evaluation = evaluate_rules(&multi_request(
+            build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok),
+            Some(&quota),
+        ));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+    }
+
+    #[test]
+    fn new_sessions_can_choose_kind_and_existing_threads_are_locked_to_their_kind() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "synthetic/cheap".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(512_000),
+                ability: None,
+            },
+            model_on(EngineKind::ClaudeCode, "claude/strong", 10.0, 1.0),
+        ]);
+        let quota = budget(20.0, None);
+
+        let fresh = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let evaluation = evaluate_rules(&multi_request(fresh.clone(), Some(&quota)));
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("claude/strong"));
+
+        let mut locked = multi_request(fresh, Some(&quota));
+        locked.work = WorkClass::ConversationTurn;
+        locked.locked_engine = Some(EngineKind::Omp);
+        let evaluation = evaluate_rules(&locked);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("synthetic/cheap"));
+        assert!(!evaluation.candidates[1].eligible);
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .any(|note| note.starts_with("engine_locked:") && note.contains("omp"))
+        );
+    }
+
+    #[test]
+    fn priced_mode_compares_harness_costs_across_kinds() {
+        let data = crate::data::snapshots();
+        let policy = RoutePolicy {
+            mode: RouteMode::Priced,
+            models: vec![
+                ModelCandidate {
+                    engine_kind: None,
+                    model: "other/model".to_string(),
+                    strength: 1.0,
+                    burn: 1.0,
+                    subscription_eligible: false,
+                    context_tokens: Some(200_000),
+                    ability: Some(0.60),
+                },
+                ModelCandidate {
+                    engine_kind: Some(EngineKind::ClaudeCode),
+                    model: "anthropic/claude-sonnet-5.5".to_string(),
+                    strength: 1.0,
+                    burn: 1.0,
+                    subscription_eligible: false,
+                    context_tokens: Some(200_000),
+                    ability: Some(0.56),
+                },
+            ],
+            ..RoutePolicy::default()
+        };
+        let overrides = vec![
+            price_override("other/model", None, 4.0, 0.4, 8.0),
+            price_override("anthropic/claude-sonnet-5.5", None, 6.0, 0.6, 20.0),
+            price_override(
+                "anthropic/claude-sonnet-5.5",
+                Some(EngineKind::ClaudeCode),
+                0.5,
+                0.05,
+                1.0,
+            ),
+        ];
+        let table = data.prices.with_overrides(&overrides);
+        let engines = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let request = RouteRequest {
+            work: WorkClass::Dispatch,
+            instruction: "fix the test",
+            context_tokens: Some(100_000),
+            needs: WorkNeeds::default(),
+            engines,
+            budget: None,
+            budget_error: None,
+            reserve_pct: DEFAULT_RESERVE_PCT,
+            spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
+            now: Timestamp::from_millis(1_000_000),
+            previous: None,
+            mode: RouteMode::Priced,
+            prices: &table,
+            abilities: &data.abilities,
+            ability_floor: None,
+            locked_engine: None,
+        };
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+        assert_eq!(
+            evaluation.decision.model.as_deref(),
+            Some("anthropic/claude-sonnet-5.5")
+        );
+        assert!(evaluation.decision.reason.contains("on engine claude-code"));
+        assert!(evaluation.candidates[1].chosen);
+        assert_eq!(
+            evaluation.candidates[1].price_source.as_deref(),
+            Some("override:claude-code")
+        );
+    }
+
+    #[test]
+    fn leave_to_engine_default_when_no_cross_kind_candidate_clears_the_bar() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "synthetic/cheap".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(512_000),
+                ability: None,
+            },
+            model_on(EngineKind::ClaudeCode, "claude/strong", 10.0, 1.0),
+        ]);
+        let quota = budget(20.0, None);
+        let missing = build_engines(&policy, EngineKind::Omp, |kind| {
+            if kind == EngineKind::ClaudeCode {
+                EngineStatus::MissingBinary
+            } else {
+                EngineStatus::Ok
+            }
+        });
+        let mut request = multi_request(missing, Some(&quota));
+        request.locked_engine = Some(EngineKind::ClaudeCode);
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, None);
+        assert_eq!(evaluation.decision.model, None);
+        assert_eq!(evaluation.decision.degraded.as_deref(), Some("no_eligible_candidate"));
+        assert!(evaluation.decision.reason.starts_with("no_eligible_candidate:"));
+
+        // Only a kind with configured models can be chosen: no models at all
+        // leaves the configured engine and model untouched.
+        let empty = build_engines(&cross_policy(Vec::new()), EngineKind::Omp, |_| EngineStatus::Ok);
+        let evaluation = evaluate_rules(&multi_request(empty, Some(&quota)));
+        assert_eq!(evaluation.decision.engine, None);
+        assert_eq!(evaluation.decision.model, None);
+        assert_eq!(evaluation.decision.degraded.as_deref(), Some("no_eligible_candidate"));
+    }
+
+    #[test]
+    fn sticky_previous_model_matches_within_its_engine_kind() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "shared/model".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(512_000),
+                ability: None,
+            },
+            model_on(EngineKind::ClaudeCode, "shared/model", 10.0, 1.0),
+        ]);
+        let quota = budget(20.0, None);
+        let engines = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let previous_omp = RouteRecord::new(
+            Some("shared/model".to_string()),
+            "previous decision",
+            RouteBackend::Rules,
+            None,
+        )
+        .unwrap()
+        .with_engine("omp");
+        let mut request = multi_request(engines.clone(), Some(&quota));
+        request.work = WorkClass::ConversationTurn;
+        request.previous = Some(&previous_omp);
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::Omp));
+        assert_eq!(evaluation.decision.model.as_deref(), Some("shared/model"));
+        assert!(evaluation.decision.reason.starts_with("sticky_kept:"));
+        assert!(evaluation.candidates[0].chosen);
+        assert!(!evaluation.candidates[1].chosen);
+
+        let previous_claude = RouteRecord::new(
+            Some("shared/model".to_string()),
+            "previous decision",
+            RouteBackend::Rules,
+            None,
+        )
+        .unwrap()
+        .with_engine("claude-code");
+        request.previous = Some(&previous_claude);
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+        assert!(evaluation.candidates[1].chosen);
+    }
+
+    #[test]
+    fn a_kind_whose_models_do_not_fit_the_context_is_not_an_eligible_kind() {
+        let policy = cross_policy(vec![
+            ModelCandidate {
+                engine_kind: None,
+                model: "synthetic/cheap".to_string(),
+                strength: 1.0,
+                burn: 0.5,
+                subscription_eligible: true,
+                context_tokens: Some(4_000),
+                ability: None,
+            },
+            ModelCandidate {
+                engine_kind: Some(EngineKind::ClaudeCode),
+                model: "claude/huge".to_string(),
+                strength: 10.0,
+                burn: 1.0,
+                subscription_eligible: true,
+                context_tokens: Some(1_000_000),
+                ability: None,
+            },
+        ]);
+        let quota = budget(20.0, None);
+        let engines = build_engines(&policy, EngineKind::Omp, |_| EngineStatus::Ok);
+        let mut request = multi_request(engines, Some(&quota));
+        request.context_tokens = Some(100_000);
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, Some(EngineKind::ClaudeCode));
+        let omp = evaluation
+            .engines
+            .iter()
+            .find(|engine| engine.kind == EngineKind::Omp)
+            .unwrap();
+        assert!(!omp.eligible);
+        assert!(omp.notes.iter().any(|note| note.starts_with("no_eligible_model:")));
+
+        request.context_tokens = Some(2_000_000);
+        let evaluation = evaluate_rules(&request);
+        assert_eq!(evaluation.decision.engine, None);
+        assert_eq!(
+            evaluation.decision.degraded.as_deref(),
+            Some("no_eligible_candidate")
+        );
+        assert!(
+            evaluation
+                .engines
+                .iter()
+                .all(|engine| !engine.eligible),
+            "no kind fits a context larger than every model"
+        );
     }
 }

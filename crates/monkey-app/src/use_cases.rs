@@ -19,13 +19,14 @@ use sha2::{Digest, Sha256};
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineCapabilities, EngineEvent, EngineKind, Landing, LandingError, ProjectStore, RosterEntry,
+    EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore, RosterEntry,
     SessionRequest, StoreError, ThreadRef, UseCaseError,
 };
 use crate::data::snapshots;
 use crate::route::{
-    Budget, BudgetError, CandidateAssessment, QuotaProvider, RouteDecision, RouteMode, RoutePolicy,
-    RouteRequest, Router, WorkClass, assess_candidates, evaluate_rules,
+    Budget, BudgetError, CandidateAssessment, EngineAssessment, EngineCandidate, QuotaProvider,
+    RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, WorkClass, WorkNeeds,
+    assess_candidates, assess_engines, build_engines, evaluate_rules, fit_engine_assessments,
 };
 use crate::prompt;
 use crate::tail;
@@ -655,12 +656,25 @@ fn drive_turn(
     };
     let rules = turn_rules(store, &bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
+    let thread_route_engine = stored
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|entry| entry.route())
+        .and_then(|route| route.engine())
+        .and_then(EngineKind::parse);
+    let session_route_engine = route
+        .as_ref()
+        .and_then(|record| record.engine())
+        .and_then(EngineKind::parse)
+        .or(thread_route_engine);
     let session = engine.open(&SessionRequest {
         bot: &bot,
         project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
         model: route.as_ref().and_then(|record| record.model()),
+        engine: session_route_engine,
     })?;
     // Whatever happens next, the live entry goes when this turn does: a failure
     // must not leave a turn that looks like it is still running, and a turn that
@@ -1039,18 +1053,18 @@ fn session_for(
     };
     let rules = turn_rules(store, bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
-    let model = thread
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|entry| entry.route())
-        .and_then(|route| route.model());
+    let route = thread.entries().iter().rev().find_map(|entry| entry.route());
+    let model = route.and_then(|route| route.model());
+    let engine_kind = route
+        .and_then(|route| route.engine())
+        .and_then(EngineKind::parse);
     Ok(engine.open(&SessionRequest {
         bot,
         project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
         model,
+        engine: engine_kind,
     })?)
 }
 
@@ -1689,32 +1703,35 @@ pub struct Created {
 }
 
 /// What routing one dispatch needs: the policy read from `[route]`, the rules
-/// router, the quota provider and the capabilities the configured engine reported.
+/// router, the quota provider and the probed engine kinds with their configured
+/// models.
 pub struct DispatchRouting<'a> {
     pub clock: &'a dyn Clock,
     pub router: &'a dyn Router,
     pub policy: &'a RoutePolicy,
     pub quota: &'a dyn QuotaProvider,
-    pub capabilities: EngineCapabilities,
+    pub engines: &'a [EngineCandidate],
 }
 
 /// What routing a thread turn or a preview needs: the policy read from
-/// [route], the rules router, the quota provider and the engine capabilities.
+/// [route], the rules router, the quota provider and the probed engines.
 pub struct SessionRouting {
     pub policy: RoutePolicy,
     pub router: Arc<dyn Router>,
     pub quota: Arc<dyn QuotaProvider>,
-    pub capabilities: EngineCapabilities,
+    pub engines: Vec<EngineCandidate>,
 }
 
 /// What the preview endpoint explains: the decision, every configured
-/// candidate with its notes, and the budget reading used (or why it failed).
+/// candidate with its notes, every engine kind candidate, and the budget
+/// reading used (or why it failed).
 pub struct RoutePreview {
     pub enabled: bool,
     pub work: WorkClass,
     pub engine_kind: EngineKind,
     pub decision: RouteDecision,
     pub candidates: Vec<CandidateAssessment>,
+    pub engines: Vec<EngineAssessment>,
     pub budget: Option<Budget>,
     pub budget_error: Option<BudgetError>,
 }
@@ -1726,7 +1743,8 @@ fn decide_request(
     policy: &RoutePolicy,
     router: &dyn Router,
     quota: &dyn QuotaProvider,
-    capabilities: EngineCapabilities,
+    engines: &[EngineCandidate],
+    locked_engine: Option<EngineKind>,
     work: WorkClass,
     instruction: &str,
     context_tokens: Option<u32>,
@@ -1753,36 +1771,25 @@ fn decide_request(
         (None, None)
     };
     let excerpt: String = instruction.chars().take(2000).collect();
-    let engine_kind = capabilities_kind(capabilities);
     let request = RouteRequest {
         work,
         instruction: &excerpt,
         context_tokens,
-        capabilities,
-        models: &policy.models,
+        needs: WorkNeeds::default(),
+        engines: engines.to_vec(),
         budget: budget.as_ref(),
         budget_error: budget_error.as_ref(),
         reserve_pct: policy.reserve_pct,
         spend_down_hours: policy.spend_down_hours,
         now,
-        default_model: policy.default_model.as_deref(),
         previous,
         mode: policy.mode,
-        engine_kind,
         prices: &prices,
         abilities: &data.abilities,
         ability_floor: policy.ability_floor,
+        locked_engine,
     };
     router.route(&request)
-}
-
-fn capabilities_kind(capabilities: EngineCapabilities) -> EngineKind {
-    for kind in EngineKind::ALL {
-        if EngineCapabilities::for_kind(kind) == capabilities {
-            return kind;
-        }
-    }
-    EngineKind::Omp
 }
 
 fn decision_record(decision: RouteDecision) -> RouteRecord {
@@ -1816,7 +1823,8 @@ pub fn route_dispatch(
         policy,
         routing.router,
         routing.quota,
-        routing.capabilities,
+        routing.engines,
+        None,
         WorkClass::Dispatch,
         dispatch.assignment(),
         None,
@@ -1830,7 +1838,10 @@ pub fn route_dispatch(
 
 /// The thread's route on a session (re)open: the last recorded route is the
 /// sticky previous target, the latest user instruction is the excerpt and the
-/// transcript gives a context-size hint. A disabled policy records nothing.
+/// transcript gives a context-size hint. An existing thread is locked to its
+/// engine kind because its session and native resume history live there; only
+/// a new (empty) thread may select another kind. A disabled policy records
+/// nothing.
 pub fn route_thread_session(
     thread: &Thread,
     instruction: &str,
@@ -1841,12 +1852,30 @@ pub fn route_thread_session(
         return Ok(None);
     }
     let previous = thread.entries().iter().rev().find_map(|entry| entry.route());
+    let locked_engine = if thread.entries().is_empty() {
+        None
+    } else {
+        Some(
+            previous
+                .and_then(|route| route.engine())
+                .and_then(EngineKind::parse)
+                .unwrap_or_else(|| {
+                    routing
+                        .engines
+                        .iter()
+                        .find(|engine| engine.configured_default)
+                        .map(|engine| engine.kind)
+                        .unwrap_or(EngineKind::Omp)
+                }),
+        )
+    };
     let context_tokens = Some(estimate_context_tokens(thread, instruction));
     let decision = decide_request(
         &routing.policy,
         &*routing.router,
         &*routing.quota,
-        routing.capabilities,
+        &routing.engines,
+        locked_engine,
         WorkClass::ConversationTurn,
         instruction,
         context_tokens,
@@ -1859,6 +1888,9 @@ pub fn route_thread_session(
 /// Explains what the rules would decide for a previewed request without
 /// opening a session or dispatch. Rules mode reads the quota provider; an
 /// unsupported backend or mode degrades like real routing without a quota read.
+/// The preview's engine kind is treated as the configured default so a client
+/// can ask "what would routing do on this kind"; all probed kinds are still
+/// evaluated as cross-kind candidates.
 pub fn preview_route(
     routing: &SessionRouting,
     clock: &dyn Clock,
@@ -1866,9 +1898,21 @@ pub fn preview_route(
     instruction: &str,
     context_tokens: Option<u32>,
     engine_kind: EngineKind,
+    needs: WorkNeeds,
 ) -> RoutePreview {
     let policy = &routing.policy;
-    let capabilities = EngineCapabilities::for_kind(engine_kind);
+    let statuses: Vec<(EngineKind, EngineStatus)> = routing
+        .engines
+        .iter()
+        .map(|engine| (engine.kind, engine.status))
+        .collect();
+    let engines = build_engines(policy, engine_kind, |kind| {
+        statuses
+            .iter()
+            .find(|(probed, _)| *probed == kind)
+            .map(|(_, status)| *status)
+            .unwrap_or(EngineStatus::Unchecked)
+    });
     let excerpt: String = instruction.chars().take(2000).collect();
     let data = snapshots();
     let prices = data.prices.with_overrides(&policy.price_overrides);
@@ -1877,22 +1921,23 @@ pub fn preview_route(
             work,
             instruction: &excerpt,
             context_tokens,
-            capabilities,
-            models: &policy.models,
+            needs,
+            engines: engines.clone(),
             budget: None,
             budget_error: None,
             reserve_pct: policy.reserve_pct,
             spend_down_hours: policy.spend_down_hours,
             now: clock.now(),
-            default_model: policy.default_model.as_deref(),
             previous: None,
             mode: policy.mode,
-            engine_kind,
             prices: &prices,
             abilities: &data.abilities,
             ability_floor: policy.ability_floor,
+            locked_engine: None,
         };
         let candidates = assess_candidates(&request);
+        let mut engine_assessments = assess_engines(&request);
+        fit_engine_assessments(&mut engine_assessments, &candidates);
         let decision = RouteDecision::leave_default(
             format!(
                 "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
@@ -1906,6 +1951,7 @@ pub fn preview_route(
             engine_kind,
             decision,
             candidates,
+            engines: engine_assessments,
             budget: None,
             budget_error: None,
         };
@@ -1922,20 +1968,19 @@ pub fn preview_route(
         work,
         instruction: &excerpt,
         context_tokens,
-        capabilities,
-        models: &policy.models,
+        needs,
+        engines,
         budget: budget.as_ref(),
         budget_error: budget_error.as_ref(),
         reserve_pct: policy.reserve_pct,
         spend_down_hours: policy.spend_down_hours,
         now: clock.now(),
-        default_model: policy.default_model.as_deref(),
         previous: None,
         mode: policy.mode,
-        engine_kind,
         prices: &prices,
         abilities: &data.abilities,
         ability_floor: policy.ability_floor,
+        locked_engine: None,
     };
     let evaluation = evaluate_rules(&request);
     RoutePreview {
@@ -1944,6 +1989,7 @@ pub fn preview_route(
         engine_kind,
         decision: evaluation.decision,
         candidates: evaluation.candidates,
+        engines: evaluation.engines,
         budget,
         budget_error,
     }

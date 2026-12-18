@@ -152,6 +152,10 @@ pub struct SessionRequest<'a> {
     /// leaves the configured engine model in place. A session already alive
     /// for this thread keeps the model it was opened with.
     pub model: Option<&'a str>,
+    /// The routed engine kind for this session open, when routing chose one.
+    /// None stays on the configured engine kind. An existing thread is bound to
+    /// the kind its engine session and native resume history live on.
+    pub engine: Option<EngineKind>,
 }
 
 /// The agent engine behind the port. `[engine] kind` selects it; omp is the

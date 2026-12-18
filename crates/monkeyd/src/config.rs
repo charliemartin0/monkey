@@ -305,6 +305,9 @@ impl EngineConfig {
 /// deterministic rules. Monkey ships no default strength or burn numbers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteModelConfig {
+    /// Which engine kind this model is routed on; None binds it to the
+    /// configured engine kind.
+    pub engine_kind: Option<EngineKind>,
     pub model: String,
     pub strength: f64,
     pub burn: f64,
@@ -468,11 +471,24 @@ impl RouteConfig {
                     .and_then(|value| value.as_integer())
                     .and_then(|value| u32::try_from(value).ok())
                     .filter(|value| *value > 0);
+                let engine_kind = match table
+                    .get("engine_kind")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    None => None,
+                    Some(value) => match EngineKind::parse(value) {
+                        Some(kind) => Some(kind),
+                        None => continue,
+                    },
+                };
                 let ability = table
                     .get("ability")
                     .and_then(number)
                     .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
                 config.models.push(RouteModelConfig {
+                    engine_kind,
                     model: model.to_string(),
                     strength,
                     burn,
@@ -617,6 +633,7 @@ impl RouteConfig {
                 .models
                 .iter()
                 .map(|model| ModelCandidate {
+                    engine_kind: model.engine_kind,
                     model: model.model.clone(),
                     strength: model.strength,
                     burn: model.burn,
@@ -746,6 +763,12 @@ pub fn save_route_settings(
                     .iter()
                     .map(|model| {
                         let mut entry = toml::map::Map::new();
+                        if let Some(kind) = model.engine_kind {
+                            entry.insert(
+                                "engine_kind".to_string(),
+                                toml::Value::String(kind.as_str().to_string()),
+                            );
+                        }
                         entry.insert(
                             "model".to_string(),
                             toml::Value::String(model.model.clone()),
@@ -1556,4 +1579,73 @@ refresh_secs = 0
         assert_eq!(route.default_model.as_deref(), Some("synthetic/next"));
     }
 
+
+    #[test]
+    fn route_models_carry_an_optional_engine_kind_and_settings_keep_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("config.toml"),
+            r#"[engine]
+kind = "omp"
+model = "synthetic/default"
+
+[route]
+enabled = true
+mode = "subscription"
+
+[[route.models]]
+model = "synthetic/omp"
+strength = 5.0
+burn = 1.0
+
+[[route.models]]
+engine_kind = "claude-code"
+model = "claude/model"
+strength = 9.0
+burn = 0.5
+
+[[route.models]]
+engine_kind = "pi"
+model = "ignored/bad-kind"
+strength = 9.0
+burn = 0.5
+"#,
+        )
+        .unwrap();
+        let route = RouteConfig::load(root).unwrap();
+        assert_eq!(route.models.len(), 2);
+        assert_eq!(route.models[0].engine_kind, None);
+        assert_eq!(route.models[1].engine_kind, Some(EngineKind::ClaudeCode));
+        let policy = route.policy();
+        assert_eq!(policy.models[1].engine_kind, Some(EngineKind::ClaudeCode));
+
+        save_route_settings(
+            root,
+            RouteSettings {
+                enabled: None,
+                mode: None,
+                backend: None,
+                reserve_pct: None,
+                spend_down_hours: None,
+                allow_overage: None,
+                models: Some(Some(vec![RouteModelConfig {
+                    engine_kind: Some(EngineKind::Codex),
+                    model: "codex/model".to_string(),
+                    strength: 3.0,
+                    burn: 0.25,
+                    subscription_eligible: true,
+                    context_tokens: None,
+                    ability: None,
+                }])),
+                ability_floor: None,
+                price_overrides: None,
+            },
+        )
+        .unwrap();
+        let saved = RouteConfig::load(root).unwrap();
+        assert_eq!(saved.models.len(), 1);
+        assert_eq!(saved.models[0].engine_kind, Some(EngineKind::Codex));
+        assert_eq!(saved.models[0].model, "codex/model");
+    }
 }

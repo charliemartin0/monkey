@@ -216,6 +216,9 @@ pub struct DispatchDto {
 pub struct RouteRecordDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The chosen engine kind; absent means the configured engine kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub reason: String,
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +233,7 @@ impl RouteRecordDto {
     pub fn from_domain(route: &monkey_domain::RouteRecord) -> RouteRecordDto {
         RouteRecordDto {
             model: route.model().map(str::to_string),
+            engine: route.engine().map(str::to_string),
             reason: route.reason().to_string(),
             backend: route.backend().as_str().to_string(),
             degraded: route.degraded().map(str::to_string),
@@ -255,6 +259,10 @@ impl RouteRecordDto {
             what,
             why: error.to_string(),
         })?;
+        let record = match &self.engine {
+            Some(engine) => record.with_engine(engine.clone()),
+            None => record,
+        };
         Ok(match (
             &self.abilities_version,
             &self.prices_version,

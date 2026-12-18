@@ -379,6 +379,7 @@ fn route_json(root: &Path, config: &toml::Value) -> Value {
         "spend_down_hours": route.spend_down_hours,
         "allow_overage": route.allow_overage,
         "models": route.models.iter().map(|model| json!({
+            "engine_kind": model.engine_kind.map(EngineKind::as_str),
             "model": model.model,
             "strength": model.strength,
             "burn": model.burn,
@@ -1016,6 +1017,7 @@ fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelCon
                     return Err(invalid_entry());
                 };
                 let allowed = [
+                    "engine_kind",
                     "model",
                     "strength",
                     "burn",
@@ -1067,6 +1069,14 @@ fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelCon
                     }
                     Some(_) => return Err(invalid_entry()),
                 };
+                let engine_kind = match object.get("engine_kind") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => match EngineKind::parse(value) {
+                        Some(kind) => Some(kind),
+                        None => return Err(invalid_entry()),
+                    },
+                    Some(_) => return Err(invalid_entry()),
+                };
                 let ability = match object.get("ability") {
                     None | Some(Value::Null) => None,
                     Some(Value::Number(number)) => {
@@ -1081,6 +1091,7 @@ fn route_models(value: &Value) -> Result<Option<Vec<crate::config::RouteModelCon
                     Some(_) => return Err(invalid_entry()),
                 };
                 models.push(crate::config::RouteModelConfig {
+                    engine_kind,
                     model: model.to_string(),
                     strength,
                     burn,
@@ -1387,6 +1398,8 @@ struct RoutePreviewInput {
     context_tokens: Option<u32>,
     #[serde(default)]
     engine_kind: Option<String>,
+    #[serde(default)]
+    needs: Option<Vec<String>>,
 }
 
 /// Explains the rules decision for one typed preview request. Read-only: it
@@ -1409,12 +1422,22 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
             None => return invalid("route", "engine_kind", "unknown_engine_kind"),
         },
     };
+    let mut needs = monkey_app::WorkNeeds::default();
+    for need in input.needs.unwrap_or_default() {
+        match need.trim() {
+            "host_tools" => needs.host_tools = true,
+            "subagents" => needs.subagents = true,
+            "worktree_fan_out" => needs.worktree_fan_out = true,
+            _ => return invalid("route", "needs", "unknown_need"),
+        }
+    }
     let instruction = input.instruction.unwrap_or_default();
     let preview = api.dispatches.route_preview(
         work,
         &instruction,
         input.context_tokens,
         engine_kind,
+        needs,
     );
     let target = if preview.decision.model.is_some() {
         "model"
@@ -1426,6 +1449,7 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
         .iter()
         .map(|candidate| {
             json!({
+                "engine_kind": candidate.engine_kind.as_str(),
                 "model": candidate.model,
                 "strength": candidate.strength,
                 "burn": candidate.burn,
@@ -1445,11 +1469,39 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
             })
         })
         .collect();
+    let kind_candidates: Vec<Value> = preview
+        .engines
+        .iter()
+        .map(|engine| {
+            let capabilities = monkey_app::EngineCapabilities::for_kind(engine.kind);
+            json!({
+                "kind": engine.kind.as_str(),
+                "label": engine.kind.label(),
+                "status": engine.status.as_str(),
+                "configured_default": engine.configured_default,
+                "models": engine.models,
+                "eligible": engine.eligible,
+                "notes": engine.notes,
+                "capabilities": {
+                    "persistent_session": capabilities.persistent_session,
+                    "resume_by_id": capabilities.resume_by_id,
+                    "mid_turn_steering": capabilities.mid_turn_steering,
+                    "thinking_stream": capabilities.thinking_stream,
+                    "tool_events": capabilities.tool_events,
+                    "ask_person": capabilities.ask_person,
+                    "subagents": capabilities.subagents,
+                    "worktree_fan_out": capabilities.worktree_fan_out,
+                    "host_tools": capabilities.host_tools,
+                },
+            })
+        })
+        .collect();
     let (abilities_version, prices_version) = monkey_app::snapshot_versions();
     Response::ok(&json!({
         "enabled": preview.enabled,
         "work": preview.work.as_str(),
         "engine_kind": preview.engine_kind.as_str(),
+        "engine": preview.decision.engine.map(EngineKind::as_str),
         "target": target,
         "model": preview.decision.model,
         "reason": preview.decision.reason,
@@ -1457,7 +1509,13 @@ pub fn route_preview(api: &Api, body: &str) -> Response {
         "degraded": preview.decision.degraded,
         "abilities_version": abilities_version,
         "prices_version": prices_version,
+        "needs": {
+            "host_tools": needs.host_tools,
+            "subagents": needs.subagents,
+            "worktree_fan_out": needs.worktree_fan_out,
+        },
         "candidates": candidates,
+        "kind_candidates": kind_candidates,
         "budget": preview.budget.as_ref().map(budget_json),
         "budget_error": preview.budget_error.as_ref().map(|error| json!({
             "code": error.code(),

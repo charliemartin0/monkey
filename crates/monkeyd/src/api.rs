@@ -1798,6 +1798,7 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
 
 fn route_json(route: &monkey_domain::RouteRecord) -> Value {
     json!({
+        "engine": route.engine(),
         "model": route.model(),
         "reason": route.reason(),
         "backend": route.backend().as_str(),
