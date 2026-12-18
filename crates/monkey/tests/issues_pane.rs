@@ -139,6 +139,7 @@ fn a_pane_status_change_reaches_the_work_page_and_the_daemon_snapshot() {
             dispatch_running: false,
             pull_request: None,
         }],
+        recently_completed: Vec::new(),
     });
     state.page = Page::Home;
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));

@@ -96,13 +96,18 @@ pub struct IssueView {
     pub pull_request: Option<String>,
 }
 
+/// The id a row shows: four characters, in capitals. An id is a time-ordered prefix followed
+/// by what tells one issue from another, so the tail is the part worth showing.
+pub fn short_issue_id(id: &str) -> String {
+    let id = id.to_uppercase();
+    let count = id.chars().count();
+    id.chars().skip(count.saturating_sub(4)).collect()
+}
+
 impl IssueView {
-    /// The id a row shows: four characters, in capitals. An id is a time-ordered prefix followed
-    /// by what tells one issue from another, so the tail is the part worth showing.
+    /// The id a row shows: four characters, in capitals.
     pub fn short_id(&self) -> String {
-        let id = self.id.to_uppercase();
-        let count = id.chars().count();
-        id.chars().skip(count.saturating_sub(4)).collect()
+        short_issue_id(&self.id)
     }
 
     /// The body as prose, when there is one.
@@ -1197,6 +1202,22 @@ pub struct HomeProject {
     pub id: String,
     pub name: String,
     pub issues: Vec<HomeIssue>,
+    /// The project's newest-first Done issues as `GET /home`'s `recently_completed[]` gives
+    /// them: Done only, capped by the daemon, each with the completion stamp it carries.
+    pub recently_completed: Vec<RecentlyCompletedIssue>,
+}
+
+/// One row of `GET /home`'s `projects[].recently_completed[]`: a Done issue with the
+/// completion stamp the daemon sorted it by and its linked pull request URL. `assignee` is
+/// read when the route carries it; none is invented when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecentlyCompletedIssue {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub completed_at: String,
+    pub assignee: Option<String>,
+    pub pull_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1207,6 +1228,59 @@ pub struct HomeIssue {
     pub assignee: Option<String>,
     pub dispatch_running: bool,
     pub pull_request: Option<String>,
+}
+
+impl HomeIssue {
+    pub fn short_id(&self) -> String {
+        short_issue_id(&self.id)
+    }
+}
+
+/// One recently completed issue on Home's Landing list: a `done` issue the daemon's Home
+/// payload carries, in the daemon's order, with the project that owns it and the linked pull
+/// request or landed state the records carry. The window never sorts or re-derives
+/// "recently completed"; the route's order is the order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompletedIssue {
+    pub id: String,
+    pub title: String,
+    /// The project's display name as `/home` gives it, else its id.
+    pub project: String,
+    /// The bot assigned to the issue: the route's `assignee` when it carries one, else the
+    /// bot of a tied dispatch record, else none.
+    pub assignee: Option<String>,
+    /// The linked pull request URL: the issue's own link first, else the draft a tied
+    /// dispatch record opened.
+    pub pull_request: Option<String>,
+    /// A settled dispatch tied to this issue applied its changes to the project tree.
+    pub applied: bool,
+}
+
+impl CompletedIssue {
+    pub fn short_id(&self) -> String {
+        short_issue_id(&self.id)
+    }
+}
+
+/// One linked pull request's status on Home's Landing list, read once through the PR pane's
+/// `/pulls/get` and `/pulls/checks` routes and cached by URL. `loading` is true until the
+/// answer lands; a refusal keeps the daemon's own words in the matching error.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HomePullStatus {
+    pub url: String,
+    pub overview: Option<PullOverviewView>,
+    pub checks: Option<PullChecksView>,
+    pub overview_error: Option<String>,
+    pub checks_error: Option<String>,
+    pub loading: bool,
+}
+
+impl HomePullStatus {
+    /// The repository and number the overview names, as the PR pane prints them.
+    pub fn repo_number(&self) -> Option<String> {
+        let overview = self.overview.as_ref()?;
+        Some(format!("{}#{}", overview.repo, overview.number))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1677,6 +1751,19 @@ pub enum ToolOutput {
     Settled,
 }
 
+/// The more pressing of two daemon-named turn states: Waiting outranks Working, which
+/// outranks Idle, the same order the live rollup folds with.
+fn worse_turn(a: TurnState, b: TurnState) -> TurnState {
+    fn rank(turn: TurnState) -> u8 {
+        match turn {
+            TurnState::Idle => 0,
+            TurnState::Working => 1,
+            TurnState::Waiting => 2,
+        }
+    }
+    if rank(b) > rank(a) { b } else { a }
+}
+
 impl Snapshot {
     /// Applies one live reading: per thread the daemon's status and what it is writing, per
     /// captain the rollup the rail draws, and the ask list when the poll carried one. True
@@ -1884,6 +1971,9 @@ enum Command {
     /// Read a dispatch's changed files and diff once, off the poll thread.
     ReadDispatchDiff { id: String, requested: String },
     LoadPull(String),
+    /// Read one linked pull request's status for Home's Landing list: overview and checks
+    /// only, once per URL, never the comments and never on a timer.
+    LoadHomePull(String),
     PostPullComment(String, String),
     EditPull(String, Option<String>, Option<String>),
 }
@@ -1931,6 +2021,11 @@ pub enum Message {
         overview: Result<PullOverviewView, String>,
         checks: Result<PullChecksView, String>,
         comments: Result<PullCommentsView, String>,
+    },
+    HomePullLoaded {
+        url: String,
+        overview: Result<PullOverviewView, String>,
+        checks: Result<PullChecksView, String>,
     },
     PullCommented {
         url: String,
@@ -2129,6 +2224,10 @@ impl Link {
         let _ = self.commands.send(Command::LoadPull(url));
     }
 
+    pub fn load_home_pull(&self, url: String) {
+        let _ = self.commands.send(Command::LoadHomePull(url));
+    }
+
     pub fn post_pull_comment(&self, url: String, body: String) {
         let _ = self.commands.send(Command::PostPullComment(url, body));
     }
@@ -2233,6 +2332,7 @@ impl Link {
                     }
                     Ok(
                         pull @ (Command::LoadPull(_)
+                        | Command::LoadHomePull(_)
                         | Command::PostPullComment(..)
                         | Command::EditPull(..)),
                     ) => {
@@ -2410,6 +2510,15 @@ fn offload_pull(
                     overview,
                     checks,
                     comments,
+                }
+            }
+            Command::LoadHomePull(url) => {
+                let overview = backend.pull_overview(&url);
+                let checks = backend.pull_checks(&url);
+                Message::HomePullLoaded {
+                    url,
+                    overview,
+                    checks,
                 }
             }
             Command::PostPullComment(url, body) => match backend.post_pull_comment(&url, &body) {
@@ -3211,6 +3320,8 @@ pub struct State {
     pub pulls: Vec<PullPane>,
     /// The pull request tab on screen in the side pane, when one is active.
     pub active_pull: Option<String>,
+    /// Home's linked pull request statuses, read once per visible URL and cached by URL.
+    pub home_pulls: std::collections::BTreeMap<String, HomePullStatus>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -3378,6 +3489,7 @@ impl State {
             dispatch_diff: None,
             pulls: Vec::new(),
             active_pull: None,
+            home_pulls: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4905,6 +5017,39 @@ impl State {
         self.pulls.iter().find(|pane| pane.url == url)
     }
 
+    /// Home's cached pull request status for one linked URL, when it has been read.
+    pub fn home_pull(&self, url: &str) -> Option<&HomePullStatus> {
+        self.home_pulls.get(url)
+    }
+
+    /// Reads each linked pull request on Home's Landing list once, per visible URL: a URL
+    /// already cached — loaded, loading or refused — is never asked again here, and nothing
+    /// starts a timer. Runs beside the ordinary poll like any other pull read.
+    pub fn ensure_home_pulls(&mut self) {
+        if self.page != Page::Home || self.fixture || self.daemon_offline {
+            return;
+        }
+        let urls: Vec<String> = self
+            .completed_issues()
+            .into_iter()
+            .filter_map(|issue| issue.pull_request)
+            .collect();
+        for url in urls {
+            if url.trim().is_empty() || self.home_pulls.contains_key(&url) {
+                continue;
+            }
+            self.home_pulls.insert(
+                url.clone(),
+                HomePullStatus {
+                    url: url.clone(),
+                    loading: true,
+                    ..HomePullStatus::default()
+                },
+            );
+            self.link.load_home_pull(url);
+        }
+    }
+
     pub fn pull_mut(&mut self, url: &str) -> Option<&mut PullPane> {
         self.pulls.iter_mut().find(|pane| pane.url == url)
     }
@@ -4976,6 +5121,38 @@ impl State {
         self.status_menu = false;
     }
 
+    /// Records one linked-PR status answer for Home's Landing list, keeping the typed
+    /// overview and checks and the daemon's words for whichever read failed.
+    pub fn record_home_pull_loaded(
+        &mut self,
+        url: &str,
+        overview: Result<PullOverviewView, String>,
+        checks: Result<PullChecksView, String>,
+    ) {
+        let Some(entry) = self.home_pulls.get_mut(url) else { return };
+        entry.loading = false;
+        match overview {
+            Ok(overview) => {
+                entry.overview = Some(overview);
+                entry.overview_error = None;
+            }
+            Err(error) => {
+                entry.overview = None;
+                entry.overview_error = Some(error);
+            }
+        }
+        match checks {
+            Ok(checks) => {
+                entry.checks = Some(checks);
+                entry.checks_error = None;
+            }
+            Err(error) => {
+                entry.checks = None;
+                entry.checks_error = Some(error);
+            }
+        }
+    }
+
     /// Records one pull request read: whatever succeeded becomes typed data and whatever the
     /// daemon refused keeps the daemon's own words.
     pub fn record_pull_loaded(
@@ -4985,6 +5162,31 @@ impl State {
         checks: Result<PullChecksView, String>,
         comments: Result<PullCommentsView, String>,
     ) {
+        // A PR pane read is the same two routes, so a cached Landing row takes the fresh
+        // answer too: opening the pane refreshes the row without a second request.
+        if let Some(entry) = self.home_pulls.get_mut(url) {
+            entry.loading = false;
+            match &overview {
+                Ok(overview) => {
+                    entry.overview = Some(overview.clone());
+                    entry.overview_error = None;
+                }
+                Err(error) => {
+                    entry.overview = None;
+                    entry.overview_error = Some(error.clone());
+                }
+            }
+            match &checks {
+                Ok(checks) => {
+                    entry.checks = Some(checks.clone());
+                    entry.checks_error = None;
+                }
+                Err(error) => {
+                    entry.checks = None;
+                    entry.checks_error = Some(error.clone());
+                }
+            }
+        }
         let Some(pane) = self.pull_mut(url) else { return };
         pane.loading = false;
         match overview {
@@ -5164,14 +5366,48 @@ impl State {
             .collect()
     }
 
-    /// One bot's turn as the live rollup says it, `idle` when the route names it not at all.
+    /// One bot's turn as the daemon names it: the live rollup first, then the Home payload's
+    /// own thread status and live work rows for a bot the rollup has not named yet. `idle`
+    /// when none of the daemon's readings names it working or waiting.
     pub fn turn_of(&self, bot: &str) -> TurnState {
-        self.snapshot
+        let rollup = self
+            .snapshot
             .captains
             .iter()
             .find(|captain| captain.id == bot)
             .map(|captain| captain.turn)
-            .unwrap_or(TurnState::Idle)
+            .unwrap_or(TurnState::Idle);
+        if rollup != TurnState::Idle {
+            return rollup;
+        }
+        let threads = self
+            .snapshot
+            .home
+            .threads
+            .iter()
+            .filter(|brief| brief.bot == bot)
+            .map(|brief| brief.status)
+            .fold(TurnState::Idle, worse_turn);
+        if threads != TurnState::Idle {
+            return threads;
+        }
+        if self.home_active_work().iter().any(|work| work.bot == bot) {
+            return TurnState::Working;
+        }
+        TurnState::Idle
+    }
+
+    /// The root bot's id, as `/bots` names it else `/home` does.
+    pub fn root_bot_id(&self) -> Option<String> {
+        self.snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.kind == BotKind::Root)
+            .map(|bot| bot.id.clone())
+            .or_else(|| {
+                (!self.snapshot.home.root_bot.is_empty())
+                    .then(|| self.snapshot.home.root_bot.clone())
+            })
     }
 
     /// The bot whose page is on screen, or the one whose thread is.
@@ -5349,6 +5585,51 @@ impl State {
         for dispatch in &self.snapshot.home.changed_dispatches {
             if dispatch.terminal() && !rows.iter().any(|known| known.id == dispatch.id) {
                 rows.push(dispatch);
+            }
+        }
+        rows
+    }
+
+    /// The recently completed issues Home's Landing list draws: every row of the route's
+    /// `projects[].recently_completed[]` in the daemon's own order (newest-first, Done only;
+    /// no sort, no re-filter and no cap here). A row's linked pull request is the issue's own
+    /// `pull_request`, else a tied dispatch's draft; its no-PR landed state is the tied
+    /// dispatch's `applied` flag.
+    pub fn completed_issues(&self) -> Vec<CompletedIssue> {
+        let mut rows = Vec::new();
+        for project in &self.snapshot.home.projects {
+            let project_name = if project.name.trim().is_empty() {
+                project.id.clone()
+            } else {
+                project.name.clone()
+            };
+            for issue in &project.recently_completed {
+                let tied: Vec<&ConversationDispatch> = self
+                    .snapshot
+                    .home
+                    .changed_dispatches
+                    .iter()
+                    .filter(|dispatch| dispatch.issue.as_deref() == Some(issue.id.as_str()))
+                    .collect();
+                let applied = tied.iter().any(|dispatch| dispatch.applied);
+                let pull_request = issue.pull_request.clone().or_else(|| {
+                    tied.iter()
+                        .find_map(|dispatch| dispatch.pull.as_ref().map(|pull| pull.url.clone()))
+                });
+                let assignee = issue.assignee.clone().or_else(|| {
+                    tied.iter()
+                        .map(|dispatch| dispatch.bot.as_str())
+                        .find(|bot| !bot.trim().is_empty())
+                        .map(str::to_string)
+                });
+                rows.push(CompletedIssue {
+                    id: issue.id.clone(),
+                    title: issue.title.clone(),
+                    project: project_name.clone(),
+                    assignee,
+                    pull_request,
+                    applied,
+                });
             }
         }
         rows
@@ -5554,7 +5835,7 @@ impl State {
         if self.fixture {
             return self.refresh_dispatch_diff() || expired;
         }
-        match self.link.take() {
+        let changed = match self.link.take() {
             Some(Message::ProjectCreated(result)) => {
                 self.project_adding = false;
                 match result {
@@ -5788,6 +6069,14 @@ impl State {
                 self.record_pull_loaded(&url, overview, checks, comments);
                 true
             }
+            Some(Message::HomePullLoaded {
+                url,
+                overview,
+                checks,
+            }) => {
+                self.record_home_pull_loaded(&url, overview, checks);
+                true
+            }
             Some(Message::PullCommented {
                 url,
                 posted,
@@ -5801,7 +6090,9 @@ impl State {
                 true
             }
             None => expired,
-        }
+        };
+        self.ensure_home_pulls();
+        changed
     }
 
     /// Sends what is in the box, if anything is. In a scene run the fixture plays the

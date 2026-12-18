@@ -1111,6 +1111,19 @@ fn home_view(home: &Value) -> (crate::state::HomeView, Vec<crate::state::AskView
                     dispatch_running: issue["dispatch_running"].as_bool().unwrap_or(false),
                     pull_request: issue["pull_request"].as_str().map(str::to_string),
                 })).collect(),
+                recently_completed: project["recently_completed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|issue| Some(crate::state::RecentlyCompletedIssue {
+                        id: issue["id"].as_str()?.to_string(),
+                        title: issue["title"].as_str()?.to_string(),
+                        status: issue["status"].as_str()?.to_string(),
+                        completed_at: issue["completed_at"].as_str().unwrap_or_default().to_string(),
+                        assignee: issue["assignee"].as_str().map(str::to_string),
+                        pull_request: issue["pull_request"].as_str().map(str::to_string),
+                    }))
+                    .collect(),
             })
         }).collect(),
         suggestions: home["suggestions"].as_array().into_iter().flatten().filter_map(|suggestion| {
@@ -2052,6 +2065,27 @@ mod avatar_tests {
                     "assignee": "b1",
                     "dispatch_running": true,
                     "pull_request": "https://github.com/example/monkey/pull/42"
+                }],
+                "recently_completed": [{
+                    "id": "i0",
+                    "title": "Bound the retry backoff",
+                    "status": "done",
+                    "completed_at": "2026-12-18T12:05:00Z",
+                    "assignee": "b1",
+                    "pull_request": "https://github.com/example/monkey/pull/41"
+                }, {
+                    "id": "i00",
+                    "title": "Retire the queue flag",
+                    "status": "done",
+                    "completed_at": "2026-12-18T11:40:00Z",
+                    "assignee": null,
+                    "pull_request": null
+                }, {
+                    "id": "i000",
+                    "title": "Legacy done row",
+                    "status": "done",
+                    "assignee": null,
+                    "pull_request": null
                 }]
             }],
             "suggestions": []
@@ -2099,6 +2133,28 @@ mod avatar_tests {
         assert_eq!(home.projects[0].issues[0].status, "in_review");
         assert_eq!(home.projects[0].issues[0].assignee.as_deref(), Some("b1"));
         assert!(home.projects[0].issues[0].dispatch_running);
+        assert_eq!(home.projects[0].recently_completed.len(), 3);
+        let first = &home.projects[0].recently_completed[0];
+        assert_eq!(first.id, "i0");
+        assert_eq!(first.title, "Bound the retry backoff");
+        assert_eq!(first.status, "done");
+        assert_eq!(first.completed_at, "2026-12-18T12:05:00Z");
+        assert_eq!(first.assignee.as_deref(), Some("b1"));
+        assert_eq!(first.pull_request.as_deref(), Some("https://github.com/example/monkey/pull/41"));
+        let second = &home.projects[0].recently_completed[1];
+        assert_eq!(second.assignee, None);
+        assert_eq!(second.pull_request, None);
+        let third = &home.projects[0].recently_completed[2];
+        assert_eq!(third.id, "i000");
+        assert_eq!(
+            third.completed_at, "",
+            "a legacy Done row omits completed_at and is still listed"
+        );
+        assert_eq!(
+            home.projects[0].recently_completed[0].completed_at,
+            "2026-12-18T12:05:00Z",
+            "the daemon's newest-first order is kept as given"
+        );
     }
 
     /// Home's active work mirrors every live route the /home threads name: project live

@@ -20,6 +20,7 @@ pub const LIVE_THREAD: &str = "live-thread";
 const LIVE_ENTRY: &str = "live-1";
 /// FIXTURE DATA: the pull request the PR pane scenes show.
 pub const FIXTURE_PULL_URL: &str = "https://github.com/charliemartin0/monkey/pull/84";
+pub const FIXTURE_SECOND_PULL_URL: &str = "https://github.com/charliemartin0/monkey/pull/81";
 
 /// The project the scenes show.
 pub fn snapshot() -> Snapshot {
@@ -944,6 +945,7 @@ pub fn home_work_fixture_scene(state: &mut State) {
         id: "fixture-project".into(), name: "monkey".into(),
         issues: vec![HomeIssue { id: "fixture-issue".into(), title: "Fix the build".into(), status: "in_review".into(),
             assignee: None, dispatch_running: false, pull_request: Some("https://github.com/example/monkey/pull/42".into()) }],
+        recently_completed: Vec::new(),
     }];
     state.snapshot.home.suggestions = vec![
         HomeSuggestion { kind: "unworked_issue".into(), project: "fixture-project".into(), issue: "fixture-issue".into(), ask: "fixture-idle".into() },
@@ -971,7 +973,7 @@ pub fn home_dashboard_fixture_scene(state: &mut State) {
 pub fn home_mission_fixture_scene(state: &mut State) {
     use crate::state::{
         ConversationPull, ConversationResult, DispatchProgress, HomeIssue, HomeProject, HomeWork,
-        LiveToolView,
+        LiveToolView, RecentlyCompletedIssue,
     };
     root_conversation(state);
     state.page = Page::Home;
@@ -1091,6 +1093,23 @@ pub fn home_mission_fixture_scene(state: &mut State) {
         }),
         ..ConversationDispatch::default()
     };
+    let done_applied_dispatch = ConversationDispatch {
+        id: "d-done-applied".into(),
+        bot: "py-lines".into(),
+        thread: Some("py-thread".into()),
+        project: "brk1".into(),
+        assignment: "Apply the soak summary to the release note.".into(),
+        state: "settled".into(),
+        at: "13:42".into(),
+        cost: "$0.19".into(),
+        applied: true,
+        issue: Some("fixture-done-b2c4".into()),
+        result: Some(ConversationResult {
+            summary: "Applied the soak summary to the release note.".into(),
+            ..ConversationResult::default()
+        }),
+        ..ConversationDispatch::default()
+    };
 
     state.snapshot.home = HomeView {
         root_bot: "monkey".into(),
@@ -1104,6 +1123,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             active_dispatch.clone(),
             failed_dispatch,
             landed_dispatch,
+            done_applied_dispatch,
         ],
         changed_plans: Vec::new(),
         threads: vec![
@@ -1159,9 +1179,44 @@ pub fn home_mission_fixture_scene(state: &mut State) {
                     pull_request: None,
                 },
             ],
+            recently_completed: vec![
+                RecentlyCompletedIssue {
+                    id: "fixture-done-7f3a".into(),
+                    title: "Bound the retry backoff and document the cap".into(),
+                    status: "done".into(),
+                    completed_at: "2026-12-18T14:18:00Z".into(),
+                    assignee: Some("quality-lead".into()),
+                    pull_request: Some(FIXTURE_PULL_URL.into()),
+                },
+                RecentlyCompletedIssue {
+                    id: "fixture-done-b2c4".into(),
+                    title: "Summarize the weekly soak run for the release note".into(),
+                    status: "done".into(),
+                    completed_at: "2026-12-18T13:42:00Z".into(),
+                    assignee: Some("py-lines".into()),
+                    pull_request: None,
+                },
+                RecentlyCompletedIssue {
+                    id: "fixture-done-c9d1".into(),
+                    title: "Retire the old queue flag".into(),
+                    status: "done".into(),
+                    completed_at: "2026-12-18T12:05:00Z".into(),
+                    assignee: Some("jo".into()),
+                    pull_request: None,
+                },
+                RecentlyCompletedIssue {
+                    id: "fixture-done-d4e5".into(),
+                    title: "Keep the nightly sweep under its lease".into(),
+                    status: "done".into(),
+                    completed_at: "2026-12-18T11:30:00Z".into(),
+                    assignee: Some("quality-lead".into()),
+                    pull_request: Some(FIXTURE_SECOND_PULL_URL.into()),
+                },
+            ],
         }],
         suggestions: Vec::new(),
     };
+    state.home_pulls = home_pull_statuses_fixture();
     let turn_tools = vec![
         LiveToolView {
             call: "mission-turn-bash-1".into(),
@@ -1344,6 +1399,7 @@ pub fn home_mission_empty_fixture_scene(state: &mut State) {
     state.snapshot.asks.clear();
     state.snapshot.home_works.clear();
     state.snapshot.project_names.clear();
+    state.home_pulls.clear();
 }
 
 pub fn home_mission_empty_open_scene(state: &mut State) {
@@ -3175,6 +3231,57 @@ pub fn pull_checks_fixture() -> crate::state::PullChecksView {
             },
         ],
     }
+}
+
+/// FIXTURE DATA: Home's cached linked-PR statuses, the failing #84 overview/checks and a
+/// passing #81, so Home's completed list renders both verdicts without a daemon.
+pub fn home_pull_statuses_fixture() -> std::collections::BTreeMap<String, crate::state::HomePullStatus> {
+    let mut statuses = std::collections::BTreeMap::new();
+    statuses.insert(
+        FIXTURE_PULL_URL.to_string(),
+        crate::state::HomePullStatus {
+            url: FIXTURE_PULL_URL.to_string(),
+            overview: Some(pull_overview_fixture()),
+            checks: Some(pull_checks_fixture()),
+            overview_error: None,
+            checks_error: None,
+            loading: false,
+        },
+    );
+    statuses.insert(
+        FIXTURE_SECOND_PULL_URL.to_string(),
+        crate::state::HomePullStatus {
+            url: FIXTURE_SECOND_PULL_URL.to_string(),
+            overview: Some(crate::state::PullOverviewView {
+                repo: "charliemartin0/monkey".to_string(),
+                number: 81,
+                title: "Keep the nightly sweep under its lease".to_string(),
+                state: "open".to_string(),
+                draft: false,
+                url: FIXTURE_SECOND_PULL_URL.to_string(),
+                base: "main".to_string(),
+                head: "fix/sweep-lease".to_string(),
+                mergeable: Some("mergeable".to_string()),
+                review_decision: None,
+                approvals: 1,
+                additions: 64,
+                deletions: 12,
+                body: String::new(),
+            }),
+            checks: Some(crate::state::PullChecksView {
+                repo: "charliemartin0/monkey".to_string(),
+                number: 81,
+                verdict: crate::state::PullVerdict::Passing,
+                total: 4,
+                failing: Vec::new(),
+                pending: Vec::new(),
+            }),
+            overview_error: None,
+            checks_error: None,
+            loading: false,
+        },
+    );
+    statuses
 }
 
 /// FIXTURE DATA: two inline review comments and one issue comment, newest first.

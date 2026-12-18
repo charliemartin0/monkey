@@ -198,8 +198,10 @@ fn every_list_row_keeps_its_leading_words() {
 
     let mut dashboard = scene((1080.0, 720.0), demo::home_mission_fixture_scene);
     settle(&mut dashboard);
-    let live_bot = element(&dashboard, "home-work-worst-thread-turn-bot");
-    assert!(live_bot.truncate && !live_bot.wrap, "a compact live row cuts a long bot name at the tail");
+    let meta = element(&dashboard, "home-completed-fixture-done-7f3a-meta");
+    assert!(meta.truncate && !meta.wrap, "a completed issue's attribution stays one line");
+    let title = element(&dashboard, "home-completed-fixture-done-7f3a-title");
+    assert!(title.wrap && !title.truncate, "a completed issue's title wraps rather than cuts");
 }
 
 #[test]
