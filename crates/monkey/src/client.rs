@@ -651,6 +651,43 @@ impl Backend for UnixBackend {
             .ok_or_else(|| "The daemon did not return the project folder.".to_string())
     }
 
+    fn dispatch(
+        &self,
+        bot: &str,
+        project: &str,
+        instruction: &str,
+        thread: Option<&str>,
+    ) -> Result<(), String> {
+        let mut body = json!({
+            "bot": bot,
+            "project": project,
+            "instruction": instruction,
+        });
+        if let Some(thread) = thread.filter(|thread| !thread.is_empty()) {
+            body["thread"] = json!(thread);
+        }
+        self.post("/dispatches", &body)?;
+        Ok(())
+    }
+
+    fn file_issue(
+        &self,
+        project: &str,
+        bot: Option<&str>,
+        title: &str,
+        description: &str,
+    ) -> Result<crate::state::IssueView, String> {
+        let mut body = json!({
+            "title": title,
+            "description": description,
+        });
+        if let Some(bot) = bot.filter(|bot| !bot.is_empty()) {
+            body["bot"] = json!(bot);
+        }
+        let value = self.post(&format!("/projects/{project}/issues"), &body)?;
+        Ok(issue_view(&value))
+    }
+
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String> {
         let (project, _) = self.target()?;
         self.post(
@@ -1399,6 +1436,56 @@ mod avatar_tests {
         assert_eq!(backend.create_project(None, Some("/tmp/project")).unwrap(), "/returned/path");
         assert!(backend.create_project(None, None).is_err());
         assert!(backend.create_project(Some("owner/repo"), Some("/tmp/project")).is_err());
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dispatch_and_issue_file_post_the_existing_routes_with_their_fields() {
+        let path = std::env::temp_dir().join(format!(
+            "monkey-dispatch-issue-{}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let dispatch = r#"{"id":"d1","bot":"b1","project":"p1","state":"queued","assignment":"tighten the loop"}"#;
+            let issue = r#"{"id":"i-new","captain":"b1","title":"Bound the backoff","status":"todo","body":"from the thread"}"#;
+            for (path, expected, response) in [
+                (
+                    "POST /dispatches ",
+                    json!({"bot":"b1","project":"p1","instruction":"tighten the loop","thread":"t1"}),
+                    dispatch,
+                ),
+                (
+                    "POST /projects/p1/issues ",
+                    json!({"title":"Bound the backoff","description":"from the thread","bot":"b1"}),
+                    issue,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(path), "{request}");
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), expected);
+                write!(
+                    socket,
+                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        backend
+            .dispatch("b1", "p1", "tighten the loop", Some("t1"))
+            .unwrap();
+        let issue = backend
+            .file_issue("p1", Some("b1"), "Bound the backoff", "from the thread")
+            .unwrap();
+        assert_eq!(issue.id, "i-new");
+        assert_eq!(issue.title, "Bound the backoff");
+        assert_eq!(issue.body, "from the thread");
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

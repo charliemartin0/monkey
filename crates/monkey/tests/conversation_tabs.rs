@@ -96,7 +96,7 @@ fn the_issues_pane_names_its_actual_project_and_plans_stay_hidden() {
         || !matches!(element.key.as_deref(), Some("titlebar-plan" | "plan" | "plan-gate"))));
     runtime.state.open_palette();
     assert!(runtime.state.palette.as_ref().unwrap()
-        .items(&runtime.state.snapshot.captains, runtime.state.places())
+        .items(&runtime.state.snapshot.captains, &runtime.state.palette_projects(), runtime.state.places())
         .iter().all(|item| !item.label.to_lowercase().contains("plan")));
     assert_eq!(runtime.state.page, Page::Thread);
 }
