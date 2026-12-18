@@ -41,6 +41,10 @@ const JUMP_BOTTOM: f32 = 28.0;
 /// The Copy control's fixed width: wide enough for "Copied", so the label swap moves neither
 /// the attribution's name nor the row's height.
 const COPY_WIDTH: f32 = 50.0;
+/// The unread badge's reserved slot: wide enough for "99+", so a badge appearing or clearing
+/// moves neither the row's height nor the name beside it, and a count never wraps.
+const UNREAD_SLOT_W: f32 = 28.0;
+const UNREAD_SLOT_H: f32 = 18.0;
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(flow) = &s.setup {
@@ -193,11 +197,15 @@ fn home_control(s: &State) -> El {
         .root_bot_id()
         .map(|id| s.turn_of(&id))
         .unwrap_or(TurnState::Idle);
+    let root_unread = s
+        .root_bot_id()
+        .map(|id| s.bot_unread(&id))
+        .unwrap_or_default();
     let mut control = row().key("home-link").size(36.0, 36.0).center_y().justify_center()
         .radius(theme::RADIUS_CONTROL)
         .fill(if active { theme::raised() } else { theme::clear() })
         .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
-        .role("button").label_static("Home").help("Home")
+        .role("button").label(crate::attention::with_unread("Home", root_unread)).help("Home")
         .focusable(true).tab_always(true)
         .on_press(|s: &mut State| s.go_home())
         .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
@@ -212,7 +220,72 @@ fn home_control(s: &State) -> El {
     if root_turn != TurnState::Idle {
         control = control.child(turn_glyph("home-link-turn", root_turn));
     }
+    if root_unread.is_unread() {
+        control = control.child(
+            el()
+                .key("home-link-unread-layer")
+                .absolute(38.0, 9.0)
+                .child(unread_badge("home-link-unread", root_unread)),
+        );
+    }
     control
+}
+
+/// One unread badge: a quiet cream count on the raised step, or a small cream dot when the
+/// wire says unread without a count. Banana is not used: it stays on send, the open item's
+/// mark and focus. The badge is always placed inside a fixed-size slot so its presence never
+/// moves or wraps the row it belongs to.
+fn unread_slot(key: &str, unread: crate::attention::Unread) -> El {
+    let mut slot = row()
+        .key(format!("{key}-slot"))
+        .w(UNREAD_SLOT_W)
+        .h(UNREAD_SLOT_H)
+        .shrink()
+        .justify_end()
+        .center_y();
+    if unread.is_unread() {
+        slot = slot.child(unread_badge(key, unread));
+    }
+    slot
+}
+
+fn unread_badge(key: &str, unread: crate::attention::Unread) -> El {
+    let accessible = unread.accessible();
+    let Some(words) = unread.badge_text() else {
+        return row().key(key.to_string());
+    };
+    if words.is_empty() {
+        return el()
+            .key(key.to_string())
+            .w(6.0)
+            .h(6.0)
+            .radius(3.0)
+            .fill(theme::text())
+            .shrink()
+            .role("status")
+            .label(accessible.clone())
+            .help(accessible);
+    }
+    row()
+        .key(key.to_string())
+        .shrink()
+        .h(UNREAD_SLOT_H)
+        .min_w(16.0)
+        .px(3.0)
+        .center_y()
+        .justify_center()
+        .radius(9.0)
+        .fill(theme::raised())
+        .role("status")
+        .label(accessible.clone())
+        .help(accessible)
+        .child(
+            text(words)
+                .key(format!("{key}-count"))
+                .font(theme::BADGE)
+                .color(theme::text())
+                .shrink(),
+        )
 }
 
 fn house_icon(active: bool) -> El {
@@ -265,6 +338,10 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
             .min_w(0.0)
             .truncate(),
     );
+    item = item.child(unread_slot(
+        &format!("captain-{}-unread", captain.id),
+        s.bot_unread(&captain.id),
+    ));
     if active {
         item = item.child(
             el()
@@ -324,6 +401,10 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
             .min_w(0.0)
             .truncate(),
     );
+    item = item.child(unread_slot(
+        &format!("bot-{}-unread", bot.id),
+        s.bot_unread(&bot.id),
+    ));
     if active {
         item = item.child(
             el()
@@ -878,6 +959,8 @@ fn title_bar(s: &State) -> El {
             .or_else(|| s.captain_of(id).map(|captain| captain.name.clone()))
             .unwrap_or_else(|| "Conversation".to_string());
         let selected = s.page == Page::Thread && s.thread == *id;
+        let unread = s.thread_unread(id);
+        let label = crate::attention::with_unread(&format!("Conversation: {name}"), unread);
         let open = id.clone();
         let close = id.clone();
         let close_key = close.clone();
@@ -885,8 +968,9 @@ fn title_bar(s: &State) -> El {
             .shrink().center_y().radius(theme::RADIUS_CONTROL)
             .fill(if selected { theme::raised() } else { theme::clear() })
             .child(issue_tab(&format!("conversation-tab-{id}"), &name,
-                format!("Conversation: {name}"), selected,
-                move |s: &mut State| s.open_thread(&open)))
+                label, selected,
+                move |s: &mut State| s.open_thread(&open))
+                .child(unread_slot(&format!("conversation-tab-{id}-unread"), unread)))
             .child(row().key(format!("conversation-tab-close-{id}"))
                 .px(6.0).py(6.0).role("button")
                 .label(format!("Close {name} tab"))
@@ -4201,7 +4285,7 @@ fn home_ask_bot_id(s: &State, ask: &AskView) -> String {
 /// The who/when header of a card: the bot's own portrait or house, its name, and the ask's
 /// clock reading at the right edge. Muted ink: the header says whose ask it is, the body says
 /// what the ask is.
-fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str) -> El {
+fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str, at_full: Option<&str>) -> El {
     let mut head = row()
         .key(format!("{base}-head"))
         .w_full()
@@ -4221,13 +4305,15 @@ fn home_card_header(s: &State, base: &str, bot_id: &str, at: &str) -> El {
                 .truncate(),
         );
     if !at.trim().is_empty() {
-        head = head.child(
-            text(at.trim().to_string())
-                .key(format!("{base}-time"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .shrink(),
-        );
+        let mut time = text(at.trim().to_string())
+            .key(format!("{base}-time"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .shrink();
+        if let Some(full) = at_full {
+            time = time.label(full.to_string()).help(full.to_string());
+        }
+        head = head.child(time);
     }
     head
 }
@@ -4421,7 +4507,7 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
     let base = format!("ask-{}", ask.id);
     let bot_id = home_ask_bot_id(s, ask);
     let mut card = home_card_shell(&base)
-        .child(home_card_header(s, &base, &bot_id, &ask.opened_at));
+        .child(home_card_header(s, &base, &bot_id, &ask.opened_at, None));
     let mut body = col()
         .key(format!("{base}-body"))
         .w_full()
@@ -4464,15 +4550,19 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
         }
     }
     if let Some(line) = ask.resolution_line() {
-        body = body.child(
-            text(line)
-                .key(format!("{base}-resolution"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .pt(4.0)
-                .w_full()
-                .wrap(),
-        );
+        let mut record = text(line.clone())
+            .key(format!("{base}-resolution"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pt(4.0)
+            .w_full()
+            .wrap();
+        if let Some(full) = ask.decision_full() {
+            record = record
+                .label(format!("{line}, decided {full}"))
+                .help(format!("Decided {full}"));
+        }
+        body = body.child(record);
     }
     card = card.child(body);
     if open {
@@ -4572,9 +4662,19 @@ fn home_proposal_card(
 ) -> El {
     let open = ask.resolution == crate::state::AskResolution::Open;
     let base = format!("proposal-{}", proposal.id);
-    let bot_id = home_ask_bot_id(s, ask);
+    let bot_id = proposal
+        .bot
+        .clone()
+        .filter(|bot| !bot.trim().is_empty())
+        .unwrap_or_else(|| home_ask_bot_id(s, ask));
+    let at = if proposal.created_at.trim().is_empty() {
+        ask.opened_at.clone()
+    } else {
+        crate::attention::short_time(&proposal.created_at)
+    };
+    let at_full = crate::attention::full_time(&proposal.created_at);
     let mut card = home_card_shell(&base)
-        .child(home_card_header(s, &base, &bot_id, &ask.opened_at));
+        .child(home_card_header(s, &base, &bot_id, &at, at_full.as_deref()));
     let body = col()
         .key(format!("{base}-body"))
         .w_full()
@@ -4591,15 +4691,19 @@ fn home_proposal_card(
         );
     let mut body = home_proposal_details(s, proposal, &base, open, body);
     if let Some(line) = ask.resolution_line() {
-        body = body.child(
-            text(line)
-                .key(format!("{base}-record"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .pt(6.0)
-                .w_full()
-                .wrap(),
-        );
+        let mut record = text(line.clone())
+            .key(format!("{base}-record"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pt(6.0)
+            .w_full()
+            .wrap();
+        if let Some(full) = ask.decision_full() {
+            record = record
+                .label(format!("{line}, decided {full}"))
+                .help(format!("Decided {full}"));
+        }
+        body = body.child(record);
     } else if !open {
         body = body.child(
             text(proposal.state.label().to_string())
@@ -4645,8 +4749,19 @@ fn home_proposal_card(
 fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> El {
     let open = proposal.state == crate::state::ProposalState::Open;
     let base = format!("proposal-{}", proposal.id);
-    let bot_id = home_root_bot_id(s);
-    let mut card = home_card_shell(&base).child(home_card_header(s, &base, &bot_id, ""));
+    let bot_id = proposal
+        .bot
+        .clone()
+        .filter(|bot| !bot.trim().is_empty())
+        .unwrap_or_else(|| home_root_bot_id(s));
+    let at = if proposal.created_at.trim().is_empty() {
+        String::new()
+    } else {
+        crate::attention::short_time(&proposal.created_at)
+    };
+    let at_full = crate::attention::full_time(&proposal.created_at);
+    let mut card = home_card_shell(&base)
+        .child(home_card_header(s, &base, &bot_id, &at, at_full.as_deref()));
     let body = col()
         .key(format!("{base}-body"))
         .w_full()
@@ -5119,9 +5234,11 @@ fn work_contents(s: &State) -> El {
             let id = brief.id.clone();
             let keyboard_id = id.clone();
             let name = s.bot(&brief.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| brief.bot.clone());
+            let unread = s.thread_unread(&brief.id);
+            let label = crate::attention::with_unread(&name, unread);
             let avatar = bot_avatar(s, &brief.bot, 20.0);
             body = body.child(row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
-                .role("button").label(name.clone()).focusable(true).tab_always(true)
+                .role("button").label(label).focusable(true).tab_always(true)
                 .hover_fill(theme::raised()).focus_fill(theme::raised())
                 .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
                 .on_press(move |s: &mut State| s.open_thread(&id))
@@ -5130,7 +5247,9 @@ fn work_contents(s: &State) -> El {
                         s.open_thread(&keyboard_id); true
                     } else { false }
                 })
-                .child(avatar).child(text(name).font(theme::BODY).color(theme::text())));
+                .child(avatar)
+                .child(text(name).font(theme::BODY).color(theme::text()).grow(1.0).min_w(0.0).truncate())
+                .child(unread_slot(&format!("work-thread-{}-unread", brief.id), unread)));
         }
     }
     body

@@ -3,6 +3,7 @@
 //! `state` holds what the daemon last said and the worker that fetches it;
 //! `client` speaks the daemon's socket; `view` draws the window.
 
+pub mod attention;
 pub mod client;
 pub mod demo;
 pub mod diff;

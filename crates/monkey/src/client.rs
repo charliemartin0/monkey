@@ -20,6 +20,11 @@ fn filing(state: &str) -> bool {
     !matches!(state, "settled" | "failed" | "cancelled")
 }
 type AvatarCache = std::collections::BTreeMap<String, (String, Option<std::sync::Arc<[u8]>>)>;
+type BotSurface = (
+    Vec<crate::state::BotView>,
+    Vec<crate::state::CaptainView>,
+    Vec<(String, crate::attention::Unread)>,
+);
 
 /// The live routes the last `GET /home` read named: one read per project, and one per
 /// conversation that belongs to no project. Each poll asks them all so Home's active work
@@ -338,11 +343,12 @@ impl UnixBackend {
     /// `/bots`'s order, each with the threads its own record carries. `None` when the daemon
     /// has no such route — a window against an older daemon keeps the conversations it can
     /// read and draws no rail of bots.
-    fn bot_surface(&self) -> Option<(Vec<crate::state::BotView>, Vec<crate::state::CaptainView>)> {
+    fn bot_surface(&self) -> Option<BotSurface> {
         let listed = self.get("/bots").ok()?;
         let summaries = listed["bots"].as_array()?.clone();
         let mut bots = Vec::new();
         let mut owners = Vec::new();
+        let mut unread = Vec::new();
         for summary in &summaries {
             let id = summary["id"].as_str().unwrap_or_default().to_string();
             if id.is_empty() {
@@ -354,9 +360,12 @@ impl UnixBackend {
                 .and_then(|detail| detail["threads"].as_array().cloned())
                 .map(|threads| threads.iter().map(|thread| {
                     let thread_id = thread["id"].as_str().unwrap_or_default();
-                    self.get(&format!("/bots/{id}/threads/{thread_id}"))
-                        .map(|full| thread_view(&full))
-                        .unwrap_or_else(|_| thread_view(thread))
+                    if let Ok(full) = self.get(&format!("/bots/{id}/threads/{thread_id}")) {
+                        unread.extend(crate::attention::parse_unread_rows(&full));
+                        return thread_view(&full);
+                    }
+                    unread.extend(crate::attention::parse_unread_rows(thread));
+                    thread_view(thread)
                 }).collect())
                 .unwrap_or_default();
             let project = detail
@@ -388,7 +397,7 @@ impl UnixBackend {
         *self.root_target.lock().expect("root target lock") = bots.iter()
             .find(|bot| bot.kind == crate::state::BotKind::Root)
             .map(|bot| (bot.id.clone(), bot.thread.clone()));
-        Some((bots, owners))
+        Some((bots, owners, unread))
     }
 }
 
@@ -432,11 +441,16 @@ impl Backend for UnixBackend {
             Err(error) => {
                 let projects = self.get("/projects")?;
                 if projects["projects"].as_array().is_some_and(|projects| projects.is_empty()) && self.project.is_none() {
-                    let (bots, captains) = self.bot_surface().ok_or(error)?;
+                    let (bots, captains, unread) = self.bot_surface().ok_or(error)?;
                     let mut snapshot = Snapshot { bots, captains, ..Snapshot::default() };
+                    crate::attention::merge_unread_rows(&mut snapshot.unread, unread);
                     if let Ok(home) = self.get("/home") {
                         let (bands, asks) = home_view(&home);
                         self.note_home_targets(&bands.threads);
+                        crate::attention::merge_unread_rows(
+                            &mut snapshot.unread,
+                            crate::attention::parse_unread_rows(&home),
+                        );
                         snapshot.home = bands;
                         snapshot.take_asks(asks);
                         let live = self.home_live_reply(None, None);
@@ -505,19 +519,29 @@ impl Backend for UnixBackend {
             plan,
             issues,
             asks: Vec::new(),
+            unread: std::collections::BTreeMap::new(),
         };
+        crate::attention::merge_unread_rows(
+            &mut snapshot.unread,
+            crate::attention::parse_captain_unread_rows(&detail),
+        );
 
         // The bots are the window's owners now: one row per bot, in the route's order, and
         // each bot's threads read from its own record. The project JSON's `captains` is the
         // same list under its old name and is not read twice.
-        if let Some((bots, owners)) = self.bot_surface() {
+        if let Some((bots, owners, unread)) = self.bot_surface() {
             snapshot.bots = bots;
             snapshot.captains = owners;
+            crate::attention::merge_unread_rows(&mut snapshot.unread, unread);
         }
         // Home's three bands, in the order the route sequences them.
         if let Ok(home) = self.get("/home") {
             let (bands, asks) = home_view(&home);
             self.note_home_targets(&bands.threads);
+            crate::attention::merge_unread_rows(
+                &mut snapshot.unread,
+                crate::attention::parse_unread_rows(&home),
+            );
             snapshot.home = bands;
             if !asks.is_empty() {
                 snapshot.take_asks(asks);
@@ -725,6 +749,22 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
+    /// `POST /bots/{bot}/threads/{thread}/seen`: marks through the entry the window last
+    /// displayed, or through the latest entry when the thread has none on the wire yet.
+    fn mark_thread_seen(
+        &self,
+        bot: &str,
+        thread: &str,
+        entry: Option<&str>,
+    ) -> Result<crate::attention::SeenReply, String> {
+        let body = match entry.filter(|entry| !entry.trim().is_empty()) {
+            Some(entry) => json!({ "entry": entry }),
+            None => json!({}),
+        };
+        let value = self.post(&format!("/bots/{bot}/threads/{thread}/seen"), &body)?;
+        Ok(crate::attention::parse_seen_reply(&value))
+    }
+
     fn apply_dispatch(&self, id: &str) -> Result<crate::state::ConversationDispatch, crate::state::LandingRefusal> {
         self.land(&format!("/dispatches/{id}/apply"))
     }
@@ -854,6 +894,9 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                     .unwrap_or_default(),
                 dispatches: thread["dispatches"].as_array()
                     .map(|items| items.iter().map(conversation_dispatch).collect()),
+                unread: (thread.get("unread").is_some()
+                    || thread.get("unread_count").is_some())
+                .then(|| crate::attention::parse_unread(thread)),
             })
         })
         .collect();
@@ -1357,10 +1400,12 @@ fn ask_view(ask: &Value) -> crate::state::AskView {
         .to_string();
     let resolution = match ask["resolution"].as_str() {
         // The window holds no rule about which words mean no: the wire says `declined`.
-        Some("declined") => crate::state::AskResolution::Declined { at: asked_at(ask) },
+        Some("declined") => crate::state::AskResolution::Declined {
+            at: crate::attention::parse_ask_decision(ask, true),
+        },
         Some("answered") => crate::state::AskResolution::Answered {
             answer: ask["answer"].as_str().unwrap_or_default().to_string(),
-            at: asked_at(ask),
+            at: crate::attention::parse_ask_decision(ask, false),
         },
         _ => crate::state::AskResolution::Open,
     };
@@ -1393,6 +1438,8 @@ fn proposal_view(value: &Value) -> Option<crate::state::ProposalView> {
     Some(crate::state::ProposalView {
         id: value["id"].as_str().unwrap_or_default().to_string(),
         ask: value["ask"].as_str().unwrap_or_default().to_string(),
+        bot: crate::attention::parse_proposal_bot(value),
+        created_at: crate::attention::parse_proposal_created_at(value),
         name,
         charter: value["charter_draft"].as_str().unwrap_or_default().to_string(),
         evidence: value["evidence"]
@@ -1424,14 +1471,14 @@ fn proposal_view(value: &Value) -> Option<crate::state::ProposalView> {
     })
 }
 
-/// The clock reading a person says: "10:14" out of the wire's ISO moment. Until the route
-/// grows an answered-at, the record's time is the moment the ask was put.
+/// The clock reading a person says: "10:14" out of the wire's ISO moment, when the ask was
+/// put. A decided ask's moment lives beside its resolution (`asked_at` is only the opening
+/// clock).
 fn asked_at(ask: &Value) -> String {
     ask.get("at")
-        .or_else(|| ask.get("answered_at"))
         .or_else(|| ask.get("opened_at"))
         .and_then(Value::as_str)
-        .map(crate::state::hhmm)
+        .map(crate::attention::short_time)
         .unwrap_or_default()
 }
 
@@ -2444,5 +2491,199 @@ mod pull_wire_tests {
             }
         );
         assert_eq!(ask.resolution_line().as_deref(), Some("Declined · 14:30"));
+    }
+
+    #[test]
+    fn attention_fields_parse_from_home_asks_proposals_and_live_rows() {
+        let (home, asks) = home_view(&json!({
+            "needs": {
+                "asks": [
+                    {
+                        "id": "a1",
+                        "title": "Ship it?",
+                        "options": ["Ship"],
+                        "resolution": "answered",
+                        "answer": "Ship",
+                        "at": "2026-12-18T15:40:00Z",
+                        "answered_at": "2026-12-18T15:50:00.123Z",
+                        "declined_at": null,
+                        "bot": "root",
+                        "thread": "t1"
+                    },
+                    {
+                        "id": "a2",
+                        "title": "Drop it?",
+                        "options": ["Drop"],
+                        "resolution": "declined",
+                        "at": "2026-12-18T15:41:00Z",
+                        "answered_at": null,
+                        "declined_at": "2026-12-18T15:52:00.456Z",
+                        "bot": "root",
+                        "thread": "t1"
+                    }
+                ],
+                "proposals": [{
+                    "id": "p1",
+                    "ask": "a1",
+                    "pattern": "release",
+                    "name": "Release helper",
+                    "charter_draft": "Prepare releases.",
+                    "state": "open",
+                    "bot": "root",
+                    "created_at": "2026-12-18T15:49:00.789Z",
+                    "evidence": []
+                }]
+            }
+        }));
+        assert_eq!(asks[0].opened_at, "15:40");
+        assert_eq!(
+            asks[0].resolution_line().as_deref(),
+            Some("“Ship” · 15:50"),
+            "the decision clock comes from answered_at, not the opening clock"
+        );
+        assert_eq!(
+            asks[0].decision_full().as_deref(),
+            Some("18 Dec 2026, 15:50 UTC")
+        );
+        assert_eq!(
+            asks[1].resolution_line().as_deref(),
+            Some("Declined · 15:52"),
+            "the decision clock comes from declined_at"
+        );
+        assert_eq!(
+            asks[1].decision_full().as_deref(),
+            Some("18 Dec 2026, 15:52 UTC")
+        );
+        assert_eq!(home.proposals[0].bot.as_deref(), Some("root"));
+        assert_eq!(home.proposals[0].created_at, "2026-12-18T15:49:00.789Z");
+        let embedded = ask_view(&json!({
+            "id": "a4",
+            "title": "Add a helper?",
+            "options": ["Add"],
+            "proposal": {
+                "id": "p2",
+                "pattern": "release",
+                "name": "Release helper",
+                "state": "open",
+                "bot": "jo",
+                "created_at": "2026-12-18T15:51:00.321Z"
+            }
+        }));
+        let proposal = embedded.proposal.as_ref().expect("the ask carries its proposal");
+        assert_eq!(proposal.bot.as_deref(), Some("jo"));
+        assert_eq!(proposal.created_at, "2026-12-18T15:51:00.321Z");
+
+        let undated = ask_view(&json!({
+            "id": "a3",
+            "title": "Old decided?",
+            "resolution": "answered",
+            "answer": "Yes",
+            "at": "2026-12-18T15:40:00Z",
+            "answered_at": null,
+            "declined_at": null
+        }));
+        assert_eq!(undated.resolution_line().as_deref(), Some("“Yes”"));
+        assert_eq!(undated.decision_full(), None, "old decided rows carry no time");
+
+        let live = live_reply(&json!({"threads": [{
+            "id": "t1",
+            "status": "idle",
+            "live": {},
+            "unread": true,
+            "unread_count": 3
+        }]}));
+        assert_eq!(
+            live.threads[0].unread,
+            Some(crate::attention::Unread::new(true, 3))
+        );
+        let old = live_reply(&json!({"threads": [{"id": "t2", "live": {}}]}));
+        assert_eq!(old.threads[0].unread, None, "an old live row does not clear unread");
+    }
+
+    #[test]
+    fn mark_seen_posts_the_exact_route_and_last_displayed_entry() {
+        let path = std::env::temp_dir().join(format!("monkey-seen-test-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (want_body, reply) in [
+                (
+                    json!({"entry": "e2"}),
+                    json!({"id": "t1", "seen": 2, "unread": false, "unread_count": 0}),
+                ),
+                (
+                    json!({}),
+                    json!({"id": "t1", "seen": 2, "unread": true, "unread_count": 1}),
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(
+                    request.starts_with("POST /bots/root/threads/t1/seen HTTP/1.1\r\n"),
+                    "{request}"
+                );
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), want_body);
+                let body = reply.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let marked = backend.mark_thread_seen("root", "t1", Some("e2")).unwrap();
+        assert_eq!(
+            marked,
+            crate::attention::SeenReply { seen: 2, unread: false, unread_count: 0 }
+        );
+        let partial = backend.mark_thread_seen("root", "t1", None).unwrap();
+        assert_eq!(partial.unread().count, 1);
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn snapshot_reads_unread_from_threads_and_home() {
+        let path = std::env::temp_dir().join(format!("monkey-unread-snapshot-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for (expected, body) in [
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /projects ", r#"{"projects":[]}"#),
+                ("GET /bots ", r#"{"bots":[{"id":"root","name":"Monkey","kind":"root"}]}"#),
+                (
+                    "GET /bots/root ",
+                    r#"{"threads":[{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}],"unread":true,"unread_count":1}]}"#,
+                ),
+                (
+                    "GET /bots/root/threads/t1 ",
+                    r#"{"id":"t1","entries":[{"id":"e1","role":"person","parts":[{"kind":"text","text":"hello"}]}],"dispatches":[],"unread":true,"unread_count":1}"#,
+                ),
+                (
+                    "GET /home ",
+                    r#"{"root":{"bot":"root"},"threads":[{"id":"t1","bot":"root","bot_kind":"root","status":"idle","open_asks":0,"unread":true,"unread_count":1,"last":null}]}"#,
+                ),
+                (
+                    "GET /bots/root/threads/t1/live ",
+                    r#"{"id":"t1","bot":"root","status":"idle","open_asks":0,"live":{},"works":[],"unread":true,"unread_count":1}"#,
+                ),
+                ("GET /dispatches ", r#"{"dispatches":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(expected), "{request}");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let snapshot = UnixBackend::new(&path, None).snapshot().unwrap();
+        assert_eq!(
+            snapshot.unread.get("t1"),
+            Some(&crate::attention::Unread::new(true, 1))
+        );
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }

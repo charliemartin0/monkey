@@ -169,7 +169,9 @@ fn runtime_settings(fake: Arc<Fake>) -> Runtime<State> {
     wait_for(&mut state, |s| !s.setup_loading && s.snapshot.project.is_some());
     state.open_settings();
     wait_for(&mut state, |s| {
-        !s.doctor.loading && (s.doctor.report.is_some() || s.doctor.error.is_some())
+        !s.doctor.loading
+            && (s.doctor.report.is_some() || s.doctor.error.is_some())
+            && !s.route.loading
     });
     let mut runtime = Runtime::new(state, monkey::view::view, (1080.0, 1200.0), Env::new(true, 1.0));
     runtime.frame(0.0);

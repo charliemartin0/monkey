@@ -128,6 +128,7 @@ impl Fake {
                     markdown: "# Plan\n\nDo the thing.\n- and this\n".into(),
                 }),
                 asks: Vec::new(),
+                unread: Default::default(),
                 issues: vec![
                     IssueView {
                         id: "01m9scn0001".into(),
@@ -286,6 +287,8 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
                 proposal: Some(ProposalView {
                     id: "prop-1".to_string(),
                     ask: "ask-prop-1".to_string(),
+                    bot: None,
+                    created_at: String::new(),
                     name: "release-notes writer".to_string(),
                     charter: "Writes the release note from what landed. It reads the merged pull \
                               requests."
@@ -371,6 +374,7 @@ impl Backend for Fake {
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                    unread: None,
                 });
             }
         }

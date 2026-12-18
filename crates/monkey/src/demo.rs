@@ -189,6 +189,7 @@ pub fn snapshot() -> Snapshot {
             "brk1".to_string(),
             "Aleksandra Wiśniewska-Kowalczyk".to_string(),
         )],
+        unread: std::collections::BTreeMap::new(),
         captains: vec![
             CaptainView {
                 id: "quality-lead".to_string(),
@@ -1342,6 +1343,122 @@ pub fn home_inbox_cards_fixture(state: &mut State) {
         "A proposal, an option ask and a free-text ask are open; one ask is decided.".into();
 }
 
+/// The attention fixture: the mission Home with the rail open, a bot working with unread
+/// activity, a bot waiting with unread activity, and a bot working with nothing unread. The
+/// paired render shows the old rail marks beside the new unread roll-up and both together.
+pub fn attention_rail_fixture_scene(state: &mut State) {
+    home_mission_fixture_scene(state);
+    state.rail_open = true;
+    if let Some(py) = state.snapshot.home.threads.iter_mut().find(|brief| brief.id == "py-thread") {
+        py.status = TurnState::Working;
+    }
+    state.snapshot.unread.insert(
+        "worst-thread".into(),
+        crate::attention::Unread::new(true, 2),
+    );
+    state.snapshot.unread.insert(
+        "empty-thread".into(),
+        crate::attention::Unread::new(true, 1),
+    );
+    state.snapshot.unread.insert(
+        "monkey-thread".into(),
+        crate::attention::Unread::new(true, 4),
+    );
+}
+
+/// The thread-row fixture: the Work page's sessions and the conversation tabs, with one
+/// unread-only thread, one working-only thread and one waiting thread with unread activity.
+pub fn attention_threads_fixture_scene(state: &mut State) {
+    home_work_fixture_scene(state);
+    state.rail_open = true;
+    if let Some(py) = state.snapshot.home.threads.iter_mut().find(|brief| brief.id == "py-thread") {
+        py.status = TurnState::Working;
+    }
+    if !state.snapshot.home.threads.iter().any(|brief| brief.id == "empty-thread") {
+        state.snapshot.home.threads.push(ThreadBrief {
+            id: "empty-thread".into(),
+            bot: "jo".into(),
+            bot_kind: BotKind::Specialist,
+            project: Some("brk1".into()),
+            status: TurnState::Idle,
+            open_asks: 0,
+            last_at: "11:12".into(),
+            last_text: "Second pair of eyes on the numbers.".into(),
+        });
+    }
+    state.conversation_tabs = vec![
+        "worst-thread".into(),
+        "empty-thread".into(),
+        "live-thread".into(),
+    ];
+    state.thread = "worst-thread".into();
+    state.snapshot.unread.insert(
+        "worst-thread".into(),
+        crate::attention::Unread::new(true, 2),
+    );
+    state.snapshot.unread.insert(
+        "empty-thread".into(),
+        crate::attention::Unread::new(true, 1),
+    );
+}
+
+/// The decided-ask fixture: the Inbox cards with one answered ask and one declined ask whose
+/// decision times the old wire could only approximate with the opening clock.
+pub fn attention_ask_fixture_scene(state: &mut State) {
+    home_inbox_cards_fixture(state);
+    state.rail_open = false;
+    if let Some(decided) = state
+        .snapshot
+        .asks
+        .iter_mut()
+        .find(|ask| ask.id == "mission-decided")
+    {
+        decided.opened_at = "14:12".into();
+        decided.resolution = AskResolution::Answered {
+            answer: "Leave it".into(),
+            at: "2026-12-18T14:14:00.123Z".into(),
+        };
+    }
+    state.snapshot.asks.push(AskView {
+        id: "mission-declined".into(),
+        captain: "monkey".into(),
+        thread: "monkey-thread".into(),
+        question: "Should the nightly sweep open a pull request?".into(),
+        detail: None,
+        options: vec!["Open a PR".into(), "Skip".into()],
+        approval: false,
+        opened_at: "14:16".into(),
+        resolution: AskResolution::Declined {
+            at: "2026-12-18T14:18:00.456Z".into(),
+        },
+        proposal: None,
+    });
+    state.snapshot.home.root_catch_up =
+        "The release questions are answered; one follow-up sweep decision is declined.".into();
+}
+
+/// The Home proposal-row fixture: a proposal listed apart from the asks, with its own bot and
+/// creation time in the wire's row.
+pub fn attention_proposal_fixture_scene(state: &mut State) {
+    home_mission_fixture_scene(state);
+    state.rail_open = false;
+    state.snapshot.asks.clear();
+    state.snapshot.home.needs_asks.clear();
+    state.snapshot.home.proposals = vec![ProposalView {
+        id: "prop-home-row".into(),
+        ask: "ask-detached".into(),
+        bot: Some("jo".into()),
+        created_at: "2026-12-18T14:26:00.123Z".into(),
+        name: "Release helper".into(),
+        charter: PROPOSAL_CHARTER.into(),
+        evidence: citations()[..2].to_vec(),
+        state: ProposalState::Open,
+        pattern: "release".into(),
+    }];
+    state.snapshot.home.root_catch_up =
+        "A bot is proposed for the release notes. Accept or decline it in the inbox.".into();
+}
+
 /// FIXTURE DATA: Home holding its last reading while monkeyd cannot be read. The window-level
 /// banner says so; live work on the page reads unconfirmed instead of working.
 pub fn daemon_disconnected_home_scene(state: &mut State) {
@@ -2381,6 +2498,8 @@ pub fn turns_scene(state: &mut State) {
         proposal: Some(ProposalView {
             id: "prop-turns".into(),
             ask: "ask-turns".into(),
+            bot: Some("monkey".into()),
+            created_at: "2026-12-18T14:08:00Z".into(),
             name: "release notes".into(),
             charter: "Writes the release note from what landed, not from what was planned.".into(),
             evidence: vec![CitationView {
@@ -2436,6 +2555,8 @@ pub fn groups_scene(state: &mut State) {
         proposal: Some(ProposalView {
             id: "prop-groups".into(),
             ask: "ask-groups".into(),
+            bot: Some("monkey".into()),
+            created_at: "2026-12-18T14:08:00Z".into(),
             name: "release notes".into(),
             charter: "Writes the release note from what landed, not from what was planned.".into(),
             evidence: vec![CitationView {
@@ -2558,6 +2679,8 @@ fn proposal_ask(
         proposal: Some(ProposalView {
             id: "prop-1".to_string(),
             ask: "ask-prop-1".to_string(),
+            bot: Some("monkey".to_string()),
+            created_at: "2026-12-18T14:31:00Z".to_string(),
             name: "Release helper".to_string(),
             charter: PROPOSAL_CHARTER.to_string(),
             evidence,
@@ -3616,6 +3739,7 @@ impl Backend for DemoBackend {
             captains.push((captain.id.clone(), captain.turn));
             for thread in &captain.threads {
                 threads.push(crate::state::ThreadLive {
+                    unread: None,
                     thread: thread.id.clone(),
                     status: thread.live.state,
                     open_asks: snapshot

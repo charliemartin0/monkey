@@ -73,6 +73,7 @@ impl Backend for Fake {
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                    unread: None,
                 });
             }
         }
@@ -187,6 +188,7 @@ fn healthy() -> Snapshot {
         plan: None,
         issues: Vec::new(),
         asks: Vec::new(),
+        unread: Default::default(),
     }
 }
 

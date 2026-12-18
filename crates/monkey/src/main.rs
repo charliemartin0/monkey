@@ -49,7 +49,9 @@ settings-engine-overlay-error, settings-engine-agent-dir-error — the daemon
 resilience scenes: daemon-disconnected-home, daemon-disconnected-worker,
 daemon-reconnected — and the health surface scenes: doctor-healthy-fixture,
 doctor-failed-fixture, doctor-socket-down-fixture — and the route scenes:
-route-dispatch-fixture, route-degraded-fixture, settings-route-fixture.
+route-dispatch-fixture, route-degraded-fixture, settings-route-fixture — and the
+attention scenes: attention-rail-fixture, attention-threads-fixture,
+attention-ask-fixture, attention-proposal-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -95,6 +97,10 @@ const SCENES: &[Scene] = &[
     ("home-mission-fixture", monkey::demo::home_mission_fixture_scene),
     ("home-inbox-cards-fixture", monkey::demo::home_inbox_cards_fixture),
     ("home-mission-open-fixture", monkey::demo::home_mission_open_scene),
+    ("attention-rail-fixture", monkey::demo::attention_rail_fixture_scene),
+    ("attention-threads-fixture", monkey::demo::attention_threads_fixture_scene),
+    ("attention-ask-fixture", monkey::demo::attention_ask_fixture_scene),
+    ("attention-proposal-fixture", monkey::demo::attention_proposal_fixture_scene),
     ("daemon-disconnected-home", monkey::demo::daemon_disconnected_home_scene),
     ("daemon-disconnected-worker", monkey::demo::daemon_disconnected_worker_scene),
     ("daemon-reconnected", monkey::demo::daemon_reconnected_scene),
