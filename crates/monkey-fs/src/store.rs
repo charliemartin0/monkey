@@ -41,8 +41,9 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use monkey_app::{
-    BotRules, CatchUp, Cost, ProjectStore, Root, RosterThread, StoreError, ThreadRef, ThreadUnread,
-    Tunables,
+    AttachmentError, AttachmentRequest, BotRules, CatchUp, Cost, MAX_ATTACHMENT_FILE_BYTES,
+    MAX_ATTACHMENT_TOTAL_BYTES, ProjectStore, Root, RosterThread, StoreError, StoredAttachment,
+    ThreadRef, ThreadUnread, Tunables,
 };
 use monkey_domain::{
     Ask, Avatar, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine,
@@ -822,6 +823,124 @@ impl ProjectStore for FsStore {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn store_attachment(
+        &self,
+        bot: &Id,
+        thread: &Id,
+        entry: &Id,
+        index: usize,
+        request: &AttachmentRequest,
+        roots: &[String],
+        total_before: u64,
+    ) -> Result<StoredAttachment, AttachmentError> {
+        let given = request.path.as_str();
+        let source = resolve_attachment_source(given, roots)?;
+        let metadata = fs::metadata(&source).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => AttachmentError::Missing {
+                path: given.to_string(),
+            },
+            _ => AttachmentError::Unreadable {
+                path: given.to_string(),
+                why: error.to_string(),
+            },
+        })?;
+        if !metadata.is_file() {
+            return Err(AttachmentError::NotAFile {
+                path: given.to_string(),
+            });
+        }
+        let declared = metadata.len();
+        if declared > MAX_ATTACHMENT_FILE_BYTES {
+            return Err(AttachmentError::FileTooLarge {
+                path: given.to_string(),
+                size: declared,
+                limit: MAX_ATTACHMENT_FILE_BYTES,
+            });
+        }
+        if total_before.saturating_add(declared) > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(AttachmentError::TotalTooLarge {
+                path: given.to_string(),
+                limit: MAX_ATTACHMENT_TOTAL_BYTES,
+            });
+        }
+        let bytes = fs::read(&source).map_err(|error| AttachmentError::Unreadable {
+            path: given.to_string(),
+            why: error.to_string(),
+        })?;
+        let size = bytes.len() as u64;
+        if size > MAX_ATTACHMENT_FILE_BYTES {
+            return Err(AttachmentError::FileTooLarge {
+                path: given.to_string(),
+                size,
+                limit: MAX_ATTACHMENT_FILE_BYTES,
+            });
+        }
+        if total_before.saturating_add(size) > MAX_ATTACHMENT_TOTAL_BYTES {
+            return Err(AttachmentError::TotalTooLarge {
+                path: given.to_string(),
+                limit: MAX_ATTACHMENT_TOTAL_BYTES,
+            });
+        }
+        let name = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "file".to_string());
+        let thread_dir = self.thread_dir(bot, thread).map_err(|error| AttachmentError::Store {
+            path: given.to_string(),
+            why: error.to_string(),
+        })?;
+        let dir = thread_dir.join("attachments").join(entry.as_str());
+        let file_name = format!("{index}-{}", attachment_slug(&name));
+        let dest = dir.join(&file_name);
+        fs::create_dir_all(&dir).map_err(|error| AttachmentError::Store {
+            path: given.to_string(),
+            why: error.to_string(),
+        })?;
+        set_mode(&dir, 0o700);
+        fs::write(&dest, &bytes).map_err(|error| {
+            let _ = fs::remove_file(&dest);
+            AttachmentError::Store {
+                path: given.to_string(),
+                why: error.to_string(),
+            }
+        })?;
+        set_mode(&dest, 0o600);
+        let stored = dir
+            .canonicalize()
+            .map(|canonical| canonical.join(&file_name))
+            .unwrap_or(dest)
+            .to_string_lossy()
+            .to_string();
+        Ok(StoredAttachment {
+            name,
+            size,
+            path: stored,
+        })
+    }
+
+    fn discard_attachments(&self, bot: &Id, thread: &Id, entry: &Id) -> Result<(), StoreError> {
+        let dir = self
+            .thread_dir(bot, thread)?
+            .join("attachments")
+            .join(entry.as_str());
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(failed(&dir, error)),
+        }
+    }
+
     fn save_ask(&self, bot: &Id, thread: &Id, ask: &Ask) -> Result<(), StoreError> {
         let dir = self.ask_dir(&self.thread_dir(bot, thread)?)?;
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
@@ -1294,6 +1413,51 @@ fn thread_files(dir: &Path) -> Result<Vec<(Id, Id)>, StoreError> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+fn resolve_attachment_source(given: &str, roots: &[String]) -> Result<PathBuf, AttachmentError> {
+    let path = Path::new(given);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if roots.is_empty() {
+        return Err(AttachmentError::Unresolvable {
+            path: given.to_string(),
+            why: "the thread runs in no project, so a relative path has no project root"
+                .to_string(),
+        });
+    }
+    for root in roots {
+        let candidate = Path::new(root).join(path);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(AttachmentError::Missing {
+        path: given.to_string(),
+    })
+}
+
+fn attachment_slug(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut slug = mapped
+        .trim_start_matches(['.', '-'])
+        .to_string();
+    slug.truncate(64);
+    if slug.is_empty() {
+        "file".to_string()
+    } else {
+        slug
+    }
 }
 
 /// A thread file written before seen state existed has no cursor. Count its

@@ -17,7 +17,7 @@
 //! The scene files are the text. `prompts/ORDER.md` is the same order for the
 //! next reader, and it is not injected.
 
-use monkey_domain::{Entry, Id, Role, Thread};
+use monkey_domain::{Entry, Id, Part, Role, Thread};
 
 use crate::ports::{BotRules, Prompt, PromptLine, Speaker};
 
@@ -110,6 +110,18 @@ fn section(out: &mut String, heading: &str, body: &str) {
     out.push_str(body);
 }
 
+/// How much of a replied-to entry the engine reads as a quoted excerpt.
+pub const REPLY_EXCERPT_CHARS: usize = 400;
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Person => "person",
+        Role::Captain => "captain",
+        Role::Routine => "routine",
+        Role::System => "system",
+    }
+}
+
 /// What the model reads for one entry: its parts, each as text. A part the model
 /// cannot see (a table's cells, a graph's points) is named, not dropped.
 fn entry_text(entry: &Entry) -> String {
@@ -121,8 +133,42 @@ fn entry_text(entry: &Entry) -> String {
         .join("\n")
 }
 
+/// A compact, single-line excerpt of one entry for a reply's context: its text
+/// summary with runs of whitespace folded, cut to [`REPLY_EXCERPT_CHARS`].
+pub fn reply_excerpt(entry: &Entry) -> String {
+    let flat = entry_text(entry)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = flat.chars().count();
+    if count <= REPLY_EXCERPT_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(REPLY_EXCERPT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+fn reply_line(target: &Entry) -> String {
+    format!(
+        "Replying to {} entry {}:\n> {}",
+        role_name(target.role()),
+        target.id(),
+        reply_excerpt(target)
+    )
+}
+
+fn render_entry(entry: &Entry, thread: &Thread) -> String {
+    let body = entry_text(entry);
+    match entry.reply_to().and_then(|target| thread.entry(target)) {
+        Some(target) => format!("{}\n{}", reply_line(target), body),
+        None => body,
+    }
+}
+
 /// The conversation. monkeyd's own entries stay out of the model's context; a
-/// routine's wake-up reads as the person handing it over.
+/// routine's wake-up reads as the person handing it over. An entry that replies
+/// to an earlier one carries a bounded quote of it.
 pub fn conversation(thread: &Thread) -> Vec<PromptLine> {
     thread
         .entries()
@@ -130,15 +176,15 @@ pub fn conversation(thread: &Thread) -> Vec<PromptLine> {
         .filter_map(|entry| match entry.role() {
             Role::Person => Some(PromptLine {
                 speaker: Speaker::Person,
-                text: entry_text(entry),
+                text: render_entry(entry, thread),
             }),
             Role::Captain => Some(PromptLine {
                 speaker: Speaker::Captain,
-                text: entry_text(entry),
+                text: render_entry(entry, thread),
             }),
             Role::Routine => Some(PromptLine {
                 speaker: Speaker::Person,
-                text: format!("[routine] {}", entry_text(entry)),
+                text: format!("[routine] {}", render_entry(entry, thread)),
             }),
             Role::System => None,
         })
@@ -177,21 +223,48 @@ pub fn new_parent_reports<'a>(thread: &'a Thread, current: &Id) -> Vec<&'a Entry
         .collect()
 }
 
-/// What a cached engine has to read with this turn: the new parent reports it
-/// has not seen, followed by the person's message. With no new reports the
-/// person's text is passed through unchanged.
-pub fn session_prompt(reports: &[&Entry], text: &str) -> String {
-    if reports.is_empty() {
-        return text.to_string();
+/// What an engine has to read with this turn: the new parent reports it has not
+/// seen, the quoted excerpt of the entry the person replied to, a short line
+/// per attached file naming its stored absolute path, then the person's text.
+/// With none of those the person's text is passed through unchanged.
+pub fn session_prompt(
+    reports: &[&Entry],
+    message: &Entry,
+    replied: Option<&Entry>,
+    text: &str,
+) -> String {
+    let mut out = String::new();
+    if !reports.is_empty() {
+        out.push_str("# New parent reports since your last turn\n\nRead these before answering.");
+        for report in reports {
+            out.push_str("\n\n[routine] ");
+            out.push_str(&entry_text(report));
+        }
+        out.push_str("\n\n");
     }
-    let mut out = String::from(
-        "# New parent reports since your last turn\n\nRead these before answering.",
-    );
-    for report in reports {
-        out.push_str("\n\n[routine] ");
-        out.push_str(&entry_text(report));
+    if let Some(target) = replied {
+        out.push_str(&reply_line(target));
+        out.push_str("\n\n");
     }
-    out.push_str("\n\n");
+    let attachments: Vec<(&str, u64, &str)> = message
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            Part::File { name, size, path } => Some((name.as_str(), *size, path.as_str())),
+            _ => None,
+        })
+        .collect();
+    if !attachments.is_empty() {
+        out.push_str(
+            "The person attached these files to this message (read them with your file tools):",
+        );
+        for (name, size, path) in attachments {
+            out.push_str(&format!("\n- {name} ({size} bytes), stored at {path}"));
+        }
+        if !text.is_empty() {
+            out.push_str("\n\n");
+        }
+    }
     out.push_str(text);
     out
 }
@@ -199,6 +272,7 @@ pub fn session_prompt(reports: &[&Entry], text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monkey_domain::{SessionId, Timestamp};
 
     fn rules(kind: &str, agents_md: &str) -> BotRules {
         BotRules {
@@ -365,5 +439,136 @@ mod tests {
         let specialist = system_prompt(&rules("specialist", ""));
         assert!(specialist.contains("You have no roster and you do not see upward"), "{specialist}");
         assert!(specialist.contains("report it to the bot that handed you the work"), "{specialist}");
+    }
+
+    #[test]
+    fn a_plain_turn_prompt_is_the_text_unchanged() {
+        let message = Entry::new(
+            Id::parse("e1").unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            "hello",
+        )
+        .unwrap();
+        assert_eq!(session_prompt(&[], &message, None, "hello"), "hello");
+    }
+
+    #[test]
+    fn a_turn_prompt_names_attached_files_and_quotes_the_replied_to_entry() {
+        let first = Entry::new(
+            Id::parse("e1").unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            "the first message",
+        )
+        .unwrap();
+        let mut parts = vec![Part::text("see attached")];
+        parts.push(
+            Part::file("report.pdf", 1234, "/state/attachments/e2/0-report.pdf").unwrap(),
+        );
+        let message = Entry::from_parts(
+            Id::parse("e2").unwrap(),
+            Timestamp::from_millis(2),
+            Role::Person,
+            parts,
+        )
+        .unwrap()
+        .with_reply_to(Some(Id::parse("e1").unwrap()));
+        let prompt = session_prompt(&[], &message, Some(&first), "see attached");
+        assert!(
+            prompt.contains("The person attached these files to this message"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "- report.pdf (1234 bytes), stored at /state/attachments/e2/0-report.pdf"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Replying to person entry e1:"), "{prompt}");
+        assert!(prompt.contains("> the first message"), "{prompt}");
+        assert!(prompt.ends_with("see attached"), "{prompt}");
+
+        let plain = Entry::new(
+            Id::parse("e3").unwrap(),
+            Timestamp::from_millis(3),
+            Role::Person,
+            "plain",
+        )
+        .unwrap();
+        assert_eq!(session_prompt(&[], &plain, None, "plain"), "plain");
+        let attachment_only = session_prompt(&[], &message, None, "");
+        assert!(!attachment_only.contains("> the first message"), "{attachment_only}");
+        assert!(
+            attachment_only.contains("stored at /state/attachments/e2/0-report.pdf"),
+            "{attachment_only}"
+        );
+    }
+
+    #[test]
+    fn reply_excerpts_are_bounded_and_folded_to_one_line() {
+        let long = "a\n\nb   c".repeat(200);
+        let entry = Entry::new(
+            Id::parse("e1").unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            long,
+        )
+        .unwrap();
+        let excerpt = reply_excerpt(&entry);
+        assert_eq!(excerpt.chars().count(), REPLY_EXCERPT_CHARS);
+        assert!(excerpt.ends_with('…'), "{excerpt}");
+        assert!(!excerpt.contains('\n'), "{excerpt}");
+
+        let short = Entry::new(
+            Id::parse("e2").unwrap(),
+            Timestamp::from_millis(2),
+            Role::Captain,
+            "one   line\nhere",
+        )
+        .unwrap();
+        assert_eq!(reply_excerpt(&short), "one line here");
+    }
+
+    #[test]
+    fn conversation_history_carries_attachment_lines_and_reply_quotes() {
+        let mut thread = Thread::start(
+            Id::parse("t1").unwrap(),
+            Id::parse("b1").unwrap(),
+            None,
+            SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e431").unwrap(),
+        );
+        let first = Entry::new(
+            Id::parse("e1").unwrap(),
+            Timestamp::from_millis(1),
+            Role::Person,
+            "what about the logs?",
+        )
+        .unwrap();
+        let parts = vec![
+            Part::text("here it is"),
+            Part::file("logs.txt", 42, "/state/attachments/e2/0-logs.txt").unwrap(),
+        ];
+        let second = Entry::from_parts(
+            Id::parse("e2").unwrap(),
+            Timestamp::from_millis(2),
+            Role::Person,
+            parts,
+        )
+        .unwrap()
+        .with_reply_to(Some(Id::parse("e1").unwrap()));
+        thread.record(first);
+        thread.record(second);
+        let history = conversation(&thread);
+        assert_eq!(history.len(), 2);
+        let text = &history[1].text;
+        assert!(text.contains("Replying to person entry e1:"), "{text}");
+        assert!(text.contains("> what about the logs?"), "{text}");
+        assert!(
+            text.contains(
+                "[the person attached a file: logs.txt (42 bytes), stored at /state/attachments/e2/0-logs.txt]"
+            ),
+            "{text}"
+        );
     }
 }

@@ -38,7 +38,9 @@ pub use route::{
     expected_cost_usd, route_by_rules,
 };
 pub use ports::{
-    AskDraft, AskKind, BotRules, CatchUp, ChangedPath, CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead,
+    AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, ChangedPath,
+    CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead, MAX_ATTACHMENT_FILE_BYTES,
+    MAX_ATTACHMENT_TOTAL_BYTES, StoredAttachment,
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
     Engine, EngineCapabilities, EngineError, EngineEvent, EngineKind, EngineState, EngineStatus,
     GitHub, GitHubError, GeneratedImage, Image, ImageError, Landing, LandingError, Model, ModelError,

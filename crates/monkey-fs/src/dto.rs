@@ -794,6 +794,10 @@ pub struct EntryDto {
     /// routing recorded decisions, and when routing is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<RouteRecordDto>,
+    /// The earlier entry this one replies to, when it replies to one. Absent on
+    /// ordinary rows and on rows written before replies existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 /// One part of an entry on disk. The tag is the part's kind.
@@ -822,6 +826,12 @@ pub enum PartDto {
         name: String,
         command: String,
         output: Vec<String>,
+    },
+    /// A file the person attached, already copied into durable thread storage.
+    File {
+        name: String,
+        size: u64,
+        path: String,
     },
 }
 
@@ -1105,6 +1115,7 @@ impl EntryDto {
             work_state: entry.work_state().map(str::to_string),
             dispatch_result: entry.dispatch_result().map(DispatchResultDto::from_domain),
             route: entry.route().map(RouteRecordDto::from_domain),
+            reply_to: entry.reply_to().map(|reply_to| reply_to.to_string()),
         }
     }
 
@@ -1135,6 +1146,10 @@ impl EntryDto {
             Some(route) => Some(route.to_domain("transcript entry")?),
             None => None,
         };
+        let reply_to = match &self.reply_to {
+            Some(reply_to) => Some(Id::parse(reply_to.clone()).map_err(invalid_entry)?),
+            None => None,
+        };
         Entry::from_parts(id, at, role, parts)
             .map(|entry| {
                 entry
@@ -1142,6 +1157,7 @@ impl EntryDto {
                     .with_work_state(self.work_state.clone())
                     .with_dispatch_result(result)
                     .with_route(route)
+                    .with_reply_to(reply_to)
             })
             .map_err(invalid_entry)
     }
@@ -1240,6 +1256,11 @@ fn part_from_domain(part: &Part) -> PartDto {
             command: command.clone(),
             output: output.clone(),
         },
+        Part::File { name, size, path } => PartDto::File {
+            name: name.clone(),
+            size: *size,
+            path: path.clone(),
+        },
     }
 }
 
@@ -1282,6 +1303,9 @@ fn part_to_domain(dto: &PartDto) -> Result<Part, StoreError> {
             command: command.clone(),
             output: output.clone(),
         }),
+        PartDto::File { name, size, path } => {
+            Part::file(name.clone(), *size, path.clone()).map_err(invalid)
+        }
     }
 }
 

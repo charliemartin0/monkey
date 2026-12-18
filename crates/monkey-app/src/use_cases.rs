@@ -19,9 +19,9 @@ use sha2::{Digest, Sha256};
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
-    BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore, RosterEntry,
-    SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
+    AttachmentRequest, BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
+    Dispatcher, Engine, EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore,
+    RosterEntry, SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
 };
 use crate::data::snapshots;
 use crate::jev::{JevTrace, SystemOne, evaluate_with_jev};
@@ -539,7 +539,7 @@ pub fn take_turn_within(
         clock,
         bot,
         thread,
-        text,
+        &MessageInput::text(text),
         timeout,
         TurnMode::Person,
     )
@@ -562,7 +562,7 @@ pub fn take_turn_live(
         clock,
         bot,
         thread,
-        text,
+        &MessageInput::text(text),
         TURN_TIMEOUT,
         TurnMode::Live { live, routing: None },
     )
@@ -580,7 +580,7 @@ pub fn take_turn_live_routed(
     routing: &SessionRouting,
     bot: &str,
     thread: &str,
-    text: &str,
+    input: &MessageInput,
 ) -> Result<Turn, UseCaseError> {
     drive_turn(
         store,
@@ -588,7 +588,7 @@ pub fn take_turn_live_routed(
         clock,
         bot,
         thread,
-        text,
+        input,
         TURN_TIMEOUT,
         TurnMode::Live {
             live,
@@ -641,6 +641,25 @@ impl TurnMode<'_> {
     }
 }
 
+/// One message the person sends: its text, files to copy into durable thread
+/// storage as attachments, and an earlier entry in the same thread it replies
+/// to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageInput {
+    pub text: String,
+    pub attachments: Vec<AttachmentRequest>,
+    pub reply_to: Option<String>,
+}
+
+impl MessageInput {
+    pub fn text(text: impl Into<String>) -> MessageInput {
+        MessageInput {
+            text: text.into(),
+            ..MessageInput::default()
+        }
+    }
+}
+
 /// One turn, with somewhere to report it while it runs.
 #[allow(clippy::too_many_arguments)]
 fn drive_turn(
@@ -649,7 +668,7 @@ fn drive_turn(
     clock: &dyn Clock,
     bot_id: &str,
     thread_id: &str,
-    text: &str,
+    input: &MessageInput,
     timeout: Duration,
     mode: TurnMode<'_>,
 ) -> Result<Turn, UseCaseError> {
@@ -664,15 +683,77 @@ fn drive_turn(
         other => other,
     })?;
     let route = match mode.routing() {
-        Some(routing) => route_thread_session(&stored, text, routing, clock)?,
+        Some(routing) => route_thread_session(&stored, &input.text, routing, clock)?,
         None => None,
     };
     let live = mode.live();
 
+    // A reply names an earlier entry that must already be in this thread.
+    let reply_target = match &input.reply_to {
+        Some(raw) => {
+            let reply_id = Id::parse(raw.clone())?;
+            let target = stored
+                .entries()
+                .iter()
+                .find(|entry| entry.id() == &reply_id)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound {
+                    kind: "entry",
+                    id: raw.clone(),
+                })?;
+            Some(target)
+        }
+        None => None,
+    };
+    let project = match stored.project() {
+        Some(project) => Some(store.project(project)?),
+        None => None,
+    };
+    let roots: Vec<String> = project
+        .as_ref()
+        .map(|project| project.roots().to_vec())
+        .unwrap_or_default();
+
     // The turn's start names every entry this turn writes: the live block's
     // message id carries it, so a store entry and its block can be one row.
+    // Attachments are copied and checked before the entry is appended, so a
+    // refused send stores nothing of the person's draft.
     let started = clock.now();
-    let message = Entry::new(new_id(clock)?, started, mode.role(), text)?;
+    let message_id = new_id(clock)?;
+    let mut parts = Vec::new();
+    if !input.text.is_empty() || input.attachments.is_empty() {
+        parts.push(Part::text(input.text.clone()));
+    }
+    let mut total: u64 = 0;
+    for (index, request) in input.attachments.iter().enumerate() {
+        match store.store_attachment(&id, &thread, &message_id, index, request, &roots, total) {
+            Ok(stored) => {
+                total = total.saturating_add(stored.size);
+                match Part::file(stored.name, stored.size, stored.path) {
+                    Ok(part) => parts.push(part),
+                    Err(error) => {
+                        let _ = store.discard_attachments(&id, &thread, &message_id);
+                        return Err(error.into());
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = store.discard_attachments(&id, &thread, &message_id);
+                return Err(error.into());
+            }
+        }
+    }
+    let recorded = Entry::from_parts(message_id.clone(), started, mode.role(), parts)
+        .map(|entry| entry.with_reply_to(reply_target.as_ref().map(|target| target.id().clone())));
+    let message = match recorded {
+        Ok(message) => message,
+        Err(error) => {
+            if !input.attachments.is_empty() {
+                let _ = store.discard_attachments(&id, &thread, &message_id);
+            }
+            return Err(error.into());
+        }
+    };
     store.append_entry(&id, &thread, &message)?;
 
     let mut thread = store.thread(&id, &thread)?;
@@ -686,10 +767,6 @@ fn drive_turn(
             thread.seen().unwrap_or(0),
         )?;
     }
-    let project = match thread.project() {
-        Some(project) => Some(store.project(project)?),
-        None => None,
-    };
     let rules = turn_rules(store, &bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
     let thread_route_engine = stored
@@ -722,7 +799,7 @@ fn drive_turn(
         started: live.begin(&id, thread.id(), started),
     });
     let reports = prompt::new_parent_reports(&thread, message.id());
-    let outgoing = prompt::session_prompt(&reports, text);
+    let outgoing = prompt::session_prompt(&reports, &message, reply_target.as_ref(), &input.text);
     session.prompt(&outgoing)?;
 
     let deadline = Instant::now() + timeout;
@@ -3050,7 +3127,7 @@ pub fn answer_child_question(
         clock,
         parent.id().as_str(),
         answer_thread.as_str(),
-        &text,
+        &MessageInput::text(&text),
         timeout,
         TurnMode::ParentAnswer { live, routing },
     );

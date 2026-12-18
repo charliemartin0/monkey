@@ -140,6 +140,74 @@ impl Args {
         self.value.contains_key(name)
     }
 
+    /// An optional non-empty string: absent or null is `None`, a blank or
+    /// non-string value is refused rather than silently dropped.
+    fn optional_text(&self, name: &str) -> Result<Option<String>, ToolFailure> {
+        match self.value.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.clone())),
+            Some(Value::String(_)) => Err(ToolFailure::Invalid(format!(
+                "{name:?} must be a non-empty string"
+            ))),
+            Some(_) => Err(ToolFailure::Invalid(format!("{name:?} must be a string"))),
+        }
+    }
+
+    /// An optional array of `{ path, name? }` attachment arguments, returned in
+    /// the daemon's request shape. Each item's shape is checked here so a typo
+    /// never reaches the daemon.
+    fn attachments(&self, name: &str) -> Result<Vec<Value>, ToolFailure> {
+        match self.value.get(name) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(object) = item.as_object() else {
+                        return Err(ToolFailure::Invalid(format!(
+                            "each item in {name:?} must be an object with a \"path\""
+                        )));
+                    };
+                    if let Some(unknown) = object
+                        .keys()
+                        .find(|key| key.as_str() != "path" && key.as_str() != "name")
+                    {
+                        return Err(ToolFailure::Invalid(format!(
+                            "unknown attachment field {unknown:?}; attachments take path and name"
+                        )));
+                    }
+                    let path = object
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .filter(|path| !path.trim().is_empty())
+                        .ok_or_else(|| {
+                            ToolFailure::Invalid(format!(
+                                "each item in {name:?} needs a non-empty \"path\""
+                            ))
+                        })?;
+                    let mut entry = Map::new();
+                    entry.insert("path".to_string(), Value::String(path.to_string()));
+                    match object.get("name") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(display)) if display.trim().is_empty() => {}
+                        Some(Value::String(display)) => {
+                            entry.insert("name".to_string(), Value::String(display.clone()));
+                        }
+                        Some(_) => {
+                            return Err(ToolFailure::Invalid(format!(
+                                "attachment \"name\" in {name:?} must be a string"
+                            )));
+                        }
+                    }
+                    out.push(Value::Object(entry));
+                }
+                Ok(out)
+            }
+            Some(_) => Err(ToolFailure::Invalid(format!(
+                "{name:?} must be an array of objects"
+            ))),
+        }
+    }
+
     /// An optional array of strings; absent is `None`, null is an empty list.
     fn strings(&self, name: &str) -> Result<Option<Vec<String>>, ToolFailure> {
         match self.value.get(name) {
@@ -707,21 +775,50 @@ fn bots_say_schema() -> Value {
         json!({
             "bot": string(BOT),
             "thread": string(THREAD),
-            "text": string("What to say to the bot in this thread."),
+            "text": string("What to say to the bot in this thread. Required unless \"attachments\" is non-empty."),
+            "attachments": json!({
+                "type": "array",
+                "description": "Files to copy into the thread's durable storage for this message. A missing or over-cap file refuses the whole send before anything is stored (10 MiB per file, 50 MiB per message).",
+                "items": object(json!({
+                    "path": string("Absolute path, or a path relative to the thread's project root."),
+                    "name": string("Optional display name; defaults to the file's own name."),
+                }), &["path"]),
+            }),
+            "reply_to": string("Optional entry id in the same thread this message replies to."),
         }),
-        &["bot", "thread", "text"],
+        &["bot", "thread"],
     )
 }
 
 fn bots_say(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
-    args.check(&["bot", "thread", "text"])?;
+    args.check(&["bot", "thread", "text", "attachments", "reply_to"])?;
     let bot = args.id("bot")?;
     let thread = args.id("thread")?;
-    post(
-        client,
-        &format!("/bots/{bot}/threads/{thread}/messages"),
-        json!({ "text": args.text("text")? }),
-    )
+    let attachments = args.attachments("attachments")?;
+    let reply_to = args.optional_text("reply_to")?;
+    let text = match args.value.get("text") {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(Value::String(_)) | None | Some(Value::Null) if !attachments.is_empty() => {
+            String::new()
+        }
+        Some(Value::String(_)) | None | Some(Value::Null) => {
+            return Err(ToolFailure::Invalid(
+                "\"text\" is required and must be a non-empty string unless \"attachments\" is non-empty"
+                    .to_string(),
+            ));
+        }
+        Some(_) => {
+            return Err(ToolFailure::Invalid("\"text\" must be a string".to_string()));
+        }
+    };
+    let mut body = json!({ "text": text });
+    if !attachments.is_empty() {
+        body["attachments"] = Value::Array(attachments);
+    }
+    if let Some(reply_to) = reply_to {
+        body["reply_to"] = json!(reply_to);
+    }
+    post(client, &format!("/bots/{bot}/threads/{thread}/messages"), body)
 }
 
 // --- dispatches -------------------------------------------------------------
@@ -1369,7 +1466,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "bots_thread_get",
-        description: "Read a bot's thread: its entries (including dispatch journal entries), unread state, asks with answered_at/declined_at, cost and dispatches.",
+        description: "Read a bot's thread: its entries (including dispatch journal entries, each entry's reply_to and any attached file parts), unread state, asks with answered_at/declined_at, cost and dispatches.",
         schema: bots_thread_get_schema,
         call: bots_thread_get,
     },
@@ -1381,7 +1478,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "bots_say",
-        description: "Say something to a bot in one of its threads and return when the turn settles, with its entries, asks and cost. This drives the engine directly and can take minutes.",
+        description: "Say something to a bot in one of its threads and return when the turn settles, with its entries, asks and cost. Optionally attach files to copy into durable storage and reply to an earlier entry in the same thread. This drives the engine directly and can take minutes.",
         schema: bots_say_schema,
         call: bots_say,
     },

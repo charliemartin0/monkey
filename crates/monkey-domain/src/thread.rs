@@ -87,6 +87,13 @@ pub enum Part {
         command: String,
         output: Vec<String>,
     },
+    /// A file the person attached to their message: its display name, size in
+    /// bytes, and where the daemon copied it inside durable state.
+    File {
+        name: String,
+        size: u64,
+        path: String,
+    },
 }
 
 impl Part {
@@ -134,6 +141,24 @@ impl Part {
         })
     }
 
+    /// An attached file needs a display name and the durable path it was copied
+    /// to. The size is the bytes actually stored.
+    pub fn file(
+        name: impl Into<String>,
+        size: u64,
+        path: impl Into<String>,
+    ) -> Result<Part, DomainError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(DomainError::invalid("an attached file needs a name"));
+        }
+        let path = path.into();
+        if path.trim().is_empty() {
+            return Err(DomainError::invalid("an attached file needs a stored path"));
+        }
+        Ok(Part::File { name, size, path })
+    }
+
     /// How the part reads to anything that only takes text: the model, a log, a
     /// window that does not draw graphs yet.
     pub fn summary(&self) -> String {
@@ -149,6 +174,9 @@ impl Part {
             Part::Tool { name, output, .. } => {
                 format!("[tool: {name}, {} lines]", output.len())
             }
+            Part::File { name, size, path } => {
+                format!("[the person attached a file: {name} ({size} bytes), stored at {path}]")
+            }
         }
     }
 
@@ -156,7 +184,7 @@ impl Part {
         match self {
             Part::Text { text } => text.trim().is_empty(),
             Part::Table { rows, .. } => rows.is_empty(),
-            Part::Tool { .. } => false,
+            Part::Tool { .. } | Part::File { .. } => false,
             _ => false,
         }
     }
@@ -179,6 +207,7 @@ pub struct Entry {
     work_state: Option<String>,
     dispatch_result: Option<DispatchResult>,
     route: Option<RouteRecord>,
+    reply_to: Option<Id>,
 }
 
 impl Entry {
@@ -214,6 +243,7 @@ impl Entry {
             work_state: None,
             dispatch_result: None,
             route: None,
+            reply_to: None,
         })
     }
 
@@ -285,6 +315,19 @@ impl Entry {
     /// ordinary entry with no route metadata.
     pub fn with_route(mut self, route: Option<RouteRecord>) -> Entry {
         self.route = route;
+        self
+    }
+
+    /// The earlier entry in the same thread this one replies to, when it
+    /// replies to one. `None` on entries written before replies existed.
+    pub fn reply_to(&self) -> Option<&Id> {
+        self.reply_to.as_ref()
+    }
+
+    /// Names the earlier entry this one replies to. `None` leaves it an
+    /// ordinary entry that replies to nothing.
+    pub fn with_reply_to(mut self, reply_to: Option<Id>) -> Entry {
+        self.reply_to = reply_to;
         self
     }
 
@@ -373,6 +416,11 @@ impl Thread {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// One entry by id, when the thread holds it.
+    pub fn entry(&self, id: &Id) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.id() == id)
     }
 
     /// Adds one entry to the thread it belongs to.

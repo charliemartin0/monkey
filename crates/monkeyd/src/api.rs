@@ -11,10 +11,10 @@ use std::thread;
 
 use base64::Engine as _;
 
-use monkey_app::ports::{EngineError, ImageError, ModelError, StoreError};
+use monkey_app::ports::{AttachmentError, EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
-    BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image, Live, ProjectStore, PullChecks,
-    PullComments, PullOverview, UseCaseError, avatar, prs, use_cases,
+    AttachmentRequest, BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image, Live,
+    ProjectStore, PullChecks, PullComments, PullOverview, UseCaseError, avatar, prs, use_cases,
 };
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssuePriority, IssueStatus,
@@ -468,7 +468,7 @@ impl Api {
                 Ok(Response::ok(&value))
             }
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
-                let text = field(&request.body, "text")?;
+                let input = message_input(&request.body)?;
                 let routing = self.dispatches.session_routing();
                 let turn = use_cases::take_turn_live_routed(
                     self.store(),
@@ -478,7 +478,7 @@ impl Api {
                     &routing,
                     bot,
                     thread,
-                    &text,
+                    &input,
                 )?;
                 Ok(Response::json(201, &turn_json(&turn)))
             }
@@ -572,7 +572,7 @@ impl Api {
                 Ok(Response::ok(&seen_json(&found)))
             }
             ("POST", ["projects", id, "threads", thread, "messages"]) => {
-                let text = field(&request.body, "text")?;
+                let input = message_input(&request.body)?;
                 let bot = self.owner_in(id, thread)?;
                 let routing = self.dispatches.session_routing();
                 let turn = use_cases::take_turn_live_routed(
@@ -583,7 +583,7 @@ impl Api {
                     &routing,
                     bot.as_str(),
                     thread,
-                    &text,
+                    &input,
                 )?;
                 Ok(Response::json(201, &turn_json(&turn)))
             }
@@ -1322,6 +1322,10 @@ fn failure(error: UseCaseError) -> Response {
             GitHubError::GhMissing | GitHubError::NotLoggedIn => 503,
             GitHubError::Refused(_) => 502,
         },
+        UseCaseError::Attachment(attachment) => match attachment {
+            AttachmentError::Store { .. } => 500,
+            _ => 400,
+        },
     };
     Response::error(status, error.to_string())
 }
@@ -1402,6 +1406,64 @@ pub(crate) fn comments_json(comments: &PullComments) -> Value {
             "line": comment.line,
             "resolved": comment.resolved,
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// One message body: the text, optional attachments, and an optional entry in
+/// the same thread it replies to. Sending text with no new fields is the old
+/// body unchanged.
+fn message_input(body: &str) -> Result<use_cases::MessageInput, UseCaseError> {
+    let value = json_body(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("body must be a JSON object"))?;
+    let attachments = match object.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                let fields = item
+                    .as_object()
+                    .ok_or_else(|| invalid("each attachment must be an object with a \"path\""))?;
+                if let Some(key) = fields
+                    .keys()
+                    .find(|key| key.as_str() != "path" && key.as_str() != "name")
+                {
+                    return Err(invalid(format!(
+                        "unknown attachment field {key:?}; attachments take path and name"
+                    )));
+                }
+                let path = fields
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| invalid("each attachment must include a non-empty \"path\""))?
+                    .to_string();
+                let name = match fields.get("name") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(name)) if name.trim().is_empty() => None,
+                    Some(Value::String(name)) => Some(name.clone()),
+                    Some(_) => return Err(invalid("attachment \"name\" must be a string")),
+                };
+                Ok(AttachmentRequest { path, name })
+            })
+            .collect::<Result<Vec<_>, UseCaseError>>()?,
+        Some(_) => return Err(invalid("\"attachments\" must be an array")),
+    };
+    let text = match object.get("text") {
+        Some(Value::String(text)) => text.clone(),
+        None if !attachments.is_empty() => String::new(),
+        _ => return Err(invalid("body must include \"text\"")),
+    };
+    let reply_to = match object.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reply_to)) => Some(reply_to.clone()),
+        Some(_) => return Err(invalid("\"reply_to\" must be a string")),
+    };
+    Ok(use_cases::MessageInput {
+        text,
+        attachments,
+        reply_to,
     })
 }
 
@@ -2024,6 +2086,7 @@ fn route_json(route: &monkey_domain::RouteRecord) -> Value {
 
 fn entry_json(entry: &Entry) -> Value {
     json!({
+        "reply_to": entry.reply_to().map(|id| id.as_str()),
         "work": entry.work().map(|id| id.as_str()),
         "work_state": entry.work_state(),
         "dispatch_result": entry.dispatch_result().map(|result| json!({
@@ -2075,6 +2138,12 @@ fn part_json(part: &monkey_domain::Part) -> Value {
             "command": command,
             "output": output,
             "done": true,
+        }),
+        monkey_domain::Part::File { name, size, path } => json!({
+            "kind": "file",
+            "name": name,
+            "size": size,
+            "path": path,
         }),
     }
 }
