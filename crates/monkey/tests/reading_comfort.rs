@@ -60,6 +60,7 @@ fn entry(id: &str, role: &str, text: &str) -> EntryView {
         parts: vec![PartView::Text(text.to_string())],
 
         route: None,
+        reply_to: None,
     }
 }
 

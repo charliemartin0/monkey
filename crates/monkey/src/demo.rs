@@ -242,6 +242,7 @@ pub fn snapshot() -> Snapshot {
                         )],
 
                         route: None,
+                        reply_to: None,
                     }],
                     live: LiveView::default(),
                 }],
@@ -271,6 +272,7 @@ fn worst_thread() -> Vec<EntryView> {
             )],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "e2".to_string(),
@@ -379,6 +381,7 @@ fn worst_thread() -> Vec<EntryView> {
             ],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "e3".to_string(),
@@ -389,6 +392,7 @@ fn worst_thread() -> Vec<EntryView> {
             )],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "01m9j81scf000".to_string(),
@@ -396,6 +400,7 @@ fn worst_thread() -> Vec<EntryView> {
             parts: vec![PartView::Text("What is the p99 of".to_string())],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "01m9j81va8001".to_string(),
@@ -403,6 +408,7 @@ fn worst_thread() -> Vec<EntryView> {
             parts: vec![PartView::Text("What is the p99 of".to_string())],
 
             route: None,
+            reply_to: None,
         },
     ]
 }
@@ -701,6 +707,7 @@ fn live_thread() -> ThreadView {
                 )],
 
                 route: None,
+                reply_to: None,
             },
             EntryView {
                 id: "l2".to_string(),
@@ -717,6 +724,7 @@ fn live_thread() -> ThreadView {
                 ],
 
                 route: None,
+                reply_to: None,
             },
         ],
         live: LiveView {
@@ -1610,10 +1618,12 @@ fn cli_dispatch_scene(state: &mut State, status: &str) {
             EntryView { id: "person".into(), role: "person".into(),
                 parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
                     route: None,
+                    reply_to: None,
                 },
             EntryView { id: "turn".into(), role: "captain".into(),
                 parts: vec![PartView::Text("I’ll look at it after lunch.".into())] ,
                     route: None,
+                    reply_to: None,
                 },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
@@ -1669,6 +1679,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
             EntryView { id: "person".into(), role: "person".into(),
                 parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
                     route: None,
+                    reply_to: None,
                 },
             EntryView { id: "turn".into(), role: "captain".into(),
                 parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
@@ -1676,6 +1687,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
                     output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
                 }] ,
                     route: None,
+                    reply_to: None,
                 },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
@@ -1710,6 +1722,7 @@ fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView
         }],
 
         route: None,
+        reply_to: None,
     }
 }
 
@@ -1727,6 +1740,7 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
         )],
 
         route: None,
+        reply_to: None,
     }];
     for (id, name, summary, output) in [
         ("tool-1", "bash", "cargo test --workspace", &["test result: ok. 377 passed", "test result: ok. 112 passed"][..]),
@@ -1752,6 +1766,7 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
         )],
 
         route: None,
+        reply_to: None,
     });
     let thread = ThreadView {
         id: "busy-tools-thread".into(),
@@ -1804,6 +1819,7 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
             parts: vec![PartView::Text("Run the soak test against staging before Friday's release.".into())],
 
             route: None,
+            reply_to: None,
         }],
         live: LiveView {
             streaming: true,
@@ -1864,6 +1880,7 @@ pub fn thinking_fixture_scene(state: &mut State) {
                 )],
 
                 route: None,
+                reply_to: None,
             },
             EntryView {
                 id: "c1".into(),
@@ -1871,6 +1888,7 @@ pub fn thinking_fixture_scene(state: &mut State) {
                 parts: vec![PartView::Text("Taking the connection table first.".into())],
 
                 route: None,
+                reply_to: None,
             },
         ],
         live: LiveView {
@@ -1941,6 +1959,7 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
             )],
 
             route: None,
+            reply_to: None,
         }],
         live: LiveView {
             streaming: true,
@@ -2005,6 +2024,7 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
         }],
 
         route: None,
+        reply_to: None,
     }];
     for (id, status, text) in [
         ("queued", "queued", "Dispatch queued"),
@@ -2019,6 +2039,7 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
             }],
 
             route: None,
+            reply_to: None,
         });
     }
     let thread = ThreadView {
@@ -2131,6 +2152,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
             parts: vec![PartView::Text("Say hello".into())],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "c1".into(),
@@ -2138,6 +2160,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
             parts: vec![PartView::Text("Hello from the live stub.".into())],
 
             route: None,
+            reply_to: None,
         },
         EntryView {
             id: "pending-1".into(),
@@ -2145,6 +2168,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
             parts: vec![PartView::Text("Say hello".into())],
 
             route: None,
+            reply_to: None,
         },
     ];
     thread.live.streaming = true;
@@ -2169,6 +2193,7 @@ pub fn streaming_settled_message_scene(state: &mut State) {
         parts: vec![PartView::Text("Hello from the live stub.".into())],
 
         route: None,
+        reply_to: None,
     });
     thread.live = LiveView::default();
 }
@@ -2500,6 +2525,7 @@ pub fn turns_scene(state: &mut State) {
                 )],
 
                 route: None,
+                reply_to: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -2518,6 +2544,7 @@ pub fn turns_scene(state: &mut State) {
                 ],
 
                 route: None,
+                reply_to: None,
             },
         ],
         live: LiveView {
@@ -2650,6 +2677,7 @@ fn root_conversation(state: &mut State) {
                     )],
 
                     route: None,
+                    reply_to: None,
                 },
                 EntryView {
                     id: "root-2".to_string(),
@@ -2661,6 +2689,7 @@ fn root_conversation(state: &mut State) {
                     )],
 
                     route: None,
+                    reply_to: None,
                 },
             ],
             live: LiveView::default(),
@@ -2863,6 +2892,7 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
                 parts: vec![PartView::Text("Summarize this project in one line.".into())],
 
                 route: None,
+                reply_to: None,
             },
             EntryView {
                 id: "c1".into(),
@@ -2873,6 +2903,7 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
                 )],
 
                 route: None,
+                reply_to: None,
             },
         ];
         thread.live = LiveView::default();
@@ -2895,6 +2926,77 @@ pub fn palette_scene(state: &mut State) {
     if let (Some(selected), Some(palette)) = (selected, state.palette.as_mut()) {
         palette.selected = selected;
     }
+}
+
+/// The thread with two pending attachment chips above the composer: one absolute path and
+/// one relative to the project root. The fixtures are display data only; the daemon resolves
+/// and validates paths at send time.
+pub fn composer_attachments_fixture(state: &mut State) {
+    thread_scene(state);
+    state.add_attachment("/home/otter/Projects/queue-processor/docs/throughput-report.csv");
+    state.add_attachment("notes/soak-summary.txt");
+}
+
+/// The composer with the inline attach path field open on a relative path.
+pub fn composer_attach_field_fixture(state: &mut State) {
+    composer_attachments_fixture(state);
+    state.attach_open = true;
+    state.attach_path = rune::TextEdit::new("docs/soak-run.log");
+}
+
+/// The composer with a reply target set: the reply bar names the captain's entry and its
+/// one-line excerpt, with a Cancel control.
+pub fn composer_reply_fixture(state: &mut State) {
+    thread_scene(state);
+    state.set_reply_target("e2");
+    state.draft = rune::TextEdit::new("Which of the three is the nightly sweep?");
+}
+
+/// A settled person message carrying a file part and a reply to the captain's earlier entry:
+/// the reply context line sits above the file chip.
+pub fn composer_sent_fixture(state: &mut State) {
+    thread_scene(state);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "worst-thread")
+    {
+        thread.entries.push(EntryView {
+            id: "entry-attach".to_string(),
+            role: "person".to_string(),
+            parts: vec![
+                PartView::Text("Here is the soak summary and the replay script for the sweep.".to_string()),
+                PartView::File {
+                    name: "soak-summary.txt".to_string(),
+                    size: 1234,
+                    path: "/home/otter/.local/share/monkey/projects/queue-processor/threads/worst-thread/attachments/entry-attach/0-soak-summary.txt".to_string(),
+                },
+                PartView::File {
+                    name: "replay-sweep.sh".to_string(),
+                    size: 48213,
+                    path: "/home/otter/.local/share/monkey/projects/queue-processor/threads/worst-thread/attachments/entry-attach/1-replay-sweep.sh".to_string(),
+                },
+            ],
+            route: None,
+            reply_to: Some("e2".to_string()),
+        });
+    }
+}
+
+/// A refused send: the daemon's attachment error sits near the composer while the typed
+/// words, the pending chip and the reply target all remain for the fix-and-resend retry.
+pub fn composer_refusal_fixture(state: &mut State) {
+    thread_scene(state);
+    state.set_reply_target("e2");
+    state.add_attachment("/home/otter/Projects/queue-processor/missing-spec.md");
+    state.draft = rune::TextEdit::new("The spec is attached for the sweep fix.");
+    state.error = Some(
+        "attachment \"/home/otter/Projects/queue-processor/missing-spec.md\" was not found"
+            .to_string(),
+    );
+    state.error_of_command = true;
 }
 
 /// The slash suggestion list while the command word is typed in a project conversation.
@@ -3011,6 +3113,7 @@ pub fn dispatch_refusal_scene(state: &mut State) {
                 )],
 
                 route: None,
+                reply_to: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -3021,6 +3124,7 @@ pub fn dispatch_refusal_scene(state: &mut State) {
                 )],
 
                 route: None,
+                reply_to: None,
             },
         ],
         live: LiveView::default(),
@@ -3046,6 +3150,7 @@ fn timeline_long_thread() -> ThreadView {
         parts: vec![PartView::Text("Walk the soak log and tell me what breaks first at 12,000 connections.".into())],
 
         route: None,
+        reply_to: None,
     }];
     for round in 0..40usize {
         entries.push(EntryView {
@@ -3056,6 +3161,7 @@ fn timeline_long_thread() -> ThreadView {
             ))],
 
             route: None,
+            reply_to: None,
         });
         let prose = match round % 4 {
             0 => format!("Round {round}. The eviction pool saturates before the retry path does, and the keepalive reaper is two sweeps behind. That is one failing pool against 12,000 descriptors."),
@@ -3069,6 +3175,7 @@ fn timeline_long_thread() -> ThreadView {
             parts: vec![PartView::Text(prose)],
 
             route: None,
+            reply_to: None,
         });
         for (step, (name, summary)) in [
             ("bash", format!("tail -n 200 /var/log/queue/soak-{round}.err")),
@@ -3091,6 +3198,7 @@ fn timeline_long_thread() -> ThreadView {
                 }],
 
                 route: None,
+                reply_to: None,
             });
         }
         entries.push(EntryView {
@@ -3099,6 +3207,7 @@ fn timeline_long_thread() -> ThreadView {
             parts: vec![PartView::Text(format!("Routine · hourly soak sample {round} recorded"))],
 
             route: None,
+            reply_to: None,
         });
     }
     ThreadView {
@@ -3156,6 +3265,7 @@ fn reply_fixture_thread(state: &mut State) {
             parts: vec![PartView::Text("Which limit gives way first before Friday's release?".into())],
 
             route: None,
+            reply_to: None,
         }],
         live: LiveView::default(),
     };
@@ -3227,6 +3337,7 @@ pub fn reply_settled_scene(state: &mut State) {
             parts: vec![PartView::Text(REPLY_FIXTURE_TEXT.into())],
 
             route: None,
+            reply_to: None,
         });
         thread.live = LiveView {
             entry: "reply-live".into(),
@@ -4080,6 +4191,7 @@ impl Backend for DemoBackend {
             parts: vec![PartView::Text(text.to_string())],
 
             route: None,
+            reply_to: None,
         });
         Ok(())
     }

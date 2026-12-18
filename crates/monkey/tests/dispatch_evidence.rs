@@ -406,6 +406,7 @@ fn evidence_snapshot(dispatches: Vec<ConversationDispatch>) -> Snapshot {
                     role: "person".into(),
                     parts: vec![PartView::Text("Review the queue worker before release.".into())],
                     route: None,
+                    reply_to: None,
                 },
                 EntryView {
                     id: "turn".into(),
@@ -421,6 +422,7 @@ fn evidence_snapshot(dispatches: Vec<ConversationDispatch>) -> Snapshot {
                             done: true,
                         },
                     ],
+                    reply_to: None,
                 },
             ],
             live: LiveView {

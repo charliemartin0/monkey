@@ -20,6 +20,7 @@ type FileIssueCall = (String, Option<String>, String, String);
 struct Fake {
     snapshot: Mutex<Result<Snapshot, String>>,
     sent: Mutex<Vec<String>>,
+    sent_messages: Mutex<Vec<monkey::state::OutgoingMessage>>,
     statuses: Mutex<Vec<(String, String)>>,
     /// The answer route's calls, as (ask, answer, decline).
     answers: Mutex<Vec<(String, Option<String>, bool)>>,
@@ -45,6 +46,45 @@ struct Fake {
 }
 
 impl Fake {
+    fn record_send(&self, message: &monkey::state::OutgoingMessage) -> Result<(), String> {
+        self.sent_messages.lock().unwrap().push(message.clone());
+        self.sent.lock().unwrap().push(message.text.clone());
+        if let Some(refusal) = self.send_failure.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        if let Some(hold) = *self.send_hold.lock().unwrap() {
+            std::thread::sleep(hold);
+        }
+        *self.sends_finished.lock().unwrap() += 1;
+        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
+            && let Some(thread) = snapshot
+                .captains
+                .first_mut()
+                .and_then(|captain| captain.threads.first_mut())
+        {
+            let next = thread.entries.len();
+            let mut parts = Vec::new();
+            if !message.text.trim().is_empty() || message.attachments.is_empty() {
+                parts.push(PartView::Text(message.text.clone()));
+            }
+            for (index, file) in message.attachments.iter().enumerate() {
+                parts.push(PartView::File {
+                    name: file.name.clone(),
+                    size: 2048,
+                    path: format!("/state/attachments/sent-{next}/{index}-{}", file.name),
+                });
+            }
+            thread.entries.push(EntryView {
+                id: format!("sent-{next}"),
+                role: "person".into(),
+                parts,
+                route: None,
+                reply_to: message.reply_to.clone(),
+            });
+        }
+        Ok(())
+    }
+
     fn filled() -> Fake {
         Fake {
             snapshot: Mutex::new(Ok(Snapshot {
@@ -73,6 +113,7 @@ impl Fake {
                         parts: vec![PartView::Text("hello captain".into())],
 
                         route: None,
+                        reply_to: None,
                     },
                     EntryView {
                         id: "e2".into(),
@@ -100,6 +141,7 @@ impl Fake {
                         ],
 
                         route: None,
+                        reply_to: None,
                     },
                     EntryView {
                         id: "e3".into(),
@@ -107,6 +149,7 @@ impl Fake {
                         parts: vec![PartView::Text("read the notes".into())],
 
                         route: None,
+                        reply_to: None,
                     },
                 ],
                         }],
@@ -153,6 +196,7 @@ impl Fake {
                 ],
             })),
             sent: Mutex::new(Vec::new()),
+            sent_messages: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             answer_failure: Mutex::new(None),
@@ -322,6 +366,7 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
         Fake {
             snapshot: Mutex::new(Err(message.to_string())),
             sent: Mutex::new(Vec::new()),
+            sent_messages: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             answer_failure: Mutex::new(None),
@@ -405,30 +450,23 @@ impl Backend for Fake {
     }
 
     fn send(&self, text: &str) -> Result<(), String> {
-        self.sent.lock().unwrap().push(text.to_string());
-        if let Some(refusal) = self.send_failure.lock().unwrap().clone() {
-            return Err(refusal);
-        }
-        if let Some(hold) = *self.send_hold.lock().unwrap() {
-            std::thread::sleep(hold);
-        }
-        *self.sends_finished.lock().unwrap() += 1;
-        if let Ok(snapshot) = self.snapshot.lock().unwrap().as_mut()
-            && let Some(thread) = snapshot
-                .captains
-                .first_mut()
-                .and_then(|captain| captain.threads.first_mut())
-        {
-            let next = thread.entries.len();
-            thread.entries.push(EntryView {
-                id: format!("sent-{next}"),
-                role: "person".into(),
-                parts: vec![PartView::Text(text.to_string())],
+        self.record_send(&monkey::state::OutgoingMessage {
+            text: text.to_string(),
+            ..Default::default()
+        })
+    }
 
-                route: None,
-            });
-        }
-        Ok(())
+    fn send_message(&self, message: &monkey::state::OutgoingMessage) -> Result<(), String> {
+        self.record_send(message)
+    }
+
+    fn send_message_to_bot(
+        &self,
+        _bot: &str,
+        _thread: Option<&str>,
+        message: &monkey::state::OutgoingMessage,
+    ) -> Result<(), String> {
+        self.record_send(message)
     }
 
     fn dispatch(
@@ -709,6 +747,7 @@ fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
             }],
 
             route: None,
+            reply_to: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(), bot: "c2".into(), project: "p1".into(), state: "running".into(),
@@ -1047,6 +1086,7 @@ fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
         }],
 
         route: None,
+        reply_to: None,
     };
 
     set_thread_entries(&mut state, vec![report("The p99 is 1.802 s. The cap is three.")]);
@@ -1766,6 +1806,7 @@ fn a_settle_holds_the_streamed_block_until_the_store_carries_it() {
                 parts: vec![PartView::Text("Three measurements, one break".into())],
 
                 route: None,
+                reply_to: None,
             });
     }
     runtime.state.link.refresh();
@@ -1968,6 +2009,7 @@ fn the_live_block_carries_the_entry_the_store_will_write_it_under() {
             parts: vec![PartView::Text("Three measurements, one break".into())],
 
             route: None,
+            reply_to: None,
         });
     }
     runtime.state.link.refresh();
@@ -2070,6 +2112,7 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
                 }],
 
                 route: None,
+                reply_to: None,
             });
     }
     {
@@ -2620,6 +2663,7 @@ fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() 
             }],
 
             route: None,
+            reply_to: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(),
@@ -3316,4 +3360,336 @@ fn clicking_a_suggestion_accepts_the_clicked_row_even_when_another_is_highlighte
     assert_eq!(runtime.state.draft.text, "/dispatch ", "the pointer accepts the row it clicked");
     assert!(element(&runtime, "draft").focused);
     assert!(fake.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn composer_attach_field_adds_chips_removes_them_and_sends_files_with_the_message() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    click(&mut runtime, "composer-attach");
+    runtime.frame(0.0);
+    assert!(runtime.state.attach_open, "the attach control opens the inline field");
+    let path_field = element(&runtime, "attach-path");
+    assert!(path_field.focusable, "the path field takes keyboard input");
+    click(&mut runtime, "attach-path");
+    type_text(&mut runtime, "/tmp/spec.txt");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+
+    assert_eq!(runtime.state.pending_attachments.len(), 1);
+    assert_eq!(runtime.state.pending_attachments[0].path, "/tmp/spec.txt");
+    assert_eq!(runtime.state.pending_attachments[0].name, "spec.txt");
+    assert_eq!(runtime.state.attach_path.text, "", "adding clears the path field");
+    assert!(runtime.state.attach_open, "the field stays open for another file");
+
+    click(&mut runtime, "attach-path");
+    type_text(&mut runtime, "docs/report.csv");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.pending_attachments.len(), 2);
+    assert_eq!(element(&runtime, "pending-attachment-0-name").text.as_deref(), Some("spec.txt"));
+    assert_eq!(element(&runtime, "pending-attachment-1-name").text.as_deref(), Some("report.csv"));
+    assert_eq!(element(&runtime, "pending-attachment-0").help.as_deref(), Some("spec.txt\n/tmp/spec.txt"));
+    assert_eq!(
+        element(&runtime, "pending-attachment-1-remove").label.as_deref(),
+        Some("Remove attachment report.csv")
+    );
+    assert!(element(&runtime, "pending-attachment-1-remove").focusable);
+
+    runtime.key(key(Key::Escape));
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    assert!(!runtime.state.attach_open, "Escape closes the inline attach field");
+    assert!(!runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("attach-path")));
+    assert!(element(&runtime, "draft").focused, "Escape returns focus to the message field");
+
+    click(&mut runtime, "pending-attachment-1-remove");
+    assert_eq!(runtime.state.pending_attachments.len(), 1, "a chip can be removed before sending");
+    assert!(!runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("pending-attachment-1")));
+
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("see attached"));
+    settle(&mut runtime);
+    click(&mut runtime, "send");
+    until(|| !fake.sent_messages.lock().unwrap().is_empty());
+    let sent = fake.sent_messages.lock().unwrap()[0].clone();
+    assert_eq!(sent.text, "see attached");
+    assert_eq!(sent.attachments.len(), 1);
+    assert_eq!(sent.attachments[0].path, "/tmp/spec.txt");
+    assert_eq!(sent.attachments[0].name, "spec.txt");
+    assert_eq!(sent.reply_to, None);
+    assert_eq!(runtime.state.pending_attachments.len(), 0, "sent chips clear");
+
+    wait_for(&mut runtime.state, |state| {
+        state.shown_thread().is_some_and(|thread| {
+            thread.entries.iter().any(|entry| {
+                entry.id == "sent-3" && entry.parts.iter().any(|part| matches!(part, PartView::File { .. }))
+            })
+        })
+    });
+    runtime.update(|_, _| {});
+    runtime.frame(0.0);
+    assert_eq!(element(&runtime, "part-sent-3-1-name").text.as_deref(), Some("spec.txt"));
+    assert_eq!(element(&runtime, "part-sent-3-1-size").text.as_deref(), Some("2.0 KB"));
+    assert_eq!(
+        element(&runtime, "part-sent-3-1").label.as_deref(),
+        Some("File spec.txt, 2.0 KB, stored at /state/attachments/sent-3/0-spec.txt")
+    );
+}
+
+#[test]
+fn an_attachment_only_message_is_sendable_while_an_empty_message_stays_disabled() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    let fill = |runtime: &Runtime<State>| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("send") && !element.exiting)
+            .map(|element| element.fill.hex())
+            .expect("the send control")
+    };
+    assert_ne!(fill(&runtime), theme::accent().hex(), "nothing to send, no accent");
+    click(&mut runtime, "send");
+    std::thread::sleep(Duration::from_millis(80));
+    runtime.frame(0.0);
+    assert!(fake.sent_messages.lock().unwrap().is_empty(), "an empty message sends nothing");
+
+    runtime.update(|state, _| state.add_attachment("/tmp/only.pdf"));
+    settle(&mut runtime);
+    assert!(runtime.state.has_composer_content());
+    assert_eq!(fill(&runtime), theme::accent().hex(), "a pending attachment earns the accent");
+    click(&mut runtime, "send");
+    until(|| !fake.sent_messages.lock().unwrap().is_empty());
+    let sent = fake.sent_messages.lock().unwrap()[0].clone();
+    assert_eq!(sent.text, "");
+    assert_eq!(sent.attachments.len(), 1);
+    assert_eq!(sent.attachments[0].path, "/tmp/only.pdf");
+
+    wait_for(&mut runtime.state, |state| {
+        state.shown_thread().is_some_and(|thread| {
+            thread.entries.iter().any(|entry| {
+                entry.id == "sent-3"
+                    && entry.parts.len() == 1
+                    && matches!(entry.parts[0], PartView::File { .. })
+            })
+        })
+    });
+    runtime.update(|_, _| {});
+    runtime.frame(0.0);
+    assert_eq!(element(&runtime, "part-sent-3-0-name").text.as_deref(), Some("only.pdf"));
+}
+
+#[test]
+fn a_refused_send_keeps_its_text_chips_and_reply_target_and_shows_the_daemons_error() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    let refusal = "attachment \"/tmp/spec.txt\" was not found";
+    *fake.send_failure.lock().unwrap() = Some(refusal.to_string());
+    runtime.update(|state, _| {
+        state.draft = rune::TextEdit::new("see attached");
+        state.add_attachment("/tmp/spec.txt");
+        state.set_reply_target("e2");
+    });
+    settle(&mut runtime);
+    click(&mut runtime, "send");
+    wait_for(&mut runtime.state, |state| state.error.as_deref() == Some(refusal));
+    runtime.update(|_, _| {});
+    runtime.frame(0.0);
+
+    assert_eq!(runtime.state.draft.text, "see attached", "the typed words stay");
+    assert_eq!(runtime.state.pending_attachments.len(), 1, "the pending chip stays");
+    assert_eq!(runtime.state.pending_attachments[0].path, "/tmp/spec.txt");
+    assert_eq!(runtime.state.reply_to.as_deref(), Some("e2"), "the reply target stays");
+    assert!(runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("pending-attachment-0")));
+    assert!(runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("composer-reply-bar")));
+    let page = shown(&runtime);
+    assert!(page.contains(refusal), "the daemon's message is shown near the composer: {page}");
+    assert!(
+        !page.contains("Check that monkeyd is running"),
+        "a validation refusal names its own fix instead of the daemon hint"
+    );
+    assert!(
+        !runtime.state.shown_thread().unwrap().entries.iter().any(|entry| entry.id.starts_with("pending-")),
+        "the refused optimistic row is taken back"
+    );
+    assert!(fake.sent_messages.lock().unwrap().len() == 1, "the send was attempted once");
+}
+
+#[test]
+fn replying_sets_the_bar_cancels_and_sends_the_reply_target() {
+    let fake = Arc::new(Fake::filled());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = &mut guard.as_mut().unwrap().captains[0].threads[0];
+        thread.entries.truncate(2);
+        thread.entries[1].parts = vec![PartView::Text("the answer".into())];
+    }
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    let reply = element(&runtime, "entry-e2-reply");
+    assert!(reply.focusable, "the Reply control is keyboard reachable");
+    assert_eq!(reply.role, "button");
+    assert_eq!(reply.label.as_deref(), Some("Reply to entry"));
+    click(&mut runtime, "entry-e2-reply");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.reply_to.as_deref(), Some("e2"));
+    assert!(runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("composer-reply-bar")));
+    let page = shown(&runtime);
+    assert!(page.contains("Replying to monkey"), "the bar names the speaker: {page}");
+    assert!(page.contains("the answer"), "the bar carries a short excerpt");
+
+    click(&mut runtime, "reply-cancel");
+    assert_eq!(runtime.state.reply_to, None, "Cancel clears the reply target");
+    assert!(!runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("composer-reply-bar")));
+
+    click(&mut runtime, "entry-e2-reply");
+    runtime.frame(0.0);
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("that answer"));
+    settle(&mut runtime);
+    click(&mut runtime, "send");
+    until(|| !fake.sent_messages.lock().unwrap().is_empty());
+    let sent = fake.sent_messages.lock().unwrap()[0].clone();
+    assert_eq!(sent.text, "that answer");
+    assert_eq!(sent.reply_to.as_deref(), Some("e2"));
+    assert_eq!(runtime.state.reply_to, None, "the bar clears on send");
+    assert!(!runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("composer-reply-bar")));
+}
+
+#[test]
+fn new_composer_controls_are_keyboard_reachable_without_stealing_suggestion_keys() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    click(&mut runtime, "draft");
+    runtime.key(KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } });
+    runtime.frame(0.0);
+    assert!(element(&runtime, "composer-attach").focused, "Shift+Tab reaches Attach from the draft");
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert!(runtime.state.attach_open, "Enter opens the attach field");
+    assert!(element(&runtime, "attach-path").focused, "the attach field takes focus");
+    runtime.key(key(Key::Escape));
+    runtime.frame(0.0);
+    runtime.frame(0.0);
+    assert!(!runtime.state.attach_open);
+    assert!(element(&runtime, "draft").focused);
+
+    runtime.update(|state, _| {
+        state.set_reply_target("e2");
+        state.add_attachment("/tmp/spec.txt");
+    });
+    runtime.frame(0.0);
+    click(&mut runtime, "draft");
+    type_text(&mut runtime, "/");
+    assert_eq!(runtime.state.suggestion_rows().len(), 2, "suggestions still open with chips and a reply set");
+    runtime.key(key(Key::Down));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.highlighted_suggestion(), Some(1));
+    runtime.key(key(Key::Enter));
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.draft.text, "/issue ");
+    assert!(fake.sent_messages.lock().unwrap().is_empty(), "accepting a suggestion never sends");
+}
+
+#[test]
+fn file_parts_and_reply_context_render_and_an_absent_target_invents_nothing() {
+    let fake = Arc::new(Fake::filled());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = &mut guard.as_mut().unwrap().captains[0].threads[0];
+        thread.entries.push(EntryView {
+            id: "attached".into(),
+            role: "person".into(),
+            parts: vec![
+                PartView::Text("see the spec".into()),
+                PartView::File {
+                    name: "Spec.txt".into(),
+                    size: 1536,
+                    path: "/state/threads/t1/attachments/attached/0-Spec.txt".into(),
+                },
+            ],
+            route: None,
+            reply_to: Some("e2".into()),
+        });
+        thread.entries.push(EntryView {
+            id: "orphan".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("an absent target".into())],
+            route: None,
+            reply_to: Some("ghost".into()),
+        });
+    }
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+
+    let context = element(&runtime, "entry-attached-reply-context");
+    assert_eq!(context.role, "button", "a present target is a jump control");
+    assert!(context.focusable);
+    assert_eq!(context.label.as_deref(), Some("Jump to the entry this replies to: monkey"));
+    let page = shown(&runtime);
+    assert!(page.contains("Replying to monkey"), "the context names the speaker: {page}");
+    assert!(page.contains("the answer"), "and carries its excerpt: {page}");
+    assert_eq!(element(&runtime, "part-attached-1-name").text.as_deref(), Some("Spec.txt"));
+    assert_eq!(element(&runtime, "part-attached-1-size").text.as_deref(), Some("1.5 KB"));
+    assert_eq!(
+        element(&runtime, "part-attached-1").label.as_deref(),
+        Some("File Spec.txt, 1.5 KB, stored at /state/threads/t1/attachments/attached/0-Spec.txt")
+    );
+    assert!(
+        element(&runtime, "part-attached-1").rect[2] < theme::MEASURE / 2.0,
+        "a file chip stays a chip, not a full-width bar: {:?}",
+        element(&runtime, "part-attached-1").rect
+    );
+    assert!(page.contains("Replying to entry ghost"), "an absent target keeps its reference: {page}");
+    let orphan = element(&runtime, "entry-orphan-reply-context");
+    assert_ne!(orphan.role, "button", "an absent target is not a fake jump control");
+    assert!(!orphan.focusable);
+    assert!(
+        !runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("entry-e1-reply-context")),
+        "a legacy entry with reply_to null draws no context line"
+    );
+}
+
+#[test]
+fn clicking_reply_context_jumps_to_the_original_entry_in_a_long_thread() {
+    let fake = Arc::new(Fake::filled());
+    {
+        let mut guard = fake.snapshot.lock().unwrap();
+        let thread = &mut guard.as_mut().unwrap().captains[0].threads[0];
+        thread.entries.clear();
+        for index in 0..40 {
+            let mut entry = EntryView {
+                id: format!("entry-{index}"),
+                role: "person".into(),
+                parts: vec![PartView::Text(format!("message number {index}"))],
+                route: None,
+                reply_to: None,
+            };
+            if index == 39 {
+                entry.reply_to = Some("entry-0".into());
+            }
+            thread.entries.push(entry);
+        }
+    }
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    settle(&mut runtime);
+    let reply_context = element(&runtime, "entry-entry-39-reply-context");
+    assert_eq!(reply_context.role, "button");
+    click(&mut runtime, "entry-entry-39-reply-context");
+    for _ in 0..40 {
+        runtime.frame(0.1);
+        if runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("entry-entry-0")) {
+            break;
+        }
+    }
+    assert!(
+        runtime.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("entry-entry-0")),
+        "the original entry is revealed after clicking its reply context"
+    );
 }

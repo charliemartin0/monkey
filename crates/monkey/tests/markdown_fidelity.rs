@@ -62,6 +62,7 @@ fn entry(id: &str, role: &str, text: &str) -> EntryView {
         parts: vec![PartView::Text(text.to_string())],
 
         route: None,
+        reply_to: None,
     }
 }
 
@@ -210,6 +211,7 @@ fn a_report_draws_its_own_markdown_and_keeps_unparsed_forms_literal() {
                 }],
 
                 route: None,
+                reply_to: None,
             },
         ],
         (1280.0, 1000.0),

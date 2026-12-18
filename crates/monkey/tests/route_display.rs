@@ -163,6 +163,7 @@ fn entry_scene(route: Option<WorkRoute>) -> Runtime<State> {
                 role: "captain".into(),
                 parts: vec![PartView::Text("The answer is ready.".into())],
                 route,
+                reply_to: None,
             }],
             live: LiveView::default(),
         }],

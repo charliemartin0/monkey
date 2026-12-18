@@ -548,6 +548,7 @@ fn gating_snapshot() -> Snapshot {
                     ],
 
                     route: None,
+                    reply_to: None,
                 }],
                 live: Default::default(),
             }],
@@ -662,6 +663,7 @@ fn switching_engines_keeps_historical_crew_and_dispatch_parts() {
         }],
 
         route: None,
+        reply_to: None,
     });
     let capable = config(
         "",
