@@ -1231,6 +1231,45 @@ pub fn home_mission_open_scene(state: &mut State) {
     state.rail_open = true;
 }
 
+/// The Home inbox populated with every card kind the window draws: a proposal ask, an option
+/// ask, a free-text ask (empty options), and a decided ask — each attributed to its bot and
+/// carrying a clock reading, so the card renders and tests compare against the same four rows.
+pub fn home_inbox_cards_fixture(state: &mut State) {
+    use crate::state::AskResolution;
+    home_mission_fixture_scene(state);
+    state.snapshot.asks.insert(
+        2,
+        AskView {
+            id: "mission-free".into(),
+            captain: "quality-lead".into(),
+            thread: "worst-thread".into(),
+            question: "Which retry cap should the redrive hold?".into(),
+            detail: Some("soak run · 12,000 connections".into()),
+            options: Vec::new(),
+            approval: false,
+            opened_at: "14:24".into(),
+            resolution: AskResolution::Open,
+            proposal: None,
+        },
+    );
+    if let Some(decided) = state
+        .snapshot
+        .asks
+        .iter_mut()
+        .find(|ask| ask.id == "mission-decided")
+    {
+        decided.captain = "jo".into();
+        decided.thread = "empty-thread".into();
+    }
+    state.snapshot.home.needs_asks = vec![
+        "ask-prop-1".into(),
+        "mission-check".into(),
+        "mission-free".into(),
+    ];
+    state.snapshot.home.root_catch_up =
+        "A proposal, an option ask and a free-text ask are open; one ask is decided.".into();
+}
+
 /// FIXTURE DATA: Home holding its last reading while monkeyd cannot be read. The window-level
 /// banner says so; live work on the page reads unconfirmed instead of working.
 pub fn daemon_disconnected_home_scene(state: &mut State) {

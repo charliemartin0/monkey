@@ -134,7 +134,7 @@ gate, not a hidden prompt, not an automatic action.
 - Nothing lands unasked: no merge, no apply to the project tree, no draft pull
   request, unless the person chose that action for that dispatch.
 
-## 2026-12-16 — Home is mission control
+## 2026-12-16 — Home is mission control (superseded 2026-12-18)
 
 **Decision.** **Home is the root bot's full-width mission-control dashboard**, not
 the previous messages and not a chooser between two doors. It shows what needs the
@@ -159,6 +159,31 @@ authentication.
   linked pull-request polling (`gh pr view`, every 60s) that asks once about a
   failing check, a new comment or an unreadable repo, and opening draft PRs from a
   settled dispatch.
+
+## 2026-12-18 — Home is the person's inbox
+
+**Decision.** Charlie rejected the dashboard as too much bot status: Home is a
+pure **person inbox**. The root bot's catch-up and one door to the root
+conversation stay at the top. What remains below is only what waits on the
+person: **Attention** (open asks, failed dispatches and engine trouble), **Inbox**
+(every ask as a structured card — proposal, option, free-text and the muted
+settled card for a decided ask), and **Landing** (only settled dispatches that
+still await an `apply` or draft choice).
+
+**What this means for contributors.**
+
+- Active work is at most a compact live status row: bot, project, state and one
+  quiet door to the conversation. Do not mirror thinking, streaming text, tools
+  or transcript detail on Home.
+- Failed dispatches live in Attention only; settled dispatches leave Home once
+  both landing choices are done, and fully landed records are not a log Home
+  keeps.
+- Projects with open issues and the sessions/conversations list were dropped from
+  Home; the Work page and the rail own them. Do not put bot-resolvable tables or
+  session lists back on Home.
+- Keep the kept sections' empty states honest and quiet, and answer every ask
+  card in place (one banana primary, quiet secondary/Decline, inline free text,
+  keyboard reachable); a decided card keeps no controls and shows a muted record.
 
 ## 2026-12-16 — Issues are the unit of work, and issues carry the goal
 
@@ -276,8 +301,9 @@ request ready.
 Built and verified against `main`:
 
 - Root bot, project bots, specialists; bot-owned threads; proposals as asks.
-- Home mission control; conversation tabs; right-hand Issues pane; Settings and
-  first-run onboarding; optional bot avatars via an image endpoint.
+- Home person inbox (structured ask cards, landing choices, compact live rows);
+  Work page with project issues and sessions; conversation tabs; right-hand Issues
+  pane; Settings and first-run onboarding; optional bot avatars via an image endpoint.
 - Issues with statuses, bot comments, assignee, linked pull request and poll asks.
 - Dispatches: worktree isolation, typed result, steering and cancellation, live
   projection and bot-thread journal, questions becoming asks, apply/draft-pull
@@ -299,8 +325,8 @@ Built and verified against `main`:
 
 Planned or deferred, not built:
 
-- GitHub issue import / external work state on Home (GitHub pull requests are
-  polled when linked; Jira and sprint boards are deferred).
+- GitHub issue import / external work state on the Work page (GitHub pull
+  requests are polled when linked; Jira and sprint boards are deferred).
 - Any Otter package or tailnet distribution (there is no `otter-monkey` package;
   the release path is GitHub release attachments).
 - Restoring or extending the plan UI (retired; do not build).

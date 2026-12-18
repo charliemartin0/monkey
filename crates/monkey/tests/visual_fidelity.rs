@@ -112,6 +112,7 @@ fn a_long_decision_wraps_at_a_narrow_window_and_answers_from_the_keyboard() {
     match &ask.resolution {
         monkey::state::AskResolution::Answered { answer, .. } => assert_eq!(answer, choice),
         monkey::state::AskResolution::Open => panic!("the keyboard answer did not land"),
+        monkey::state::AskResolution::Declined { .. } => panic!("the keyboard answer was declined"),
     }
 }
 
@@ -195,12 +196,10 @@ fn every_list_row_keeps_its_leading_words() {
     let pane_title = element(&runtime, "issues-row-01m9brk0001-title");
     assert!(pane_title.truncate && !pane_title.wrap, "the pane's rows cut at the tail too");
 
-    let mut dashboard = scene((1080.0, 720.0), demo::home_dashboard_fixture_scene);
+    let mut dashboard = scene((1080.0, 720.0), demo::home_mission_fixture_scene);
     settle(&mut dashboard);
-    let assignee = dashboard.elements().into_iter()
-        .find(|element| !element.exiting && element.text.as_deref() == Some("Unassigned"))
-        .expect("the dashboard names the assignee");
-    assert!(assignee.truncate && !assignee.wrap, "the dashboard's assignee cuts at the tail");
+    let live_bot = element(&dashboard, "home-work-worst-thread-turn-bot");
+    assert!(live_bot.truncate && !live_bot.wrap, "a compact live row cuts a long bot name at the tail");
 }
 
 #[test]

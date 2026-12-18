@@ -1315,10 +1315,7 @@ fn ask_view(ask: &Value) -> crate::state::AskView {
         .to_string();
     let resolution = match ask["resolution"].as_str() {
         // The window holds no rule about which words mean no: the wire says `declined`.
-        Some("declined") => crate::state::AskResolution::Answered {
-            answer: "Decline".to_string(),
-            at: asked_at(ask),
-        },
+        Some("declined") => crate::state::AskResolution::Declined { at: asked_at(ask) },
         Some("answered") => crate::state::AskResolution::Answered {
             answer: ask["answer"].as_str().unwrap_or_default().to_string(),
             at: asked_at(ask),
@@ -2269,5 +2266,25 @@ mod pull_wire_tests {
             "pull_request": null
         }));
         assert!(unlinked.pull_request.is_none());
+    }
+
+    #[test]
+    fn a_declined_ask_reads_as_declined_not_as_an_answer_word() {
+        let ask = ask_view(&json!({
+            "id": "a3",
+            "title": "Ship it?",
+            "options": ["Ship"],
+            "resolution": "declined",
+            "at": "2026-12-17T14:30:00Z",
+            "bot": "root",
+            "thread": "t1"
+        }));
+        assert_eq!(
+            ask.resolution,
+            crate::state::AskResolution::Declined {
+                at: "14:30".into()
+            }
+        );
+        assert_eq!(ask.resolution_line().as_deref(), Some("Declined · 14:30"));
     }
 }
