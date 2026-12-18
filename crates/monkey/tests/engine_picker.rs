@@ -92,6 +92,7 @@ impl Backend for Fake {
                 queued: thread.live.queued,
                 works: thread.live.works.clone(),
                 dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                unread: None,
             })
             .collect();
         let captains = snapshot
@@ -436,6 +437,7 @@ fn settings_snapshot() -> Snapshot {
         plan: None,
         issues: Vec::new(),
         asks: Vec::new(),
+        unread: Default::default(),
     }
 }
 
@@ -564,6 +566,7 @@ fn gating_snapshot() -> Snapshot {
             resolution: AskResolution::Open,
             proposal: None,
         }],
+        unread: Default::default(),
     }
 }
 

@@ -102,6 +102,8 @@ pub const YOU: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(17.0);
 pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
 /// A section word: 12/500 with a tracking step, so a caption reads apart from a body line.
 pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.6);
+/// The unread count in a badge: 12/600 on an 18-point pill, set to fit a fixed slot.
+pub const BADGE: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(16.0);
 /// Home's lead line: the catch-up is 15/400 on 23 — a paragraph with presence, not a heading.
 pub const LEAD: TextStyle = TextStyle::new(15.0, 400.0).family(SANS).lh(23.0);
 

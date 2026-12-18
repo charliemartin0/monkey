@@ -892,6 +892,9 @@ pub struct ThreadLive {
     pub queued: usize,
     pub works: Vec<WorkLive>,
     pub dispatches: Option<Vec<ConversationDispatch>>,
+    /// The live row's own `unread` / `unread_count` when the daemon carries them; `None` for
+    /// a payload from an older daemon so a poll never clears a reading it did not carry.
+    pub unread: Option<crate::attention::Unread>,
 }
 
 /// One cheap poll: the live read, and the ask list when the route says it has moved.
@@ -978,7 +981,7 @@ impl AskView {
         match &self.resolution {
             AskResolution::Open => None,
             AskResolution::Answered { answer, at } => {
-                let when = if at.is_empty() { String::new() } else { format!(" · {at}") };
+                let when = self.when_suffix(at);
                 if let Some(proposal) = &self.proposal {
                     return Some(format!("{}{when}", proposal.state.label()));
                 }
@@ -991,7 +994,7 @@ impl AskView {
                 })
             }
             AskResolution::Declined { at } => {
-                let when = if at.is_empty() { String::new() } else { format!(" · {at}") };
+                let when = self.when_suffix(at);
                 if let Some(proposal) = &self.proposal {
                     return Some(format!("{}{when}", proposal.state.label()));
                 }
@@ -1002,6 +1005,23 @@ impl AskView {
                 }
             }
         }
+    }
+
+    fn when_suffix(&self, at: &str) -> String {
+        if at.trim().is_empty() {
+            return String::new();
+        }
+        format!(" · {}", crate::attention::short_time(at))
+    }
+
+    /// The full decision moment behind the short clock, when the wire carried an RFC3339
+    /// stamp: the tooltip and accessible label for a decided card.
+    pub fn decision_full(&self) -> Option<String> {
+        let at = match &self.resolution {
+            AskResolution::Open => return None,
+            AskResolution::Answered { at, .. } | AskResolution::Declined { at } => at.as_str(),
+        };
+        crate::attention::full_time(at)
     }
 }
 
@@ -1122,6 +1142,11 @@ pub struct ProposalView {
     pub id: String,
     /// The ask that decides this proposal, so a proposal listed on its own still answers.
     pub ask: String,
+    /// The bot whose conversation raised the proposal, as the wire names it; `None` when an
+    /// older row carries none.
+    pub bot: Option<String>,
+    /// The RFC3339 moment the proposal was raised; empty when the row carries none.
+    pub created_at: String,
     /// The name the draft proposes. It is the headline, never the ask's own title.
     pub name: String,
     /// The charter Monkey drafted, in full.
@@ -1399,6 +1424,9 @@ pub struct Snapshot {
     pub plan: Option<PlanView>,
     pub issues: Vec<IssueView>,
     pub asks: Vec<AskView>,
+    /// Every thread's unread reading as the daemon's thread lists, Home payload, thread reads
+    /// and live rows carry it. A thread the map does not name reads as read.
+    pub unread: std::collections::BTreeMap<String, crate::attention::Unread>,
 }
 
 /// A thread's line cut to a few whole words: a citation's source is a name, not a sentence.
@@ -1707,6 +1735,17 @@ pub trait Backend: Send + Sync {
     fn set_issue_status(&self, issue: &str, status: &str) -> Result<(), String>;
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
+    /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
+    /// through the latest entry when none is named) and answers with the daemon's cursor and
+    /// unread state.
+    fn mark_thread_seen(
+        &self,
+        _bot: &str,
+        _thread: &str,
+        _entry: Option<&str>,
+    ) -> Result<crate::attention::SeenReply, String> {
+        Err("marking a thread seen is unavailable".into())
+    }
     /// One tool call's whole output, while its turn is live. A call whose turn has settled
     /// answers [`ToolOutput::Settled`]: the store holds it, and the transcript is the place.
     fn tool_output(&self, call: &str) -> Result<ToolOutput, String>;
@@ -1804,6 +1843,10 @@ impl Snapshot {
     pub fn apply_live(&mut self, live: &LiveReply) -> bool {
         let before = self.clone();
         for reading in &live.threads {
+            if let Some(unread) = reading.unread {
+                self.unread
+                    .insert(reading.thread.clone(), unread.normalized());
+            }
             for thread in self
                 .captains
                 .iter_mut()
@@ -1996,6 +2039,14 @@ enum Command {
     Refresh,
     SetStatus(String, String),
     AnswerAsk(String, Option<String>, bool),
+    /// Marks one thread seen through the entry the window displayed, for the revision named
+    /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
+    Seen {
+        bot: String,
+        thread: String,
+        entry: Option<String>,
+        signature: String,
+    },
     ToolOutput(String),
     BotToolOutput(String, String, String),
     GenerateAvatar(String),
@@ -2027,6 +2078,13 @@ pub enum Message {
     },
     /// The answer to one tool call's output request, by the call it was asked for.
     ToolOutput(String, ToolOutput),
+    /// The daemon's answer to one seen mark: its cursor and the authoritative unread state,
+    /// or the reason the mark did not land (the badge then returns to what the daemon says).
+    Seen {
+        thread: String,
+        signature: String,
+        result: Result<crate::attention::SeenReply, String>,
+    },
     /// A slash dispatch the person asked for, answered in the daemon's own words.
     DispatchFiled {
         result: Result<(), String>,
@@ -2250,6 +2308,19 @@ impl Link {
         let _ = self.commands.send(Command::AnswerAsk(ask, answer, decline));
     }
 
+    /// Asks the daemon to mark one thread seen through the last displayed entry. False when
+    /// the worker is gone, so the window never holds an optimistic clear that cannot land.
+    pub fn mark_seen(&self, bot: String, thread: String, entry: Option<String>, signature: String) -> bool {
+        self.commands
+            .send(Command::Seen {
+                bot,
+                thread,
+                entry,
+                signature,
+            })
+            .is_ok()
+    }
+
     /// Asks the daemon for one live call's whole output. Cheap and rare: only a person
     /// opening a tail asks.
     pub fn tool_output(&self, call: String) {
@@ -2379,6 +2450,26 @@ impl Link {
                             Arc::clone(&wake),
                             id,
                             index,
+                        );
+                        None
+                    }
+                    Ok(Command::Seen {
+                        bot,
+                        thread,
+                        entry,
+                        signature,
+                    }) => {
+                        seen_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            commands_for_tasks.clone(),
+                            SeenMark {
+                                bot,
+                                thread,
+                                entry,
+                                signature,
+                            },
                         );
                         None
                     }
@@ -2541,6 +2632,46 @@ fn tick(
     // The base is already updated in place, so the worker's own "unchanged" check would drop
     // every live reading: say here whether there is anything to draw.
     changed.then(|| Message::Snapshot(Box::new(held.clone())))
+}
+
+/// Marks one thread seen beside the poll. The answer is the daemon's own cursor and unread
+/// state; a successful mark asks for one read so the full snapshot agrees, and never starts a
+/// timer or changes the cadence.
+struct SeenMark {
+    bot: String,
+    thread: String,
+    entry: Option<String>,
+    signature: String,
+}
+
+fn seen_offload(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    commands: Sender<Command>,
+    mark: SeenMark,
+) {
+    let SeenMark {
+        bot,
+        thread,
+        entry,
+        signature,
+    } = mark;
+    thread::spawn(move || {
+        let result = backend.mark_thread_seen(&bot, &thread, entry.as_deref());
+        let marked = result.is_ok();
+        inbox.lock().expect("inbox lock").push_back(Message::Seen {
+            thread,
+            signature,
+            result,
+        });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+        if marked {
+            let _ = commands.send(Command::Refresh);
+        }
+    });
 }
 
 /// Apply or open a draft beside the poll. The post is the record, so nothing asks the
@@ -3387,6 +3518,13 @@ pub struct State {
     pub landing_notices: std::collections::BTreeMap<String, LandingNotice>,
     /// An answer the daemon refused, by ask id, shown under that ask in Home's inbox.
     pub ask_failures: std::collections::BTreeMap<String, String>,
+    /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
+    /// only for the exact revision that was sent; a new reading shows the new activity again,
+    /// and the daemon's reply replaces the clear with its own numbers.
+    seen_in_flight: std::collections::BTreeSet<(String, String)>,
+    /// Unread revisions the daemon refused to mark, so a live snapshot beside the same open
+    /// conversation does not hammer the endpoint; a fresh open or a new revision tries again.
+    seen_refused: std::collections::BTreeSet<(String, String)>,
     /// A landing already in flight, so a second press does not post twice. The action
     /// stays; it is the retry once the answer is back.
     landing_busy: std::collections::BTreeSet<String>,
@@ -3569,6 +3707,8 @@ impl State {
             releases: Arc::new(crate::github::GithubRelease::new()),
             landing_notices: std::collections::BTreeMap::new(),
             ask_failures: std::collections::BTreeMap::new(),
+            seen_in_flight: std::collections::BTreeSet::new(),
+            seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
             diff_fixture: None,
             dispatch_diff: None,
@@ -5306,6 +5446,158 @@ impl State {
         self.draft = self.conversation_drafts.get(id).cloned().unwrap_or_default();
         self.page = Page::Thread;
         self.status_menu = false;
+        self.seen_refused.retain(|(known, _)| known != id);
+        let _ = self.note_thread_opened(id);
+    }
+
+    /// The daemon's unread reading for one thread, without the optimistic clear.
+    pub fn daemon_unread(&self, thread: &str) -> crate::attention::Unread {
+        self.snapshot
+            .unread
+            .get(thread)
+            .copied()
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    /// The last entry on a loaded thread: the one shown at the bottom of its transcript.
+    fn thread_last_entry_id(&self, thread: &str) -> String {
+        self.snapshot
+            .captains
+            .iter()
+            .flat_map(|captain| captain.threads.iter())
+            .find(|known| known.id == thread)
+            .and_then(|known| known.entries.last())
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// The revision of a thread's unread reading: what a seen mark clears. New activity moves
+    /// the last entry, the count or Home's last clock, so the badge returns and a later open
+    /// sends a fresh mark.
+    pub fn unread_signature(&self, thread: &str) -> String {
+        let last_at = self
+            .snapshot
+            .home
+            .threads
+            .iter()
+            .find(|brief| brief.id == thread)
+            .map(|brief| brief.last_at.as_str())
+            .unwrap_or_default();
+        crate::attention::unread_signature(
+            self.daemon_unread(thread),
+            &self.thread_last_entry_id(thread),
+            last_at,
+        )
+    }
+
+    /// What the person sees for one thread: the daemon's reading, cleared only while the
+    /// exact revision they opened is in flight to the seen endpoint.
+    pub fn thread_unread(&self, thread: &str) -> crate::attention::Unread {
+        let daemon = self.daemon_unread(thread);
+        if !daemon.is_unread() {
+            return crate::attention::Unread::default();
+        }
+        let signature = self.unread_signature(thread);
+        if self
+            .seen_in_flight
+            .contains(&(thread.to_string(), signature))
+        {
+            return crate::attention::Unread::default();
+        }
+        daemon
+    }
+
+    /// One bot's unread roll-up across every thread it owns or speaks in: unread if any is,
+    /// the counts summed so the rail's badge says how much landed.
+    pub fn bot_unread(&self, bot: &str) -> crate::attention::Unread {
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(known) = self.snapshot.bots.iter().find(|known| known.id == bot)
+            && let Some(thread) = &known.thread
+        {
+            ids.push(thread.clone());
+        }
+        if let Some(captain) = self.snapshot.captains.iter().find(|captain| captain.id == bot) {
+            ids.extend(captain.threads.iter().map(|thread| thread.id.clone()));
+        }
+        ids.extend(
+            self.snapshot
+                .home
+                .threads
+                .iter()
+                .filter(|brief| brief.bot == bot)
+                .map(|brief| brief.id.clone()),
+        );
+        ids.sort();
+        ids.dedup();
+        let mut unread = false;
+        let mut count = 0;
+        for id in ids {
+            let reading = self.thread_unread(&id);
+            if reading.is_unread() {
+                unread = true;
+                count += reading.count;
+            }
+        }
+        crate::attention::Unread::new(unread, count)
+    }
+
+    /// The bot whose route owns a thread, as the snapshot names it.
+    fn thread_owner(&self, thread: &str) -> Option<String> {
+        self.snapshot
+            .captains
+            .iter()
+            .find(|captain| captain.threads.iter().any(|known| known.id == thread))
+            .map(|captain| captain.id.clone())
+            .or_else(|| {
+                self.snapshot
+                    .home
+                    .threads
+                    .iter()
+                    .find(|brief| brief.id == thread && !brief.bot.trim().is_empty())
+                    .map(|brief| brief.bot.clone())
+            })
+            .or_else(|| {
+                self.snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.thread.as_deref() == Some(thread))
+                    .map(|bot| bot.id.clone())
+            })
+            .filter(|bot| !bot.trim().is_empty())
+    }
+
+    /// Marks a thread seen when the person opens it, and again when new entries render while
+    /// it is the conversation on screen. Only an unread thread posts, only once per unread
+    /// revision while that mark is in flight, and nothing here runs on a frame: an unrelated
+    /// update never repeats the call. A thread that gains new activity after the mark has a
+    /// new revision and reads unread again until the newer entries are seen.
+    fn note_thread_opened(&mut self, thread: &str) -> bool {
+        if self.fixture || self.scripted {
+            return false;
+        }
+        if !self.daemon_unread(thread).is_unread() {
+            return false;
+        }
+        let Some(bot) = self.thread_owner(thread) else {
+            return false;
+        };
+        let signature = self.unread_signature(thread);
+        let key = (thread.to_string(), signature.clone());
+        if self.seen_in_flight.contains(&key) || self.seen_refused.contains(&key) {
+            return false;
+        }
+        let entry = self.thread_last_entry_id(thread);
+        let sent = self.link.mark_seen(
+            bot,
+            thread.to_string(),
+            (!entry.is_empty()).then_some(entry),
+            signature.clone(),
+        );
+        if sent {
+            self.seen_in_flight.insert(key);
+        }
+        sent
     }
 
     pub fn close_thread_tab(&mut self, id: &str) {
@@ -6226,6 +6518,14 @@ impl State {
                 // A read that started before the post returned must not take a landing back.
                 // Applied only moves to true. An issue and a draft, once named, stay.
                 retain_landing(&previous, &mut self.snapshot);
+                // New entries that rendered in the conversation on screen are seen as they
+                // arrive; an unseen thread elsewhere keeps its badge until opened.
+                let noted = if self.page == Page::Thread && !self.thread.is_empty() {
+                    let shown = self.thread.clone();
+                    self.note_thread_opened(&shown)
+                } else {
+                    false
+                };
                 self.settle_notices();
                 let diff_changed = self.refresh_dispatch_diff();
                 self.sync_avatars();
@@ -6248,7 +6548,7 @@ impl State {
                 } else {
                     self.error.take().is_some()
                 };
-                changed || had_error || was_offline || expired || diff_changed
+                changed || noted || had_error || was_offline || expired || diff_changed
             }
             Some(Message::Failed {
                 error,
@@ -6352,6 +6652,35 @@ impl State {
             // One live call's whole output, asked for by a person opening its tail. A call
             // whose turn settled answers so: the store's own tool row is the output then,
             // and it is already in the transcript.
+            Some(Message::Seen {
+                thread,
+                signature,
+                result,
+            }) => {
+                let key = (thread.clone(), signature.clone());
+                let known = self.seen_in_flight.remove(&key);
+                let mut changed = known;
+                if known {
+                    match result {
+                        Ok(reply) => {
+                            // The daemon's answer is authoritative for the revision that was
+                            // marked; if newer activity already arrived, the snapshot keeps it.
+                            self.seen_refused.retain(|(known, _)| known != &thread);
+                            if self.unread_signature(&thread) == signature {
+                                self.snapshot.unread.insert(thread, reply.unread());
+                            }
+                            changed = true;
+                        }
+                        Err(_) => {
+                            // Nothing was recorded: the optimistic clear is dropped so the
+                            // badge returns to what the daemon still says, and the same open
+                            // revision is not retried on every snapshot until reopened.
+                            self.seen_refused.insert(key);
+                        }
+                    }
+                }
+                changed || expired
+            }
             Some(Message::ToolOutput(call, output)) => {
                 let lines = match output {
                     ToolOutput::Lines(lines) => Some(lines),
