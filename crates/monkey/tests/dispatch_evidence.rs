@@ -405,10 +405,12 @@ fn evidence_snapshot(dispatches: Vec<ConversationDispatch>) -> Snapshot {
                     id: "person".into(),
                     role: "person".into(),
                     parts: vec![PartView::Text("Review the queue worker before release.".into())],
+                    route: None,
                 },
                 EntryView {
                     id: "turn".into(),
                     role: "captain".into(),
+                    route: None,
                     parts: vec![
                         PartView::Text("I've asked for a review.".into()),
                         PartView::Tool {
