@@ -433,7 +433,7 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
     );
     assert!(!drawn(&runtime, "ask-mission-check-opt-0"));
     assert!(!drawn(&runtime, "ask-mission-check-decline"));
-    assert!(!drawn(&runtime, "home-attention-ask-mission-check"), "attention drops the decided ask");
+    assert!(!drawn(&runtime, "home-section-attention"), "Home has no attention section");
     assert!(matches!(
         &runtime
             .state
@@ -785,7 +785,7 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
     // first moments of the scene.
     let initial_card = element(&runtime, "home-inbox-item-mission-check").rect;
     let initial_next = element(&runtime, "home-inbox-item-mission-free").rect[1];
-    let initial_active = element(&runtime, "home-section-active").rect[1];
+    let initial_active = element(&runtime, "home-section-landing").rect[1];
     for _ in 0..6 {
         runtime.frame(1.0 / 60.0);
     }
@@ -812,7 +812,7 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
         card_tops.push(card[1]);
         card_heights.push(card[3]);
         next_tops.push(element(&runtime, "home-inbox-item-mission-free").rect[1]);
-        active_tops.push(element(&runtime, "home-section-active").rect[1]);
+        active_tops.push(element(&runtime, "home-section-landing").rect[1]);
     }
     let final_next = *next_tops.last().expect("frames");
     let final_active = *active_tops.last().expect("frames");

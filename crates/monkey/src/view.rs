@@ -12,12 +12,12 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::tok::motion;
-use rune::{Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
+use rune::{Align, Cx, El, GrowthSpec, LineCap, LoopSpec, ScrollSpec, Shape, canvas_with, col, el, row, text, text_input};
 
 use crate::state::{
-    AskView, CaptainView, EntryView, IssueCompose, IssueView, Page, PaletteAction, PartView,
-    PullCheckView, PullCommentKind, PullCommentView, PullOverviewView, PullPane, PullVerdict,
-    State, Status, ThreadView, TurnState, UpdateNotice,
+    AskView, CaptainView, CompletedIssue, EntryView, HomePullStatus, IssueCompose, IssueView, Page,
+    PaletteAction, PartView, PullCheckView, PullCommentKind, PullCommentView, PullOverviewView,
+    PullPane, PullVerdict, State, Status, ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -189,7 +189,11 @@ fn rail(s: &State) -> El {
 
 fn home_control(s: &State) -> El {
     let active = s.page == Page::Home;
-    row().key("home-link").size(36.0, 36.0).center_y().justify_center()
+    let root_turn = s
+        .root_bot_id()
+        .map(|id| s.turn_of(&id))
+        .unwrap_or(TurnState::Idle);
+    let mut control = row().key("home-link").size(36.0, 36.0).center_y().justify_center()
         .radius(theme::RADIUS_CONTROL)
         .fill(if active { theme::raised() } else { theme::clear() })
         .hover_fill(theme::hover()).focus_ring(1.0, 2.0, theme::accent())
@@ -204,7 +208,11 @@ fn home_control(s: &State) -> El {
                 true
             } else { false }
         })
-        .child(house_icon(active).key("home-icon"))
+        .child(house_icon(active).key("home-icon"));
+    if root_turn != TurnState::Idle {
+        control = control.child(turn_glyph("home-link-turn", root_turn));
+    }
+    control
 }
 
 fn house_icon(active: bool) -> El {
@@ -346,6 +354,7 @@ fn turn_glyph(key: &str, state: TurnState) -> El {
     if state == TurnState::Idle {
         return el().w(12.0).h(12.0).shrink();
     }
+    let word = if state == TurnState::Waiting { "Waiting" } else { "Working" };
     canvas_with(move |size, _scale| {
         let [width, height] = size;
         let (x, y) = (width * 0.5, height * 0.5);
@@ -365,6 +374,7 @@ fn turn_glyph(key: &str, state: TurnState) -> El {
         }
     })
     .key(key.to_string())
+    .label(word)
     .w(12.0)
     .h(12.0)
     .shrink()
@@ -1308,15 +1318,8 @@ fn pull_checks(pane: &PullPane, url: &str) -> El {
         }
         return section;
     };
-    let verdict_ink = if checks.verdict == PullVerdict::Failing {
-        theme::danger()
-    } else if checks.verdict == PullVerdict::None {
-        theme::muted()
-    } else {
-        theme::text()
-    };
     section = section.child(text(checks.verdict_line()).key("pr-checks-verdict")
-        .font(theme::BODY).color(verdict_ink).w_full().wrap());
+        .font(theme::BODY).color(pull_verdict_ink(checks.verdict)).w_full().wrap());
     for (index, check) in checks.failing.iter().enumerate() {
         section = section.child(pull_check_row(
             &format!("pr-check-failing-{index}"), check, theme::danger()));
@@ -3895,9 +3898,7 @@ fn home(s: &State) -> El {
 fn home_dashboard(s: &State) -> El {
     let mut body = col().key("home-bands").w_full().gap(0.0);
     body = body.child(home_lead(s));
-    body = body.child(home_section("attention", "Attention", home_attention(s)));
     body = body.child(home_section("inbox", "Inbox", home_inbox(s)));
-    body = body.child(home_section("active", "Active work", home_active_section(s)));
     body = body.child(home_section("landing", "Landing", home_landing_section(s)));
     body
 }
@@ -3964,181 +3965,7 @@ fn home_lead(s: &State) -> El {
                 .w_full(),
         );
     }
-    let mut lead = row().key("home-lead").w_full().gap(24.0).items_start().child(words);
-    if let Some(id) = s.root_conversation() {
-        let keyboard_id = id.clone();
-        lead = lead.child(
-            row()
-                .key("home-root-conversation")
-                .w_fit()
-                .shrink()
-                .px(12.0)
-                .py(8.0)
-                .gap(10.0)
-                .center_y()
-                .role("button")
-                .label("Open root conversation")
-                .help("Open root conversation")
-                .focusable(true)
-                .tab_always(true)
-                .radius(theme::RADIUS_CONTROL)
-                .hover_fill(theme::raised())
-                .focus_ring(1.0, 2.0, theme::accent())
-                .on_press(move |s: &mut State| s.open_thread(&id))
-                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                    if matches!(event.key, rune::Key::Enter)
-                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                    {
-                        s.open_thread(&keyboard_id);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .child(house_icon(false))
-                .child(text("Open root conversation").font(theme::BODY).color(theme::text())),
-        );
-    }
-    lead
-}
-
-fn home_attention(s: &State) -> El {
-    let mut body = col().key("home-attention-list").w_full().gap(8.0);
-    let mut any = false;
-    for ask in s.asks_in_order() {
-        if ask.resolution != crate::state::AskResolution::Open {
-            continue;
-        }
-        any = true;
-        let label = ask
-            .proposal
-            .as_ref()
-            .map(|proposal| proposal.name.clone())
-            .unwrap_or_else(|| ask.question.clone());
-        body = body.child(
-            row()
-                .key(format!("home-attention-ask-{}", ask.id))
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(
-                    text(label)
-                        .key(format!("home-attention-ask-{}-label", ask.id))
-                        .font(theme::SMALL)
-                        .color(theme::text())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(text("open ask").font(theme::SMALL).color(theme::muted()).shrink()),
-        );
-    }
-    for dispatch in s.home_settled_dispatches() {
-        if !dispatch.failed() {
-            continue;
-        }
-        any = true;
-        let bot = s
-            .snapshot
-            .bots
-            .iter()
-            .find(|bot| bot.id == dispatch.bot)
-            .map(|bot| bot.name.as_str())
-            .unwrap_or(dispatch.bot.as_str());
-        let line = if dispatch.assignment.trim().is_empty() {
-            bot.to_string()
-        } else {
-            format!("{bot} · {}", dispatch.assignment)
-        };
-        let mut item = col()
-            .key(format!("home-attention-failed-{}", dispatch.id))
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text(line)
-                    .key(format!("home-attention-failed-{}-label", dispatch.id))
-                    .font(theme::SMALL)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap(),
-            );
-        if let Some(reason) = &dispatch.reason {
-            item = item.child(
-                text(reason.clone())
-                    .key(format!("home-attention-failed-{}-reason", dispatch.id))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap(),
-            );
-        }
-        body = body.child(
-            row()
-                .key(format!("home-attention-failed-row-{}", dispatch.id))
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(item)
-                .child(text("failed").key(format!("home-attention-failed-{}-state", dispatch.id))
-                    .font(theme::SMALL).color(theme::danger()).shrink()),
-        );
-    }
-    if !s.engine.status.is_ok() {
-        any = true;
-        let label = s
-            .engine
-            .label
-            .clone()
-            .or_else(|| s.engine.kind.clone())
-            .unwrap_or_else(|| "Engine".to_string());
-        let mut item = col()
-            .key("home-attention-engine")
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text(format!("{label} · {}", s.engine.status.label()))
-                    .key("home-attention-engine-label")
-                    .font(theme::SMALL)
-                    .color(theme::text())
-                    .w_full()
-                    .wrap(),
-            );
-        if let Some(detail) = &s.engine.detail {
-            item = item.child(
-                text(detail.clone())
-                    .key("home-attention-engine-detail")
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap(),
-            );
-        }
-        body = body.child(
-            row()
-                .key("home-attention-engine-row")
-                .w_full()
-                .gap(12.0)
-                .items_start()
-                .child(item)
-                .child(
-                    text("engine")
-                        .key("home-attention-engine-state")
-                        .font(theme::SMALL)
-                        .color(theme::danger())
-                        .shrink(),
-                ),
-        );
-    }
-    if !any {
-        return text("Nothing needs attention.")
-            .key("home-attention-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-    }
-    body
+    row().key("home-lead").w_full().gap(24.0).items_start().child(words)
 }
 
 fn home_inbox(s: &State) -> El {
@@ -4784,221 +4611,290 @@ fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> 
     card
 }
 
-fn home_active_section(s: &State) -> El {
-    let works = s.home_active_work();
-    if works.is_empty() {
-        return text("Nothing is running right now.")
-            .key("home-active-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-    }
-    let mut rows = col().key("home-active-list").w_full().gap(8.0);
-    for (index, work) in works.iter().enumerate() {
-        rows = rows.child(home_active_row(s, work, index));
-    }
-    rows
-}
-
-/// One quiet live-status row: who is working and that they are working, no mirrored
-/// transcript, thinking, or tool detail. The conversation stays one door away.
-fn home_active_row(s: &State, work: &crate::state::HomeWork, index: usize) -> El {
-    let base = match &work.work {
-        Some(id) => format!("home-work-{id}"),
-        None if !work.thread.is_empty() => format!("home-work-{}-turn", work.thread),
-        None => format!("home-work-{index}-turn"),
-    };
-    let bot_name = s
-        .snapshot
-        .bots
-        .iter()
-        .find(|bot| bot.id == work.bot)
-        .map(|bot| bot.name.clone())
-        .or_else(|| {
-            s.snapshot
-                .captains
-                .iter()
-                .find(|captain| captain.id == work.bot)
-                .map(|captain| captain.name.clone())
-        })
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| work.bot.clone());
-    let project = work
-        .dispatch
-        .as_ref()
-        .map(|dispatch| dispatch.project.clone())
-        .unwrap_or_else(|| work.project.clone().unwrap_or_default());
-    let project_name = s
-        .snapshot
-        .project_names
-        .iter()
-        .find(|(id, _)| id == &project)
-        .map(|(_, name)| name.clone())
-        .unwrap_or(project);
-    let state_word = if s.daemon_offline {
-        "unconfirmed"
-    } else {
-        match &work.dispatch {
-            Some(dispatch) => dispatch_state(&dispatch.state),
-            None if work.running() => "working",
-            None => "waiting",
-        }
-    };
-    let thread_to_open = match &work.work {
-        Some(_) => {
-            if work.thread.is_empty() {
-                work.dispatch.as_ref().and_then(|dispatch| dispatch.thread.clone())
-            } else {
-                Some(work.thread.clone())
-            }
-        }
-        None => (!work.thread.is_empty()).then(|| work.thread.clone()),
-    };
-    let mut words = row()
-        .key(format!("{base}-words"))
-        .gap(6.0)
-        .center_y()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(
-            text(bot_name.clone())
-                .key(format!("{base}-bot"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .shrink()
-                .min_w(0.0)
-                .max_w(235.0)
-                .truncate(),
-        );
-    if project_name != bot_name && !project_name.is_empty() {
-        words = words
-            .child(text(" · ").font(theme::SMALL).color(theme::muted()))
-            .child(
-                text(project_name)
-                    .key(format!("{base}-project"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink()
-                    .min_w(0.0)
-                    .max_w(235.0)
-                    .truncate(),
-            );
-    }
-    if !state_word.is_empty() {
-        words = words
-            .child(text(" · ").font(theme::SMALL).color(theme::muted()))
-            .child(
-                text(state_word.to_string())
-                    .key(format!("{base}-state"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink(),
-            );
-    }
-    let mut line = row()
-        .key(base.clone())
-        .w_full()
-        .min_h(20.0)
-        .gap(8.0)
-        .center_y()
-        .child(bot_avatar(s, &work.bot, 16.0).key(format!("{base}-sigil")))
-        .child(words);
-    if let Some(thread) = thread_to_open {
-        let keyboard_thread = thread.clone();
-        line = line.child(
-            row()
-                .key(format!("{base}-open"))
-                .shrink()
-                .role("button")
-                .label("Open conversation")
-                .focusable(true)
-                .tab_always(true)
-                .focus_ring(1.0, 2.0, theme::accent())
-                .on_press(move |s: &mut State| s.open_thread(&thread))
-                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                    if matches!(event.key, rune::Key::Enter)
-                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                    {
-                        s.open_thread(&keyboard_thread);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .child(text("Open conversation").font(theme::SMALL).color(theme::muted()).py(2.0)),
-        );
-    }
-    line
-}
-
-/// Settled dispatches still waiting on the person's apply or draft choice. Fully landed
-/// records are not a log Home keeps; failures live in Attention.
+/// Landing: the daemon's recently completed issues in its own order, one quiet typographic
+/// row each — done glyph, short id, title, project and bot — and at the right either the
+/// linked pull request's repo#number and status from the cached `/pulls` reads, or the
+/// honest landed state the record carries (Applied / Done).
 fn home_landing_section(s: &State) -> El {
-    let dispatches: Vec<&crate::state::ConversationDispatch> = s
-        .home_settled_dispatches()
-        .into_iter()
-        .filter(|dispatch| dispatch.awaiting_landing())
-        .collect();
-    if dispatches.is_empty() {
-        return text("Nothing waiting to land.")
+    let completed = s.completed_issues();
+    if completed.is_empty() {
+        return text("No completed issues yet.")
             .key("home-landing-empty")
             .font(theme::SMALL)
             .color(theme::muted())
             .w_full();
     }
-    let mut rows = col()
-        .key("home-landing-list")
-        .w_full()
-        .gap(12.0)
-        .growth(GrowthSpec::default());
-    for dispatch in dispatches {
-        rows = rows.child(home_landing_block(
-            s,
-            &format!("home-dispatch-{}", dispatch.id),
-            dispatch,
-        ));
+    let mut rows = col().key("home-landing-list").w_full().gap(0.0);
+    for issue in &completed {
+        rows = rows.child(home_completed_row(s, issue));
     }
     rows
 }
 
-fn home_landing_block(s: &State, key: &str, dispatch: &crate::state::ConversationDispatch) -> El {
-    let mut block = col()
-        .key(key.to_string())
-        .w_full()
-        .gap(12.0)
-        .fold_glide(motion::SNAP)
-        .fold_feather(FOLD_FEATHER);
-    let mut lead = col()
-        .key(format!("{key}-lead"))
-        .w_full()
-        .gap(4.0)
-        .child(dispatch_eyebrow(
-            s,
-            key,
-            &dispatch.bot,
-            &dispatch.project,
-            dispatch_state(&dispatch.state),
-            false,
-            false,
-        ));
-    if let Some(meta) = dispatch_meta(dispatch, key) {
-        lead = lead.child(meta);
-    }
-    block = block.child(lead);
-    if let Some(result) = &dispatch.result {
-        block = block.child(
-            text(result.summary.clone())
-                .key(format!("{key}-summary"))
-                .font(theme::BODY)
-                .color(theme::text())
+fn home_completed_row(s: &State, issue: &CompletedIssue) -> El {
+    let key = format!("home-completed-{}", issue.id);
+    let glyph_key = format!("{key}-glyph");
+    let bot = issue
+        .assignee
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            s.bot(id)
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        })
+        .unwrap_or_else(|| "Unassigned".to_string());
+    let meta = format!("{} · {}", issue.project, bot);
+    let words = col()
+        .key(format!("{key}-words"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            row()
+                .key(format!("{key}-title-row"))
                 .w_full()
-                .wrap(),
+                .gap(10.0)
+                .items_start()
+                .child(
+                    text(issue.short_id())
+                        .key(format!("{key}-short"))
+                        .font(theme::CODE)
+                        .color(theme::muted())
+                        .shrink()
+                        .pt(2.0),
+                )
+                .child(
+                    text(issue.title.clone())
+                        .key(format!("{key}-title"))
+                        .font(theme::HEADING)
+                        .color(theme::text())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        )
+        .child(
+            text(meta)
+                .key(format!("{key}-meta"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .truncate(),
         );
+    let mut right = col()
+        .key(format!("{key}-status"))
+        .w(260.0)
+        .shrink()
+        .items_end()
+        .gap(2.0);
+    match &issue.pull_request {
+        Some(url) if !url.trim().is_empty() => {
+            right = right.child(home_pr_line(s, &key, url));
+            right = right.child(home_pr_status(&key, s.home_pull(url)));
+        }
+        _ => {
+            let landed = if issue.applied { "Applied" } else { "Done" };
+            right = right.child(
+                text(landed.to_string())
+                    .key(format!("{key}-landed"))
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
+            );
+        }
     }
-    if let Some(landing) = s.landing(dispatch) {
-        block = block.child(landing_group(key, &dispatch.id, &landing));
+    row()
+        .key(key)
+        .w_full()
+        .py(10.0)
+        .gap(12.0)
+        .items_start()
+        .child(row().pt(4.0).shrink().child(home_done_glyph(&glyph_key)))
+        .child(words)
+        .child(right)
+}
+
+fn home_pr_line(s: &State, key: &str, url: &str) -> El {
+    let press = url.to_string();
+    let keyboard = url.to_string();
+    let label = s
+        .home_pull(url)
+        .and_then(|status| status.repo_number())
+        .unwrap_or_else(|| match crate::state::pull_number_of_url(url) {
+            Some(number) => format!("#{number}"),
+            None => "Pull request".to_string(),
+        });
+    row()
+        .key(format!("{key}-pr"))
+        .shrink()
+        .role("button")
+        .label(format!("Open pull request {label}"))
+        .help(format!("Open pull request {label}"))
+        .focusable(true)
+        .tab_always(true)
+        .radius(theme::RADIUS_CONTROL)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.show_pull(&press))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.show_pull(&keyboard);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label)
+                .key(format!("{key}-pr-number"))
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
+}
+
+fn home_pr_status(key: &str, status: Option<&HomePullStatus>) -> El {
+    let Some(status) = status else {
+        return text("Checking pull request…")
+            .key(format!("{key}-pr-loading"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full()
+            .align(Align::End);
+    };
+    if let Some(error) = &status.overview_error {
+        return text(error.clone())
+            .key(format!("{key}-pr-error"))
+            .font(theme::SMALL)
+            .color(theme::danger())
+            .w_full()
+            .align(Align::End)
+            .wrap();
     }
-    block
+    let Some(overview) = &status.overview else {
+        return text("Checking pull request…")
+            .key(format!("{key}-pr-loading"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full()
+            .align(Align::End);
+    };
+    let state_word = overview.state_label();
+    if let Some(error) = &status.checks_error {
+        return col()
+            .key(format!("{key}-pr-line"))
+            .w_full()
+            .gap(2.0)
+            .items_end()
+            .child(
+                text(state_word)
+                    .key(format!("{key}-pr-state"))
+                    .font(theme::SMALL)
+                    .color(theme::muted()),
+            )
+            .child(
+                text(error.clone())
+                    .key(format!("{key}-pr-checks-error"))
+                    .font(theme::SMALL)
+                    .color(theme::danger())
+                    .w_full()
+                    .align(Align::End)
+                    .wrap(),
+            );
+    }
+    let mut line = row()
+        .key(format!("{key}-pr-line"))
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(state_word)
+                .key(format!("{key}-pr-state"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    if let Some(checks) = &status.checks {
+        line = line
+            .child(text("·").font(theme::SMALL).color(theme::muted()))
+            .child(home_verdict_glyph(&format!("{key}-pr-glyph"), checks.verdict))
+            .child(
+                text(checks.verdict_line())
+                    .key(format!("{key}-pr-verdict"))
+                    .font(theme::SMALL)
+                    .color(pull_verdict_ink(checks.verdict))
+                    .shrink(),
+            );
+    } else if status.loading {
+        line = line
+            .child(text("·").font(theme::SMALL).color(theme::muted()))
+            .child(
+                text("Checking checks…")
+                    .key(format!("{key}-pr-checks-loading"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            );
+    }
+    line
+}
+
+fn pull_verdict_ink(verdict: PullVerdict) -> rune::Color {
+    if verdict == PullVerdict::Failing {
+        theme::danger()
+    } else if verdict == PullVerdict::None {
+        theme::muted()
+    } else {
+        theme::text()
+    }
+}
+
+/// A completed issue's done mark: a solid muted disc, the same glyph the filing list uses.
+fn home_done_glyph(key: &str) -> El {
+    canvas_with(|size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.6;
+        Shape::new().fill(disc(x, y, radius), theme::muted())
+    })
+    .key(key.to_string())
+    .w(12.0)
+    .h(12.0)
+    .shrink()
+}
+
+/// A pull request verdict in the filing glyphs' own grammar: solid disc passing, half ring
+/// pending, cross failing in danger, ring for no checks.
+fn home_verdict_glyph(key: &str, verdict: PullVerdict) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.45;
+        let ink = if verdict == PullVerdict::Failing {
+            theme::danger()
+        } else {
+            theme::muted()
+        };
+        match verdict {
+            PullVerdict::Passing => Shape::new().fill(disc(x, y, radius), ink),
+            PullVerdict::Pending => {
+                let mut half = vec![[x, y]];
+                for step in 0..=12 {
+                    let angle =
+                        -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 12.0;
+                    half.push([x + radius * angle.cos(), y + radius * angle.sin()]);
+                }
+                Shape::new().fill(ring(x, y, radius, 1.2), ink).fill(half, ink)
+            }
+            PullVerdict::Failing => Shape::new()
+                .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.2, ink)
+                .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.2, ink),
+            PullVerdict::None => Shape::new().fill(ring(x, y, radius, 1.2), ink),
+        }
+    })
+    .key(key.to_string())
+    .w(10.0)
+    .h(10.0)
+    .shrink()
 }
 
 fn project_control(s: &State) -> El {

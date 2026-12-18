@@ -160,30 +160,44 @@ authentication.
   failing check, a new comment or an unreadable repo, and opening draft PRs from a
   settled dispatch.
 
-## 2026-12-18 — Home is the person's inbox
+## 2026-12-18 — Home v3: Inbox and recently completed issues
 
-**Decision.** Charlie rejected the dashboard as too much bot status: Home is a
-pure **person inbox**. The root bot's catch-up and one door to the root
-conversation stay at the top. What remains below is only what waits on the
-person: **Attention** (open asks, failed dispatches and engine trouble), **Inbox**
-(every ask as a structured card — proposal, option, free-text and the muted
-settled card for a decided ask), and **Landing** (only settled dispatches that
-still await an `apply` or draft choice).
+**Decision.** Charlie's review of the person-inbox Home cut it down to two bands
+below the root bot's catch-up. Home is **Inbox** (every ask as a structured card —
+proposal, option, free-text and the muted settled card for a decided ask, unchanged)
+and **Landing**: a visual typographic list of recently completed issues. Attention,
+Active work and the "Open root conversation" door are removed; the rail carries
+which bots are working.
 
 **What this means for contributors.**
 
-- Active work is at most a compact live status row: bot, project, state and one
-  quiet door to the conversation. Do not mirror thinking, streaming text, tools
-  or transcript detail on Home.
-- Failed dispatches live in Attention only; settled dispatches leave Home once
-  both landing choices are done, and fully landed records are not a log Home
-  keeps.
-- Projects with open issues and the sessions/conversations list were dropped from
-  Home; the Work page and the rail own them. Do not put bot-resolvable tables or
-  session lists back on Home.
-- Keep the kept sections' empty states honest and quiet, and answer every ask
+- Landing draws `GET /home`'s `projects[].recently_completed[]` in the daemon's own
+  order (newest-first Done issues, Canceled excluded; each row carries `id`, `title`,
+  `status`, `completed_at` omitted on legacy Done rows, `assignee` and
+  `pull_request`). The daemon caps the list at 10 per project; the window does not
+  sort, re-cap or re-filter it. Each row is an issue: done glyph, short id, title,
+  project and assigned bot, and at the right either the linked pull request's
+  `repo#number` with its state (`Draft`/`Open`/`Merged`/`Closed`) and checks verdict
+  from the PR pane's typed `/pulls/get` + `/pulls/checks` reads — one bounded read per
+  visible linked URL, cached, no timer and never comments — or the honest no-PR state:
+  `Applied` when a tied settled dispatch record carries `applied`, else `Done`.
+- When `recently_completed[]` is empty (or absent, as on an older daemon) the window
+  shows the honest `No completed issues yet.` empty state and never invents completed
+  rows.
+- No Attention band: open asks are the Inbox cards. Failed dispatches stay in their
+  conversation and engine trouble stays on the health/settings surface rather than
+  a Home band.
+- No Active work band: each bot row in the rail carries the quiet working/waiting
+  mark from the daemon's per-bot live rollup, Home's thread status, live works and
+  non-terminal dispatch records. The root bot's home control carries the same mark;
+  no heavy polling is added for it.
+- No "Open root conversation" door on Home; the palette ("Talk to monkey"), the
+  Home composer and the bot's own thread remain the ways in.
+- Projects with open issues and the sessions/conversations list stay off Home; the
+  Work page and the rail own them. Keep Inbox cards unchanged and answer every ask
   card in place (one banana primary, quiet secondary/Decline, inline free text,
-  keyboard reachable); a decided card keeps no controls and shows a muted record.
+  keyboard reachable), and keep Landing's empty state honest and quiet: no cards,
+  no heavy borders, banana only for primary action/focus.
 
 ## 2026-12-16 — Issues are the unit of work, and issues carry the goal
 
@@ -301,9 +315,12 @@ request ready.
 Built and verified against `main`:
 
 - Root bot, project bots, specialists; bot-owned threads; proposals as asks.
-- Home person inbox (structured ask cards, landing choices, compact live rows);
-  Work page with project issues and sessions; conversation tabs; right-hand Issues
-  pane; Settings and first-run onboarding; optional bot avatars via an image endpoint.
+- Home v3: person Inbox (structured ask cards) and a recently completed Landing list
+  fed by `/home`'s `projects[].recently_completed[]` (monkey#101), with linked-PR
+  state and verdict from `/pulls/get` + `/pulls/checks`; per-bot working marks in the
+  rail; Work page with project issues and sessions; conversation tabs; right-hand
+  Issues pane; Settings and first-run onboarding; optional bot avatars via an image
+  endpoint.
 - Issues with statuses, bot comments, assignee, linked pull request and poll asks.
 - Dispatches: worktree isolation, typed result, steering and cancellation, live
   projection and bot-thread journal, questions becoming asks, apply/draft-pull
