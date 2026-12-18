@@ -4,7 +4,7 @@
 //! report are others. The data belongs to the entry; drawing it belongs to the
 //! window.
 
-use crate::{DispatchResult, DomainError, Id, SessionId, Timestamp};
+use crate::{DispatchResult, DomainError, Id, RouteRecord, SessionId, Timestamp};
 
 /// Who wrote an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +178,7 @@ pub struct Entry {
     work: Option<Id>,
     work_state: Option<String>,
     dispatch_result: Option<DispatchResult>,
+    route: Option<RouteRecord>,
 }
 
 impl Entry {
@@ -212,6 +213,7 @@ impl Entry {
             work: None,
             work_state: None,
             dispatch_result: None,
+            route: None,
         })
     }
 
@@ -270,6 +272,19 @@ impl Entry {
     /// with only its own parts.
     pub fn with_dispatch_result(mut self, result: Option<DispatchResult>) -> Entry {
         self.dispatch_result = result;
+        self
+    }
+
+    /// How routing chose the model for this turn, when routing produced a
+    /// decision. `None` on entries written before routing recorded anything.
+    pub fn route(&self) -> Option<&RouteRecord> {
+        self.route.as_ref()
+    }
+
+    /// Carries the turn's route decision on the entry. `None` leaves it an
+    /// ordinary entry with no route metadata.
+    pub fn with_route(mut self, route: Option<RouteRecord>) -> Entry {
+        self.route = route;
         self
     }
 

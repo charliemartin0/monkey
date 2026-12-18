@@ -18,11 +18,12 @@ use sha2::{Digest, Sha256};
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
     BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine,
-    EngineCapabilities, EngineEvent, Landing, LandingError, ProjectStore, RosterEntry,
+    EngineCapabilities, EngineEvent, EngineKind, Landing, LandingError, ProjectStore, RosterEntry,
     SessionRequest, StoreError, ThreadRef, UseCaseError,
 };
 use crate::route::{
-    QuotaProvider, RouteDecision, RouteMode, RoutePolicy, RouteRequest, Router, WorkClass,
+    Budget, BudgetError, CandidateAssessment, QuotaProvider, RouteDecision, RouteMode, RoutePolicy,
+    RouteRequest, Router, WorkClass, assess_candidates, evaluate_rules,
 };
 use crate::prompt;
 use crate::tail;
@@ -498,7 +499,7 @@ pub fn take_turn_within(
     text: &str,
     timeout: Duration,
 ) -> Result<Turn, UseCaseError> {
-    drive_turn(store, engine, clock, None, bot, thread, text, timeout)
+    drive_turn(store, engine, clock, None, None, bot, thread, text, timeout)
 }
 
 /// [`take_turn`], reporting the turn while it runs: the daemon polls the same
@@ -517,6 +518,33 @@ pub fn take_turn_live(
         engine,
         clock,
         Some(live),
+        None,
+        bot,
+        thread,
+        text,
+        TURN_TIMEOUT,
+    )
+}
+
+/// [`take_turn_live`], routing the thread session before the engine is opened.
+/// A disabled policy is a no-op; a routed model rides on the session request
+/// and the decision is carried on the turn's answer entry.
+pub fn take_turn_live_routed(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: &Live,
+    routing: &SessionRouting,
+    bot: &str,
+    thread: &str,
+    text: &str,
+) -> Result<Turn, UseCaseError> {
+    drive_turn(
+        store,
+        engine,
+        clock,
+        Some(live),
+        Some(routing),
         bot,
         thread,
         text,
@@ -531,6 +559,7 @@ fn drive_turn(
     engine: &dyn Engine,
     clock: &dyn Clock,
     live: Option<&Live>,
+    routing: Option<&SessionRouting>,
     bot_id: &str,
     thread_id: &str,
     text: &str,
@@ -539,13 +568,17 @@ fn drive_turn(
     let bot = store.bot(&Id::parse(bot_id)?)?;
     let id = bot.id().clone();
     let thread = Id::parse(thread_id)?;
-    store.thread(&id, &thread).map_err(|error| match error {
+    let stored = store.thread(&id, &thread).map_err(|error| match error {
         StoreError::NotFound { .. } => StoreError::NotFound {
             kind: "thread",
             id: thread_id.to_string(),
         },
         other => other,
     })?;
+    let route = match routing {
+        Some(routing) => route_thread_session(&stored, text, routing, clock)?,
+        None => None,
+    };
 
     // The turn's start names every entry this turn writes: the live block's
     // message id carries it, so a store entry and its block can be one row.
@@ -565,6 +598,7 @@ fn drive_turn(
         project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
+        model: route.as_ref().and_then(|record| record.model()),
     })?;
     // Whatever happens next, the live entry goes when this turn does: a failure
     // must not leave a turn that looks like it is still running, and a turn that
@@ -589,7 +623,14 @@ fn drive_turn(
     while !finished {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let entry = interrupted(store, clock, &id, &thread, "the turn ran past its deadline")?;
+            let entry = interrupted(
+                store,
+                clock,
+                &id,
+                &thread,
+                "the turn ran past its deadline",
+                route.as_ref(),
+            )?;
             answer = Some(entry);
             break;
         }
@@ -608,6 +649,7 @@ fn drive_turn(
                     &id,
                     &thread,
                     &format!("the engine stopped ({error})"),
+                    route.as_ref(),
                 )?;
                 answer = Some(entry);
                 break;
@@ -633,7 +675,8 @@ fn drive_turn(
                 // The entry takes the id the live block carried for this
                 // message, so settling re-keys nothing.
                 let entry_id = live::message_id(&engine_id, started).unwrap_or(new_id(clock)?);
-                let entry = Entry::new(entry_id, clock.now(), Role::Captain, text)?;
+                let entry = Entry::new(entry_id, clock.now(), Role::Captain, text)?
+                    .with_route(route.clone());
                 store.append_entry(&id, thread.id(), &entry)?;
                 answer = Some(entry);
             }
@@ -676,12 +719,12 @@ fn drive_turn(
                 finished = true;
             }
             EngineEvent::Interrupted { reason } => {
-                let entry = interrupted(store, clock, &id, &thread, &reason)?;
+                let entry = interrupted(store, clock, &id, &thread, &reason, route.as_ref())?;
                 answer = Some(entry);
                 finished = true;
             }
             EngineEvent::Failed { message } => {
-                let entry = interrupted(store, clock, &id, &thread, &message)?;
+                let entry = interrupted(store, clock, &id, &thread, &message, route.as_ref())?;
                 answer = Some(entry);
                 finished = true;
             }
@@ -691,7 +734,14 @@ fn drive_turn(
 
     let answer = match answer {
         Some(answer) => answer,
-        None => interrupted(store, clock, &id, &thread, "the engine answered nothing")?,
+        None => interrupted(
+            store,
+            clock,
+            &id,
+            &thread,
+            "the engine answered nothing",
+            route.as_ref(),
+        )?,
     };
     Ok(Turn {
         message,
@@ -746,9 +796,11 @@ fn interrupted(
     bot: &Id,
     thread: &Thread,
     why: &str,
+    route: Option<&RouteRecord>,
 ) -> Result<Entry, UseCaseError> {
     let text = format!("this turn was interrupted: {why}");
-    let entry = Entry::new(new_id(clock)?, clock.now(), Role::System, text)?;
+    let entry = Entry::new(new_id(clock)?, clock.now(), Role::System, text)?
+        .with_route(route.cloned());
     store.append_entry(bot, thread.id(), &entry)?;
     Ok(entry)
 }
@@ -896,11 +948,18 @@ fn session_for(
     };
     let rules = turn_rules(store, bot, project.as_ref())?;
     let prompt = prompt::prompt(&rules, &thread);
+    let model = thread
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|entry| entry.route())
+        .and_then(|route| route.model());
     Ok(engine.open(&SessionRequest {
         bot,
         project: project.as_ref(),
         thread: &thread,
         prompt: &prompt,
+        model,
     })?)
 }
 
@@ -1540,6 +1599,93 @@ pub struct DispatchRouting<'a> {
     pub capabilities: EngineCapabilities,
 }
 
+/// What routing a thread turn or a preview needs: the policy read from
+/// [route], the rules router, the quota provider and the engine capabilities.
+pub struct SessionRouting {
+    pub policy: RoutePolicy,
+    pub router: Arc<dyn Router>,
+    pub quota: Arc<dyn QuotaProvider>,
+    pub capabilities: EngineCapabilities,
+}
+
+/// What the preview endpoint explains: the decision, every configured
+/// candidate with its notes, and the budget reading used (or why it failed).
+pub struct RoutePreview {
+    pub enabled: bool,
+    pub work: WorkClass,
+    pub engine_kind: EngineKind,
+    pub decision: RouteDecision,
+    pub candidates: Vec<CandidateAssessment>,
+    pub budget: Option<Budget>,
+    pub budget_error: Option<BudgetError>,
+}
+
+/// Decides one route under the inactive-backend guard, the quota read and the
+/// rules router. Disabled policies are handled by the callers.
+#[allow(clippy::too_many_arguments)]
+fn decide_request(
+    policy: &RoutePolicy,
+    router: &dyn Router,
+    quota: &dyn QuotaProvider,
+    capabilities: EngineCapabilities,
+    work: WorkClass,
+    instruction: &str,
+    context_tokens: Option<u32>,
+    previous: Option<&RouteRecord>,
+    now: monkey_domain::Timestamp,
+) -> RouteDecision {
+    if policy.backend != RouteBackend::Rules {
+        return RouteDecision::leave_default(
+            format!(
+                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
+                policy.backend.as_str()
+            ),
+            "backend_unavailable",
+        );
+    }
+    if policy.mode != RouteMode::Subscription {
+        return RouteDecision::leave_default(
+            format!(
+                "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
+                policy.mode.as_str()
+            ),
+            "mode_unavailable",
+        );
+    }
+    let (budget, budget_error) = match quota.read_quotas() {
+        Ok(budget) => (Some(budget), None),
+        Err(error) => (None, Some(error)),
+    };
+    let excerpt: String = instruction.chars().take(2000).collect();
+    let request = RouteRequest {
+        work,
+        instruction: &excerpt,
+        context_tokens,
+        capabilities,
+        models: &policy.models,
+        budget: budget.as_ref(),
+        budget_error: budget_error.as_ref(),
+        reserve_pct: policy.reserve_pct,
+        spend_down_hours: policy.spend_down_hours,
+        now,
+        default_model: policy.default_model.as_deref(),
+        previous,
+    };
+    router.route(&request)
+}
+
+fn decision_record(decision: RouteDecision) -> RouteRecord {
+    decision.into_record().unwrap_or_else(|error| {
+        RouteRecord::new(
+            None,
+            format!("route_failed: {error}"),
+            RouteBackend::Rules,
+            Some("route_failed".to_string()),
+        )
+        .expect("a route failure record always has a reason")
+    })
+}
+
 /// Routes one queued dispatch before the engine is spawned, recording the
 /// decision on the dispatch and persisting it so a failed spawn still shows why.
 /// A disabled policy is a no-op; every provider or configuration problem
@@ -1553,55 +1699,145 @@ pub fn route_dispatch(
     if !policy.enabled {
         return Ok(());
     }
-    let decision = if policy.backend != RouteBackend::Rules {
-        RouteDecision::leave_default(
-            format!(
-                "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
-                policy.backend.as_str()
-            ),
-            "backend_unavailable",
-        )
-    } else if policy.mode != RouteMode::Subscription {
-        RouteDecision::leave_default(
-            format!(
-                "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
-                policy.mode.as_str()
-            ),
-            "mode_unavailable",
-        )
-    } else {
-        let (budget, budget_error) = match routing.quota.read_quotas() {
-            Ok(budget) => (Some(budget), None),
-            Err(error) => (None, Some(error)),
-        };
-        let excerpt: String = dispatch.assignment().chars().take(2000).collect();
-        let request = RouteRequest {
-            work: WorkClass::Dispatch,
-            instruction: &excerpt,
-            context_tokens: None,
-            capabilities: routing.capabilities,
-            models: &policy.models,
-            budget: budget.as_ref(),
-            budget_error: budget_error.as_ref(),
-            reserve_pct: policy.reserve_pct,
-            spend_down_hours: policy.spend_down_hours,
-            now: routing.clock.now(),
-            default_model: policy.default_model.as_deref(),
-        };
-        routing.router.route(&request)
-    };
-    let record = decision.into_record().unwrap_or_else(|error| {
-        RouteRecord::new(
-            None,
-            format!("route_failed: {error}"),
-            RouteBackend::Rules,
-            Some("route_failed".to_string()),
-        )
-        .expect("a route failure record always has a reason")
-    });
-    dispatch.record_route(record)?;
+    let decision = decide_request(
+        policy,
+        &*routing.router,
+        &*routing.quota,
+        routing.capabilities,
+        WorkClass::Dispatch,
+        dispatch.assignment(),
+        None,
+        None,
+        routing.clock.now(),
+    );
+    dispatch.record_route(decision_record(decision))?;
     store.save_dispatch(dispatch)?;
     Ok(())
+}
+
+/// The thread's route on a session (re)open: the last recorded route is the
+/// sticky previous target, the latest user instruction is the excerpt and the
+/// transcript gives a context-size hint. A disabled policy records nothing.
+pub fn route_thread_session(
+    thread: &Thread,
+    instruction: &str,
+    routing: &SessionRouting,
+    clock: &dyn Clock,
+) -> Result<Option<RouteRecord>, UseCaseError> {
+    if !routing.policy.enabled {
+        return Ok(None);
+    }
+    let previous = thread.entries().iter().rev().find_map(|entry| entry.route());
+    let context_tokens = Some(estimate_context_tokens(thread, instruction));
+    let decision = decide_request(
+        &routing.policy,
+        &*routing.router,
+        &*routing.quota,
+        routing.capabilities,
+        WorkClass::ConversationTurn,
+        instruction,
+        context_tokens,
+        previous,
+        clock.now(),
+    );
+    Ok(Some(decision_record(decision)))
+}
+
+/// Explains what the rules would decide for a previewed request without
+/// opening a session or dispatch. Rules mode reads the quota provider; an
+/// unsupported backend or mode degrades like real routing without a quota read.
+pub fn preview_route(
+    routing: &SessionRouting,
+    clock: &dyn Clock,
+    work: WorkClass,
+    instruction: &str,
+    context_tokens: Option<u32>,
+    engine_kind: EngineKind,
+) -> RoutePreview {
+    let policy = &routing.policy;
+    let capabilities = EngineCapabilities::for_kind(engine_kind);
+    let excerpt: String = instruction.chars().take(2000).collect();
+    if policy.backend != RouteBackend::Rules || policy.mode != RouteMode::Subscription {
+        let request = RouteRequest {
+            work,
+            instruction: &excerpt,
+            context_tokens,
+            capabilities,
+            models: &policy.models,
+            budget: None,
+            budget_error: None,
+            reserve_pct: policy.reserve_pct,
+            spend_down_hours: policy.spend_down_hours,
+            now: clock.now(),
+            default_model: policy.default_model.as_deref(),
+            previous: None,
+        };
+        let candidates = assess_candidates(&request);
+        let decision = if policy.backend != RouteBackend::Rules {
+            RouteDecision::leave_default(
+                format!(
+                    "backend_unavailable: [route] backend \"{}\" is not implemented in this build; left to the engine default",
+                    policy.backend.as_str()
+                ),
+                "backend_unavailable",
+            )
+        } else {
+            RouteDecision::leave_default(
+                format!(
+                    "mode_unavailable: [route] mode \"{}\" is not implemented in this build; left to the engine default",
+                    policy.mode.as_str()
+                ),
+                "mode_unavailable",
+            )
+        };
+        return RoutePreview {
+            enabled: policy.enabled,
+            work,
+            engine_kind,
+            decision,
+            candidates,
+            budget: None,
+            budget_error: None,
+        };
+    }
+    let (budget, budget_error) = match routing.quota.read_quotas() {
+        Ok(budget) => (Some(budget), None),
+        Err(error) => (None, Some(error)),
+    };
+    let request = RouteRequest {
+        work,
+        instruction: &excerpt,
+        context_tokens,
+        capabilities,
+        models: &policy.models,
+        budget: budget.as_ref(),
+        budget_error: budget_error.as_ref(),
+        reserve_pct: policy.reserve_pct,
+        spend_down_hours: policy.spend_down_hours,
+        now: clock.now(),
+        default_model: policy.default_model.as_deref(),
+        previous: None,
+    };
+    let evaluation = evaluate_rules(&request);
+    RoutePreview {
+        enabled: policy.enabled,
+        work,
+        engine_kind,
+        decision: evaluation.decision,
+        candidates: evaluation.candidates,
+        budget,
+        budget_error,
+    }
+}
+
+fn estimate_context_tokens(thread: &Thread, instruction: &str) -> u32 {
+    let chars: usize = thread
+        .entries()
+        .iter()
+        .map(|entry| entry.text().chars().count())
+        .sum::<usize>()
+        .saturating_add(instruction.chars().count());
+    u32::try_from((chars / 4).max(1)).unwrap_or(u32::MAX)
 }
 
 /// Files a dispatch and hands it to the engine.

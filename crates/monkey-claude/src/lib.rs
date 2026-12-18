@@ -188,11 +188,18 @@ impl Engine for ClaudeEngine {
                 "no folder to work in: the engine needs a state root or a project".to_string(),
             ));
         }
+        let model = request
+            .model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.model.clone());
         let session = Arc::new(ClaudeSession::new(
             Arc::clone(&self.config),
             root,
             claude_uuid(&key),
             request.prompt.system.clone(),
+            model,
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -219,6 +226,7 @@ struct SessionState {
 /// One conversation with one Claude Code child.
 pub struct ClaudeSession {
     config: Arc<ClaudeConfig>,
+    model: String,
     project_dir: PathBuf,
     /// Claude's session id (a valid UUID, stable for this thread).
     session_uuid: String,
@@ -246,6 +254,7 @@ impl ClaudeSession {
         project_dir: PathBuf,
         session_uuid: String,
         system: String,
+        model: String,
     ) -> ClaudeSession {
         let (outbox, inbox) = mpsc::channel();
         let marker = config
@@ -254,6 +263,7 @@ impl ClaudeSession {
             .join(format!("{session_uuid}.started"));
         ClaudeSession {
             config,
+            model,
             project_dir,
             session_uuid,
             marker,
@@ -341,9 +351,9 @@ impl ClaudeSession {
             "--permission-prompts".to_string(),
             "none".to_string(),
         ];
-        if !self.config.model.trim().is_empty() {
+        if !self.model.trim().is_empty() {
             args.push("--model".to_string());
-            args.push(self.config.model.trim().to_string());
+            args.push(self.model.trim().to_string());
         }
         if resume {
             args.push("--resume".to_string());

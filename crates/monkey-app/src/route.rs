@@ -27,6 +27,8 @@ pub struct Budget {
     pub renews_at: Option<Timestamp>,
     pub limit: Option<f64>,
     pub source: String,
+    /// When the provider last fetched this reading from its endpoint.
+    pub fetched_at: Option<Timestamp>,
 }
 
 impl Budget {
@@ -36,6 +38,7 @@ impl Budget {
             renews_at: None,
             limit: None,
             source: source.into(),
+            fetched_at: None,
         }
     }
 
@@ -61,6 +64,19 @@ pub enum BudgetError {
     KeyUnavailable(&'static str),
     #[error("quota configuration invalid ({0})")]
     Config(&'static str),
+}
+
+impl BudgetError {
+    /// A stable, sanitized token for the wire. Never carries a key, URL or body.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BudgetError::Unreachable => "unreachable",
+            BudgetError::Refused => "refused",
+            BudgetError::Malformed => "malformed",
+            BudgetError::KeyUnavailable(_) => "key_unavailable",
+            BudgetError::Config(_) => "config",
+        }
+    }
 }
 
 /// The quota provider port: one read of the active subscription allowance.
@@ -171,6 +187,31 @@ pub struct RouteRequest<'a> {
     pub spend_down_hours: f32,
     pub now: Timestamp,
     pub default_model: Option<&'a str>,
+    /// The thread's last recorded route on a session (re)open; None for a
+    /// fresh decision such as a dispatch.
+    pub previous: Option<&'a RouteRecord>,
+}
+
+/// One configured candidate as the rules saw it, with the notes explaining why
+/// it was eligible, ineligible or chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateAssessment {
+    pub model: String,
+    pub strength: f64,
+    pub burn: f64,
+    pub subscription_eligible: bool,
+    pub context_tokens: Option<u32>,
+    pub eligible: bool,
+    pub chosen: bool,
+    pub notes: Vec<String>,
+}
+
+/// The rules decision together with the candidate list and per-candidate
+/// notes that explain it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RulesEvaluation {
+    pub decision: RouteDecision,
+    pub candidates: Vec<CandidateAssessment>,
 }
 
 /// What routing decides for one request. `model: None` leaves the model to the
@@ -234,119 +275,268 @@ impl Router for RulesRouter {
 }
 
 /// Applies the subscription-first deterministic rules from
-/// `plans/jev-routing.md`.
+/// plans/jev-routing.md.
 pub fn route_by_rules(request: &RouteRequest<'_>) -> RouteDecision {
-    let capable = match request.work {
-        WorkClass::Dispatch => request.capabilities.tool_events,
-        WorkClass::ConversationTurn => {
-            request.capabilities.persistent_session || request.capabilities.tool_events
-        }
-    };
-    if !capable {
-        return RouteDecision::leave_default(
-            "no_eligible_candidate: the engine lacks the capability this work needs",
-            "no_eligible_candidate",
-        );
+    evaluate_rules(request).decision
+}
+
+/// Runs the rules and returns the decision with the candidate assessments that
+/// explain it. Pure and offline: the only inputs are the request fields.
+pub fn evaluate_rules(request: &RouteRequest<'_>) -> RulesEvaluation {
+    let mut candidates = assess_candidates(request);
+    if !capable(request) {
+        return RulesEvaluation {
+            decision: RouteDecision::leave_default(
+                "no_eligible_candidate: the engine lacks the capability this work needs",
+                "no_eligible_candidate",
+            ),
+            candidates,
+        };
     }
 
-    let candidates: Vec<&ModelCandidate> = request
+    let eligible: Vec<&ModelCandidate> = request
         .models
         .iter()
-        .filter(|candidate| {
-            !candidate.model.trim().is_empty()
-                && candidate.subscription_eligible
-                && candidate.strength.is_finite()
-                && candidate.burn.is_finite()
-                && candidate.burn >= 0.0
-        })
-        .filter(|candidate| match request.context_tokens {
-            None => true,
-            Some(tokens) => match candidate.context_tokens {
-                Some(limit) => tokens.saturating_add(OUTPUT_RESERVE_TOKENS) <= limit,
-                None => request
-                    .default_model
-                    .is_some_and(|model| model == candidate.model.trim()),
-            },
-        })
+        .zip(candidates.iter())
+        .filter_map(|(candidate, row)| row.eligible.then_some(candidate))
         .collect();
-    if candidates.is_empty() {
-        return RouteDecision::leave_default(
-            "no_eligible_candidate: no subscription-eligible model fits the engine and context",
-            "no_eligible_candidate",
-        );
+    if eligible.is_empty() {
+        return RulesEvaluation {
+            decision: RouteDecision::leave_default(
+                "no_eligible_candidate: no subscription-eligible model fits the engine and context",
+                "no_eligible_candidate",
+            ),
+            candidates,
+        };
     }
 
+    let previous_model = request
+        .previous
+        .and_then(|previous| previous.model())
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+
+    let leave = |reason: String, degraded: &str, candidates: &mut Vec<CandidateAssessment>| {
+        mark_not_chosen(candidates, degraded);
+        RulesEvaluation {
+            decision: RouteDecision::leave_default(reason, degraded),
+            candidates: candidates.clone(),
+        }
+    };
+
     if let Some(error) = request.budget_error {
-        return RouteDecision::leave_default(
+        return leave(
             format!("quota_unavailable: {error}; left to the engine default"),
             "quota_unavailable",
+            &mut candidates,
         );
     }
     let Some(budget) = request.budget else {
-        return RouteDecision::leave_default(
-            "quota_unknown: no budget snapshot; left to the engine default",
+        return leave(
+            "quota_unknown: no budget snapshot; left to the engine default".to_string(),
             "quota_unknown",
+            &mut candidates,
         );
     };
     let Some(usage_pct) = budget.usage_pct.filter(|usage| usage.is_finite()) else {
-        return RouteDecision::leave_default(
-            "quota_unknown: the quota payload carried no usable usage; left to the engine default",
+        return leave(
+            "quota_unknown: the quota payload carried no usable usage; left to the engine default"
+                .to_string(),
             "quota_unknown",
+            &mut candidates,
         );
     };
     let usage_pct = usage_pct.clamp(0.0, 100.0);
     let remaining = (100.0 - usage_pct).max(0.0);
     if remaining <= 0.0 {
-        return RouteDecision::leave_default(
+        return leave(
             format!(
                 "quota_exhausted: usage {usage_pct:.1}% has reached the subscription limit; no overage"
             ),
             "quota_exhausted",
+            &mut candidates,
         );
     }
 
+    if let Some(previous) = previous_model
+        && let Some(index) = candidates
+            .iter()
+            .position(|row| row.eligible && row.model.trim() == previous)
+    {
+        let model = candidates[index].model.trim().to_string();
+        let decision = RouteDecision::chosen(
+            model.clone(),
+            format!(
+                "sticky_kept: kept previous model {model} while it remains eligible (usage {usage_pct:.1}%, remaining {remaining:.1}%)"
+            ),
+        );
+        mark_chosen(&mut candidates, &model, &decision.reason);
+        return RulesEvaluation {
+            decision,
+            candidates,
+        };
+    }
+
+    let reroute_from = previous_model.map(str::to_string);
     let reserve = if request.reserve_pct.is_finite() {
         request.reserve_pct.clamp(0.0, 100.0)
     } else {
         DEFAULT_RESERVE_PCT
     };
-    if remaining <= reserve {
-        let chosen = cheapest(&candidates);
-        return RouteDecision::chosen(
-            chosen.model.clone(),
+    let (chosen_model, reason) = if remaining <= reserve {
+        let chosen = cheapest(&eligible);
+        (
+            chosen.model.trim().to_string(),
             format!(
                 "reserve_low_burn: remaining {remaining:.1}% is at or below the {reserve:.1}% reserve (usage {usage_pct:.1}%); chose the lowest-burn eligible model (burn {:.2})",
                 chosen.burn
             ),
-        );
-    }
-
-    let horizon_hours = if request.spend_down_hours.is_finite() {
-        request.spend_down_hours.max(0.0)
+        )
     } else {
-        DEFAULT_SPEND_DOWN_HOURS
+        let horizon_hours = if request.spend_down_hours.is_finite() {
+            request.spend_down_hours.max(0.0)
+        } else {
+            DEFAULT_SPEND_DOWN_HOURS
+        };
+        let horizon_ms = (f64::from(horizon_hours) * 3_600_000.0) as u64;
+        let near_renewal = budget.renews_at.is_some_and(|renews_at| {
+            renews_at.millis().saturating_sub(request.now.millis()) <= horizon_ms
+        });
+        let chosen = strongest(&eligible);
+        if near_renewal {
+            (
+                chosen.model.trim().to_string(),
+                format!(
+                    "spend_down_before_renewal: renewal is within {horizon_hours:.1}h; spend the remaining {remaining:.1}% allowance (usage {usage_pct:.1}%) on the strongest eligible model (burn {:.2})",
+                    chosen.burn
+                ),
+            )
+        } else {
+            (
+                chosen.model.trim().to_string(),
+                format!(
+                    "prefer_subscription: usage {usage_pct:.1}% leaves {remaining:.1}% above the {reserve:.1}% reserve; chose the strongest subscription-eligible model (burn {:.2})",
+                    chosen.burn
+                ),
+            )
+        }
     };
-    let horizon_ms = (f64::from(horizon_hours) * 3_600_000.0) as u64;
-    let near_renewal = budget.renews_at.is_some_and(|renews_at| {
-        renews_at.millis().saturating_sub(request.now.millis()) <= horizon_ms
-    });
-    let chosen = strongest(&candidates);
-    if near_renewal {
-        RouteDecision::chosen(
-            chosen.model.clone(),
-            format!(
-                "spend_down_before_renewal: renewal is within {horizon_hours:.1}h; spend the remaining {remaining:.1}% allowance (usage {usage_pct:.1}%) on the strongest eligible model (burn {:.2})",
-                chosen.burn
-            ),
-        )
-    } else {
-        RouteDecision::chosen(
-            chosen.model.clone(),
-            format!(
-                "prefer_subscription: usage {usage_pct:.1}% leaves {remaining:.1}% above the {reserve:.1}% reserve; chose the strongest subscription-eligible model (burn {:.2})",
-                chosen.burn
-            ),
-        )
+    let reason = match reroute_from {
+        Some(previous) => format!(
+            "reroute_previous_ineligible: previous model {previous} is no longer eligible; {reason}"
+        ),
+        None => reason,
+    };
+    let decision = RouteDecision::chosen(chosen_model.clone(), reason);
+    mark_chosen(&mut candidates, &chosen_model, &decision.reason);
+    RulesEvaluation {
+        decision,
+        candidates,
+    }
+}
+
+/// Assesses every configured candidate without choosing one, so a preview can
+/// explain eligibility even when the decision degrades or leaves the default.
+pub fn assess_candidates(request: &RouteRequest<'_>) -> Vec<CandidateAssessment> {
+    let capable = capable(request);
+    request
+        .models
+        .iter()
+        .map(|candidate| {
+            let model = candidate.model.trim();
+            let mut eligible = true;
+            let mut notes = Vec::new();
+            if model.is_empty() {
+                eligible = false;
+                notes.push("invalid_model: model is empty".to_string());
+            }
+            if !capable {
+                eligible = false;
+                notes.push(
+                    "engine_lacks_capability: the engine lacks the capability this work needs"
+                        .to_string(),
+                );
+            }
+            if !candidate.subscription_eligible {
+                eligible = false;
+                notes.push(
+                    "not_subscription_eligible: not included in the active subscription"
+                        .to_string(),
+                );
+            }
+            if !candidate.strength.is_finite() {
+                eligible = false;
+                notes.push("invalid_strength: strength is not a finite number".to_string());
+            }
+            if !candidate.burn.is_finite() || candidate.burn < 0.0 {
+                eligible = false;
+                notes.push("invalid_burn: burn must be finite and non-negative".to_string());
+            }
+            if let Some(tokens) = request.context_tokens {
+                match candidate.context_tokens {
+                    Some(limit) if tokens.saturating_add(OUTPUT_RESERVE_TOKENS) > limit => {
+                        eligible = false;
+                        notes.push(format!(
+                            "context_too_large: {tokens} + {OUTPUT_RESERVE_TOKENS} > {limit}"
+                        ));
+                    }
+                    None => {
+                        if request.default_model.is_some_and(|default| default == model) {
+                            notes.push(
+                                "context_limit_unknown: kept because it is the configured default"
+                                    .to_string(),
+                            );
+                        } else {
+                            eligible = false;
+                            notes.push(
+                                "context_limit_unknown: no context limit is configured for this model"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if eligible {
+                notes.push("eligible".to_string());
+            }
+            CandidateAssessment {
+                model: candidate.model.clone(),
+                strength: candidate.strength,
+                burn: candidate.burn,
+                subscription_eligible: candidate.subscription_eligible,
+                context_tokens: candidate.context_tokens,
+                eligible,
+                chosen: false,
+                notes,
+            }
+        })
+        .collect()
+}
+
+fn capable(request: &RouteRequest<'_>) -> bool {
+    match request.work {
+        WorkClass::Dispatch => request.capabilities.tool_events,
+        WorkClass::ConversationTurn => {
+            request.capabilities.persistent_session || request.capabilities.tool_events
+        }
+    }
+}
+
+fn mark_chosen(candidates: &mut [CandidateAssessment], model: &str, reason: &str) {
+    let code = reason.split(':').next().unwrap_or(reason).trim();
+    if let Some(index) = candidates
+        .iter()
+        .position(|row| row.eligible && row.model.trim() == model)
+    {
+        candidates[index].chosen = true;
+        candidates[index].notes.push(format!("chosen: {code}"));
+    }
+}
+
+fn mark_not_chosen(candidates: &mut [CandidateAssessment], degraded: &str) {
+    for candidate in candidates.iter_mut().filter(|row| row.eligible) {
+        candidate.notes.push(format!("not_chosen: {degraded}"));
     }
 }
 
@@ -386,6 +576,7 @@ mod tests {
             renews_at,
             limit: Some(100.0),
             source: "synthetic".to_string(),
+            fetched_at: None,
         }
     }
 
@@ -424,6 +615,7 @@ mod tests {
             spend_down_hours: DEFAULT_SPEND_DOWN_HOURS,
             now: Timestamp::from_millis(1_000_000),
             default_model: Some("synthetic/cheap"),
+            previous: None,
         }
     }
 
@@ -516,5 +708,112 @@ mod tests {
         let decision = route_by_rules(&input);
         assert_eq!(decision.model, None);
         assert_eq!(decision.degraded.as_deref(), Some("no_eligible_candidate"));
+    }
+
+    fn previous(model: Option<&str>) -> RouteRecord {
+        RouteRecord::new(
+            model.map(str::to_string),
+            "previous decision",
+            RouteBackend::Rules,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_previous_model_sticks_while_it_remains_eligible() {
+        let models = models();
+        let quota = budget(20.0, None);
+        let sticky = previous(Some("synthetic/cheap"));
+        let mut input = request(Some(&quota), &models);
+        input.work = WorkClass::ConversationTurn;
+        input.previous = Some(&sticky);
+        let evaluation = evaluate_rules(&input);
+        assert_eq!(evaluation.decision.model.as_deref(), Some("synthetic/cheap"));
+        assert!(
+            evaluation.decision.reason.starts_with("sticky_kept:"),
+            "{}",
+            evaluation.decision.reason
+        );
+        assert_eq!(evaluation.decision.degraded, None);
+        let chosen: Vec<&str> = evaluation
+            .candidates
+            .iter()
+            .filter(|row| row.chosen)
+            .map(|row| row.model.as_str())
+            .collect();
+        assert_eq!(chosen, vec!["synthetic/cheap"]);
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .any(|note| note == "chosen: sticky_kept")
+        );
+    }
+
+    #[test]
+    fn a_previous_model_that_is_no_longer_eligible_reroutes_with_a_reason() {
+        let mut models = models();
+        models[1].subscription_eligible = false;
+        let quota = budget(20.0, None);
+        let sticky = previous(Some("synthetic/cheap"));
+        let mut input = request(Some(&quota), &models);
+        input.work = WorkClass::ConversationTurn;
+        input.previous = Some(&sticky);
+        let evaluation = evaluate_rules(&input);
+        assert_eq!(evaluation.decision.model.as_deref(), Some("synthetic/strong"));
+        assert_eq!(evaluation.decision.degraded, None);
+        assert!(
+            evaluation
+                .decision
+                .reason
+                .starts_with("reroute_previous_ineligible:"),
+            "{}",
+            evaluation.decision.reason
+        );
+        assert!(evaluation.decision.reason.contains("synthetic/cheap"));
+        assert!(
+            evaluation.decision.reason.contains("prefer_subscription:"),
+            "{}",
+            evaluation.decision.reason
+        );
+        assert_eq!(
+            evaluation.candidates[1].notes,
+            vec!["not_subscription_eligible: not included in the active subscription".to_string()]
+        );
+        assert!(
+            evaluation.candidates[1]
+                .notes
+                .iter()
+                .all(|note| !note.starts_with("chosen"))
+        );
+    }
+
+    #[test]
+    fn a_previous_model_is_dropped_when_quota_is_exhausted() {
+        let models = models();
+        let quota = budget(100.0, None);
+        let sticky = previous(Some("synthetic/strong"));
+        let mut input = request(Some(&quota), &models);
+        input.work = WorkClass::ConversationTurn;
+        input.previous = Some(&sticky);
+        let decision = route_by_rules(&input);
+        assert_eq!(decision.model, None);
+        assert_eq!(decision.degraded.as_deref(), Some("quota_exhausted"));
+        assert!(decision.reason.starts_with("quota_exhausted:"), "{}", decision.reason);
+    }
+
+    #[test]
+    fn assessments_explain_eligibility_and_chosen_candidates() {
+        let mut models = models();
+        models[0].context_tokens = Some(4_000);
+        let quota = budget(20.0, None);
+        let input = request(Some(&quota), &models);
+        let evaluation = evaluate_rules(&input);
+        assert!(evaluation.candidates[0].notes.iter().any(|note| note.starts_with("context_too_large:")));
+        assert!(!evaluation.candidates[0].eligible);
+        assert!(evaluation.candidates[1].eligible);
+        assert!(evaluation.candidates[1].chosen);
+        assert!(evaluation.candidates[1].notes.iter().any(|note| note == "chosen: prefer_subscription"));
     }
 }

@@ -193,11 +193,18 @@ impl Engine for GrokEngine {
                 "no folder to work in: the engine needs a state root or a project".to_string(),
             ));
         }
+        let model = request
+            .model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.model.clone());
         let session = Arc::new(GrokSession::new(
             Arc::clone(&self.config),
             root,
             session_key(&key),
             request.prompt.system.clone(),
+            model,
         ));
         sessions.insert(key, Arc::clone(&session));
         Ok(session)
@@ -225,6 +232,7 @@ struct SessionState {
 /// the session id the previous `end` event reported.
 pub struct GrokSession {
     config: Arc<GrokConfig>,
+    model: String,
     project_dir: PathBuf,
     marker: PathBuf,
     system: Mutex<String>,
@@ -249,6 +257,7 @@ impl GrokSession {
         project_dir: PathBuf,
         key: String,
         system: String,
+        model: String,
     ) -> GrokSession {
         let (outbox, inbox) = mpsc::channel();
         let marker = config
@@ -261,6 +270,7 @@ impl GrokSession {
             .filter(|text| !text.is_empty());
         GrokSession {
             config,
+            model,
             project_dir,
             marker,
             system: Mutex::new(system),
@@ -359,7 +369,7 @@ impl Session for GrokSession {
             .clone();
         let prompt = prompt_file(text)?;
         let prompt_path = prompt.path().to_string_lossy().to_string();
-        let mut args = base_args(&self.config.model);
+        let mut args = base_args(&self.model);
         if let Some(session) = &resume {
             args.push("--resume".to_string());
             args.push(session.clone());
