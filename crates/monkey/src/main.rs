@@ -39,7 +39,8 @@ diff-side-by-side-fixture, diff-context-expanded-fixture,
 diff-whitespace-fixture, diff-empty-fixture, diff-states-fixture — the
 dispatch diff fixtures: dispatch-changes-fixture, dispatch-diff-unified-fixture,
 dispatch-diff-side-by-side-fixture, dispatch-diff-truncated-fixture,
-dispatch-diff-empty-fixture, dispatch-diff-error-fixture — and the
+dispatch-diff-empty-fixture, dispatch-diff-error-fixture, dispatch-evidence-fixture,
+dispatch-evidence-group-fixture — and the
 pull request scenes: pr-detail-fixture, pr-reply-fixture,
 pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
 pr-issue-link-fixture — and the engineer settings scenes:
@@ -173,6 +174,8 @@ const SCENES: &[Scene] = &[
     ("dispatch-diff-truncated-fixture", monkey::demo::dispatch_diff_truncated_fixture_scene),
     ("dispatch-diff-empty-fixture", monkey::demo::dispatch_diff_empty_fixture_scene),
     ("dispatch-diff-error-fixture", monkey::demo::dispatch_diff_error_fixture_scene),
+    ("dispatch-evidence-fixture", monkey::demo::dispatch_evidence_fixture_scene),
+    ("dispatch-evidence-group-fixture", monkey::demo::dispatch_evidence_group_fixture_scene),
     ("pr-detail-fixture", monkey::demo::pr_detail_fixture_scene),
     ("pr-reply-fixture", monkey::demo::pr_reply_fixture_scene),
     ("pr-reply-refused-fixture", monkey::demo::pr_reply_refused_fixture_scene),

@@ -2545,7 +2545,19 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
         }
         changes = changes.child(paths);
     }
-    changes = changes.child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
+    let mut actions = row()
+        .key(format!("{key}-changes-actions"))
+        .shrink()
+        .gap(16.0)
+        .child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
+    if !result.evidence.is_empty() {
+        actions = actions.child(dispatch_evidence_action(
+            s,
+            &format!("{key}-evidence-action"),
+            &dispatch.id,
+        ));
+    }
+    changes = changes.child(actions);
     block = block.child(changes);
     if !result.findings.is_empty() {
         let mut findings = col().key(format!("{key}-findings")).w_full().gap(2.0);
@@ -2624,10 +2636,9 @@ fn dispatch_change_path(key: &str, path: &str, id: &str) -> El {
 /// Open or close a dispatch's changes beside the conversation: one quiet text action, the
 /// same weight as the report and path disclosures.
 fn dispatch_changes_action(s: &State, key: &str, id: &str) -> El {
-    let open = s
-        .dispatch_diff
-        .as_ref()
-        .is_some_and(|pane| pane.dispatch == id);
+    let open = s.dispatch_diff.as_ref().is_some_and(|pane| {
+        pane.dispatch == id && pane.tab == crate::dispatch_diff::DetailTab::Changes
+    });
     let label = if open { "Hide changes" } else { "View changes" };
     let press_id = id.to_string();
     let key_id = press_id.clone();
@@ -2661,13 +2672,60 @@ fn dispatch_changes_action(s: &State, key: &str, id: &str) -> El {
 }
 
 fn toggle_dispatch_diff(s: &mut State, id: &str) {
-    if s.dispatch_diff
-        .as_ref()
-        .is_some_and(|pane| pane.dispatch == id)
-    {
+    if s.dispatch_diff.as_ref().is_some_and(|pane| {
+        pane.dispatch == id && pane.tab == crate::dispatch_diff::DetailTab::Changes
+    }) {
         s.close_dispatch_diff();
     } else {
         s.open_dispatch_diff(id, None);
+    }
+}
+
+/// Open or close a settled dispatch's evidence beside the conversation: one quiet text
+/// action, drawn only when the result carries evidence.
+fn dispatch_evidence_action(s: &State, key: &str, id: &str) -> El {
+    let open = s.dispatch_diff.as_ref().is_some_and(|pane| {
+        pane.dispatch == id && pane.tab == crate::dispatch_diff::DetailTab::Evidence
+    });
+    let label = if open { "Hide evidence" } else { "View evidence" };
+    let press_id = id.to_string();
+    let key_id = press_id.clone();
+    row()
+        .key(key.to_string())
+        .shrink()
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .hover_fill(theme::hover())
+        .on_press(move |s: &mut State| toggle_dispatch_evidence(s, &press_id))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                toggle_dispatch_evidence(s, &key_id);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(theme::SMALL)
+                .color(theme::muted()),
+        )
+}
+
+fn toggle_dispatch_evidence(s: &mut State, id: &str) {
+    if s.dispatch_diff.as_ref().is_some_and(|pane| {
+        pane.dispatch == id && pane.tab == crate::dispatch_diff::DetailTab::Evidence
+    }) {
+        s.close_dispatch_diff();
+    } else {
+        s.open_dispatch_evidence(id);
     }
 }
 

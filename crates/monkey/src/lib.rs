@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod dispatch_diff;
 pub mod engine;
 pub mod engine_settings;
+pub mod evidence;
 pub mod github;
 pub mod mark;
 pub mod markdown;
