@@ -40,10 +40,10 @@ pub fn spawn(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration
 /// How often the daemon looks for child questions with no parent answer yet.
 pub const PARENT_TICK: Duration = Duration::from_millis(500);
 
-/// Runs the parent-answer worker forever. It claims at most one automatic
-/// attempt per child question (the durable attempt marker in the action sees
-/// to that) and keeps at most one parent turn in flight per parent bot.
-/// A failure escalates the question to the person; nothing retries.
+/// Runs the parent-answer worker forever. The durable attempt marker in the
+/// parent thread owns the at-most-one-attempt rule, and this worker keeps at
+/// most one parent turn in flight per parent bot. A failure escalates the
+/// question to the person; nothing retries.
 pub fn run_parents(
     store: Arc<dyn ProjectStore>,
     clock: Arc<dyn Clock>,
