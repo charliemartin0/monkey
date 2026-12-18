@@ -64,6 +64,31 @@ opencode — diff viewer (design donor, anomalyco/opencode)
     CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
     OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+Bot portraits — crates/monkey/assets/avatars/
+  The 17 approved 192×192 looping monkey GIFs used as bot portraits, from the
+  MONK-97 handoff and approved by Charlie on 2026-12-18. Each is cropped/trimmed
+  and converted to GIF from its source (the CC-BY modification note is on each
+  attribution line below).
+  CC0-1.0 / public domain, no attribution required: 01 Ubud macaque eating corn;
+  02 Squirrel monkey mother and baby; 03 Ubud macaques wrestling; 04 Artis
+  macaque feeding; 05 Monyet on the railing; 06 Central American spider monkey
+  walking; 07 Japanese macaques grooming; 08 Crab-eating macaques pair; 09
+  Japanese macaque close-up; 10 Chromolithograph: monkey eating banana. (01–07
+  and 09 are CC0-1.0; 08 and 10 are recorded by Wikimedia Commons as public
+  domain.)
+  CC-BY, attribution required (title — author — licence — source — modification):
+    13 Formosan rock macaque (Macaca cyclopis) portrait by 林正文 (lin-chen-wen), CC BY 4.0, via iNaturalist (observation 169323959, photo 293548316): https://www.inaturalist.org/observations/169323959 — cropped/trimmed and converted to GIF.
+    14 "Callithrix jacchus.webm" by Redeemer, CC BY 4.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Callithrix_jacchus.webm — cropped/trimmed and converted to GIF.
+    15 "Colobus congoensis recorded on a video while vocalizing.webm" by Hart JA, Amboko JD, Arenson JL, Horton ER, Coates KF, et al., CC BY 4.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Colobus_congoensis_recorded_on_a_video_while_vocalizing.webm — cropped/trimmed and converted to GIF.
+    16 "Tufted capuchin monkey (Cebus apella).webm" by Marko Kudjerski, CC BY 2.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Tufted_capuchin_monkey_(Cebus_apella).webm — cropped/trimmed and converted to GIF.
+    17 "Hard-Object-Feeding-in-Sooty-Mangabeys-(Cercocebus-atys)-and-Interpretation-of-Early-Hominin-pone.0023095.s005.ogv" by Daegling D, McGraw W, Ungar P, Pampush J, Vick A, Bitty E, CC BY 3.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Hard-Object-Feeding-in-Sooty-Mangabeys-(Cercocebus-atys)-and-Interpretation-of-Early-Hominin-pone.0023095.s005.ogv — cropped/trimmed and converted to GIF.
+    18 "Rhesus macaque (Macaca mulatta) eating an ice cream.webm" by Yan Mag Ryche, CC BY 3.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Rhesus_macaque_(Macaca_mulatta)_eating_an_ice_cream.webm — cropped/trimmed and converted to GIF.
+    19 "Olive baboon (Papio anubis) follows the camera.webm" by Benoit Chartier, CC BY 2.0, via Wikimedia Commons: https://commons.wikimedia.org/wiki/File:Olive_baboon_(Papio_anubis)_follows_the_camera.webm — cropped/trimmed and converted to GIF.
+  Licence texts: CC BY 4.0 https://creativecommons.org/licenses/by/4.0/ ;
+  CC BY 3.0 https://creativecommons.org/licenses/by/3.0/ ; CC BY 2.0
+  https://creativecommons.org/licenses/by/2.0/ ; CC0 1.0
+  https://creativecommons.org/publicdomain/zero/1.0/ .
+
 Apache-2.0 NOTICE obligations
   None: no Apache-2.0 code is vendored, and omp is invoked as a separate process
   through its documented protocol, not copied into this tree.

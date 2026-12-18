@@ -20,6 +20,9 @@ const POLL_QUIET: Duration = Duration::from_secs(1);
 /// How many quiet live reads pass between full store reads: every eight seconds the window
 /// re-reads the project, so a filing or a transcript changed by something else still lands.
 const STORE_EVERY: usize = 8;
+/// Decoded animation bytes above which a pool portrait streams its frames instead of keeping
+/// every frame in memory: Rune retains frame 0, the encoded GIF and at most two decoded frames.
+const PORTRAIT_ANIMATION_STREAM_OVER: u64 = 1024 * 1024;
 
 /// Streaming reply text is revealed a character at a time, never as the whole poll chunk: a
 /// steady reader's pace when the backlog is small, accelerating only enough to drain a chunk
@@ -4260,9 +4263,13 @@ pub struct State {
     pub stream_pace: std::collections::BTreeMap<(String, String), StreamPace>,
     avatar_cache: rune::ImageCache,
     pub avatars: std::collections::BTreeMap<String, (String, rune::Image)>,
-    pub default_avatars: Vec<rune::Image>,
+    default_avatars: [std::sync::OnceLock<rune::Image>; crate::avatars::PORTRAITS.len()],
+    default_stills: [std::sync::OnceLock<rune::Image>; crate::avatars::PORTRAITS.len()],
     default_avatars_ready: usize,
     avatar_ready: std::collections::BTreeSet<String>,
+    /// The last commit's reduced-motion preference, read from the window environment in the
+    /// view so a provisional portrait draws its first frame still.
+    view_reduced_motion: std::cell::Cell<bool>,
     pub avatar_errors: std::collections::BTreeMap<String, String>,
     /// Ids for a person's message shown before the store has written it.
     pending_n: u64,
@@ -4397,9 +4404,6 @@ impl State {
                 waker();
             }
         }));
-        let default_avatars = crate::avatars::PORTRAITS.iter()
-            .map(|bytes| avatar_cache.load(Arc::<[u8]>::from(*bytes)))
-            .collect();
         State {
             link,
             snapshot: Snapshot::default(),
@@ -4463,9 +4467,11 @@ impl State {
             stream_pace: std::collections::BTreeMap::new(),
             avatar_cache,
             avatars: std::collections::BTreeMap::new(),
-            default_avatars,
+            default_avatars: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            default_stills: std::array::from_fn(|_| std::sync::OnceLock::new()),
             default_avatars_ready: 0,
             avatar_ready: std::collections::BTreeSet::new(),
+            view_reduced_motion: std::cell::Cell::new(false),
             avatar_errors: std::collections::BTreeMap::new(),
             pending_n: 0,
             update: UpdateNotice::None,
@@ -5386,9 +5392,62 @@ impl State {
         }
     }
 
+    /// Records the commit's reduced-motion preference from the window environment.
+    pub fn set_view_reduced_motion(&self, reduced_motion: bool) {
+        self.view_reduced_motion.set(reduced_motion);
+    }
+
+    pub fn view_reduced_motion(&self) -> bool {
+        self.view_reduced_motion.get()
+    }
+
+    /// A bot's portrait slot: the list-order assignment when the daemon names the bot, else
+    /// the id's own hash slot for a bot that arrived ahead of the list.
+    fn avatar_index(&self, id: &str) -> usize {
+        let bots = &self.snapshot.bots;
+        if let Some(position) = bots.iter().position(|bot| bot.id == id) {
+            return crate::avatars::assign_portraits(bots.iter().map(|bot| bot.id.as_str()))
+                .get(position)
+                .copied()
+                .unwrap_or_else(|| crate::avatars::portrait_index(id));
+        }
+        crate::avatars::portrait_index(id)
+    }
+
+    /// One pool portrait, decoded on first draw: animations over a 1 MiB decoded frame set
+    /// stream (frame 0, encoded bytes and at most two decoded frames retained), and the still
+    /// variant decodes only the composited first frame.
+    fn default_avatar(&self, index: usize, reduced_motion: bool) -> &rune::Image {
+        let bytes = crate::avatars::PORTRAITS[index];
+        if reduced_motion {
+            self.default_stills[index].get_or_init(|| {
+                self.avatar_cache.load_with_limits(
+                    Arc::<[u8]>::from(bytes),
+                    rune::ImageLimits::new().with_first_frame_only(true),
+                )
+            })
+        } else {
+            self.default_avatars[index].get_or_init(|| {
+                self.avatar_cache.load_with_limits(
+                    Arc::<[u8]>::from(bytes),
+                    rune::ImageLimits::new()
+                        .with_stream_animations_over(PORTRAIT_ANIMATION_STREAM_OVER),
+                )
+            })
+        }
+    }
+
     pub fn avatar_image(&self, id: &str) -> &rune::Image {
-        self.avatars.get(id).map(|(_, image)| image)
-            .unwrap_or(&self.default_avatars[crate::avatars::portrait_index(id)])
+        self.avatar_image_for(id, false)
+    }
+
+    /// A bot's portrait: a custom portrait the daemon supplied stays; otherwise the bot's
+    /// assigned pool GIF, or its first-frame still when motion is reduced.
+    pub fn avatar_image_for(&self, id: &str, reduced_motion: bool) -> &rune::Image {
+        if let Some((_, image)) = self.avatars.get(id) {
+            return image;
+        }
+        self.default_avatar(self.avatar_index(id), reduced_motion)
     }
 
     pub fn generate_avatar(&mut self, bot: &str) {
@@ -7319,7 +7378,13 @@ impl State {
                 decoded = true;
             }
         }
-        let ready = self.default_avatars.iter().filter(|image| image.size().is_some()).count();
+        let ready = self
+            .default_avatars
+            .iter()
+            .chain(self.default_stills.iter())
+            .filter_map(|slot| slot.get())
+            .filter(|image| image.size().is_some())
+            .count();
         if ready != self.default_avatars_ready {
             self.default_avatars_ready = ready;
             decoded = true;

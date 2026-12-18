@@ -23,9 +23,13 @@ tokens/           the palette as CSS custom properties and as JSON
 asset-manifest.json   every file above with its dimensions
 ```
 
-The palette is graphite `#17191C` (ground), cream `#FFF5DC` (text) and banana
-`#F7CA45`. Banana is the only accent — a send control, an open item's mark, the
-terminal outline. It is never body text, and never type on cream.
+The pack's artwork palette is graphite `#17191C` (ground), cream `#FFF5DC` (text)
+and banana `#F7CA45` (the terminal outline and the only accent in the artwork).
+It is never body text, and never type on cream. The window's surface theme is the
+measured Capy dark token ladder
+(`project-monkey/design/capy-reference/web-capture/CATALOG.md`; Charlie's
+2026-12-18 call); the Monkey mascot, wordmark, tagline and icons here remain the
+brand source of truth.
 
 ## The raster caveat
 

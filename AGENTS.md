@@ -65,10 +65,14 @@ has the full build, test and PR workflow.
 - **The product is not a service.** No account, billing, hosted cloud or upsell.
   A missing endpoint is an error the window shows.
 - **The window is Rune at the pin in `rune-pin.toml`.** No webview, CSS stack or
-  chart crate. Palette: graphite `#17191C`, cream `#FFF5DC`, banana `#F7CA45` as
-  the only accent (never body text). Brand assets are not GPL; do not re-encode
-  them. Preserve the approved mascot/wordmark/tagline and the Issues pane and
-  conversation tabs.
+  chart crate. The surface theme is the measured Capy dark token ladder
+  (`project-monkey/design/capy-reference/web-capture/CATALOG.md`; Charlie's
+  2026-12-18 call): bg `#09090a`, panel `#121213`, raised `#1a1a1b`, popover
+  `#222223`, text `#ebebec`, muted `#a3a3a6`/`#8e8e93`/`#5d5d60`, borders white
+  .09/.14/.20, accent `#456af6`, radii 4/6/10, motion 150/200ms
+  `cubic-bezier(.23,1,.32,1)`. The Monkey mascot/logo mark remains from `brand/`;
+  brand assets are not GPL; do not re-encode them. Preserve the approved
+  mascot/wordmark/tagline and the Issues pane and conversation tabs.
 
 ## Safety and secrets
 
