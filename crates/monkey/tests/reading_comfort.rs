@@ -132,8 +132,10 @@ fn a_settled_entry_reveals_copy_on_hover_and_focus_and_copies_with_a_brief_copie
     for _ in 0..40 {
         runtime.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
         frame(&mut runtime);
-        if let Some(focused) = runtime.elements().into_iter().find(|e| !e.exiting && e.focused).and_then(|e| e.key) {
-            if !tabbed.contains(&focused) { tabbed.push(focused); }
+        if let Some(focused) = runtime.elements().into_iter().find(|e| !e.exiting && e.focused).and_then(|e| e.key)
+            && !tabbed.contains(&focused)
+        {
+            tabbed.push(focused);
         }
     }
     assert!(tabbed.iter().any(|key| key == "entry-p0-copy"), "Tab reaches the person's Copy control: {tabbed:?}");
