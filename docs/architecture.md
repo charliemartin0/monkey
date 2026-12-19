@@ -924,15 +924,23 @@ alongside it.
    `failed` or `cancelled`) through the store's compare-and-set
    (`save_live_dispatch`) so a late frame cannot walk back a cancellation, the
    daemon's `ObservedRun` intercepts the settled event and `monkeyd::evidence`
-   copies each named file artifact from the branch (`git cat-file`) or, when the
-   branch is gone, from the worktree into `dispatches/<id>/evidence/` and rewrites
-   its path to that state-relative location. Files over 10 MiB, a total over
-   50 MiB, and artifacts absent from both branch and worktree are not dropped
+   copies each named file artifact into `dispatches/<id>/evidence/` and rewrites
+   its path to that state-relative location. Sources, in order: the task branch
+   (`git cat-file`), a worktree left under the state root, a git worktree of a
+   project root on the dispatch's branch, and the `omp` task-isolation sandbox —
+   `<agent dir>/wt/t<digest>/m`, an engine-owned working tree whose
+   `.omp-isolation-owner.json` marker names this dispatch's task id (the suffix
+   of its `omp/task/<id>` branch). A sandbox owned by any other task is never
+   read; untracked, gitignored evidence reaches the daemon only through its
+   sandbox, which the engine tears down shortly after settle, so the snapshot
+   at settle is its one chance. Files over 10 MiB, a total over
+   50 MiB, and artifacts absent from every source are not dropped
    silently: each becomes a typed `note` item with the same label and a
-   `truncated:` or `missing:` reason. Symlinks in a worktree are not followed and
-   paths never escape the evidence directory. A cancel writes `cancelled` before
-   stopping the engine. A daemon that stops while a dispatch is running fails it
-   at next boot (`reconcile_dispatches`) and reconciles journal rows; it is never
+   `truncated:` or `missing:` reason. Symlinks in a worktree or sandbox are not
+   followed and paths never escape the evidence directory. A cancel writes
+   `cancelled` before stopping the engine. A daemon that stops while a dispatch
+   is running fails it at next boot (`reconcile_dispatches`) and reconciles
+   journal rows; it is never
    left looking alive.
 8. **Questions go to the parent first.** On settlement, the typed result's
    `questions` are read as child questions from the durable parent report: in the

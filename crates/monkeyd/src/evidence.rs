@@ -3,6 +3,13 @@
 //! A child names image artifacts relative to its worktree. At settle the
 //! daemon copies them into `dispatches/<id>/evidence/` before any worktree is
 //! cleaned, and records a typed note for anything missing or cut by a cap.
+//!
+//! An isolated `omp` task works in a sandbox the engine owns, not in a git
+//! worktree: `<agent dir>/wt/t<digest>/m`, with an `.omp-isolation-owner.json`
+//! marker naming the task beside it. The engine tears the sandbox down after
+//! the task settles, and untracked evidence never reaches the task branch, so
+//! the marker naming this dispatch's task is the only honest link to the
+//! bytes while they still exist.
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,6 +17,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use monkey_domain::{DispatchEvidence, DispatchResult, EvidenceContent, EvidenceKind};
+
+/// The branch prefix an isolated `omp` task's work is committed under; the
+/// suffix is the task id the engine's sandbox owner marker names.
+const OMP_TASK_BRANCH: &str = "omp/task/";
+/// The marker an isolated `omp` task's sandbox holds, naming its owning task.
+const OMP_ISOLATION_OWNER: &str = ".omp-isolation-owner.json";
+/// The working tree an isolated `omp` task's sandbox carries its files in.
+const OMP_ISOLATION_MOUNT: &str = "m";
+/// How deep under `engine/` a sandbox's `wt` directory may sit (an engine
+/// agent dir is one level; a managed provider's is two).
+const MAX_ENGINE_DEPTH: usize = 3;
 
 /// The largest single copied artifact: 10 MiB.
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -179,6 +197,7 @@ fn worktrees(
             out.push(engine.path().join("worktrees").join(dispatch_id));
         }
     }
+    out.extend(omp_sandboxes(state_root, dispatch_id, branch));
     for root in project_roots {
         for (path, head) in git_worktrees(Path::new(root)) {
             let matches = match branch {
@@ -194,6 +213,71 @@ fn worktrees(
         }
     }
     out
+}
+
+/// The omp task-isolation sandboxes this dispatch owns: every sandbox whose
+/// owner marker names the dispatch id, or the task id its `omp/task/` branch
+/// names when the engine spawned the task under its own id. A sandbox owned
+/// by any other task is never read, even when it holds the named file.
+fn omp_sandboxes(state_root: &Path, dispatch_id: &str, branch: Option<&str>) -> Vec<PathBuf> {
+    let mut ids = vec![dispatch_id.to_string()];
+    if let Some(task) = branch
+        .map(str::trim)
+        .and_then(|branch| branch.strip_prefix(OMP_TASK_BRANCH))
+        .filter(|task| !task.is_empty() && *task != dispatch_id)
+    {
+        ids.push(task.to_string());
+    }
+    let engine = state_root.join("engine");
+    let mut sandboxes = Vec::new();
+    for wt in wt_dirs(&engine, 0) {
+        let Ok(entries) = fs::read_dir(&wt) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let base = entry.path();
+            if base.join(OMP_ISOLATION_OWNER).is_file()
+                && omp_sandbox_id(&base).is_some_and(|id| ids.contains(&id))
+                && base.join(OMP_ISOLATION_MOUNT).is_dir()
+            {
+                sandboxes.push(base.join(OMP_ISOLATION_MOUNT));
+            }
+        }
+    }
+    sandboxes
+}
+
+/// Every directory named `wt` under `engine/`, to a bounded depth, because an
+/// agent dir sits at one level and a managed provider's at two.
+fn wt_dirs(dir: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if path.file_name().and_then(|name| name.to_str()) == Some("wt") {
+            out.push(path.clone());
+        }
+        if depth + 1 < MAX_ENGINE_DEPTH {
+            out.extend(wt_dirs(&path, depth + 1));
+        }
+    }
+    out
+}
+
+/// The task id a sandbox's owner marker names, when omp wrote one.
+fn omp_sandbox_id(base: &Path) -> Option<String> {
+    let marker = fs::read_to_string(base.join(OMP_ISOLATION_OWNER)).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&marker).ok()?;
+    value
+        .get("id")
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn safe_path(path: &str) -> bool {
@@ -407,6 +491,217 @@ mod tests {
             other => panic!("expected a note, got {other:?}"),
         }
         assert!(!state.join("dispatches/d2/evidence/monkey-evidence/before.png").exists());
+    }
+
+    /// One omp task-isolation sandbox under a managed provider's agent dir:
+    /// `engine/managed/<provider>/wt/t<digest>/m`, owned by the marker's id.
+    fn omp_sandbox(state: &Path, provider: &str, digest: &str, id: &str) -> std::path::PathBuf {
+        let base = state
+            .join("engine")
+            .join("managed")
+            .join(provider)
+            .join("wt")
+            .join(format!("t{digest}"));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join(".omp-isolation-owner.json"),
+            format!("{{\"pid\":4242,\"id\":\"{id}\"}}"),
+        )
+        .unwrap();
+        let mount = base.join("m");
+        fs::create_dir_all(mount.join("monkey-evidence")).unwrap();
+        mount
+    }
+
+    #[test]
+    fn evidence_written_in_the_omp_sandbox_is_captured_before_the_engine_cleans_it() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let mount = omp_sandbox(&state, "provider-x", "1a2b3c4d5", "01ma90");
+        fs::write(
+            mount.join("monkey-evidence/live-chip-before.png"),
+            b"png-before",
+        )
+        .unwrap();
+        let image = DispatchEvidence::file(
+            EvidenceKind::ImageBefore,
+            "Before",
+            "monkey-evidence/live-chip-before.png",
+        )
+        .unwrap();
+        let captured = capture(
+            &state,
+            "01ma90",
+            &[],
+            Some("omp/task/01ma90"),
+            base().with_evidence(vec![image]),
+        );
+        assert_eq!(
+            captured.evidence()[0].content(),
+            &EvidenceContent::File(
+                "dispatches/01ma90/evidence/monkey-evidence/live-chip-before.png".into()
+            )
+        );
+        assert_eq!(
+            fs::read(state.join("dispatches/01ma90/evidence/monkey-evidence/live-chip-before.png"))
+                .unwrap(),
+            b"png-before"
+        );
+    }
+
+    #[test]
+    fn untracked_evidence_the_task_branch_never_carried_is_captured_from_the_sandbox() {
+        // Gitignored evidence never reaches the task branch: the sandbox is
+        // where the bytes live until the engine cleans it up.
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let mount = omp_sandbox(&state, "omp", "9c8d7e6f5", "01ma91");
+        fs::write(mount.join("monkey-evidence/after.png"), b"png-after").unwrap();
+        let image = DispatchEvidence::file(
+            EvidenceKind::ImageAfter,
+            "After",
+            "monkey-evidence/after.png",
+        )
+        .unwrap();
+        let captured = capture(
+            &state,
+            "01ma91",
+            &[],
+            Some("omp/task/01ma91"),
+            base().with_evidence(vec![image]),
+        );
+        assert!(matches!(
+            captured.evidence()[0].content(),
+            EvidenceContent::File(_)
+        ));
+        assert_eq!(
+            fs::read(state.join("dispatches/01ma91/evidence/monkey-evidence/after.png")).unwrap(),
+            b"png-after"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_owned_by_another_task_is_never_read() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let foreign = omp_sandbox(&state, "omp", "444444444", "01ma-other");
+        fs::write(
+            foreign.join("monkey-evidence/live-chip-before.png"),
+            b"someone else's png",
+        )
+        .unwrap();
+        let image = DispatchEvidence::file(
+            EvidenceKind::ImageBefore,
+            "Before",
+            "monkey-evidence/live-chip-before.png",
+        )
+        .unwrap();
+        let captured = capture(
+            &state,
+            "01ma92",
+            &[],
+            Some("omp/task/01ma92"),
+            base().with_evidence(vec![image]),
+        );
+        assert_eq!(captured.evidence()[0].kind(), EvidenceKind::Note);
+        match captured.evidence()[0].content() {
+            EvidenceContent::Text(text) => {
+                assert!(text.starts_with("missing:"), "{text}");
+                assert!(text.contains("live-chip-before.png"), "{text}");
+            }
+            other => panic!("expected a note, got {other:?}"),
+        }
+        assert!(
+            !state
+                .join("dispatches/01ma92/evidence/monkey-evidence/live-chip-before.png")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_symlink_in_the_omp_sandbox_is_not_followed_for_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let mount = omp_sandbox(&state, "omp", "777777777", "01ma93");
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, b"not for evidence").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &secret,
+            mount.join("monkey-evidence/live-chip-before.png"),
+        )
+        .unwrap();
+        let image = DispatchEvidence::file(
+            EvidenceKind::ImageBefore,
+            "Before",
+            "monkey-evidence/live-chip-before.png",
+        )
+        .unwrap();
+        let captured = capture(
+            &state,
+            "01ma93",
+            &[],
+            Some("omp/task/01ma93"),
+            base().with_evidence(vec![image]),
+        );
+        assert_eq!(captured.evidence()[0].kind(), EvidenceKind::Note);
+        assert!(
+            !state
+                .join("dispatches/01ma93/evidence/monkey-evidence/live-chip-before.png")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_task_that_claims_evidence_but_wrote_nothing_is_reported_honestly() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        // The task settled with a branch, but the branch (below) carries an
+        // unrelated file, no sandbox exists, and nothing was ever given the
+        // named artifacts: both become typed notes, and nothing is invented.
+        let project = repo(&tmp);
+        fs::create_dir_all(project.join("monkey-evidence")).unwrap();
+        fs::write(project.join("monkey-evidence/notes.md"), "not an image\n").unwrap();
+        git(&project, &["checkout", "-b", "omp/task/01ma94"]);
+        git(&project, &["add", "monkey-evidence/notes.md"]);
+        git(&project, &["commit", "-m", "evidence notes"]);
+        let before = DispatchEvidence::file(
+            EvidenceKind::ImageBefore,
+            "Before",
+            "monkey-evidence/live-chip-before.png",
+        )
+        .unwrap();
+        let after = DispatchEvidence::file(
+            EvidenceKind::ImageAfter,
+            "After",
+            "monkey-evidence/live-chip-after.png",
+        )
+        .unwrap();
+        let captured = capture(
+            &state,
+            "01ma94",
+            &[project.to_string_lossy().to_string()],
+            Some("omp/task/01ma94"),
+            base().with_evidence(vec![before, after]),
+        );
+        let evidence = captured.evidence();
+        assert_eq!(evidence.len(), 2);
+        for item in evidence {
+            assert_eq!(item.kind(), EvidenceKind::Note);
+            match item.content() {
+                EvidenceContent::Text(text) => {
+                    assert!(text.starts_with("missing:"), "{text}");
+                    assert!(text.contains("monkey-evidence/live-chip"), "{text}");
+                    assert!(!text.contains("notes.md"), "{text}");
+                }
+                other => panic!("expected a note, got {other:?}"),
+            }
+        }
+        assert!(
+            !state
+                .join("dispatches/01ma94/evidence/monkey-evidence")
+                .exists()
+        );
     }
 
     #[test]
