@@ -268,6 +268,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     let value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
     (value_status(response.status, &value), value)
@@ -387,6 +388,7 @@ fn home_serves_three_bands_and_answers_an_ask_in_place() {
             method: "POST".to_string(),
             path: format!("/bots/{root}/threads/{root_thread}/messages"),
             body: json!({ "text": "run echo hi" }).to_string(),
+            authorization: None,
         })
     });
 
@@ -463,6 +465,7 @@ fn a_project_turn_changed_its_bots_catch_up_and_home_keeps_its_old_keys() {
             method: "POST".to_string(),
             path: format!("/projects/{project}/threads/{thread}/messages"),
             body: json!({ "text": "hello" }).to_string(),
+            authorization: None,
         })
     });
     let listed = until_project_asks(&fixture.api, &fixture.project);

@@ -49,7 +49,9 @@ Usage:
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. A server install runs with --state /var/lib/otter/monkey.
-The daemon listens on <state>/monkey.sock.
+The daemon listens on <state>/monkey.sock, and — only when [server] in
+config.toml says enabled = true — also on TCP at the configured address,
+demanding a bearer token from a remote window (see docs/architecture.md).
 
 `mcp` speaks the Model Context Protocol on stdin and stdout, newline-delimited
 JSON-RPC 2.0, as a thin adapter over the same daemon socket. It owns no state

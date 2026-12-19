@@ -415,6 +415,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     (
         response.status,
@@ -989,6 +990,7 @@ fn jev_timeout_and_unreachable_degrade_without_hanging_routing() {
             path: "/route/preview".to_string(),
             body: json!({"work": "dispatch", "instruction": "fix", "context_tokens": 1000})
                 .to_string(),
+            authorization: None,
         });
         assert_eq!(response.status, 200, "{}", response.text_of());
         serde_json::from_str::<Value>(&response.text_of()).unwrap()

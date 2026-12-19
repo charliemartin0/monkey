@@ -388,6 +388,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     (
         response.status,

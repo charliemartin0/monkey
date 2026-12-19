@@ -87,6 +87,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     let value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
     (response.status, value)

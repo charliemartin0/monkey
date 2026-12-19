@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes what Monkey is made of and how the pieces fit. It is
-checked against `main` on 2026-12-18. Where a piece is planned rather than built,
+checked against `main` on 2026-12-19. Where a piece is planned rather than built,
 it says so.
 
 ## The shape
@@ -9,14 +9,18 @@ it says so.
 Monkey is a local development ADE: a Rust daemon (`monkeyd`), a Rune desktop
 window (`monkey`), and an agent engine behind a port. The daemon owns every
 record and every engine session. The window, the CLI and `monkeyd mcp` are
-clients of the daemon. No part of the system listens on a network port: the
-daemon, window and CLI speak HTTP/1.1 over a unix socket inside the user's state
-root, and the MCP server speaks JSON-RPC 2.0 on stdio.
+clients of the daemon. The daemon, window and CLI speak HTTP/1.1 over a unix
+socket inside the user's state root, the MCP server speaks JSON-RPC 2.0 on
+stdio, and — one opt-in exception — a daemon can also serve the same HTTP wire
+over an authenticated TCP listener for a window on another machine (the
+[remote listener](#the-remote-listener)). That listener is off by default;
+nothing else in the system listens on a network port.
 
 ```mermaid
 flowchart LR
     W["monkey (Rune window)"] -->|"HTTP/1.1 JSON over<br/>&lt;state&gt;/monkey.sock"| D["monkeyd (daemon)"]
     CLI["monkeyd CLI"] -->|"HTTP/1.1 JSON over the same socket"| D
+    R["monkey on another machine<br/>(opt-in, token-authed)"] -.->|"HTTP/1.1 JSON + Bearer token<br/>over TCP"| D
     M["MCP client (Capy or any stdio client)"] -->|"JSON-RPC 2.0 over stdio"| MCP["monkeyd mcp<br/>(typed tools)"]
     MCP -->|"HTTP/1.1 JSON over<br/>&lt;state&gt;/monkey.sock"| D
     D --> UC["monkey-app (use cases + ports)"]
@@ -94,7 +98,8 @@ The rule is layering, not preference:
   product rule.
 - **`monkeyd`** — the composition root. `server.rs` binds the socket, starts the
   store, engine binding, live projection, dispatcher registry, reconcilers,
-  scheduler threads and pull watch. `api.rs` translates HTTP requests into use-case
+  scheduler threads and pull watch; `remote.rs` is the same wire behind an
+  opt-in, token-authenticated TCP listener. `api.rs` translates HTTP requests into use-case
   calls and JSON responses. `http.rs` is a deliberately small HTTP/1.1 codec over
   a unix socket. `engine.rs` chooses and binds the engine (`OmpEngine`, or the
   plain `ModelEngine` when there is no `[engine]`), enforces the omp version pin,
@@ -330,8 +335,11 @@ thread. The protocol is HTTP/1.1 with one request per connection:
 - errors: `{"error": "..."}` with a status (`400`, `404`, `405`, `409`, `410`,
   `502`, `503`, or `500`).
 
-There is no authentication layer because there is no network surface: access to
-the state root is access to the daemon. The window never talks to `omp` and never
+There is no authentication layer on the socket because there is no network
+surface to it: access to the state root is access to the daemon. The opt-in
+TCP listener is the one exception, and it adds exactly one rule — a bearer
+token — with nothing else about the wire changed ([the remote
+listener](#the-remote-listener)). The window never talks to `omp` and never
 writes state.
 
 Two route families share the API:
@@ -371,6 +379,83 @@ Reads and polling:
 
 The live payload's shape, tool tail rules and the full route table are in the
 [README](../README.md#the-socket).
+
+## The remote listener
+
+Everything above runs server. The window, the CLI and the MCP server are
+driving surfaces, and a window can drive a daemon on another machine over the
+tailnet: run `monkeyd` on the server, and on the laptop point the window at
+the daemon's opt-in TCP listener instead of a local socket. The listener is a
+transport seam and nothing else — the same routes, JSON bodies and statuses
+over `HTTP/1.1` with `Connection: close`, no new endpoints, one thread per
+connection, the unix socket untouched.
+
+It is off unless `<state>/config.toml` opts in:
+
+```toml
+[server]
+enabled = true
+bind  = "100.72.14.9"   # this machine's tailnet address; required when enabled
+port  = 7636            # the default; 0 lets the OS pick, logged at start
+# token_file = "server.token"   # relative to the state root; the default
+```
+
+- **Off by default, and never wildcard.** No `[server]` section, or
+  `enabled = false`, means no TCP listener at all. When enabled, `bind` must
+  name one interface address — a `0.0.0.0`/`::` wildcard is a load-time
+  refusal, not a warning — because the security model below depends on
+  reaching the listener only through the private network. The default port
+  7636 is unassigned in the IANA registry and away from Otter's documented
+  services (sshd on TCP 22 is the only one; the panel serves a local unix
+  socket), so nothing races it on an Otter server.
+- **Every TCP request must carry a bearer token.** The token lives in a file
+  — `server.token` under the state root unless `token_file` names another —
+  mode 0600. A file that is missing is generated at first enable: 32 random
+  bytes as hex, written 0600 from birth through a temp file and a rename,
+  and never printed, logged or served; the window's connect flow reads it
+  from the file. A file that is empty, or readable by other users, refuses
+  the listener instead of weakening it, and the daemon still serves its unix
+  socket — a failed listener is a named line in the daemon log, never a
+  silent 500. The comparison is constant-time, the refusal is a bare
+  `401 {"error":"unauthorized"}` before any route runs, and the token is
+  never part of the response, the log or the store.
+- **The daemon prints where it listens.** On start the log carries
+  `monkeyd remote listener on <addr>`; the unix socket's line is unchanged.
+  `port = 0` lets the OS pick a port for one-off runs, and the doctor warns
+  on it: a fixed port keeps Otter's port-scoped tailnet ACL grant stable
+  across restarts.
+
+**The security boundary, honestly.** The wire between a remote window and the
+listener is plain HTTP with a bearer token. That is accepted **only** on a
+private network — the tailnet or a LAN — never on the public internet. On an
+Otter server the host firewall stays closed by design: the model is the
+tailnet ACL over machine tags (a port-scoped grant such as *src
+`tag:raft-client` → dst `tag:raft-server` tcp/7636*), the token on the wire,
+and a named bind address are three independent gates. On a path beyond that
+boundary, plain HTTP exposes the token and the JSON to anyone on it: do not
+expose the listener publicly. TLS is deliberately **future work** — not built,
+not implied by anything here; the interim rule is the private network.
+
+**The stopgap while a window's remote connect is not built yet** is one SSH
+command, no Monkey code: forward the daemon's socket and point a client at
+the forwarded path.
+
+```sh
+ssh -L /tmp/monkey-remote/monkey.sock:/var/lib/otter/monkey/monkey.sock otter-server
+monkeyd --state /tmp/monkey-remote home     # the CLI drives the server daemon
+```
+
+The MCP server takes the same path (`monkeyd --state /tmp/monkey-remote mcp`)
+and talks to the forwarded socket without ever opening a store.
+
+**What the doctor says** (`monkeyd doctor` and `GET /doctor`, one source):
+the `remote listener` check reports the state — *disabled* (skipped: the
+opt-in is not set), *listening on `<addr>`, a bearer token is required*
+(probed without a token; the 401 is the healthy answer), *answered without a
+token* / *nothing answers* (failures), or *enabled with `port = 0`* (warned,
+not probed, with the fix named) — and the `server token` check reports the
+token file's presence and mode, metadata only. No check ever reads or prints
+the token bytes.
 
 ## External agents: `monkeyd mcp`
 

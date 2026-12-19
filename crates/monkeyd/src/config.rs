@@ -18,6 +18,12 @@
 //! base_url = "http://127.0.0.1:8081/v1"  # an OpenAI-compatible images API
 //! model = "an-image-model"
 //! # key_file = "image.key"              # the image endpoint's own key
+//!
+//! [server]                               # optional: remote window, opt-in
+//! enabled = false                        # off unless the file says true
+//! # bind = "100.64.0.1"                  # required when enabled: one interface
+//! # port = 7636                          # address, the machine's tailnet 100.x
+//! # token_file = "server.token"          # 0600, generated at first enable
 //! ```
 //!
 //! `[image]` is optional and additive: absent, or with an empty `base_url` or
@@ -25,11 +31,21 @@
 //! one says exactly that. Its key is its own — `image.key` under the state root
 //! unless the section names a file — and is never the engine's or the model's.
 //!
+//! `[server]` is the opt-in remote listener: the same HTTP wire the unix
+//! socket carries, over TCP, for a window driving this daemon from another
+//! machine. Its token is a credential like every other key here — `server.token`
+//! under the state root unless the section names a file, written 0600, never in
+//! a log, never in argv, never in the window — and `bind` must name one
+//! interface address (the machine's tailnet 100.x address in the server
+//! install), never the wildcard. The security boundary is in
+//! docs/architecture.md.
+//!
 //! The key lives in a file of its own — `model.key` by default — readable only by
 //! its owner. It is never in this file, never in argv, never in a log and never
 //! in the window.
 
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use monkey_app::{
@@ -80,6 +96,8 @@ pub enum ConfigError {
     ImageKeyInsecure(PathBuf, u32),
     #[error("the image key at {0} is empty")]
     ImageKeyEmpty(PathBuf),
+    #[error("[server] in {path}: {message}")]
+    Server { path: PathBuf, message: String },
 }
 
 /// What reading a key file can go wrong with, before it is told in the words of
@@ -301,6 +319,120 @@ impl EngineConfig {
             key_file,
             agent_dir,
         }))
+    }
+}
+
+/// The default port of the opt-in remote listener. 7636 is unassigned in the
+/// IANA registry (checked 2026-12-19) and inside the registered range, so it
+/// never races an ephemeral client port; Otter's server role documents only
+/// TCP 22 (sshd).
+pub const DEFAULT_SERVER_PORT: u16 = 7636;
+
+/// The opt-in `[server]` section: a token-authenticated TCP listener that
+/// carries the same HTTP wire the unix socket does, for a window driving a
+/// daemon on another machine. Off unless the file says `enabled = true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub enabled: bool,
+    /// One named interface address — the machine's tailnet 100.x address in
+    /// the server install. A wildcard is refused at load, never bound.
+    pub bind: IpAddr,
+    /// `port = 0` asks the OS for a free port at start; the daemon logs the
+    /// address it took. A fixed port keeps Otter's port-scoped tailnet ACL
+    /// grant stable across restarts.
+    pub port: u16,
+    /// The 0600 bearer-token file, resolved against the state root.
+    pub token_file: PathBuf,
+}
+
+impl ServerConfig {
+    /// Reads `[server]` tolerantly: absent, disabled or short of a `bind` that
+    /// is not asked for, the section takes the opt-out defaults; a present but
+    /// invalid `bind` or `port` is a named error whenever it is read, so
+    /// flipping `enabled = true` never smuggles a wildcard in.
+    pub fn load(state_root: &Path) -> Result<ServerConfig, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ServerConfig::off(state_root));
+            }
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let file: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        let Some(section) = file.server else {
+            return Ok(ServerConfig::off(state_root));
+        };
+        let fail = |message: String| ConfigError::Server {
+            path: path.clone(),
+            message,
+        };
+        let table = match section {
+            toml::Value::Table(table) => table,
+            _ => return Err(fail("the section is not a table".to_string())),
+        };
+        let enabled = table
+            .get("enabled")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let port = match table.get("port") {
+            None => DEFAULT_SERVER_PORT,
+            Some(value) => match value.as_integer() {
+                Some(port) if (0..=65535).contains(&port) => port as u16,
+                _ => return Err(fail(format!("port `{value}` is not a port number 0-65535"))),
+            },
+        };
+        let token_file = match table.get("token_file").and_then(toml::Value::as_str) {
+            Some(relative) if !relative.trim().is_empty() => resolve(state_root, relative),
+            _ => state_root.join("server.token"),
+        };
+        let bind = match table.get("bind").and_then(toml::Value::as_str) {
+            None if !enabled => Ipv4Addr::LOCALHOST.into(),
+            None => {
+                return Err(fail(
+                    "bind is missing: name one interface address, this machine's \
+                     tailnet 100.x address"
+                        .to_string(),
+                ))
+            }
+            Some(address) => match address.trim().parse::<IpAddr>() {
+                Ok(address) if address.is_unspecified() => {
+                    return Err(fail(format!(
+                        "bind `{address}` is a wildcard; name one interface address, this \
+                         machine's tailnet 100.x address"
+                    )))
+                }
+                Ok(address) => address,
+                Err(_) => {
+                    return Err(fail(format!(
+                        "bind `{address}` is not an ip address"
+                    )))
+                }
+            },
+        };
+        Ok(ServerConfig {
+            enabled,
+            bind,
+            port,
+            token_file,
+        })
+    }
+
+    fn off(state_root: &Path) -> ServerConfig {
+        ServerConfig {
+            enabled: false,
+            bind: Ipv4Addr::LOCALHOST.into(),
+            port: DEFAULT_SERVER_PORT,
+            token_file: state_root.join("server.token"),
+        }
+    }
+
+    /// Where the listener binds when enabled.
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.port)
     }
 }
 
@@ -1098,6 +1230,9 @@ struct ConfigFile {
     /// Kept verbatim so writing another section never drops `[route]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     route: Option<toml::Value>,
+    /// Kept verbatim so writing another section never drops `[server]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1161,6 +1296,7 @@ pub fn save_config(
         .and_then(|text| toml::from_str::<ConfigFile>(&text).ok());
     let image = existing.as_ref().and_then(|file| file.image.clone());
     let route = existing.as_ref().and_then(|file| file.route.clone());
+    let server = existing.as_ref().and_then(|file| file.server.clone());
     let engine = existing.and_then(|file| file.engine);
     let file = ConfigFile {
         model: ModelSection {
@@ -1171,6 +1307,7 @@ pub fn save_config(
         image,
         engine,
         route,
+        server,
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),

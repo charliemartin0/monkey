@@ -122,6 +122,7 @@ fn get(api: &Api, path: &str) -> Value {
         method: "GET".to_string(),
         path: path.to_string(),
         body: String::new(),
+        authorization: None,
     });
     assert_eq!(response.status, 200, "{path}: {}", response.text_of());
     serde_json::from_str(&response.text_of()).unwrap()

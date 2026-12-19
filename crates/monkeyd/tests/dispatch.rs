@@ -176,6 +176,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     (
         response.status,
@@ -881,6 +882,7 @@ fn dispatch_evidence_is_captured_served_and_readable() {
         method: "GET".to_string(),
         path: format!("/dispatches/{id}/evidence/0/raw"),
         body: String::new(),
+        authorization: None,
     });
     assert_eq!(raw.status, 200);
     assert_eq!(raw.content_type, "image/png");
@@ -892,6 +894,7 @@ fn dispatch_evidence_is_captured_served_and_readable() {
         method: "GET".to_string(),
         path: format!("/dispatches/{id}/evidence/../../etc/passwd"),
         body: String::new(),
+        authorization: None,
     });
     assert!(
         traversal.status == 404 || traversal.status == 400,

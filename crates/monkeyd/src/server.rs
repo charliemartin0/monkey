@@ -1,5 +1,7 @@
 //! The daemon: one unix socket per state root, one thread per connection, and a
-//! refusal to start when another monkeyd already holds the socket.
+//! refusal to start when another monkeyd already holds the socket. The
+//! opt-in remote listener in [`crate::remote`] serves the same wire over TCP
+//! beside it.
 
 use std::fs;
 use std::io;
@@ -168,6 +170,14 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         Arc::clone(&api.dispatches),
         crate::scheduler::PARENT_TICK,
     );
+    // The opt-in remote listener: the same wire over TCP, a bearer token
+    // required. A failure never takes the daemon down — the unix socket keeps
+    // serving, the reason reaches the log and `monkeyd doctor`.
+    match crate::remote::start(state_root, Arc::clone(&api)) {
+        Ok(Some(addr)) => eprintln!("monkeyd remote listener on {addr}"),
+        Ok(None) => {}
+        Err(error) => eprintln!("monkeyd: remote listener not started: {error}"),
+    }
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {
         let stream = match connection {
