@@ -1103,28 +1103,25 @@ mod version_tests {
             std::fs::write(&binary, script).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         };
-        assert_eq!(
-            check_version_at(&binary, Duration::from_millis(100)),
-            VersionStatus::Missing
-        );
+        // Branches must separate by orders of magnitude, not by ms-level
+        // bounds that lose scheduling races on a loaded machine: the healthy
+        // scripts exit at once but get a wide timeout, and the hanging
+        // script outlives its deadline by minutes, so only a genuinely hung
+        // version check can land in `Timeout`.
+        let slack = Duration::from_secs(30);
+        assert_eq!(check_version_at(&binary, slack), VersionStatus::Missing);
         write("#!/bin/sh\nprintf 'omp/19.6.1\\n'\n");
-        assert_eq!(
-            check_version_at(&binary, Duration::from_secs(1)),
-            VersionStatus::Ok
-        );
+        assert_eq!(check_version_at(&binary, slack), VersionStatus::Ok);
         write("#!/bin/sh\nprintf 'omp/99.0.0\\n'\n");
         assert_eq!(
-            check_version_at(&binary, Duration::from_secs(1)),
+            check_version_at(&binary, slack),
             VersionStatus::Incompatible
         );
         write("#!/bin/sh\nexit 1\n");
+        assert_eq!(check_version_at(&binary, slack), VersionStatus::Error);
+        write("#!/bin/sh\nexec sleep 60\n");
         assert_eq!(
             check_version_at(&binary, Duration::from_secs(1)),
-            VersionStatus::Error
-        );
-        write("#!/bin/sh\nexec sleep 2\n");
-        assert_eq!(
-            check_version_at(&binary, Duration::from_millis(50)),
             VersionStatus::Timeout
         );
     }
