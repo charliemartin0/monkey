@@ -113,8 +113,11 @@ The rule is layering, not preference:
   repository from a 30-second in-process TTL cache (immediate serve, no
   background refresh). `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
-  `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
-  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 44 typed tools
+  `bots.rs` rewrites engine agent definitions from bot records. `activity.rs`
+  builds `GET /activity` (and MCP `activity_get`), one cheap read-only snapshot
+  from `home()`, the live projection, the cached engine probe registry and
+  routine records; its JSON contract is `docs/activity.md`. `mcp/mod.rs` and
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 45 typed tools
   that sends one request per tool to the same socket the CLI uses; it opens no
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
@@ -346,6 +349,11 @@ Reads and polling:
   project's issues and asks, `/live`, and the bots and thread reads (`GET /bots`,
   `GET /bots/:id`, `GET /bots/:id/threads/:thread`); the legacy plans route is
   still read into the snapshot for compatibility but no window surface renders it.
+- `GET /activity` is a separate read-only snapshot for polling status TUIs
+  (Otter's server-role TUI): health with cached engine states, roster, works in
+  flight, active/recent dispatches per bot, pending questions/escalations, open
+  asks, routine records/wakes and recently completed issues, with no `gh`
+  subprocess or engine spawn on the path. Contract: `docs/activity.md`.
 - `GET /projects/:id/live` and `GET /bots/:id/threads/:thread/live` return an
   ephemeral projection from `monkey_app::Live`: streaming text and thinking, tool
   rows with bounded output tails and line counts, context use, queue length, open
@@ -400,7 +408,7 @@ the daemon is asked. Daemon failures return `isError: true` with
 `daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
 socket and the command to start it.
 
-The 44 tools are grouped by noun:
+The 45 tools are grouped by noun:
 
 - **projects (3):** `projects_list`, `projects_create`, `projects_get`.
 - **issues (8):** `issues_file`, `issues_update`, `issues_list`, `issues_get`,
@@ -423,6 +431,8 @@ The 44 tools are grouped by noun:
 - **routines (3):** `routines_list`, `routines_create`, `routines_get`.
 - **plans, read-only (2):** `plans_list`, `plans_get`.
 - **home (1):** `home_get`.
+- **activity (1):** `activity_get`, mirroring `GET /activity` (contract in
+  `docs/activity.md`).
 
 What is deliberately withheld: configuration and credential reads or writes
 (`/bootstrap*`, `/config*`), daemon lifecycle (the server never starts or stops

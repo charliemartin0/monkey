@@ -1,6 +1,7 @@
 //! monkeyd: the composition root. It wires the filesystem adapter, the model
 //! adapter and the clock behind a unix socket. No rule lives here.
 
+pub mod activity;
 pub mod api;
 pub mod bots;
 pub mod client;

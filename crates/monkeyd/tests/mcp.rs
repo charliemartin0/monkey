@@ -575,6 +575,15 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     let ask_id = ask["id"].as_str().unwrap().to_string();
     assert_eq!(ask["bot"], root_id);
     assert_eq!(ask["thread"], root_thread);
+    let activity = mcp.call("activity_get", json!({}));
+    assert!(
+        activity["roster"]["bots"].as_array().is_some_and(|bots| !bots.is_empty()),
+        "activity lists the roster: {activity}"
+    );
+    assert!(
+        activity["health"]["version"].as_str().is_some(),
+        "activity carries the daemon version: {activity}"
+    );
     let home = mcp.call("home_get", json!({}));
     assert!(
         home["needs"]["asks"]
@@ -704,8 +713,8 @@ fn bots_say_and_thread_get_carry_attachments_and_reply_to_over_mcp() {
         .clone();
     assert_eq!(
         tools.len(),
-        44,
-        "43 tools plus pulls_list for the cross-project pull list"
+        45,
+        "43 tools plus pulls_list for the cross-project pull list and activity_get for the snapshot"
     );
     let say = tools
         .iter()

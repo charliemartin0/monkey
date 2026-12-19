@@ -71,8 +71,9 @@ pass it explicitly whenever the daemon runs on a non-default root.
 ## Tools
 
 Grouped by noun. Every tool's `inputSchema` is on the wire from `tools/list`;
-this is the same table. There are 44 typed tools: the global pull list added
-`pulls_list`, the composer slice widened `bots_say` (optional `attachments`
+this is the same table. There are 45 typed tools: the global pull list added
+`pulls_list` and the activity snapshot added `activity_get`; the composer slice
+widened `bots_say` (optional `attachments`
 and `reply_to`) and `bots_thread_get` (entries carry `reply_to` and file parts),
 and the trace-durations slice widened `bots_thread_get`, `bots_thread_live`,
 `bots_say` and the dispatch payloads with optional `duration_ms`, `exit_code`,
@@ -173,6 +174,15 @@ The global pull list route is `GET /pulls` (optional query `?project=<id>` and
 | tool | arguments | what it does |
 |---|---|---|
 | `home_get` | — | Read the payload an agent needs to know what needs attention: `needs` (open asks with `answered_at`/`declined_at`, bot proposals with `bot` and `created_at`), `changed` (bots, dispatches, plans), `projects` with their issues, `suggestions`, and every thread with its `status`, `unread` and `unread_count`. |
+
+### activity
+
+| tool | arguments | what it does |
+|---|---|---|
+| `activity_get` | — | Read one cheap, read-only activity snapshot: daemon health (version, uptime, cached engine states), the roster (bots with kind and threads with status/unread/unread_count), works in flight with live progress, active and recent dispatches per bot (most recent 25 per bot), pending child questions and open escalations, open person asks, recent routine records and wake entries (no per-run history is stored), and recently completed issues. No `gh` subprocess and no engine spawn on the path; mirrors `GET /activity`. The exact JSON contract is in [activity.md](activity.md). |
+
+The activity snapshot route is `GET /activity`; its full JSON contract lives in
+[activity.md](activity.md).
 
 ## Worked example
 

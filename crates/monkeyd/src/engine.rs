@@ -87,6 +87,14 @@ impl EngineRegistry {
             .map(|kind| (kind, self.probe(kind).status))
             .collect()
     }
+
+    /// Every kind's cached probe, status, version and detail alike.
+    pub fn probes(&self) -> Vec<(EngineKind, Probe)> {
+        EngineKind::ALL
+            .into_iter()
+            .map(|kind| (kind, self.probe(kind)))
+            .collect()
+    }
 }
 
 /// What the daemon got: the engine to hand the routes, and the supervisor it
