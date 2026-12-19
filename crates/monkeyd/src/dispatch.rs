@@ -520,7 +520,7 @@ impl Dispatches {
         // The record first, then the engine. The engine's abort arrives as a
         // failed task result, and a driver that wrote that over a cancellation
         // the person just made would turn a cancel into a failure.
-        let cancelled = use_cases::cancel_dispatch(&*self.store, id, reason)?;
+        let cancelled = use_cases::cancel_dispatch(&*self.store, &*self.clock, id, reason)?;
         if let Some((bot, thread)) = self.locations.lock().expect("dispatch locations lock poisoned").get(id).cloned()
             && let Some(live) = self.live.lock().expect("live lock poisoned").as_ref()
         {

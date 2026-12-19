@@ -10,6 +10,7 @@ use monkey_app::{Cost, StoreError};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, AskResolution, Avatar, AvatarSource, Entry, Gate, Id, Issue,
     IssuePriority, IssueStatus, Part, Point, Project, Role, Series, SessionId, Timestamp,
+    ToolStatus,
 };
 
 /// A project on disk, version 2: the bots that may act in it, default first.
@@ -214,6 +215,10 @@ pub struct DispatchDto {
     /// The route decision, when routing was enabled for this dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<RouteRecordDto>,
+    /// How long the dispatch took from filing to its terminal state. Absent
+    /// while it is still live and on records written before durations existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// A dispatch's route decision on disk: the chosen model (or none, left to the
@@ -798,6 +803,10 @@ pub struct EntryDto {
     /// ordinary rows and on rows written before replies existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// How long the turn or work took on the entry that completes it. Absent on
+    /// non-terminal rows and on rows written before durations were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// One part of an entry on disk. The tag is the part's kind.
@@ -820,12 +829,19 @@ pub enum PartDto {
         body: String,
     },
     /// A tool call as the transcript keeps it: finished, with every line it
-    /// printed.
+    /// printed. Duration, exit code and completion status are absent when the
+    /// engine did not report them and on rows written before they were kept.
     Tool {
         call: String,
         name: String,
         command: String,
         output: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
     },
     /// A file the person attached, already copied into durable thread storage.
     File {
@@ -1116,6 +1132,7 @@ impl EntryDto {
             dispatch_result: entry.dispatch_result().map(DispatchResultDto::from_domain),
             route: entry.route().map(RouteRecordDto::from_domain),
             reply_to: entry.reply_to().map(|reply_to| reply_to.to_string()),
+            duration_ms: entry.duration_ms(),
         }
     }
 
@@ -1158,6 +1175,7 @@ impl EntryDto {
                     .with_dispatch_result(result)
                     .with_route(route)
                     .with_reply_to(reply_to)
+                    .with_duration_ms(self.duration_ms)
             })
             .map_err(invalid_entry)
     }
@@ -1250,11 +1268,17 @@ fn part_from_domain(part: &Part) -> PartDto {
             name,
             command,
             output,
+            duration_ms,
+            exit_code,
+            status,
         } => PartDto::Tool {
             call: call.clone(),
             name: name.clone(),
             command: command.clone(),
             output: output.clone(),
+            duration_ms: *duration_ms,
+            exit_code: *exit_code,
+            status: status.map(|status| status.as_str().to_string()),
         },
         Part::File { name, size, path } => PartDto::File {
             name: name.clone(),
@@ -1297,12 +1321,27 @@ fn part_to_domain(dto: &PartDto) -> Result<Part, StoreError> {
             name,
             command,
             output,
-        } => Ok(Part::Tool {
-            call: call.clone(),
-            name: name.clone(),
-            command: command.clone(),
-            output: output.clone(),
-        }),
+            duration_ms,
+            exit_code,
+            status,
+        } => {
+            let status = match status {
+                Some(status) => Some(ToolStatus::parse(status).ok_or_else(|| StoreError::Invalid {
+                    what: "transcript part",
+                    why: format!("unknown tool status {status:?}"),
+                })?),
+                None => None,
+            };
+            Ok(Part::Tool {
+                call: call.clone(),
+                name: name.clone(),
+                command: command.clone(),
+                output: output.clone(),
+                duration_ms: *duration_ms,
+                exit_code: *exit_code,
+                status,
+            })
+        }
         PartDto::File { name, size, path } => {
             Part::file(name.clone(), *size, path.clone()).map_err(invalid)
         }
