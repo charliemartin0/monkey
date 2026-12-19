@@ -71,7 +71,7 @@ pub fn output_schema() -> Value {
 pub fn evidence_schema() -> Value {
     json!({
         "type": "array",
-        "description": "Optional before/after evidence. Images name a worktree-relative path under monkey-evidence/; diagrams and proof excerpts are inline.",
+        "description": "Optional before/after evidence. Images name a path relative to the supplied evidence staging directory; diagrams and proof excerpts are inline.",
         "items": {
             "type": "object",
             "properties": {
@@ -80,7 +80,7 @@ pub fn evidence_schema() -> Value {
                     "enum": ["image_before", "image_after", "diagram_before", "diagram_after", "proof_before", "proof_after"]
                 },
                 "label": { "type": "string", "description": "A short caption for this piece of evidence." },
-                "path": { "type": "string", "description": "Worktree-relative path of an image artifact under monkey-evidence/ (image_before or image_after)." },
+                "path": { "type": "string", "description": "Path relative to the supplied evidence staging directory (image_before or image_after)." },
                 "content": { "type": "string", "description": "Inline mermaid diagram or proof excerpt (diagram_* or proof_*)." }
             },
             "required": ["kind", "label"],
@@ -185,7 +185,7 @@ const EVIDENCE_GUIDE: &str = "\
 # Evidence (when it applies)\n\
 Add evidence to the result's `evidence` list when the work calls for it; omit it otherwise. \
 Absent evidence is not an error.\n\
-- Visual/frontend change: write before and after PNGs under `monkey-evidence/` in your worktree \
+- Visual/frontend change: write before and after PNGs into the supplied evidence staging directory \
 and list `image_before` and `image_after` items with their relative `path` and a short `label`.\n\
 - Backend/architecture change: list `diagram_before` and `diagram_after` items with inline \
 mermaid `content` and a short `label`.\n\
@@ -303,9 +303,10 @@ fn task_item(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>
          schema: `summary` (what you did and found), `changed` (files you changed), `findings` \
          (what the person needs to know), `questions` (what only a person can decide; empty when \
          there is none), `report` (the path of a report you wrote, if any), and optional \
-         `evidence` (see below).\n\n{}",
+         `evidence` (see below).\n\n{}\n\n{}",
         request.dispatch.assignment(),
-        EVIDENCE_GUIDE
+        EVIDENCE_GUIDE,
+        request.evidence_instruction()
     );
     json!({
         "context": context,
@@ -1093,6 +1094,7 @@ mod tests {
             bot,
             project,
             rules,
+            evidence_dir: None,
         }
     }
 
@@ -1251,7 +1253,11 @@ mod tests {
             rules: "Never merge.".to_string(),
             ..BotRules::default()
         };
-        let item = task_item(&request(&dispatch, &bot, &project, &rules), None);
+        let scoped = DispatchRequest {
+            evidence_dir: Some("/tmp/private-evidence"),
+            ..request(&dispatch, &bot, &project, &rules)
+        };
+        let item = task_item(&scoped, None);
         let task = &item["tasks"][0];
         assert_eq!(task["agent"], json!("bot1"));
         assert_eq!(task["name"], json!("d1"));
@@ -1265,6 +1271,7 @@ mod tests {
         );
         assert!(assignment.contains("`yield`"));
         assert!(assignment.contains("monkey-evidence/"), "{assignment}");
+        assert!(assignment.contains("/tmp/private-evidence"), "{assignment}");
         assert!(assignment.contains("diagram_before"), "{assignment}");
         assert!(assignment.contains("proof_after"), "{assignment}");
         let context = item["context"].as_str().unwrap();

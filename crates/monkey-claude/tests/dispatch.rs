@@ -75,6 +75,7 @@ fn start(
         bot: &bot,
         project: &project,
         rules: &rules,
+        evidence_dir: Some("/tmp/monkey-test-evidence"),
     };
     let run = dispatcher.start(&request).unwrap();
     (run, bot, project, dispatch)
@@ -432,6 +433,7 @@ fn a_missing_binary_is_a_typed_unavailable_start() {
         bot: &bot,
         project: &project,
         rules: &rules,
+        evidence_dir: Some("/tmp/monkey-test-evidence"),
     };
     let error = dispatcher
         .start(&request)

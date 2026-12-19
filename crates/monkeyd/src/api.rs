@@ -1800,13 +1800,14 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
 /// inline `content` or the state-relative `path` of the captured artifact.
 fn evidence_json(
     state_root: &std::path::Path,
+    dispatch_id: &str,
     item: &monkey_domain::DispatchEvidence,
 ) -> Value {
     match item.content() {
         monkey_domain::EvidenceContent::File(path) => {
-            let size = std::fs::metadata(state_root.join(path))
-                .ok()
-                .map(|meta| meta.len());
+            let prefix = format!("dispatches/{dispatch_id}/evidence/");
+            let size = path.strip_prefix(&prefix)
+                .and_then(|_| crate::evidence::captured_size(state_root, path));
             json!({
                 "kind": item.kind().as_str(),
                 "label": item.label(),
@@ -1832,7 +1833,7 @@ fn evidence_list_json(state_root: &std::path::Path, dispatch: &monkey_domain::Di
         "dispatch": dispatch.id().as_str(),
         "evidence": evidence
             .iter()
-            .map(|item| evidence_json(state_root, item))
+            .map(|item| evidence_json(state_root, dispatch.id().as_str(), item))
             .collect::<Vec<_>>(),
     })
 }
@@ -1856,7 +1857,7 @@ fn evidence_item_json(
         kind: "evidence",
         id: index.to_string(),
     })?;
-    let mut value = evidence_json(state_root, item);
+    let mut value = evidence_json(state_root, dispatch.id().as_str(), item);
     if let monkey_domain::EvidenceContent::File(path) = item.content() {
         let (bytes, content_type) = read_evidence_file(state_root, dispatch.id().as_str(), path)?;
         value["size"] = json!(bytes.len());
@@ -1917,19 +1918,13 @@ fn read_evidence_file(
         kind: "evidence",
         id: path.to_string(),
     };
-    let resolved = candidate.canonicalize().map_err(|_| not_found())?;
-    let root = evidence_dir.canonicalize().map_err(|_| not_found())?;
-    if !resolved.starts_with(&root) || !resolved.is_file() {
-        return Err(invalid(
-            "evidence path must stay inside the dispatch's evidence directory",
-        ));
-    }
-    let bytes = std::fs::read(&resolved).map_err(|_| not_found())?;
-    if bytes.len() as u64 > crate::evidence::MAX_FILE_BYTES {
-        return Err(invalid(
-            "evidence artifact is over the per-file evidence cap",
-        ));
-    }
+    let bytes = crate::evidence::read_captured(state_root, path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            invalid("evidence artifact is over the per-file evidence cap")
+        } else {
+            not_found().into()
+        }
+    })?;
     Ok((bytes, evidence_content_type(path)))
 }
 
@@ -1968,7 +1963,7 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch, state_root: &std::path::Pat
             "findings": result.findings(),
             "questions": result.questions(),
             "report": result.report(),
-            "evidence": result.evidence().iter().map(|item| evidence_json(state_root, item)).collect::<Vec<_>>(),
+            "evidence": result.evidence().iter().map(|item| evidence_json(state_root, dispatch.id().as_str(), item)).collect::<Vec<_>>(),
         })),
         "branch": dispatch.branch(),
         "artifact": dispatch.artifact(),
