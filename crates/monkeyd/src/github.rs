@@ -7,6 +7,7 @@
 //! adapter never merges, marks a pull request ready or approves one.
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use monkey_app::{
@@ -43,8 +44,19 @@ fn gh_bin() -> OsString {
 }
 
 fn run(args: &[String]) -> Result<String, GitHubError> {
-    let output = Command::new(gh_bin())
-        .args(args)
+    run_in(None, &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+pub(crate) fn run_in(
+    root: Option<&Path>,
+    args: &[&str],
+) -> Result<String, GitHubError> {
+    let mut command = Command::new(gh_bin());
+    command.args(args);
+    if let Some(root) = root {
+        command.current_dir(root);
+    }
+    let output = command
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GH_TOKEN")

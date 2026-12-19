@@ -1188,12 +1188,32 @@ impl ProjectStore for FsStore {
     }
 
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
         let dir = self.issue_dir(project);
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
         write_toml(
             &dir.join(format!("{}.toml", issue.id())),
             &IssueDto::from_domain(issue),
         )
+    }
+
+    fn save_issue_if_unchanged(
+        &self,
+        project: &Id,
+        expected: &Issue,
+        issue: &Issue,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        if self.issue(project, expected.id())? != *expected {
+            return Ok(false);
+        }
+        let dir = self.issue_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join(format!("{}.toml", issue.id())),
+            &IssueDto::from_domain(issue),
+        )?;
+        Ok(true)
     }
 
     fn save_routine(&self, project: &Id, routine: &Routine) -> Result<(), StoreError> {

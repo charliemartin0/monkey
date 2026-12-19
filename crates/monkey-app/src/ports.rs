@@ -790,6 +790,18 @@ pub trait ProjectStore: Send + Sync {
     fn issues(&self, project: &Id) -> Result<Vec<Issue>, StoreError>;
     fn issue(&self, project: &Id, issue: &Id) -> Result<Issue, StoreError>;
     fn save_issue(&self, project: &Id, issue: &Issue) -> Result<(), StoreError>;
+    fn save_issue_if_unchanged(
+        &self,
+        project: &Id,
+        expected: &Issue,
+        issue: &Issue,
+    ) -> Result<bool, StoreError> {
+        if self.issue(project, expected.id())? != *expected {
+            return Ok(false);
+        }
+        self.save_issue(project, issue)?;
+        Ok(true)
+    }
 
     /// Background work, newest first.
     fn dispatches(&self) -> Result<Vec<Dispatch>, StoreError>;
@@ -959,6 +971,7 @@ pub trait Landing: Send + Sync {
         title: &str,
         body: &str,
     ) -> Result<OpenedPull, LandingError>;
+    fn find_draft(&self, roots: &[String], branch: &str) -> Result<Option<OpenedPull>, LandingError>;
     /// The paths `branch` changed since it diverged from the project's HEAD.
     /// Reads only: nothing is copied, pushed or committed.
     fn changes(&self, roots: &[String], branch: &str) -> Result<Vec<ChangedPath>, LandingError>;
@@ -977,6 +990,8 @@ pub enum LandingError {
     Dirty { paths: String },
     #[error("{0}")]
     Refused(String),
+    #[error(transparent)]
+    GitHub(#[from] GitHubError),
 }
 
 /// One pull request's overview, read through the machine's own GitHub login.

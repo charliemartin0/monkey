@@ -322,7 +322,13 @@ impl Dispatches {
             Ok(thread) => thread,
             Err(error) => {
                 eprintln!("monkeyd: cannot journal dispatch {}: {error}", dispatch.id());
-                return use_cases::drive_dispatch(&*self.store, &*self.clock, dispatch, run, use_cases::DISPATCH_TIMEOUT);
+                let ended = use_cases::drive_dispatch(&*self.store, &*self.clock, dispatch, run, use_cases::DISPATCH_TIMEOUT)?;
+                if let Err(error) = use_cases::settle_dispatch_changes(
+                    &*self.store, &*self.clock, &crate::landing::GitLanding, &ended,
+                ) {
+                    eprintln!("monkeyd: dispatch {} draft pull request: {error}", dispatch.id());
+                }
+                return Ok(ended);
             }
         };
         let live = self.live.lock().expect("live lock poisoned").clone();
@@ -357,6 +363,21 @@ impl Dispatches {
         self.locations.lock().expect("dispatch locations lock poisoned").remove(dispatch.id().as_str());
         if !current.state().is_terminal() && let Ok(ended) = &result {
             use_cases::dispatch_execution_status(&*self.store, &*self.clock, ended, &thread)?;
+        }
+        if let Ok(ended) = &result && ended.state() == monkey_domain::DispatchState::Settled {
+            // A settle with changes owes the person a draft pull request. The
+            // push and `gh` go through the same landing port the person's own
+            // routes use, and a refusal degrades inside the use case: the
+            // settle stands and the reason is journalled, so the daemon's own
+            // work never looks dead because the machine would not push.
+            if let Err(error) = use_cases::settle_dispatch_changes(
+                &*self.store,
+                &*self.clock,
+                &crate::landing::GitLanding,
+                ended,
+            ) {
+                eprintln!("monkeyd: dispatch {} draft pull request: {error}", dispatch.id());
+            }
         }
         result
     }
