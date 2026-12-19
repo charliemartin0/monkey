@@ -64,7 +64,9 @@ issues-cross-project-fixture, issue-cross-project-detail-fixture, issues-rows-fi
 issues-filtered-fixture, issues-bot-menu-fixture, issues-no-match-fixture,
 issues-empty-fixture — and the
 composer scenes: composer-attachments-fixture, composer-attach-field-fixture,
-composer-reply-fixture, composer-sent-fixture, composer-refusal-fixture.
+composer-reply-fixture, composer-sent-fixture, composer-refusal-fixture — and the
+feedback fixtures: toast-home-fixture, toast-thread-fixture, live-chip-idle-fixture,
+live-chip-working-fixture, live-chip-running-fixture, live-chip-expanded-fixture.
 
 The state root defaults to $MONKEY_STATE, else $XDG_DATA_HOME/monkey, else
 ~/.local/share/monkey. The window reads <state>/monkey.sock, so start monkeyd
@@ -136,6 +138,12 @@ const SCENES: &[Scene] = &[
     ("composer-reply-fixture", monkey::demo::composer_reply_fixture),
     ("composer-sent-fixture", monkey::demo::composer_sent_fixture),
     ("composer-refusal-fixture", monkey::demo::composer_refusal_fixture),
+    ("toast-home-fixture", monkey::demo::toast_home_fixture),
+    ("toast-thread-fixture", monkey::demo::toast_thread_fixture),
+    ("live-chip-idle-fixture", monkey::demo::live_chip_idle_fixture),
+    ("live-chip-working-fixture", monkey::demo::live_chip_working_fixture),
+    ("live-chip-running-fixture", monkey::demo::live_chip_running_fixture),
+    ("live-chip-expanded-fixture", monkey::demo::live_chip_expanded_fixture),
     ("slash-suggestions", monkey::demo::slash_suggestions_scene),
     ("slash-suggestions-keyboard", monkey::demo::slash_suggestions_keyboard_scene),
     ("mention-suggestions", monkey::demo::mention_suggestions_scene),
@@ -337,14 +345,20 @@ fn setup(state: &mut State, waker: Waker) {
 
 /// Keys that reach the window when no control has focus: Ctrl+K opens the palette anywhere.
 fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let toast_before = state.toast_id();
     let consumed = monkey::shortcuts::handle(state, event);
     if consumed {
-        tx.instant();
+        if state.toast_id() != toast_before {
+            tx.animated();
+        } else {
+            tx.instant();
+        }
     }
     consumed
 }
 
 fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let toast_before = state.toast_id();
     let arrived = state.advance(t);
     let mut changed = arrived || state.apply();
     // The working header's second ticks from the wire's real start while a turn runs; the
@@ -367,10 +381,16 @@ fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
         // Keep a quiet wake armed so the duration ticks even when no wire frame arrives.
         tx.wake_after(std::time::Duration::from_millis(200));
     }
+    if let Some(remaining) = state.toast_remaining() {
+        // The toast auto-dismisses on the frame clock; arm the wake that brings the poll back
+        // when its time is up. Paused toasts carry no deadline.
+        tx.wake_after(remaining);
+    }
     if changed {
         // A streaming change keeps motion: appended thoughts and growing rows ease in
-        // instead of landing whole on every poll. Everything else stays immediate.
-        if state.streaming() {
+        // instead of landing whole on every poll. A toast entering or leaving keeps its
+        // fade and slide too. Everything else stays immediate.
+        if state.streaming() || state.toast_id() != toast_before {
             tx.animated();
         } else {
             tx.instant();

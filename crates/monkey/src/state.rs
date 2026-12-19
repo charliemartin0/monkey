@@ -3171,6 +3171,16 @@ pub enum ToolOutput {
     Settled,
 }
 
+/// A dispatch's daemon state in the window's one word for it: the same wording the
+/// conversation's dispatch row uses.
+fn dispatch_state_word(state: &str) -> &str {
+    match state {
+        "queued" => "waiting",
+        "running" => "working",
+        other => other,
+    }
+}
+
 /// The more pressing of two daemon-named turn states: Waiting outranks Working, which
 /// outranks Idle, the same order the live rollup folds with.
 fn worse_turn(a: TurnState, b: TurnState) -> TurnState {
@@ -4912,6 +4922,69 @@ pub struct CopiedEntry {
     pub until: f64,
 }
 
+/// How long one quiet toast stays on screen before dismissing on its own. Long enough to
+/// read a short confirmation, short enough that it never becomes furniture.
+pub const TOAST_LIFETIME: Duration = Duration::from_millis(3500);
+
+/// What a toast says at a glance: a confirmation's check, a neutral notice, or an error mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Neutral,
+    Danger,
+}
+
+impl ToastKind {
+    /// The kind's accessible word, carried in the toast's label and tested against its glyph.
+    pub fn label(self) -> &'static str {
+        match self {
+            ToastKind::Success => "Success",
+            ToastKind::Neutral => "Notice",
+            ToastKind::Danger => "Error",
+        }
+    }
+}
+
+/// One quiet confirmation, bottom-right of the active pane. The timer runs on the frame
+/// clock; hover or focus pauses it, and a newer toast replaces it and restarts its timer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub message: String,
+    pub until: f64,
+    pub remaining: f64,
+    pub hovered: bool,
+    pub focused: bool,
+}
+
+impl Toast {
+    pub fn paused(&self) -> bool {
+        self.hovered || self.focused
+    }
+}
+
+/// One real live work item named by the running/queued chip's expanded detail: the daemon's
+/// own fields, never a derived queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveChipDetail {
+    pub key: String,
+    pub label: String,
+    pub meta: String,
+}
+
+/// What the running/queued chip shows above the open conversation's composer: the real
+/// working state and running work rows the live route carries, and the queued count. `None`
+/// when the conversation has no live work or queued messages to name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveChip {
+    pub running: usize,
+    pub working: bool,
+    pub queued: usize,
+    pub label: String,
+    pub details: Vec<LiveChipDetail>,
+}
+
 /// The block the window draws while the engine writes: the words so far and the tool calls
 /// in flight. `running` is the daemon's `streaming`, which is also what the mark reads.
 #[derive(Debug, Clone, PartialEq)]
@@ -5207,6 +5280,11 @@ pub struct State {
     working_tick: Option<u64>,
     /// The entry whose Copy control shows its brief "Copied" state, when one was just copied.
     pub copied_entry: Option<CopiedEntry>,
+    /// The one visible toast, when a confirmation is showing. A newer confirmation replaces it.
+    pub toast: Option<Toast>,
+    toast_next: u64,
+    /// Whether the running/queued chip's real detail is expanded.
+    pub live_chip_open: bool,
     /// The streamed block being held across a settle, when there is one.
     pub held_live: Option<HeldLive>,
     /// Per-row paced reveal state for streaming reply text, keyed by (thread, row key).
@@ -5444,6 +5522,9 @@ impl State {
             clock: 0.0,
             working_tick: None,
             copied_entry: None,
+            toast: None,
+            toast_next: 0,
+            live_chip_open: false,
             held_live: None,
             stream_pace: std::collections::BTreeMap::new(),
             avatar_cache,
@@ -6464,6 +6545,14 @@ impl State {
             self.copied_entry = None;
             changed = true;
         }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| !toast.paused() && self.clock >= toast.until)
+        {
+            self.toast = None;
+            changed = true;
+        }
         if self.scripted
             && let Some(mut cues) = self.cues.take()
         {
@@ -7283,9 +7372,206 @@ impl State {
         });
     }
 
+    /// Shows one quiet confirmation. A newer toast replaces the visible one and restarts the
+    /// timer, so a quick pair of actions never stacks duplicate chrome.
+    pub fn show_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
+        self.toast_next += 1;
+        let lifetime = TOAST_LIFETIME.as_secs_f64();
+        self.toast = Some(Toast {
+            id: self.toast_next,
+            kind,
+            message: message.into(),
+            until: self.clock + lifetime,
+            remaining: lifetime,
+            hovered: false,
+            focused: false,
+        });
+    }
+
+    pub fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    pub fn toast_id(&self) -> Option<u64> {
+        self.toast.as_ref().map(|toast| toast.id)
+    }
+
+    /// Dismisses the visible toast. True when one was showing, so a key handler can say it
+    /// consumed Escape.
+    pub fn dismiss_toast(&mut self) -> bool {
+        self.toast.take().is_some()
+    }
+
+    fn set_toast_pause(&mut self, hovered: Option<bool>, focused: Option<bool>) -> bool {
+        let clock = self.clock;
+        let Some(toast) = self.toast.as_mut() else {
+            return false;
+        };
+        let was = toast.paused();
+        if let Some(inside) = hovered {
+            toast.hovered = inside;
+        }
+        if let Some(within) = focused {
+            toast.focused = within;
+        }
+        let now = toast.paused();
+        if now == was {
+            return false;
+        }
+        if now {
+            toast.remaining = (toast.until - clock).max(0.0);
+        } else {
+            toast.until = clock + toast.remaining;
+        }
+        true
+    }
+
+    /// Pauses or resumes the visible toast's timer while the pointer is over it.
+    pub fn toast_hover(&mut self, inside: bool) -> bool {
+        self.set_toast_pause(Some(inside), None)
+    }
+
+    /// Pauses or resumes the visible toast's timer while keyboard focus is inside it.
+    pub fn toast_focus(&mut self, within: bool) -> bool {
+        self.set_toast_pause(None, Some(within))
+    }
+
+    /// How long until the visible toast dismisses on its own, or `None` when there is none or
+    /// it is paused. The poll arms a wake for this so dismissal happens without an input.
+    pub fn toast_remaining(&self) -> Option<Duration> {
+        let toast = self.toast.as_ref()?;
+        if toast.paused() {
+            return None;
+        }
+        Some(Duration::from_secs_f64((toast.until - self.clock).max(0.0)))
+    }
+
+    /// Opens or closes the running/queued chip's real detail above the composer.
+    pub fn toggle_live_chip(&mut self) {
+        self.live_chip_open = !self.live_chip_open;
+    }
+
+    /// What the running/queued chip above the open conversation's composer can honestly say:
+    /// the live state's working flag, the active `works[]` rows the window already draws and
+    /// the queued count. `None` when the conversation has none of them. The detail names only
+    /// those real rows and the queued count — the wire carries no per-message queue list.
+    pub fn live_chip(&self) -> Option<LiveChip> {
+        if self.page != Page::Thread {
+            return None;
+        }
+        if self.issues_full && self.has_issue_surface() {
+            return None;
+        }
+        let thread = self.shown_thread()?;
+        let working = thread.live.state == TurnState::Working;
+        let queued = thread.live.queued;
+        let rows = self.live_works();
+        let running = rows.iter().filter(|row| row.running).count();
+        if !working && running == 0 && queued == 0 {
+            return None;
+        }
+        let mut words = Vec::new();
+        if running > 0 {
+            words.push(format!("{running} running"));
+        } else if working {
+            words.push("Working".to_string());
+        }
+        if queued > 0 {
+            words.push(format!("{queued} queued"));
+        }
+        let bot = self
+            .shown_bot()
+            .map(|bot| bot.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.conversation_title());
+        let mut details = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let mut meta = Vec::new();
+            let label = if let Some(dispatch) = &row.dispatch {
+                let bot_name = self
+                    .snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.id == dispatch.bot)
+                    .map(|bot| bot.name.trim())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(dispatch.bot.trim());
+                if !dispatch.state.trim().is_empty() {
+                    meta.push(dispatch_state_word(&dispatch.state).to_string());
+                }
+                if let Some(tool) = row.last_tool.as_deref().filter(|tool| !tool.trim().is_empty()) {
+                    meta.push(tool.to_string());
+                }
+                if let Some(steps) = row.steps {
+                    meta.push(format!("{steps} steps"));
+                }
+                let assignment = dispatch.assignment.trim();
+                if !assignment.is_empty() {
+                    format!("{bot_name} · {assignment}")
+                } else if !dispatch.project.trim().is_empty() {
+                    let project = self.project_name(&dispatch.project);
+                    if bot_name.is_empty() || bot_name == project {
+                        project
+                    } else {
+                        format!("{bot_name} · {project}")
+                    }
+                } else {
+                    bot_name.to_string()
+                }
+            } else {
+                let title = bot.clone().unwrap_or_else(|| "Conversation".to_string());
+                match thread.live.state {
+                    TurnState::Working => meta.push("working".to_string()),
+                    TurnState::Waiting => meta.push("waiting".to_string()),
+                    TurnState::Idle => {}
+                }
+                if let Some(tool) = row.last_tool.as_deref().filter(|tool| !tool.trim().is_empty()) {
+                    meta.push(tool.to_string());
+                }
+                if let Some(steps) = row.steps {
+                    meta.push(format!("{steps} steps"));
+                }
+                title
+            };
+            details.push(LiveChipDetail {
+                key: row
+                    .work
+                    .clone()
+                    .map(|id| format!("work-{id}"))
+                    .unwrap_or_else(|| format!("turn-{index}")),
+                label,
+                meta: meta.join(" · "),
+            });
+        }
+        if details.is_empty() && working {
+            details.push(LiveChipDetail {
+                key: "turn".to_string(),
+                label: bot.unwrap_or_else(|| "Conversation".to_string()),
+                meta: "working".to_string(),
+            });
+        }
+        if queued > 0 {
+            details.push(LiveChipDetail {
+                key: "queued".to_string(),
+                label: format!("{queued} queued messages"),
+                meta: String::new(),
+            });
+        }
+        Some(LiveChip {
+            running,
+            working,
+            queued,
+            label: words.join(" · "),
+            details,
+        })
+    }
+
     pub fn open_thread(&mut self, id: &str) {
         if self.captain_of(id).is_none() {
             return;
+        }
+        if self.thread != id {
+            self.live_chip_open = false;
         }
         if matches!(self.page, Page::Home | Page::Thread) {
             let key = self.conversation_key();
@@ -8058,6 +8344,7 @@ impl State {
                 self.store_issue(full);
                 self.issue_comment = TextEdit::default();
                 self.issue_comment_error = None;
+                self.show_toast(ToastKind::Success, "Comment posted");
             }
             Err(error) => {
                 self.issue_comment_error = Some(error);
@@ -8208,6 +8495,7 @@ impl State {
                 }
             }
         }
+        self.show_toast(ToastKind::Success, "Comment posted");
     }
 
     pub fn record_pull_edit(
@@ -9056,6 +9344,7 @@ impl State {
                             self.issue_compose = None;
                             self.show_issue(&key);
                         }
+                        self.show_toast(ToastKind::Success, "Issue created");
                     }
                     Err(error) => {
                         if let Some((key, text)) = restore {
@@ -10169,6 +10458,7 @@ impl State {
             self.store_issue(full);
             self.issue_comment = TextEdit::default();
             self.issue_comment_error = None;
+            self.show_toast(ToastKind::Success, "Comment posted");
             return;
         }
         self.issue_comment_busy = true;
