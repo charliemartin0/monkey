@@ -288,7 +288,7 @@ are tested against fake CLI scripts over stdio, not against real vendor binaries
 **Decision.** External agents — Capy or any MCP client — drive Monkey through its
 tools, not by describing what Monkey would do. `monkeyd mcp` is the stdio Model
 Context Protocol server for that: a thin typed adapter over the same daemon socket
-the CLI talks to, with 43 tools by noun (projects, issues, bots, dispatches, pull
+the CLI talks to, with 44 tools by noun (projects, issues, bots, dispatches, pull
 requests, asks, routines, read-only plans, home). The point is real workflows exercised end to
 end: create or open a project, file an issue, dispatch it, follow its progress, read
 the typed result and the journal in the bot's thread, review files and diff, and
@@ -317,11 +317,40 @@ request ready.
   architecture together; the tool table stays grouped by noun and one-to-one with
   daemon behavior.
 
+## 2026-12-19 — Global pull list wire
+
+**Decision.** The window's all-pull-requests surface reads one additive route,
+`GET /pulls` (and MCP `pulls_list`), listing every open pull request across each
+project's GitHub repositories, optionally scoped by `?project=<id>` with
+`?state=closed` to include recently closed or merged ones.
+
+**What this means for contributors.**
+
+- Repositories are discovered from each project root's GitHub `origin` remote
+  (`https`, `ssh` or `git@github.com` form; credentials never leave the adapter).
+  A root without `.git` or with a non-GitHub origin contributes nothing.
+- Rows carry `repo`, `number`, `title`, `state` (`open`/`closed`/`merged`),
+  `draft`, `url`, `author`, `base`, `head`, `additions`, `deletions`,
+  `created_at`, `updated_at` and the checks verdict rollup (`verdict`,
+  `checks_total`) from the same computation as `/pulls/checks`.
+- Bounds: at most 100 open and 25 most recently updated closed-or-merged pull
+  requests per repository. A repository whose `gh pr list` read fails is never
+  dropped: `repos[]` keeps a `readable:false` row with a scrubbed `error`.
+- Freshness: each repository's read is cached in process for 30 seconds with
+  immediate-serve semantics — a fresh entry answers without running `gh`, an
+  expired one is fetched before answering, and no background refresh runs. The
+  payload discloses `fetched_at`, `cached`, `ttl_secs` and `bounds`.
+- Additive only: the single-PR `/pulls/get|checks|comments|comment|edit|create`
+  routes are unchanged.
+
 ## What is built vs planned (2026-12-17)
 
 Built and verified against `main`:
 
 - Root bot, project bots, specialists; bot-owned threads; proposals as asks.
+- Global pull list (`GET /pulls`, MCP `pulls_list`): every project's GitHub
+  repositories, open/closed/draft rows, checks verdict rollup, per-repo
+  `readable:false` degradation and a 30-second in-process cache.
 - Home v3: person Inbox (structured ask cards) and a recently completed Landing list
   fed by `/home`'s `projects[].recently_completed[]` (monkey#101), with linked-PR
   state and verdict from `/pulls/get` + `/pulls/checks`; per-bot working marks in the
@@ -340,7 +369,7 @@ Built and verified against `main`:
   worktrees on `monkey/dispatch-<id>` with the terminal result contract and
   changed+report fallback, git-derived `changed`, and report artifacts. Tested
   against fake CLI scripts, not a live vendor binary; omp remains the default.
-- `monkeyd mcp`: stdio MCP server with 43 typed tools over the daemon socket
+- `monkeyd mcp`: stdio MCP server with 44 typed tools over the daemon socket
   (projects, issues, bots, dispatches, pull requests, asks, routines, read-only plans, home), no
   state/port/token, typed errors including `daemon_not_running`, and honest
   withholdings for config, lifecycle, bot creation, `AGENTS.md` and plan writes.

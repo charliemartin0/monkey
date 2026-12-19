@@ -986,6 +986,34 @@ pub struct PullOverview {
     pub body: String,
 }
 
+/// One row of a repository's pull request list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullListItem {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    /// `open`, `closed` or `merged`.
+    pub state: String,
+    pub draft: bool,
+    pub url: String,
+    pub author: String,
+    pub base: String,
+    pub head: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    /// `passing`, `failing`, `pending` or `none`, from the same rollup the
+    /// checks route computes.
+    pub verdict: String,
+    pub total_checks: usize,
+}
+
+/// Most open pull requests listed per repository.
+pub const PULL_LIST_OPEN_LIMIT: usize = 100;
+/// Most recently updated closed or merged pull requests listed per repository.
+pub const PULL_LIST_CLOSED_LIMIT: usize = 25;
+
 /// One check on a pull request: a check run or a commit status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckItem {
@@ -1037,6 +1065,18 @@ pub trait GitHub: Send + Sync {
     fn pull(&self, repo: &str, number: u64) -> Result<PullOverview, GitHubError>;
     fn checks(&self, repo: &str, number: u64) -> Result<PullChecks, GitHubError>;
     fn comments(&self, repo: &str, number: u64) -> Result<PullComments, GitHubError>;
+    /// Lists a repository's open pull requests, plus recently closed or merged
+    /// ones when `include_closed`, bounded by [`PULL_LIST_OPEN_LIMIT`] and
+    /// [`PULL_LIST_CLOSED_LIMIT`]. Never merges, marks ready or approves.
+    fn list_pulls(
+        &self,
+        _repo: &str,
+        _include_closed: bool,
+    ) -> Result<Vec<PullListItem>, GitHubError> {
+        Err(GitHubError::Refused(
+            "this GitHub adapter cannot list pull requests".to_string(),
+        ))
+    }
     /// Opens a draft pull request from a branch already on the remote. Always a
     /// draft; it never marks one ready.
     fn open_draft(

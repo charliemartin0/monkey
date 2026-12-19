@@ -99,6 +99,148 @@ if args and args[0] == "pr":
                 )
             )
         sys.exit(0)
+    if command == "list":
+        repo = opt("--repo", "acme/demo") or opt("-R", "acme/demo")
+        state_filter = opt("--state", "open") or opt("-s", "open")
+        if repo == "acme/broken":
+            sys.stderr.write(
+                "HTTP 502: upstream rejected https://x-access-token:ghp_supersecret@github.com/acme/broken.git denied github_pat_abc123\n"
+            )
+            sys.exit(1)
+
+        def check(name, conclusion):
+            if conclusion in ("SUCCESS", "FAILURE"):
+                return {
+                    "__typename": "CheckRun",
+                    "name": name,
+                    "status": "COMPLETED",
+                    "conclusion": conclusion,
+                    "detailsUrl": "https://github.com/%s/runs/1" % repo,
+                }
+            return {
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+                "detailsUrl": "https://github.com/%s/runs/2" % repo,
+            }
+
+        def row(number, title, state, draft, author, head, additions, deletions, created, updated, checks):
+            return {
+                "number": number,
+                "title": title,
+                "state": state,
+                "isDraft": draft,
+                "url": "https://github.com/%s/pull/%d" % (repo, number),
+                "author": {"login": author},
+                "baseRefName": "main",
+                "headRefName": head,
+                "additions": additions,
+                "deletions": deletions,
+                "createdAt": created,
+                "updatedAt": updated,
+                "statusCheckRollup": checks,
+            }
+
+        rows = []
+        if repo == "acme/alpha":
+            if state_filter == "open":
+                rows = [
+                    row(
+                        21,
+                        "Add global pulls wire",
+                        "OPEN",
+                        False,
+                        "ada",
+                        "feat/pulls-wire",
+                        120,
+                        14,
+                        "2026-12-18T10:00:00Z",
+                        "2026-12-19T00:30:00Z",
+                        [check("build", "SUCCESS"), check("lint", "SUCCESS"), check("test", "SUCCESS")],
+                    ),
+                    row(
+                        20,
+                        "PR list choreography",
+                        "OPEN",
+                        True,
+                        "grace",
+                        "feat/pr-dock",
+                        8,
+                        2,
+                        "2026-12-18T09:00:00Z",
+                        "2026-12-19T00:10:00Z",
+                        [check("build", "IN_PROGRESS")],
+                    ),
+                ]
+            elif state_filter == "closed":
+                rows = [
+                    row(
+                        19,
+                        "Retired idea",
+                        "CLOSED",
+                        False,
+                        "linus",
+                        "feat/old",
+                        3,
+                        9,
+                        "2026-12-16T10:00:00Z",
+                        "2026-12-17T10:00:00Z",
+                        [check("build", "FAILURE")],
+                    )
+                ]
+        elif repo == "acme/beta":
+            if state_filter == "open":
+                rows = [
+                    row(
+                        30,
+                        "Failing checks",
+                        "OPEN",
+                        False,
+                        "ada",
+                        "fix/ci",
+                        55,
+                        3,
+                        "2026-12-18T11:00:00Z",
+                        "2026-12-19T00:40:00Z",
+                        [check("build", "FAILURE")],
+                    )
+                ]
+            elif state_filter == "closed":
+                rows = [
+                    row(
+                        100 + i,
+                        "Closed %d" % (100 + i),
+                        "CLOSED",
+                        False,
+                        "ada",
+                        "chore/old-%d" % i,
+                        i,
+                        0,
+                        "2026-12-10T00:%02d:00Z" % i,
+                        "2026-12-10T01:%02d:00Z" % i,
+                        [],
+                    )
+                    for i in range(1, 28)
+                ]
+            elif state_filter == "merged":
+                rows = [
+                    row(
+                        28,
+                        "Merged work",
+                        "MERGED",
+                        False,
+                        "grace",
+                        "feat/merged",
+                        20,
+                        4,
+                        "2026-12-18T08:00:00Z",
+                        "2026-12-19T00:50:00Z",
+                        [check("lint", "SUCCESS")],
+                    )
+                ]
+        print(json.dumps(rows))
+        sys.exit(0)
     if command == "create":
         if "--draft" not in args:
             sys.stderr.write("refusing a non-draft pull request\n")

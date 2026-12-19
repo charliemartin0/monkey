@@ -690,7 +690,11 @@ fn bots_say_and_thread_get_carry_attachments_and_reply_to_over_mcp() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 43, "no new tool: bots_say was widened in place");
+    assert_eq!(
+        tools.len(),
+        44,
+        "43 tools plus pulls_list for the cross-project pull list"
+    );
     let say = tools
         .iter()
         .find(|tool| tool["name"] == "bots_say")

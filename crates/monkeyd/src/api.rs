@@ -116,7 +116,11 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Response {
-        let segments: Vec<&str> = request.path.split('/').filter(|s| !s.is_empty()).collect();
+        let (path, query) = match request.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (request.path.as_str(), None),
+        };
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let is_turn = request.method == "POST"
             && matches!(
                 segments.as_slice(),
@@ -131,7 +135,7 @@ impl Api {
         } else {
             None
         };
-        match self.route(request, &segments) {
+        match self.route(request, &segments, query) {
             Ok(response) => response,
             Err(error) => failure(error),
         }
@@ -144,7 +148,12 @@ impl Api {
             .or_else(|| self.omp.clone())
     }
 
-    fn route(&self, request: &Request, segments: &[&str]) -> Result<Response, UseCaseError> {
+    fn route(
+        &self,
+        request: &Request,
+        segments: &[&str],
+        query: Option<&str>,
+    ) -> Result<Response, UseCaseError> {
         let method = request.method.as_str();
         match (method, segments) {
             ("GET", ["health"]) => Ok(Response::ok(&json!({
@@ -764,6 +773,32 @@ impl Api {
             }
 
             // --- pull requests --------------------------------------------
+            ("GET", ["pulls"]) => {
+                let include_closed = match query_param(query, "state")
+                    .map(|state| state.trim().to_ascii_lowercase())
+                    .filter(|state| !state.is_empty())
+                {
+                    None => false,
+                    Some(state) if state == "open" => false,
+                    Some(state) if state == "closed" => true,
+                    Some(_) => return Err(invalid("state must be \"open\" or \"closed\"")),
+                };
+                let scoped = query_param(query, "project")
+                    .map(|project| project.trim().to_string())
+                    .filter(|project| !project.is_empty());
+                let projects = match scoped.as_deref() {
+                    Some(project) => vec![use_cases::project(self.store(), project)?],
+                    None => use_cases::projects(self.store())?,
+                };
+                let listing = crate::pull_list::list(
+                    self.store.root(),
+                    &projects,
+                    &*self.github,
+                    include_closed,
+                    self.clock.now().millis(),
+                );
+                Ok(Response::ok(&pull_list_json(&listing)))
+            }
             ("POST", ["pulls", "get"]) => {
                 let pull = pull_ref_of(&request.body)?;
                 let overview = prs::overview(&*self.github, &pull)?;
@@ -1370,6 +1405,111 @@ pub(crate) fn pull_json(pull: &PullOverview) -> Value {
         "deletions": pull.deletions,
         "body": pull.body,
     })
+}
+
+fn pull_list_json(listing: &crate::pull_list::Listing) -> Value {
+    let pulls: Vec<Value> = listing
+        .pulls
+        .iter()
+        .map(|(pull, projects)| {
+            json!({
+                "repo": pull.repo,
+                "projects": projects,
+                "number": pull.number,
+                "title": pull.title,
+                "state": pull.state,
+                "draft": pull.draft,
+                "url": pull.url,
+                "author": pull.author,
+                "base": pull.base,
+                "head": pull.head,
+                "additions": pull.additions,
+                "deletions": pull.deletions,
+                "created_at": pull.created_at,
+                "updated_at": pull.updated_at,
+                "verdict": pull.verdict,
+                "checks_total": pull.total_checks,
+                "readable": true,
+                "error": Value::Null,
+            })
+        })
+        .collect();
+    let repos: Vec<Value> = listing
+        .repos
+        .iter()
+        .map(|repo| {
+            let (readable, error) = match &repo.rows {
+                Ok(_) => (true, Value::Null),
+                Err(error) => (false, json!(error)),
+            };
+            json!({
+                "repo": repo.repo,
+                "projects": repo.projects,
+                "readable": readable,
+                "error": error,
+                "fetched_at": stamp_to_string(monkey_domain::Timestamp::from_millis(repo.fetched_ms)),
+            })
+        })
+        .collect();
+    json!({
+        "pulls": pulls,
+        "repos": repos,
+        "cached": listing.cached,
+        "fetched_at": stamp_to_string(monkey_domain::Timestamp::from_millis(listing.fetched_ms)),
+        "ttl_secs": crate::pull_list::TTL.as_secs(),
+        "bounds": {
+            "open_per_repo": monkey_app::PULL_LIST_OPEN_LIMIT,
+            "closed_per_repo": monkey_app::PULL_LIST_CLOSED_LIMIT,
+        },
+    })
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(key) == name {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                match (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push(high * 16 + low);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 fn check_json(check: &CheckItem) -> Value {

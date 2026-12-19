@@ -40,12 +40,13 @@ pub use route::{
 pub use ports::{
     AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, ChangedPath,
     CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead, MAX_ATTACHMENT_FILE_BYTES,
-    MAX_ATTACHMENT_TOTAL_BYTES, StoredAttachment,
+    MAX_ATTACHMENT_TOTAL_BYTES, PULL_LIST_CLOSED_LIMIT, PULL_LIST_OPEN_LIMIT, StoredAttachment,
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
     Engine, EngineCapabilities, EngineError, EngineEvent, EngineKind, EngineState, EngineStatus,
     GitHub, GitHubError, GeneratedImage, Image, ImageError, Landing, LandingError, Model, ModelError,
     OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck, PullChecks, PullComment,
-    PullCommentItem, PullComments, PullError, PullOverview, PullReader, PullSnapshot, PullView, Root,
+    PullCommentItem, PullComments, PullError, PullListItem, PullOverview, PullReader, PullSnapshot,
+    PullView, Root,
     RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef,
     ThreadUnread, Tunables, UseCaseError,
 };
