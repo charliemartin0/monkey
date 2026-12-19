@@ -46,7 +46,11 @@ dispatch-diff-empty-fixture, dispatch-diff-error-fixture, dispatch-evidence-fixt
 dispatch-evidence-group-fixture — and the
 pull request scenes: pr-detail-fixture, pr-reply-fixture,
 pr-reply-refused-fixture, pr-edit-fixture, pr-not-connected-fixture,
-pr-issue-link-fixture — and the engineer settings scenes:
+pr-issue-link-fixture, pr-checks-collapsed-fixture — the global pulls
+scenes: pulls-list-fixture, pulls-scoped-fixture, pulls-closed-fixture,
+pulls-unreadable-fixture, pulls-all-unreadable-fixture, pulls-empty-fixture,
+pulls-no-repos-fixture, pulls-loading-fixture, pulls-scope-menu-fixture — and
+the engineer settings scenes:
 settings-engine-omp, settings-engine-omp-key-mode, settings-engine-cli,
 settings-engine-overlay-error, settings-engine-agent-dir-error — the daemon
 resilience scenes: daemon-disconnected-home, daemon-disconnected-worker,
@@ -224,6 +228,16 @@ const SCENES: &[Scene] = &[
     ("pr-edit-fixture", monkey::demo::pr_edit_fixture_scene),
     ("pr-not-connected-fixture", monkey::demo::pr_not_connected_fixture_scene),
     ("pr-issue-link-fixture", monkey::demo::pr_issue_link_fixture_scene),
+    ("pr-checks-collapsed-fixture", monkey::demo::pr_checks_collapsed_fixture_scene),
+    ("pulls-list-fixture", monkey::demo::pulls_list_fixture_scene),
+    ("pulls-scoped-fixture", monkey::demo::pulls_scoped_fixture_scene),
+    ("pulls-closed-fixture", monkey::demo::pulls_closed_fixture_scene),
+    ("pulls-unreadable-fixture", monkey::demo::pulls_unreadable_fixture_scene),
+    ("pulls-all-unreadable-fixture", monkey::demo::pulls_all_unreadable_fixture_scene),
+    ("pulls-empty-fixture", monkey::demo::pulls_empty_fixture_scene),
+    ("pulls-no-repos-fixture", monkey::demo::pulls_no_repos_fixture_scene),
+    ("pulls-loading-fixture", monkey::demo::pulls_loading_fixture_scene),
+    ("pulls-scope-menu-fixture", monkey::demo::pulls_scope_menu_fixture_scene),
     ("issue-compose-enriched-fixture", monkey::demo::issue_compose_enriched_fixture_scene),
     ("issue-detail-chips-fixture", monkey::demo::issue_detail_chips_fixture_scene),
     ("issue-detail-status-fixture", monkey::demo::issue_detail_status_fixture_scene),

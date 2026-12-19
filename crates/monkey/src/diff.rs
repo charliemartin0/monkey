@@ -1663,7 +1663,7 @@ fn file_row<S: DiffHost>(
             text(format!("+{adds}"))
                 .key(format!("{key}-adds"))
                 .font(theme::SMALL)
-                .color(theme::text())
+                .color(theme::success())
                 .w(32.0)
                 .shrink_by(0.0)
                 .align(Align::End),
@@ -1703,16 +1703,11 @@ fn file_row<S: DiffHost>(
         .role("button")
         .label(label);
     if let Some(status) = status {
-        let color = if status == FileStatus::Deleted {
-            theme::danger()
-        } else {
-            theme::muted()
-        };
         row = row.child(
             text(status.letter())
                 .key(format!("{key}-status"))
                 .font(theme::SMALL)
-                .color(color)
+                .color(file_status_color(status))
                 .shrink_by(0.0),
         );
     }
@@ -1983,27 +1978,44 @@ fn num_width(file: &DiffFile) -> f32 {
     NUM_PAD + digits * NUM_CHAR_W
 }
 
+fn file_status_color(status: FileStatus) -> rune::Color {
+    match status {
+        FileStatus::Added => theme::success(),
+        FileStatus::Deleted => theme::danger(),
+        _ => theme::muted(),
+    }
+}
+
 fn file_header(diff: &DiffState, file_index: usize, file: &DiffFile, key: &str) -> El {
     let (adds, dels) = diff.doc.file_stats(file_index, diff.ignore_whitespace);
-    let status_color = if file.status == FileStatus::Deleted {
-        theme::danger()
-    } else {
-        theme::muted()
-    };
     let mut header = row()
         .key(key)
         .w_full()
+        .mt(8.0)
         .px(16.0)
         .py(8.0)
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+        .fill(theme::raised())
+        .border_sides([1.0, 0.0, 1.0, 0.0], theme::line())
         .child(
-            text(file.status.letter())
-                .key(format!("{key}-status"))
-                .font(theme::CODE)
-                .color(status_color)
-                .shrink_by(0.0),
+            row()
+                .key(format!("{key}-status-pill"))
+                .shrink()
+                .min_w(20.0)
+                .justify_center()
+                .px(5.0)
+                .py(1.0)
+                .radius(theme::RADIUS_SM)
+                .fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(
+                    text(file.status.letter())
+                        .key(format!("{key}-status"))
+                        .font(theme::CODE)
+                        .color(file_status_color(file.status))
+                        .shrink_by(0.0),
+                ),
         )
         .child(
             text(file.display_path())
