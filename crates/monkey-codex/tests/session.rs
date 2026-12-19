@@ -153,6 +153,8 @@ fn a_turn_maps_reasoning_text_tools_and_settles_and_resumes_by_thread_id() {
         command: "bash -lc ls".into(),
         output: "file1\nfile2\n".into(),
         is_error: false,
+        duration_ms: None,
+        exit_code: Some(0),
     }));
     assert!(events.contains(&EngineEvent::Text {
         id: "item_3".into(),

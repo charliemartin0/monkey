@@ -156,6 +156,8 @@ impl Projection {
                 command: summary,
                 output,
                 is_error: status == "failed",
+                duration_ms: None,
+                exit_code: None,
             });
             return;
         }
@@ -198,6 +200,8 @@ impl Projection {
                 command,
                 output,
                 is_error: status == "failed",
+                duration_ms: None,
+                exit_code: None,
             });
             return;
         }
@@ -453,6 +457,8 @@ mod tests {
             command: "src/main.rs".into(),
             output: "fn main() {}".into(),
             is_error: false,
+            duration_ms: None,
+            exit_code: None,
         }));
         assert_eq!(events.last(), Some(&EngineEvent::Settled));
         let text_events = events
@@ -513,6 +519,33 @@ mod tests {
         let result = cancelled.result.unwrap();
         assert!(result.is_error);
         assert!(!result.text.contains("cancelled"));
+    }
+
+    #[test]
+    fn a_completed_tool_carries_status_without_engine_metrics() {
+        let mut projection = Projection::new();
+        let step = projection.line(&json!({
+            "type":"tool_call_update",
+            "toolCallId":"call_1",
+            "status":"failed",
+            "content":[{"type":"content","content":{"type":"text","text":"boom"}}],
+            "rawOutput":null
+        }));
+        assert_eq!(
+            step.events,
+            vec![
+                EngineEvent::Started,
+                EngineEvent::Tool {
+                    call: "call_1".into(),
+                    name: "tool".into(),
+                    command: String::new(),
+                    output: "boom".into(),
+                    is_error: true,
+                    duration_ms: None,
+                    exit_code: None,
+                },
+            ]
+        );
     }
 
     #[test]

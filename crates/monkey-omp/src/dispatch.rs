@@ -850,13 +850,27 @@ impl Frames {
                                 let _ = self.outbox.send(DispatchEvent::Progress(monkey_app::EngineEvent::ToolStarted { call: call.to_string(), name: name.to_string(), summary: String::new() }));
                             }
                         }
+                        Some("message_end") => {
+                            for projected in crate::project::thinking_events(event) {
+                                let _ = self.outbox.send(DispatchEvent::Progress(projected));
+                            }
+                        }
                         Some("tool_execution_end") if tool(event) != "yield" => {
                             let call = event
                                 .get("toolCallId")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
+                            let result = event.get("result").unwrap_or(&Value::Null);
                             progress.tools.retain(|tool| tool.call != call);
-                            let _ = self.outbox.send(DispatchEvent::Progress(monkey_app::EngineEvent::Tool { call: call.to_string(), name: String::new(), command: String::new(), output: String::new(), is_error: false }));
+                            let _ = self.outbox.send(DispatchEvent::Progress(monkey_app::EngineEvent::Tool {
+                                call: call.to_string(),
+                                name: String::new(),
+                                command: String::new(),
+                                output: String::new(),
+                                is_error: event.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                                duration_ms: crate::project::tool_duration_ms(result),
+                                exit_code: crate::project::tool_exit_code(result),
+                            }));
                         }
                         _ => {}
                     }

@@ -1956,6 +1956,7 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch, state_root: &std::path::Pat
         "assignment": dispatch.assignment(),
         "state": dispatch.state().as_str(),
         "at": stamp_to_string(dispatch.at()),
+        "duration_ms": dispatch.duration_ms(),
         "cost": dispatch.cost(),
         "summary": dispatch.result().map(|result| result.summary_line()),
         "result": dispatch.result().map(|result| json!({
@@ -2181,6 +2182,16 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
         "queued": view.queued,
         "text": view.text,
         "thinking": view.thinking,
+        "thinking_blocks": view
+            .thinking_blocks
+            .iter()
+            .map(|block| json!({
+                "id": block.id,
+                "text": block.text,
+                "started_at": block.started_at.map(stamp_to_string),
+                "duration_ms": block.duration_ms,
+            }))
+            .collect::<Vec<_>>(),
         "progress": { "steps": view.steps, "last_tool": view.last_tool, "last_activity": view.last_activity.map(stamp_to_string) },
         "tools": view
             .tools
@@ -2194,6 +2205,9 @@ fn live_view_json(view: &monkey_app::LiveView) -> Value {
                 "lines": tool.tail.lines(),
                 "done": tool.done,
                 "at": stamp_to_string(tool.started_at),
+                "duration_ms": tool.duration_ms,
+                "exit_code": tool.exit_code,
+                "status": tool.status.map(|status| status.as_str()),
             }))
             .collect::<Vec<_>>(),
         "started_at": view.started_at.map(stamp_to_string),
@@ -2236,6 +2250,7 @@ fn entry_json(entry: &Entry) -> Value {
         "route": entry.route().map(route_json),
         "id": entry.id().as_str(),
         "at": stamp_to_string(entry.at()),
+        "duration_ms": entry.duration_ms(),
         "role": match entry.role() {
             monkey_domain::Role::Person => "person",
             monkey_domain::Role::Captain => "captain",
@@ -2271,6 +2286,9 @@ fn part_json(part: &monkey_domain::Part) -> Value {
             name,
             command,
             output,
+            duration_ms,
+            exit_code,
+            status,
         } => json!({
             "kind": "tool",
             "call": call,
@@ -2278,6 +2296,9 @@ fn part_json(part: &monkey_domain::Part) -> Value {
             "command": command,
             "output": output,
             "done": true,
+            "duration_ms": duration_ms,
+            "exit_code": exit_code,
+            "status": status.map(|status| status.as_str()),
         }),
         monkey_domain::Part::File { name, size, path } => json!({
             "kind": "file",

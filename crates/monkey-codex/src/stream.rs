@@ -203,11 +203,12 @@ impl Projection {
                 let summary = known
                     .map(|call| call.summary)
                     .unwrap_or_else(|| shorten(&command));
+                let exit_code = item
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|code| i32::try_from(code).ok());
                 let is_error = matches!(status, "failed" | "declined")
-                    || item
-                        .get("exit_code")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|code| code != 0);
+                    || exit_code.is_some_and(|code| code != 0);
                 step.events.push(EngineEvent::Tool {
                     call: id,
                     name,
@@ -218,6 +219,8 @@ impl Projection {
                     },
                     output,
                     is_error,
+                    duration_ms: None,
+                    exit_code,
                 });
             }
         }
@@ -280,6 +283,8 @@ impl Projection {
                     command,
                     output: summary,
                     is_error: status == "failed",
+                    duration_ms: None,
+                    exit_code: None,
                 });
             }
         }
@@ -346,6 +351,8 @@ impl Projection {
                     command,
                     output,
                     is_error,
+                    duration_ms: None,
+                    exit_code: None,
                 });
             }
         }
@@ -396,6 +403,8 @@ impl Projection {
                     command,
                     output,
                     is_error: false,
+                    duration_ms: None,
+                    exit_code: None,
                 });
             }
         }
@@ -437,6 +446,8 @@ impl Projection {
                     command: String::new(),
                     output: String::new(),
                     is_error: false,
+                    duration_ms: None,
+                    exit_code: None,
                 });
             }
         }
@@ -644,6 +655,8 @@ mod tests {
             command: "bash -lc ls".into(),
             output: "file1\nfile2\n".into(),
             is_error: false,
+            duration_ms: None,
+            exit_code: Some(0),
         }));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -671,6 +684,60 @@ mod tests {
         assert_eq!(result.tokens, Some(125));
         assert_eq!(result.cost_usd, None);
         assert_eq!(projection.session_id(), Some("0199a213-81c0-7800-8aa1-bbab2a035a53"));
+    }
+
+    #[test]
+    fn a_nonzero_command_exit_carries_its_code_and_leaves_duration_unset() {
+        let mut projection = Projection::new();
+        let started = projection.line(&json!({
+            "type":"item.started",
+            "item":{"id":"item_2","type":"command_execution","command":"false","status":"in_progress"}
+        }));
+        assert!(started.events.contains(&EngineEvent::ToolStarted {
+            call: "item_2".into(),
+            name: "command_execution".into(),
+            summary: "false".into(),
+        }));
+        let completed = projection.line(&json!({
+            "type":"item.completed",
+            "item":{"id":"item_2","type":"command_execution","command":"false","aggregated_output":"boom","exit_code":7,"status":"completed"}
+        }));
+        assert_eq!(
+            completed.events,
+            vec![EngineEvent::Tool {
+                call: "item_2".into(),
+                name: "command_execution".into(),
+                command: "false".into(),
+                output: "boom".into(),
+                is_error: true,
+                duration_ms: None,
+                exit_code: Some(7),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_file_change_has_no_exit_code_or_duration() {
+        let mut projection = Projection::new();
+        let step = projection.line(&json!({
+            "type":"item.completed",
+            "item":{"id":"item_3","type":"file_change","status":"completed","changes":[{"path":"a.txt","kind":"add"}]}
+        }));
+        assert_eq!(
+            step.events,
+            vec![
+                EngineEvent::Started,
+                EngineEvent::Tool {
+                    call: "item_3".into(),
+                    name: "file_change".into(),
+                    command: "add a.txt".into(),
+                    output: "add a.txt".into(),
+                    is_error: false,
+                    duration_ms: None,
+                    exit_code: None,
+                },
+            ]
+        );
     }
 
     #[test]

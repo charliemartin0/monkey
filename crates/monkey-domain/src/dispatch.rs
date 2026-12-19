@@ -432,6 +432,7 @@ pub struct Dispatch {
     applied: bool,
     pull: Option<DispatchPull>,
     route: Option<RouteRecord>,
+    duration_ms: Option<u64>,
 }
 
 impl Dispatch {
@@ -467,6 +468,7 @@ impl Dispatch {
             applied: false,
             pull: None,
             route: None,
+            duration_ms: None,
         })
     }
 
@@ -667,6 +669,18 @@ impl Dispatch {
     /// How routing chose the model for this dispatch, when routing was enabled.
     pub fn route(&self) -> Option<&RouteRecord> {
         self.route.as_ref()
+    }
+
+    /// How long the dispatch ran from filing to its terminal state. `None` while
+    /// it is still live and on records written before durations were recorded.
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// Rebuilds the duration a file stored. An old file has none.
+    pub fn with_duration_ms(mut self, duration_ms: Option<u64>) -> Dispatch {
+        self.duration_ms = duration_ms;
+        self
     }
 
     /// Records the route decision before the engine is spawned.

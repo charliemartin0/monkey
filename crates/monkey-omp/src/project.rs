@@ -134,14 +134,15 @@ impl Projection {
                 {
                     return Vec::new();
                 }
+                let mut events = thinking_events(value);
                 let text = message.map(message_text).unwrap_or_default();
-                if text.trim().is_empty() {
-                    return Vec::new();
+                if !text.trim().is_empty() {
+                    events.push(EngineEvent::Text {
+                        id: message_id(value),
+                        text,
+                    });
                 }
-                vec![EngineEvent::Text {
-                    id: message_id(value),
-                    text,
-                }]
+                events
             }
             "tool_execution_start" => {
                 let call = call_id(value);
@@ -161,15 +162,18 @@ impl Projection {
             }],
             "tool_execution_end" => {
                 let call = call_id(value);
+                let result = value.get("result").unwrap_or(&Value::Null);
                 vec![EngineEvent::Tool {
                     call: call.clone(),
                     name: tool_name(value),
                     command: self.commands.remove(&call).unwrap_or_default(),
-                    output: result_text(value.get("result").unwrap_or(&Value::Null)),
+                    output: result_text(result),
                     is_error: value
                         .get("isError")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    duration_ms: tool_duration_ms(result),
+                    exit_code: tool_exit_code(result),
                 }]
             }
             "prompt_result" => {
@@ -243,6 +247,40 @@ impl Projection {
     }
 }
 
+/// The finished thinking blocks of an assistant `message_end`, each with the
+/// duration omp stamped on it when it measured one. A message that is not a
+/// finished assistant turn has none.
+pub(crate) fn thinking_events(value: &Value) -> Vec<EngineEvent> {
+    let Some(message) = value.get("message") else {
+        return Vec::new();
+    };
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Vec::new();
+    }
+    let id = message_id(value);
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter_map(|block| {
+                    let thinking = block.get("thinking").and_then(Value::as_str)?;
+                    if thinking.trim().is_empty() {
+                        return None;
+                    }
+                    Some(EngineEvent::Thinking {
+                        id: id.clone(),
+                        text: thinking.to_string(),
+                        duration_ms: duration_ms_of(block.get("duration")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The prose of one message: its text blocks, joined. Tool calls and thinking
 /// are not invented into text.
 fn message_text(message: &Value) -> String {
@@ -258,6 +296,36 @@ fn message_text(message: &Value) -> String {
                 .join("")
         })
         .unwrap_or_default()
+}
+
+/// A millisecond duration from a JSON number, rounded when the engine gives a
+/// fractional millisecond. Anything negative or not a number is absent.
+fn duration_ms_of(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                .map(|ms| ms.round() as u64)
+        }),
+        _ => None,
+    }
+}
+
+/// How long omp says a tool ran, from the result details it stamps for the
+/// tool when it does (`wallTimeMs` for bash, `durationMs` for eval, the job
+/// total for task/wait). Absent when the tool reported none.
+pub(crate) fn tool_duration_ms(result: &Value) -> Option<u64> {
+    let details = result.get("details")?;
+    ["wallTimeMs", "durationMs", "totalDurationMs"]
+        .iter()
+        .find_map(|key| duration_ms_of(details.get(*key)))
+}
+
+/// The process exit code omp reported for a tool call, when it reported one.
+pub(crate) fn tool_exit_code(result: &Value) -> Option<i32> {
+    let code = result.get("details")?.get("exitCode")?.as_i64()?;
+    i32::try_from(code).ok()
 }
 
 /// What a tool is about to do, short enough for a live row. The start frame
@@ -402,9 +470,103 @@ mod tests {
         });
         assert_eq!(
             projection.event(&frame),
-            vec![EngineEvent::Text {
-                id: "msg-14".to_string(),
-                text: "the answer".to_string()
+            vec![
+                EngineEvent::Thinking {
+                    id: "msg-14".to_string(),
+                    text: "not the answer".to_string(),
+                    duration_ms: None,
+                },
+                EngineEvent::Text {
+                    id: "msg-14".to_string(),
+                    text: "the answer".to_string()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_finished_thought_carries_the_duration_omp_stamped_on_it() {
+        let mut projection = Projection::new();
+        let frame = json!({
+            "type": "message_end",
+            "messageId": "msg-4",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "weighing the retry path", "duration": 860 },
+                    { "type": "text", "text": "done" }
+                ]
+            }
+        });
+        assert_eq!(
+            projection.event(&frame),
+            vec![
+                EngineEvent::Thinking {
+                    id: "msg-4".to_string(),
+                    text: "weighing the retry path".to_string(),
+                    duration_ms: Some(860),
+                },
+                EngineEvent::Text {
+                    id: "msg-4".to_string(),
+                    text: "done".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_end_carries_omp_duration_and_exit_when_it_reported_them() {
+        let mut projection = Projection::new();
+        projection.event(&json!({
+            "type": "tool_execution_start",
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "args": { "command": "false" }
+        }));
+        let failed = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "isError": true,
+            "result": {
+                "content": [{ "type": "text", "text": "boom" }],
+                "details": { "wallTimeMs": 700.4, "exitCode": 3 }
+            }
+        });
+        assert_eq!(
+            projection.event(&failed),
+            vec![EngineEvent::Tool {
+                call: "c1".to_string(),
+                name: "bash".to_string(),
+                command: "false".to_string(),
+                output: "boom".to_string(),
+                is_error: true,
+                duration_ms: Some(700),
+                exit_code: Some(3),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_tool_end_without_engine_metrics_leaves_them_unset() {
+        let mut projection = Projection::new();
+        let frame = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "c2",
+            "toolName": "read",
+            "isError": false,
+            "result": { "content": [{ "type": "text", "text": "ok" }] }
+        });
+        assert_eq!(
+            projection.event(&frame),
+            vec![EngineEvent::Tool {
+                call: "c2".to_string(),
+                name: "read".to_string(),
+                command: String::new(),
+                output: "ok".to_string(),
+                is_error: false,
+                duration_ms: None,
+                exit_code: None,
             }]
         );
     }
@@ -501,6 +663,8 @@ mod tests {
                 command: "ls -la".to_string(),
                 output: "total 0".to_string(),
                 is_error: false,
+                duration_ms: None,
+                exit_code: None,
             }]
         );
     }

@@ -16,7 +16,7 @@ use monkey_app::use_cases;
 use monkey_domain::{
     AVATAR_FILE, AnnotationKind, Ask, Avatar, BotKind, Dispatch, DispatchEngine, DispatchResult,
     Entry, Gate, Id, IssuePriority, IssueStatus, Part, Point, Role, Routine, Series, SessionId,
-    Timestamp,
+    Timestamp, ToolStatus,
 };
 use monkey_fs::FsStore;
 use tempfile::TempDir;
@@ -316,6 +316,9 @@ fn a_multi_part_entry_round_trips_through_the_store() {
             name: "bash".into(),
             command: "seq 1 2".into(),
             output: vec!["1".into(), "2".into()],
+            duration_ms: Some(700),
+            exit_code: Some(0),
+            status: Some(ToolStatus::Ok),
         },
         Part::table(
             vec!["day".into(), "requests".into()],
@@ -329,7 +332,9 @@ fn a_multi_part_entry_round_trips_through_the_store() {
         .unwrap(),
         Part::report("Write-up", "Quiet Monday.").unwrap(),
     ];
-    let entry = Entry::from_parts(id("e1"), FixedClock.now(), Role::Captain, parts.clone()).unwrap();
+    let entry = Entry::from_parts(id("e1"), FixedClock.now(), Role::Captain, parts.clone())
+        .unwrap()
+        .with_duration_ms(Some(1200));
     store.append_entry(&made.bot, &made.thread, &entry).unwrap();
 
     let reopened = FsStore::open(&root).unwrap();
@@ -337,6 +342,51 @@ fn a_multi_part_entry_round_trips_through_the_store() {
     let read = &stored.entries()[0];
     assert_eq!(read.parts(), parts.as_slice());
     assert_eq!(read.role(), Role::Captain);
+    assert_eq!(read.duration_ms(), Some(1200));
+}
+
+#[test]
+fn legacy_tool_and_turn_rows_read_as_unset_durations() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "legacy-trace");
+    let transcript = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("transcript.jsonl");
+
+    // A row written before tool metrics and turn durations existed has none of
+    // the new keys.
+    fs::write(
+        &transcript,
+        "{\"id\":\"e0\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\
+         \"parts\":[{\"kind\":\"tool\",\"call\":\"c1\",\"name\":\"bash\",\
+         \"command\":\"ls\",\"output\":[\"a\"]}]}\n",
+    )
+    .unwrap();
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
+    let entry = &stored.entries()[0];
+    assert_eq!(entry.duration_ms(), None);
+    match &entry.parts()[0] {
+        Part::Tool {
+            call,
+            duration_ms,
+            exit_code,
+            status,
+            ..
+        } => {
+            assert_eq!(call, "c1");
+            assert_eq!(*duration_ms, None);
+            assert_eq!(*exit_code, None);
+            assert_eq!(*status, None);
+        }
+        other => panic!("unexpected part: {other:?}"),
+    }
 }
 
 #[test]
@@ -1349,6 +1399,7 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
                 Some("/tmp/agents/dispatch-1.md".to_string()),
             )
             .unwrap();
+        let dispatch = dispatch.with_duration_ms(Some(8400));
         store.save_dispatch(&dispatch).unwrap();
     }
 
@@ -1380,6 +1431,7 @@ fn a_dispatch_round_trips_with_its_typed_result_and_engine_handles() {
     assert_eq!(stored.issue(), None);
     assert_eq!(stored.artifact(), Some("/tmp/agents/dispatch-1.md"));
     assert_eq!(stored.cost(), Some(0.0123));
+    assert_eq!(stored.duration_ms(), Some(8400));
 
     let text = fs::read_to_string(
         reopened

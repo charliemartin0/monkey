@@ -218,30 +218,47 @@ impl Session for FakeTurn {
             }
             (Mode::Tools, 1) => {
                 *step = 2;
+                EngineEvent::ThinkingDelta {
+                    id: "msg-2".to_string(),
+                    text: "weighing ".to_string(),
+                }
+            }
+            (Mode::Tools, 2) => {
+                *step = 3;
+                EngineEvent::Thinking {
+                    id: "msg-2".to_string(),
+                    text: "weighing it".to_string(),
+                    duration_ms: Some(860),
+                }
+            }
+            (Mode::Tools, 3) => {
+                *step = 4;
                 EngineEvent::ToolStarted {
                     call: "call_1".to_string(),
                     name: "bash".to_string(),
                     summary: "seq 1 40".to_string(),
                 }
             }
-            (Mode::Tools, 2) => {
-                *step = 3;
+            (Mode::Tools, 4) => {
+                *step = 5;
                 EngineEvent::ToolUpdate {
                     call: "call_1".to_string(),
                     output: numbers(10),
                 }
             }
-            (Mode::Tools, 3) => {
-                *step = 4;
+            (Mode::Tools, 5) => {
+                *step = 6;
                 EngineEvent::Tool {
                     call: "call_1".to_string(),
                     name: "bash".to_string(),
                     command: "seq 1 40".to_string(),
                     output: numbers(40),
                     is_error: false,
+                    duration_ms: Some(700),
+                    exit_code: Some(0),
                 }
             }
-            (Mode::Tools, 4) if !self.engine.release.load(Ordering::SeqCst) => {
+            (Mode::Tools, 6) if !self.engine.release.load(Ordering::SeqCst) => {
                 drop(step);
                 std::thread::sleep(wait.min(Duration::from_millis(10)));
                 return Ok(Some(EngineEvent::TextDelta {
@@ -249,15 +266,15 @@ impl Session for FakeTurn {
                     text: "working ".to_string(),
                 }));
             }
-            (Mode::Tools, 4) => {
-                *step = 5;
+            (Mode::Tools, 6) => {
+                *step = 7;
                 EngineEvent::Text {
                     id: "msg-6".to_string(),
                     text: "all forty lines are there".to_string(),
                 }
             }
-            (Mode::Tools, 5) => {
-                *step = 6;
+            (Mode::Tools, 7) => {
+                *step = 8;
                 EngineEvent::Settled
             }
             _ => {
@@ -323,6 +340,44 @@ fn a_thread_with_no_turn_is_an_empty_live_answer_not_an_error() {
 }
 
 #[test]
+fn legacy_rows_read_with_null_metrics_on_the_wire() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, Mode::Stream);
+    let transcript = tmp
+        .path()
+        .join("state")
+        .join("projects")
+        .join(&fixture.project)
+        .join("threads")
+        .join(&fixture.thread)
+        .join("transcript.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    writeln!(
+        file,
+        "{{\"id\":\"e0\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\"parts\":[{{\"kind\":\"tool\",\"call\":\"c1\",\"name\":\"bash\",\"command\":\"ls\",\"output\":[\"a\"]}}]}}"
+    )
+    .unwrap();
+
+    let (status, thread) = get(
+        &fixture.api,
+        &format!("/projects/{}/threads/{}", fixture.project, fixture.thread),
+    );
+    assert_eq!(status, 200, "{thread}");
+    let entry = &thread["entries"][0];
+    assert!(entry["duration_ms"].is_null(), "{entry}");
+    let part = &entry["parts"][0];
+    assert_eq!(part["kind"], "tool");
+    assert!(part["duration_ms"].is_null(), "{part}");
+    assert!(part["exit_code"].is_null(), "{part}");
+    assert!(part["status"].is_null(), "{part}");
+}
+
+#[test]
 fn a_projectless_root_thread_has_live_tool_and_settled_state() {
     let tmp = TempDir::new().unwrap();
     let fixture = fixture(&tmp, Mode::Tools);
@@ -345,6 +400,7 @@ fn a_projectless_root_thread_has_live_tool_and_settled_state() {
             .as_array()
             .is_some_and(|tools| !tools.is_empty())
             && row["live"]["message_id"].is_string()
+            && row["live"]["text"] == "working "
     });
     assert_eq!(streamed["status"], "working");
     let tool = &streamed["live"]["tools"][0];
@@ -352,6 +408,15 @@ fn a_projectless_root_thread_has_live_tool_and_settled_state() {
     assert_eq!(tool["name"], "bash");
     assert_eq!(tool["summary"], "seq 1 40");
     assert_eq!(tool["lines"], 40);
+    assert_eq!(tool["duration_ms"], 700);
+    assert_eq!(tool["exit_code"], 0);
+    assert_eq!(tool["status"], "ok");
+    let blocks = streamed["live"]["thinking_blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "{streamed}");
+    assert_eq!(blocks[0]["id"], "msg-2");
+    assert_eq!(blocks[0]["text"], "weighing it");
+    assert_eq!(blocks[0]["duration_ms"], 860);
+    assert!(blocks[0]["started_at"].is_string(), "{}", blocks[0]);
     let message_id = streamed["live"]["message_id"]
         .as_str()
         .expect("streaming block has a message id")
@@ -361,6 +426,10 @@ fn a_projectless_root_thread_has_live_tool_and_settled_state() {
     let (status, answer) = turn.join().unwrap();
     assert_eq!(status, 201, "{answer}");
     assert_eq!(answer["entries"][1]["id"], message_id);
+    assert!(
+        answer["entries"][1]["duration_ms"].as_u64().is_some(),
+        "the settled answer carries its elapsed time: {answer}"
+    );
 
     let settled = until(&fixture.api, &path, |row| {
         row["live"]["settled"] == true && row["status"] == "idle"
@@ -577,6 +646,13 @@ fn a_tool_call_is_clamped_on_the_poll_read_in_full_while_live_and_pointed_at_onc
         assert_eq!(tool["name"], "bash");
         assert_eq!(tool["summary"], "seq 1 40");
         assert_eq!(tool["lines"], 40, "the count is the whole command's");
+        assert_eq!(tool["duration_ms"], 700);
+        assert_eq!(tool["exit_code"], 0);
+        assert_eq!(tool["status"], "ok");
+        assert_eq!(
+            view["thinking_blocks"][0]["duration_ms"], 860,
+            "the engine-reported thought duration rides the live work: {view}"
+        );
         let tail = tool["tail"].as_str().unwrap();
         assert_eq!(tail.lines().count(), 20, "the tail is clamped: {tail}");
         assert_eq!(tail.lines().next(), Some("21"));
@@ -633,6 +709,9 @@ fn a_tool_call_is_clamped_on_the_poll_read_in_full_while_live_and_pointed_at_onc
         assert_eq!(part["call"], "call_1");
         assert_eq!(part["command"], "seq 1 40");
         assert_eq!(part["done"], true);
+        assert_eq!(part["duration_ms"], 700);
+        assert_eq!(part["exit_code"], 0);
+        assert_eq!(part["status"], "ok");
         let lines: Vec<&str> = part["output"]
             .as_array()
             .unwrap()

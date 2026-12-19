@@ -13,7 +13,7 @@ use monkey_domain::{
     DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssuePriority,
     IssueStatus, Part,
     Plan, Project, Proposal, ProposalState, Role, RouteBackend, RouteRecord, Routine, SessionId,
-    Thread, Timestamp,
+    Thread, Timestamp, ToolStatus,
 };
 use sha2::{Digest, Sha256};
 
@@ -820,6 +820,7 @@ fn drive_turn(
                 &thread,
                 "the turn ran past its deadline",
                 route.as_ref(),
+                started,
             )?;
             answer = Some(entry);
             break;
@@ -840,6 +841,7 @@ fn drive_turn(
                     &thread,
                     &format!("the engine stopped ({error})"),
                     route.as_ref(),
+                    started,
                 )?;
                 answer = Some(entry);
                 break;
@@ -852,6 +854,7 @@ fn drive_turn(
             EngineEvent::Started
             | EngineEvent::TextDelta { .. }
             | EngineEvent::ThinkingDelta { .. }
+            | EngineEvent::Thinking { .. }
             | EngineEvent::ToolStarted { .. }
             | EngineEvent::ToolUpdate { .. } => {}
             EngineEvent::Subagents(_) => {}
@@ -865,8 +868,10 @@ fn drive_turn(
                 // The entry takes the id the live block carried for this
                 // message, so settling re-keys nothing.
                 let entry_id = live::message_id(&engine_id, started).unwrap_or(new_id(clock)?);
-                let entry = Entry::new(entry_id, clock.now(), Role::Captain, text)?
-                    .with_route(route.clone());
+                let at = clock.now();
+                let entry = Entry::new(entry_id, at, Role::Captain, text)?
+                    .with_route(route.clone())
+                    .with_duration_ms(Some(at.millis().saturating_sub(started.millis())));
                 store.append_entry(&id, thread.id(), &entry)?;
                 answer = Some(entry);
             }
@@ -875,13 +880,22 @@ fn drive_turn(
                 name,
                 command,
                 output,
-                ..
+                is_error,
+                duration_ms,
+                exit_code,
             } => {
                 let part = Part::Tool {
                     call: call.clone(),
                     name: name.clone(),
                     command: command.clone(),
                     output: tail::lines(&output),
+                    duration_ms,
+                    exit_code,
+                    status: Some(if is_error {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Ok
+                    }),
                 };
                 let entry =
                     Entry::from_parts(new_id(clock)?, clock.now(), Role::Captain, vec![part])?;
@@ -927,12 +941,12 @@ fn drive_turn(
                 finished = true;
             }
             EngineEvent::Interrupted { reason } => {
-                let entry = interrupted(store, clock, &id, &thread, &reason, route.as_ref())?;
+                let entry = interrupted(store, clock, &id, &thread, &reason, route.as_ref(), started)?;
                 answer = Some(entry);
                 finished = true;
             }
             EngineEvent::Failed { message } => {
-                let entry = interrupted(store, clock, &id, &thread, &message, route.as_ref())?;
+                let entry = interrupted(store, clock, &id, &thread, &message, route.as_ref(), started)?;
                 answer = Some(entry);
                 finished = true;
             }
@@ -945,12 +959,16 @@ fn drive_turn(
     }
     let answer = match answer {
         Some(answer) => answer,
-        None if stopped_on_ask => Entry::new(
-            new_id(clock)?,
-            clock.now(),
-            Role::System,
-            "the parent asked a question back",
-        )?,
+        None if stopped_on_ask => {
+            let at = clock.now();
+            Entry::new(
+                new_id(clock)?,
+                at,
+                Role::System,
+                "the parent asked a question back",
+            )?
+            .with_duration_ms(Some(at.millis().saturating_sub(started.millis())))
+        }
         None => interrupted(
             store,
             clock,
@@ -958,6 +976,7 @@ fn drive_turn(
             &thread,
             "the engine answered nothing",
             route.as_ref(),
+            started,
         )?,
     };
     Ok(Turn {
@@ -1014,10 +1033,13 @@ fn interrupted(
     thread: &Thread,
     why: &str,
     route: Option<&RouteRecord>,
+    started: Timestamp,
 ) -> Result<Entry, UseCaseError> {
     let text = format!("this turn was interrupted: {why}");
-    let entry = Entry::new(new_id(clock)?, clock.now(), Role::System, text)?
-        .with_route(route.cloned());
+    let at = clock.now();
+    let entry = Entry::new(new_id(clock)?, at, Role::System, text)?
+        .with_route(route.cloned())
+        .with_duration_ms(Some(at.millis().saturating_sub(started.millis())));
     store.append_entry(bot, thread.id(), &entry)?;
     Ok(entry)
 }
@@ -2592,6 +2614,8 @@ pub fn drive_dispatch(
         if remaining.is_zero() {
             let _ = run.cancel("it ran past its deadline");
             live.fail("it ran past its deadline", None)?;
+            let elapsed = clock.now().millis().saturating_sub(live.at().millis());
+            live = live.with_duration_ms(Some(elapsed));
             live = store.save_live_dispatch(&live)?;
             break;
         }
@@ -2613,6 +2637,8 @@ pub fn drive_dispatch(
                     break;
                 }
                 live.fail(format!("the engine stopped ({error})"), None)?;
+                let elapsed = clock.now().millis().saturating_sub(live.at().millis());
+                live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
                 break;
             }
@@ -2635,14 +2661,20 @@ pub fn drive_dispatch(
                 cost,
             } => {
                 live.settle(result, cost, branch, artifact)?;
+                let elapsed = clock.now().millis().saturating_sub(live.at().millis());
+                live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
             }
             DispatchEvent::Failed { reason } => {
                 live.fail(reason, None)?;
+                let elapsed = clock.now().millis().saturating_sub(live.at().millis());
+                live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
             }
             DispatchEvent::Cancelled => {
                 live.cancel("the engine stopped it")?;
+                let elapsed = clock.now().millis().saturating_sub(live.at().millis());
+                live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
             }
         }
@@ -2726,7 +2758,8 @@ fn report_terminal_at(
     let entry = Entry::new(id, at, Role::Routine, terminal_report_text(dispatch))?
         .with_work(Some(dispatch.id().clone()))
         .with_work_state(Some(state.to_string()))
-        .with_dispatch_result(dispatch.result().cloned());
+        .with_dispatch_result(dispatch.result().cloned())
+        .with_duration_ms(Some(at.millis().saturating_sub(dispatch.at().millis())));
     Ok(store.append_entry_once(&bot, &thread, &entry)?)
 }
 
@@ -3537,10 +3570,24 @@ pub fn dispatch_execution_status(
     let text = dispatch.result().map(|result| result.summary().to_string())
         .unwrap_or_else(|| format!("Dispatch {state}"));
     let role = if dispatch.result().is_some() { Role::Captain } else { Role::System };
-    let entry = Entry::new(new_id(clock)?, clock.now(), role, text)?
+    let at = clock.now();
+    let started = store
+        .thread(dispatch.bot(), thread)?
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(dispatch.id()))
+        .map(Entry::at)
+        .min()
+        .unwrap_or_else(|| dispatch.at());
+    let duration_ms = dispatch
+        .state()
+        .is_terminal()
+        .then(|| at.millis().saturating_sub(started.millis()));
+    let entry = Entry::new(new_id(clock)?, at, role, text)?
         .with_work(Some(dispatch.id().clone()))
         .with_work_state(Some(state.to_string()))
-        .with_dispatch_result(dispatch.result().cloned());
+        .with_dispatch_result(dispatch.result().cloned())
+        .with_duration_ms(duration_ms);
     store.append_entry(dispatch.bot(), thread, &entry)?;
     Ok(())
 }
@@ -3814,6 +3861,7 @@ fn pull_body(dispatch: &Dispatch, issue: &str) -> String {
 /// is stopped by the caller; this record is what the person reads afterwards.
 pub fn cancel_dispatch(
     store: &dyn ProjectStore,
+    clock: &dyn Clock,
     id: &str,
     reason: &str,
 ) -> Result<Dispatch, UseCaseError> {
@@ -3823,6 +3871,11 @@ pub fn cancel_dispatch(
     } else {
         reason
     })?;
+    let elapsed = clock
+        .now()
+        .millis()
+        .saturating_sub(dispatch.at().millis());
+    let dispatch = dispatch.with_duration_ms(Some(elapsed));
     store.save_dispatch(&dispatch)?;
     report_terminal_at(store, None, &dispatch)?;
     Ok(dispatch)

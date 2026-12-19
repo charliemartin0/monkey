@@ -41,5 +41,5 @@ pub use release::ReleaseVersion;
 pub use route::{JevRecord, RouteBackend, RouteRecord};
 pub use routine::Routine;
 pub use session::SessionId;
-pub use thread::{Entry, Part, Point, Role, Series, Thread};
+pub use thread::{Entry, Part, Point, Role, Series, Thread, ToolStatus};
 pub use time::Timestamp;

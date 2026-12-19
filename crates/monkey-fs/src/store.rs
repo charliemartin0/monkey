@@ -1336,7 +1336,7 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
         Some(route) => Some(route.to_domain("dispatch")?),
         None => None,
     };
-    Dispatch::restore(
+    Ok(Dispatch::restore(
         id(&dto.id)?,
         id(&dto.bot)?,
         dto.thread.as_deref().map(id).transpose()?,
@@ -1355,7 +1355,8 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
     .with_issue(issue)
     .with_route(route)
     .with_landing(dto.applied, pull)
-    .map_err(invalid)
+    .map_err(invalid)?
+    .with_duration_ms(dto.duration_ms))
 }
 
 /// One dispatch as it is written to `dispatches/<id>.toml`.
@@ -1389,6 +1390,7 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
         pull_url: dispatch.pull().map(|pull| pull.url().to_string()),
         pull_number: dispatch.pull().map(|pull| pull.number()),
         route: dispatch.route().map(RouteRecordDto::from_domain),
+        duration_ms: dispatch.duration_ms(),
     }
 }
 

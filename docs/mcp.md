@@ -72,9 +72,12 @@ pass it explicitly whenever the daemon runs on a non-default root.
 
 Grouped by noun. Every tool's `inputSchema` is on the wire from `tools/list`;
 this is the same table. There are 44 typed tools: the global pull list added
-`pulls_list`, and the composer slice widened `bots_say` (optional `attachments`
-and `reply_to`) and `bots_thread_get` (entries carry `reply_to` and file parts)
-without adding a tool. Arguments
+`pulls_list`, the composer slice widened `bots_say` (optional `attachments`
+and `reply_to`) and `bots_thread_get` (entries carry `reply_to` and file parts),
+and the trace-durations slice widened `bots_thread_get`, `bots_thread_live`,
+`bots_say` and the dispatch payloads with optional `duration_ms`, `exit_code`,
+`status` and `thinking_blocks` fields (always `null`/empty on legacy rows and
+engines that do not report them) without adding a tool. Arguments
 marked `*` are required. No tool deletes state, changes credentials or
 endpoints, exposes key bytes or paths, or touches daemon lifecycle. Plans are
 read-only: no tool writes, approves or gates a plan.
@@ -109,8 +112,8 @@ read-only: no tool writes, approves or gates a plan.
 | `bots_rules` | `bot*`, `project` | Read the rules a turn is built from: scene, AGENTS.md, charter, rules, crew notes, project AGENTS.md files. |
 | `bots_threads` | `bot*` | List a bot's threads with the project each runs in, their session ids and unread state (`unread`, `unread_count`). |
 | `bots_threads_start` | `bot*`, `project` | Start a new thread for a bot, optionally in a project; returns its id and session id. |
-| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), unread state, asks (with `answered_at`/`declined_at`), cost, dispatches. Every entry carries `reply_to` (an entry id in the same thread, or `null`), and a person's attached file is a part `{ "kind": "file", "name", "size", "path" }` alongside the text part. |
-| `bots_thread_live` | `bot*`, `thread*` | Read what is happening right now: the live view and the `works` in flight with their progress. |
+| `bots_thread_get` | `bot*`, `thread*` | Read a thread: entries (including dispatch journal entries), unread state, asks (with `answered_at`/`declined_at`), cost, dispatches. Every entry carries `reply_to` (an entry id in the same thread, or `null`) and `duration_ms` (elapsed ms of the turn/work on the entry that completes it, or `null` on ordinary or legacy entries); a person's attached file is a part `{ "kind": "file", "name", "size", "path" }` alongside the text part. A tool part is `{ "kind": "tool", "call", "name", "command", "output", "done", "duration_ms", "exit_code", "status" }`; `duration_ms`/`exit_code`/`status` (`"ok"` or `"failed"`) are `null` when the engine did not report them or the row predates them. |
+| `bots_thread_live` | `bot*`, `thread*` | Read what is happening right now: the live view and the `works` in flight with their progress. Each work (and the top-level live view) carries `started_at` and `thinking_blocks[]` (`{ "id", "text", "started_at", "duration_ms" }`, empty when no thought is streaming); each live tool row carries `duration_ms`, `exit_code` and `status` (`"ok"`/`"failed"`, `null` while running or when the engine did not report it). |
 | `bots_say` | `bot*`, `thread*`, `text*` (optional when `attachments` is non-empty), `attachments` (array of `{ "path", "name"? }`), `reply_to` (entry id in the same thread) | Say something to a bot in its thread; returns when the turn settles, with entries, asks and cost. Attachments are copied into the thread's durable storage (`attachments/<entry-id>/<n>-<slug>`) before the entry is stored; a missing or unresolvable file is a typed `400 invalid_request` naming the path, and a file over the 10 MiB per-file or 50 MiB per-message cap is a typed `400` naming the file and cap, with nothing stored. `reply_to` must name an entry already in this thread (`404 not_found` otherwise). The engine prompt names each stored absolute path as a file the person attached and quotes a bounded (400-character) excerpt of the replied-to entry. Drives the engine directly and can take minutes. |
 
 ### dispatches
@@ -118,7 +121,7 @@ read-only: no tool writes, approves or gates a plan.
 | tool | arguments | what it does |
 |---|---|---|
 | `dispatches_file` | `bot*`, `project*`, `instruction*`, `thread`, `issue` | File a dispatch: one piece of background work for a bot in a project, run isolated in a worktree. It never asks the person: questions in its typed result report through the handing thread when `thread` is given; without one the daemon mirrors the settled report into the parent bot's thread, the parent answers first, and only a question the parent cannot answer escalates to the person as an ask. If `issue` is given it is assigned to the executing bot and moved to `in_progress`. Returns the dispatch as it starts. |
-| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `issue_qualified_id`, `pull`, `applied`. Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
+| `dispatches_get` | `dispatch*` | Read one dispatch: state (`queued`, `running`, `settled`, `failed`, `cancelled`), live `progress` (text and tools), typed `result` (`summary`, `changed`, `findings`, `questions`, `report`, `evidence`), `branch`, `reason`, `cost`, `issue`, `issue_qualified_id`, `pull`, `applied`, and `duration_ms` (elapsed ms from `at` to the terminal state, `null` while live or on legacy records). Each evidence item is `{ kind, label, size, content }` inline or `{ kind, label, size, path }` for a captured image; `kind` is one of `image_before`, `image_after`, `diagram_before`, `diagram_after`, `proof_before`, `proof_after`, or `note` (a typed truncation/missing note). |
 | `dispatches_list` | `project`, `bot`, `thread`, `state` | List dispatches, newest first, filtered by any of the four. |
 | `dispatches_steer` | `dispatch*`, `text*` | Send a message to a running dispatch without stopping it. |
 | `dispatches_cancel` | `dispatch*`, `reason` | Cancel a dispatch, recording why. A cancelled dispatch cannot be landed. |
@@ -227,13 +230,15 @@ the JSON object inside the line) and the next line is the response.
    ```
 
    While running, `progress` is `{ "text": "...", "tools": [{ "call": "...", "name": "read" }] }`.
-   Once settled, `result` is `{ "summary": "...", "changed": ["notes.txt"], "findings": ["..."], "questions": [], "report": null }`
-   and `branch` names the branch the work is on.
+   Once settled, `result` is `{ "summary": "...", "changed": ["notes.txt"], "findings": ["..."], "questions": [], "report": null }`,
+   `branch` names the branch the work is on, and `duration_ms` carries the elapsed time.
 
 6. **Read the journal in the executing bot's thread.** The dispatch's
    assignment, queued/running/settled entries and typed result are entries
-   whose `work` is the dispatch id; `bots_thread_live`'s `works` shows it while
-   it is running and is empty once settled.
+   whose `work` is the dispatch id; the terminal entry carries `duration_ms`,
+   and `bots_thread_live`'s `works` shows it while it is running (with
+   `started_at`, `thinking_blocks` and per-tool `duration_ms`/`exit_code`/
+   `status`) and is empty once settled.
 
    ```json
    {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bots_thread_get","arguments":{"bot":"01m...","thread":"01m..."}}}
