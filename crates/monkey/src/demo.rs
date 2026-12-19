@@ -3021,6 +3021,110 @@ pub fn composer_refusal_fixture(state: &mut State) {
     state.error_of_command = true;
 }
 
+/// FIXTURE DATA: a configured engine and model for the composer's metadata row, the same
+/// shape `GET /config` answers with on a ready install.
+fn composer_engine_fixture(state: &mut State, mid_turn_steering: bool) {
+    state.engine = crate::engine::EngineConfig::from_config(&serde_json::json!({
+        "kind": "omp",
+        "label": "omp",
+        "status": "ok",
+        "model": "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "capabilities": {
+            "persistent_session": true,
+            "resume_by_id": true,
+            "mid_turn_steering": mid_turn_steering,
+            "thinking_stream": true,
+            "tool_events": true,
+            "ask_person": true,
+            "subagents": true,
+            "worktree_fan_out": true,
+            "host_tools": true
+        }
+    }));
+}
+
+fn clear_root_thread(state: &mut State) {
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "monkey-thread")
+    {
+        thread.entries.clear();
+        thread.live = LiveView::default();
+    }
+}
+
+/// A new, empty conversation on the root bot: the composer is the only thing on the page.
+pub fn composer_empty_fixture(state: &mut State) {
+    root_conversation(state);
+    clear_root_thread(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    composer_engine_fixture(state, true);
+}
+
+/// A conversation with words typed in the composer, focused by a script tap so the accent
+/// ring and the enabled Send control are both visible.
+pub fn composer_draft_fixture(state: &mut State) {
+    root_conversation(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    composer_engine_fixture(state, true);
+    state.draft = rune::TextEdit::new("What is the p99 of the nightly sweep?");
+}
+
+/// A conversation with the wire's context usage and queue count, so every metadata field the
+/// window reads is present: bot, project, engine, model, context and queue.
+pub fn composer_metadata_fixture(state: &mut State) {
+    root_conversation(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    composer_engine_fixture(state, true);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "monkey-thread")
+    {
+        thread.live.context_percent = Some(38);
+        thread.live.queued = 2;
+    }
+}
+
+/// Pending attachment chips, a reply target, typed words and a configured engine together.
+pub fn composer_pending_fixture(state: &mut State) {
+    root_conversation(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    composer_engine_fixture(state, true);
+    state.set_reply_target("root-2");
+    state.add_attachment("/home/otter/Projects/queue-processor/docs/throughput-report.csv");
+    state.add_attachment("notes/soak-summary.txt");
+    state.draft = rune::TextEdit::new("Here is the soak report for the sweep.");
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "monkey-thread")
+    {
+        thread.live.context_percent = Some(38);
+        thread.live.queued = 2;
+    }
+}
+
+/// A running turn on an engine that cannot take messages mid-turn: Send stays muted and the
+/// no-steer line names why, while the metadata row reads the live context and queue.
+pub fn composer_running_fixture(state: &mut State) {
+    live_scene(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    composer_engine_fixture(state, false);
+}
+
 /// The slash suggestion list while the command word is typed in a project conversation.
 pub fn slash_suggestions_scene(state: &mut State) {
     state.page = Page::Thread;

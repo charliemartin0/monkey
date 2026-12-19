@@ -50,6 +50,7 @@ fn theme_exposes_the_capy_dark_ladder() {
     assert_eq!(theme::RADIUS_SM, 4.0);
     assert_eq!(theme::RADIUS_CONTROL, 6.0);
     assert_eq!(theme::RADIUS_CARD, 10.0);
+    assert_eq!(theme::RADIUS_COMPOSER, 12.0);
     const { assert!(theme::RADIUS_PILL >= 100.0) };
     assert_eq!(theme::FAST_MS, 150.0);
     assert_eq!(theme::BASE_MS, 200.0);

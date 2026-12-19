@@ -3557,6 +3557,63 @@ fn an_attachment_only_message_is_sendable_while_an_empty_message_stays_disabled(
 }
 
 #[test]
+fn composer_send_reports_disabled_until_ready_and_never_submits_while_a_turn_cannot_steer() {
+    let fake = Arc::new(Fake::filled());
+    let mut runtime = runtime_with(Arc::clone(&fake));
+    open_thread(&mut runtime);
+    let send_disabled = |runtime: &Runtime<State>| {
+        let json = runtime.accessibility_json();
+        a11y_node(&json, "send")
+            .map(|node| a11y_states(node).contains(&"disabled"))
+            .unwrap_or(false)
+    };
+    assert!(send_disabled(&runtime), "an empty composer's Send is aria-disabled");
+    let before = element(&runtime, "send").rect;
+
+    runtime.update(|state, _| state.draft = rune::TextEdit::new("ship it"));
+    settle(&mut runtime);
+    assert!(!send_disabled(&runtime), "typed text enables Send");
+    assert_eq!(element(&runtime, "send").fill, theme::accent());
+    assert_eq!(
+        element(&runtime, "send-label").text_color,
+        Some(theme::on_accent()),
+        "the enabled Send label is white on accent"
+    );
+    assert_eq!(element(&runtime, "send").rect, before, "enabling Send does not move it");
+
+    runtime.update(|state, _| {
+        state.engine = monkey::engine::EngineConfig::from_config(&serde_json::json!({
+            "kind": "omp",
+            "label": "omp",
+            "status": "ok",
+            "capabilities": { "mid_turn_steering": false }
+        }));
+        state.draft = rune::TextEdit::new("keep going");
+        if let Some(thread) = state
+            .snapshot
+            .captains
+            .iter_mut()
+            .flat_map(|captain| captain.threads.iter_mut())
+            .find(|thread| thread.id == "t1")
+        {
+            thread.live.state = TurnState::Working;
+        }
+    });
+    settle(&mut runtime);
+    assert!(runtime.state.shown_thread().is_some_and(|thread| thread.live.state == TurnState::Working));
+    assert!(send_disabled(&runtime), "a non-steering turn disables Send even with text");
+    assert_ne!(element(&runtime, "send").fill, theme::accent());
+    assert!(element(&runtime, "composer-no-steer").rect[3] > 0.0);
+    click(&mut runtime, "send");
+    std::thread::sleep(Duration::from_millis(60));
+    runtime.frame(0.0);
+    assert!(
+        fake.sent_messages.lock().unwrap().is_empty(),
+        "a disabled Send never submits, even when clicked"
+    );
+}
+
+#[test]
 fn a_refused_send_keeps_its_text_chips_and_reply_target_and_shows_the_daemons_error() {
     let fake = Arc::new(Fake::filled());
     let mut runtime = runtime_with(Arc::clone(&fake));

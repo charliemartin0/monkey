@@ -6611,39 +6611,173 @@ pub fn bullet(key: String, line: &str) -> El {
         .wrap()
 }
 
-/// The composer's own quiet line, under the field and inside the column: how much of the
-/// session's window has been used, and how many of the person's messages wait for the
-/// captain's next turn. There is no header to hang these on, so they belong to the
-/// composer — the one place a person already glances before they act. Muted and one line;
-/// the number is the alarm, never a colour.
-fn live_meta(s: &State) -> Option<El> {
-    let shown = s.shown_thread()?;
-    let mut words = Vec::new();
-    if let Some(percent) = shown.live.context_percent {
-        words.push(format!("Context {percent}%"));
+/// The composer's quiet metadata row, below the box: only what the wire and config actually
+/// carry — the bot, its project, the selected engine and model, and the session's context and
+/// queue readings. Absent fields are omitted, and when nothing is real the row is not drawn.
+fn composer_metadata(s: &State) -> Option<El> {
+    let target = s.composer_target();
+    let bot = target
+        .as_ref()
+        .map(|target| target.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            s.shown_bot()
+                .map(|bot| bot.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        })
+        .or_else(|| s.conversation_title());
+    let project = target
+        .as_ref()
+        .and_then(|target| target.project.clone())
+        .or_else(|| s.shown_bot().and_then(|bot| bot.project.clone()))
+        .filter(|project| !project.is_empty())
+        .map(|project| s.project_name(&project));
+    let engine = s
+        .engine
+        .label
+        .clone()
+        .filter(|label| !label.trim().is_empty())
+        .or_else(|| s.engine.kind.clone().filter(|kind| !kind.trim().is_empty()));
+    let model = s
+        .engine
+        .model
+        .clone()
+        .filter(|model| !model.trim().is_empty());
+    let mut live_words = Vec::new();
+    if let Some(shown) = s.shown_thread() {
+        if let Some(percent) = shown.live.context_percent {
+            live_words.push(format!("Context {percent}%"));
+        }
+        if shown.live.queued > 0 {
+            live_words.push(format!("{} queued", shown.live.queued));
+        }
     }
-    if shown.live.queued > 0 {
-        words.push(format!("{} queued", shown.live.queued));
+    let live = live_words.join(" · ");
+
+    let mut left: Vec<(&'static str, String)> = Vec::new();
+    if let Some(bot) = bot {
+        left.push(("bot", bot));
     }
-    if words.is_empty() {
+    if let Some(project) = project {
+        left.push(("project", project));
+    }
+    if let Some(engine) = engine {
+        left.push(("engine", engine));
+    }
+    if left.is_empty() && model.is_none() && live.is_empty() {
         return None;
     }
+
+    let mut children: Vec<El> = Vec::new();
+    for (index, (kind, value)) in left.iter().enumerate() {
+        if index > 0 {
+            children.push(
+                text("·")
+                    .key(format!("composer-meta-sep-{index}"))
+                    .font(theme::SMALL)
+                    .color(theme::muted_3())
+                    .shrink(),
+            );
+        }
+        match *kind {
+            "bot" => children.push(
+                text(value.clone())
+                    .key("composer-meta-bot")
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink()
+                    .max_w(140.0)
+                    .truncate(),
+            ),
+            "project" => children.push(
+                row()
+                    .key("composer-meta-project")
+                    .h(18.0)
+                    .shrink()
+                    .center_y()
+                    .px(6.0)
+                    .radius(theme::RADIUS_SM)
+                    .fill(theme::raised())
+                    .border(1.0, theme::line())
+                    .child(
+                        text(value.clone())
+                            .key("composer-meta-project-label")
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .max_w(110.0)
+                            .truncate(),
+                    ),
+            ),
+            _ => children.push(
+                text(value.clone())
+                    .key("composer-meta-engine")
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink()
+                    .max_w(100.0)
+                    .truncate(),
+            ),
+        }
+    }
+    let has_model = model.is_some();
+    if let Some(model) = model {
+        if !left.is_empty() {
+            children.push(
+                text("·")
+                    .key("composer-meta-sep-model")
+                    .font(theme::SMALL)
+                    .color(theme::muted_3())
+                    .shrink(),
+            );
+        }
+        children.push(
+            text(model)
+                .key("composer-meta-model")
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    } else if !left.is_empty() && !live.is_empty() {
+        children.push(el().grow(1.0).min_w(0.0));
+    }
+    if !live.is_empty() {
+        if !left.is_empty() || has_model {
+            children.push(
+                text("·")
+                    .key("composer-meta-sep-live")
+                    .font(theme::SMALL)
+                    .color(theme::muted_3())
+                    .shrink(),
+            );
+        }
+        children.push(
+            text(live)
+                .key("composer-meta")
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        );
+    }
     Some(
-        text(words.join(" · "))
-            .key("composer-meta")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w(theme::MEASURE)
+        row()
+            .key("composer-metadata")
+            .w_full()
             .pl(14.0)
-            .wrap(),
+            .pr(14.0)
+            .gap(6.0)
+            .center_y()
+            .children(children),
     )
 }
 
-/// The composer's quiet suggestion list: the two slash verbs while the command word is
-/// typed, or the bots the `@` fragment matches. No card and no entry motion — the list sits
-/// directly above the field it belongs to, the keyboard's highlighted row carries the
-/// palette's selection fill and accent mark, and picking one either completes the command or
-/// opens that bot's conversation with the mention in the draft.
+/// The composer's quiet suggestion popover: the two slash verbs while the command word is
+/// typed, or the bots the `@` fragment matches. It floats above the box on the popover step
+/// with the card radius, border and overlay shadow and no entry motion; the keyboard's
+/// highlighted row carries the selection fill and accent mark, descriptions sit in muted_2,
+/// and picking one either completes the command or opens that bot's conversation with the
+/// mention in the draft.
 fn composer_suggestions(s: &State) -> Option<El> {
     let rows = s.suggestion_rows();
     if rows.is_empty() {
@@ -6651,10 +6785,13 @@ fn composer_suggestions(s: &State) -> Option<El> {
     }
     let total = rows.len();
     let selected = s.highlighted_suggestion().unwrap_or(0);
+    const PAD: f32 = 4.0;
     let content_h = total as f32 * SUGGESTION_ROW_H
-        + total.saturating_sub(1) as f32 * SUGGESTION_GAP;
+        + total.saturating_sub(1) as f32 * SUGGESTION_GAP
+        + PAD * 2.0;
     let visible_h = SUGGESTION_VISIBLE_ROWS as f32 * SUGGESTION_ROW_H
-        + (SUGGESTION_VISIBLE_ROWS - 1) as f32 * SUGGESTION_GAP;
+        + (SUGGESTION_VISIBLE_ROWS - 1) as f32 * SUGGESTION_GAP
+        + PAD * 2.0;
     let split = rows
         .iter()
         .position(|row| matches!(row, ComposerSuggestion::Mention { .. }))
@@ -6675,12 +6812,19 @@ fn composer_suggestions(s: &State) -> Option<El> {
         }
         inner = inner.child(group);
     }
+    let [ring, drop] = theme::overlay_shadow();
     Some(
         col()
             .key("composer-suggestions")
             .w(theme::MEASURE)
             .h(content_h.min(visible_h))
+            .padding(PAD)
             .gap(SUGGESTION_GAP)
+            .radius(theme::RADIUS_CARD)
+            .fill(theme::popover())
+            .border(1.0, theme::border())
+            .box_shadow(ring)
+            .box_shadow(drop)
             .role("listbox")
             .label("Suggestions")
             .scroll(ScrollSpec { stick_bottom: false })
@@ -6757,13 +6901,14 @@ fn composer_suggestion_row(
                     text(hint.to_string())
                         .key(format!("{key}-hint"))
                         .font(theme::SMALL)
-                        .color(theme::muted())
+                        .color(theme::muted_2())
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
+                        .truncate()
+                        .align(Align::End),
                 );
         }
-        ComposerSuggestion::Mention { id, name } => {
+        ComposerSuggestion::Mention { id, name, detail } => {
             let id_for_press = id.clone();
             let name_for_press = name.clone();
             let id_for_key = id.clone();
@@ -6790,10 +6935,22 @@ fn composer_suggestion_row(
                         .key(format!("{key}-name"))
                         .font(theme::LABEL)
                         .color(theme::text())
-                        .grow(1.0)
-                        .min_w(0.0)
+                        .shrink()
+                        .max_w(300.0)
                         .truncate(),
                 );
+            if let Some(detail) = detail {
+                item = item.child(
+                    text(detail.clone())
+                        .key(format!("{key}-detail"))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .align(Align::End),
+                );
+            }
         }
     }
     item
@@ -7096,9 +7253,10 @@ fn composer_attach_field(s: &State) -> Option<El> {
     )
 }
 
-/// The composer: a field on the raised step, the width of the reading column and centred on
-/// it, with the send control inside its right edge. No border, no box — it belongs to the
-/// column, and under it runs the one meta line the engine's own state earns.
+/// The composer: a raised box on the reading column, with the draft on its first row and the
+/// Attach and Send controls sharing the row below it. It rests on the white .09 hairline and
+/// lights the accent focus-within ring while the draft holds focus; under the box runs the
+/// muted metadata row the wire and config actually fill.
 fn composer(s: &State) -> El {
     let addressed = s.shown_bot()
         .map(|bot| bot.name.trim().to_string())
@@ -7108,7 +7266,7 @@ fn composer(s: &State) -> El {
     let mut field = text_input(&s.draft, theme::BODY)
         .key("draft")
         .label_static("Message the captain")
-        .placeholder(format!("Message {addressed}"), theme::muted())
+        .placeholder(format!("Message {addressed}"), theme::muted_2())
         .color(theme::text())
         .single_line()
         .grow(1.0)
@@ -7131,6 +7289,7 @@ fn composer(s: &State) -> El {
             .expanded(true)
             .active_descendant(key);
     }
+    field = field.w_full().grid_place(0, 2, 0, 1).no_focus_ring();
 
     let working = !s.daemon_offline
         && s.shown_thread()
@@ -7139,7 +7298,7 @@ fn composer(s: &State) -> El {
     let ready = s.has_composer_content() && can_steer && !s.send_busy();
     let attach = row()
         .key("composer-attach")
-        .h(26.0)
+        .h(28.0)
         .shrink()
         .px(8.0)
         .center_y()
@@ -7151,8 +7310,8 @@ fn composer(s: &State) -> El {
         .controls("composer-attach-field")
         .focusable(true)
         .tab_always(true)
-        .hover_fill(theme::hover())
-        .focus_fill(theme::hover())
+        .hover_fill(theme::popover())
+        .focus_fill(theme::popover())
         .focus_ring(1.0, 2.0, theme::accent())
         .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
             let opening = !s.attach_open;
@@ -7184,34 +7343,66 @@ fn composer(s: &State) -> El {
                 .key("composer-attach-label")
                 .font(theme::SMALL)
                 .color(theme::muted()),
-        );
+        )
+        .grid_place(0, 1, 1, 1);
     let send = row()
         .key("send")
-        .h(26.0)
-        .shrink()
+        .h(28.0)
+        .w_full()
+        .justify_center()
         .px(12.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .fill(if ready { theme::accent() } else { theme::clear() })
         .motion(theme::SPRING_FAST)
-        .on_press(|s: &mut State| s.submit())
+        .role("button")
+        .label("Send")
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .aria_disabled(!ready)
+        .on_press(move |s: &mut State| {
+            if ready {
+                s.submit();
+            }
+        })
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if !ready {
+                return false;
+            }
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.submit();
+                true
+            } else {
+                false
+            }
+        })
         .child(
             text("Send")
                 .key("send-label")
-                .font(theme::SMALL)
-                .color(if ready { theme::on_accent() } else { theme::muted() }),
-        );
+                .font(theme::LABEL)
+                .color(if ready { theme::on_accent() } else { theme::muted() })
+                .shrink(),
+        )
+        .grid_place(1, 1, 1, 1);
 
     let wide = matches!(s.page, Page::Home | Page::Triage);
     let field_row = row()
         .key("composer-field")
-        .gap(8.0)
-        .center_y()
-        .pl(6.0)
-        .pr(6.0)
-        .py(7.0)
-        .radius(theme::RADIUS_FIELD)
+        .w_full()
+        .grid_columns(&[rune::GridTrack::new(0.0, 1.0), rune::GridTrack::fixed(64.0)])
+        .gap(4.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(8.0)
+        .radius(theme::RADIUS_COMPOSER)
         .fill(theme::raised())
+        .border(1.0, if s.draft.focused { theme::border() } else { theme::line() })
+        .focus_within_ring(1.5, 0.0, theme::accent())
+        .focus_within_ring_except("composer-attach")
+        .focus_within_ring_except("send")
         .child(attach)
         .child(field)
         .child(send);
@@ -7227,7 +7418,7 @@ fn composer(s: &State) -> El {
         .children(composer_pending_chips(s))
         .children(composer_attach_field(s))
         .child(field_row)
-        .children(live_meta(s));
+        .children(composer_metadata(s));
     let mut content = content;
     if working && !s.can_steer_mid_turn() {
         content = content.child(
@@ -8986,6 +9177,7 @@ fn palette(s: &State) -> El {
             .expanded(true)
             .active_descendant(key);
     }
+    let [ring, drop] = theme::overlay_shadow();
     let mut card = col()
         .key("palette")
         .w(520.0)
@@ -8996,6 +9188,8 @@ fn palette(s: &State) -> El {
         .radius(theme::RADIUS_CARD)
         .fill(theme::popover())
         .border(1.0, theme::border())
+        .box_shadow(ring)
+        .box_shadow(drop)
         .child(query);
 
     if items.is_empty() {
@@ -9071,10 +9265,20 @@ fn palette(s: &State) -> El {
                         .truncate(),
                 )
                 .child(
+                    text(command.description())
+                        .key(format!("palette-item-{index}-description"))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .shrink()
+                        .max_w(250.0)
+                        .truncate(),
+                )
+                .child(
                     text(if selected { "Enter" } else { "" })
                         .key(format!("palette-item-{index}-hint"))
                         .font(theme::SMALL)
-                        .color(theme::muted()),
+                        .color(theme::muted())
+                        .shrink(),
                 ),
             );
         }
