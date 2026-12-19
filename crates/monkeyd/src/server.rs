@@ -58,6 +58,7 @@ pub fn bind(socket: &Path) -> Result<UnixListener, ServerError> {
 
 /// Serves until the process is stopped.
 pub fn serve(state_root: &Path) -> Result<(), ServerError> {
+    crate::activity::mark_started();
     let store = Arc::new(FsStore::open(state_root)?);
     let socket = store.socket_path();
     let listener = bind(&socket)?;
