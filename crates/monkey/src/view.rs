@@ -12,17 +12,17 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{
-    Align, AutoComplete, Cx, El, GrowthSpec, HasPopup, LineCap, LoopSpec, ScrollSpec, Shape,
+    Align, AutoComplete, Cx, El, GrowthSpec, HasPopup, LineCap, LoopSpec, ScrollSpec, Shape, Side, Transition,
     canvas_with, col, el, row, text, text_input,
 };
 
 use crate::state::short_issue_id;
 use crate::state::{
     AskView, CaptainView, ComposerSuggestion, ComposePicker, CompletedIssue, EntryView,
-    HomePullStatus, IssueCompose, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
-    IssueView, Page, PaletteAction, PartView, PrIssueRef, PullCheckView, PullCommentKind,
-    PullCommentView, PullOverviewView, PullPane, PullVerdict, State, StateGlyph, Status,
-    ThreadView, TurnState, UpdateNotice,
+    HomePullStatus, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
+    IssueView, Page, PaletteAction, PartView, PrIssueRef, PropertyKind,
+    PropertyTarget, PullCheckView, PullCommentKind, PullCommentView, PullOverviewView, PullPane,
+    PullVerdict, State, StateGlyph, Status, ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -133,6 +133,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         screen = screen.child(project_modal(s));
     } else if s.palette.is_some() {
         screen = screen.child(palette(s));
+    } else if s.issue_compose.is_some() {
+        screen = screen.child(issue_modal(s));
+    } else if let Some(popover) = property_popover_layer(s) {
+        screen = screen.child(popover);
     }
     screen
 }
@@ -531,10 +535,6 @@ fn issue_row(s: &State, issue: &IssueView) -> El {
         );
     }
     item
-}
-
-fn el_w(width: f32) -> El {
-    rune::el().w(width).h(10.0).shrink()
 }
 
 /// The caret beside a captain: closed points right, open points down. Its drawn glyph is 10pt,
@@ -1036,13 +1036,26 @@ fn title_bar(s: &State) -> El {
             if s.issues_open { "Close issues sidebar" } else { "Open issues sidebar" },
             s.issues_open,
             "issues-pane",
-            |s: &mut State| s.issues_open = !s.issues_open,
+            |s: &mut State| {
+                s.issues_open = !s.issues_open;
+                if !s.issues_open {
+                    s.issues_full = false;
+                }
+            },
         ));
     }
     bar
 }
 
 fn page_with_sidebar(s: &State) -> El {
+    if s.issues_full && s.has_issue_surface() && matches!(s.page, Page::Home | Page::Thread) {
+        return row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .child(issues_surface(s, true));
+    }
     let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
     if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.has_issue_surface() {
@@ -1055,40 +1068,28 @@ fn page_with_sidebar(s: &State) -> El {
 }
 
 fn issues_pane(s: &State) -> El {
+    issues_surface(s, false)
+}
+
+/// The same issues surface in the side pane and opened full-width beside the rail: the
+/// tab strip, the project scope, the chip row and the one list/detail component. The full
+/// view keeps every key and every piece of state; only its frame and the expand affordance
+/// differ, so the list is never forked.
+fn issues_surface(s: &State, full: bool) -> El {
     let active_pull = s.active_pull.as_deref();
     let selected = s.selected_issue.as_deref().and_then(|key| s.issue_by_key(key));
     let open = s.last_issue.as_deref().and_then(|key| s.issue_by_key(key));
     let mut tabs = row().key("issues-tabs").w_full().h(44.0).shrink()
-        .px(12.0).gap(6.0).center_y()
+        .px(if full { 16.0 } else { 12.0 }).gap(6.0).center_y()
         .role("tablist").label("Issues and pull requests")
         .border_sides([0.0, 0.0, 0.0, 0.5], theme::line())
         .child(issue_tab(
             "issues-list-tab",
             "Issues",
             "Issues".to_string(),
-            active_pull.is_none() && selected.is_none() && s.issue_compose.is_none(),
+            active_pull.is_none() && selected.is_none(),
             |s: &mut State| s.show_issue_list(),
         ));
-    if s.issue_compose.is_some() {
-        tabs = tabs.child(
-            row()
-                .key("issues-compose-tab")
-                .shrink()
-                .px(10.0)
-                .py(6.0)
-                .radius(theme::RADIUS_CONTROL)
-                .role("tab")
-                .label("File issue")
-                .checked(true)
-                .fill(theme::raised())
-                .child(
-                    text("File issue")
-                        .font(theme::LABEL)
-                        .color(theme::text())
-                        .shrink(),
-                ),
-        );
-    }
     if let Some(issue) = open {
         let id = issue.qualified();
         tabs = tabs.child(issue_tab(
@@ -1126,116 +1127,164 @@ fn issues_pane(s: &State) -> El {
             .font(theme::SMALL).color(theme::muted()).max_w(140.0)
             .min_w(0.0).shrink().truncate());
     }
-    let body = if let Some(compose) = &s.issue_compose {
-        issue_compose_view(s, compose)
-    } else if let Some(pane) = s.shown_pull() {
+    let expand_label = if full { "Return issues to sidebar" } else { "Open issues full page" };
+    tabs = tabs.child(
+        row()
+            .key("issues-expand")
+            .shrink()
+            .size(26.0, 26.0)
+            .justify_center()
+            .center_y()
+            .radius(theme::RADIUS_CONTROL)
+            .role("button")
+            .label(expand_label)
+            .help(expand_label)
+            .expanded(full)
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(theme::hover())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.toggle_issues_full())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.toggle_issues_full();
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(issues_expand_glyph(full)),
+    );
+    let body = if let Some(pane) = s.shown_pull() {
         pull_detail(s, pane)
     } else if let Some(issue) = selected {
         issue_detail(s, issue)
     } else {
         issue_list(s)
     };
-    col().key("issues-pane").w_frac(0.42).min_w(300.0).max_w(758.0)
-        .h_full().shrink().min_h(0.0).fill(theme::ground())
-        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
-        .child(tabs)
-        .child(body)
+    let surface = col()
+        .key(if full { "issues-full" } else { "issues-pane" })
+        .h_full()
+        .shrink()
+        .min_h(0.0)
+        .fill(if full { theme::panel() } else { theme::ground() });
+    if full {
+        surface
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(tabs)
+            .child(
+                row()
+                    .key("issues-full-heading")
+                    .w_full()
+                    .px(16.0)
+                    .pt(14.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        text("Issues")
+                            .key("issues-full-title")
+                            .font(theme::HEADING)
+                            .color(theme::text())
+                            .shrink(),
+                    )
+                    .child(
+                        text(format!("{} issues", s.filtered_issues().len()))
+                            .key("issues-full-scope")
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink(),
+                    ),
+            )
+            .child(body)
+    } else {
+        surface
+            .w_frac(0.42)
+            .min_w(300.0)
+            .max_w(758.0)
+            .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+            .child(tabs)
+            .child(body)
+    }
 }
 
-/// The issue compose in the pane: a title and description prefilled from the conversation,
-/// plus one quiet disclosure for the optional priority, labels, assignee, pull request,
-/// dispatch and thread. Title and description stay the fast path; only what the person set
-/// is sent, and a refusal keeps the whole form and every typed value.
-fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
+fn issues_expand_glyph(full: bool) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let ink = theme::muted();
+        let mut shape = Shape::new()
+            .stroke(
+                vec![
+                    [width * 0.16, height * 0.16],
+                    [width * 0.84, height * 0.16],
+                    [width * 0.84, height * 0.84],
+                    [width * 0.16, height * 0.84],
+                ],
+                1.1,
+                ink,
+            );
+        if full {
+            shape = shape
+                .stroke(vec![[x + 3.4, y + 3.4], [x + 0.4, y + 0.4]], 1.2, ink)
+                .stroke(vec![[x + 0.4, y + 2.6], [x + 0.4, y + 0.4], [x + 2.6, y + 0.4]], 1.2, ink)
+                .stroke(vec![[x - 3.4, y - 3.4], [x - 0.4, y - 0.4]], 1.2, ink)
+                .stroke(vec![[x - 0.4, y - 2.6], [x - 0.4, y - 0.4], [x - 2.6, y - 0.4]], 1.2, ink);
+        } else {
+            shape = shape
+                .stroke(vec![[x - 0.4, y - 0.4], [x + 3.8, y + 3.8]], 1.2, ink)
+                .stroke(vec![[x + 3.8, y + 1.2], [x + 3.8, y + 3.8], [x + 1.2, y + 3.8]], 1.2, ink)
+                .stroke(vec![[x + 0.4, y + 0.4], [x - 3.8, y - 3.8]], 1.2, ink)
+                .stroke(vec![[x - 3.8, y - 1.2], [x - 3.8, y - 3.8], [x - 1.2, y - 3.8]], 1.2, ink);
+        }
+        shape
+    })
+    .key("issues-expand-glyph")
+    .w(14.0)
+    .h(14.0)
+    .shrink()
+}
+
+/// The new-issue modal: a dimmed backdrop and one centred card, opened from the composer or
+/// palette. The title and description stay the fast path, the four wire-backed property chips
+/// reuse the detail's editors, and only what the person set is sent. A refusal keeps the whole
+/// form and every typed value; Escape closes at once when nothing would be lost, otherwise the
+/// first press only arms close and a second press (or Cancel) closes.
+fn issue_modal(s: &State) -> El {
+    let Some(compose) = &s.issue_compose else {
+        return el().key("issue-modal-missing");
+    };
     let project_name = s.project_name(&compose.project);
-    let mut form = col()
-        .key("issue-compose")
-        .w_full()
-        .px(14.0)
-        .pt(20.0)
-        .pb(24.0)
-        .gap(12.0)
-        .child(
-            col()
-                .key("issue-compose-heading-group")
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text("File issue")
-                        .key("issue-compose-heading")
-                        .font(theme::HEADING)
-                        .color(theme::text())
-                        .w_full(),
-                )
-                .child(
-                    text(format!("in {project_name}"))
-                        .key("issue-compose-project")
-                        .font(theme::SMALL)
-                        .color(theme::muted())
-                        .w_full(),
-                ),
-        )
-        .child(
-            col()
-                .key("issue-compose-title-group")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text("Title")
-                        .key("issue-compose-title-caption")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                )
-                .child(
-                    text_input(&compose.title, theme::BODY)
-                        .key("issue-compose-title")
-                        .label_static("Issue title")
-                        .single_line()
-                        .w_full()
-                        .h(36.0)
-                        .color(theme::text())
-                        .placeholder("What needs doing", theme::muted())
-                        .border_sides(
-                            [0.0, 0.0, 1.0, 0.0],
-                            if compose.title.focused {
-                                theme::accent()
-                            } else {
-                                theme::border_strong()
-                            },
-                        )
-                        .on_edit_opt(|s: &mut State| s.issue_compose_title_mut()),
-                ),
-        )
-        .child(
-            col()
-                .key("issue-compose-body-group")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text("Description")
-                        .key("issue-compose-body-caption")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                )
-                .child(
-                    text_input(&compose.body, theme::BODY)
-                        .key("issue-compose-body")
-                        .label_static("Description")
-                        .w_full()
-                        .min_h(96.0)
-                        .color(theme::text())
-                        .placeholder("Add context", theme::muted())
-                        .border_sides(
-                            [0.0, 0.0, 1.0, 0.0],
-                            if compose.body.focused {
-                                theme::accent()
-                            } else {
-                                theme::border_strong()
-                            },
-                        )
-                        .on_edit_opt(|s: &mut State| s.issue_compose_body_mut()),
-                ),
-        );
+    let target = PropertyTarget::Compose;
+    let close = row()
+        .key("issue-modal-close")
+        .shrink()
+        .size(26.0, 26.0)
+        .justify_center()
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label("Close new issue")
+        .help("Close new issue")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.cancel_issue_compose())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.cancel_issue_compose();
+                true
+            } else {
+                false
+            }
+        })
+        .child(text("×").font(theme::LABEL).color(theme::muted()).shrink());
     let optional = compose.optional_count();
     let toggle_label = if compose.details_open {
         "Fewer fields".to_string()
@@ -1244,56 +1293,100 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
     } else {
         "More fields".to_string()
     };
-    form = form.child(compose_toggle(
-        "issue-compose-details-toggle",
-        &toggle_label,
-        compose.details_open,
-        |s: &mut State| s.toggle_issue_compose_details(),
-    ));
+    let mut form = col().key("issue-compose").w_full().gap(12.0)
+        .child(
+            row()
+                .key("issue-compose-breadcrumb-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("{project_name} › New issue"))
+                        .key("issue-compose-breadcrumb")
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(close),
+        )
+        .child(
+            text_input(&compose.title, theme::TITLE)
+                .key("issue-compose-title")
+                .label_static("Issue title")
+                .single_line()
+                .autofocus()
+                .w_full()
+                .h(44.0)
+                .px(0.0)
+                .color(theme::text())
+                .placeholder("Issue title", theme::muted())
+                .border_sides(
+                    [0.0, 0.0, 1.0, 0.0],
+                    if compose.title.focused {
+                        theme::accent()
+                    } else {
+                        theme::border_strong()
+                    },
+                )
+                .focus_border(theme::accent())
+                .on_edit_opt(|s: &mut State| s.issue_compose_title_mut())
+                .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                    s.disarm_issue_compose_escape();
+                    tx.instant();
+                })
+                .on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Escape) {
+                        s.escape_issue_compose();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        )
+        .child(
+            text_input(&compose.body, theme::BODY)
+                .key("issue-compose-body")
+                .label_static("Description")
+                .w_full()
+                .min_h(96.0)
+                .px(0.0)
+                .py(6.0)
+                .color(theme::text())
+                .placeholder("Add description", theme::muted())
+                .border_sides(
+                    [0.0, 0.0, 1.0, 0.0],
+                    if compose.body.focused {
+                        theme::accent()
+                    } else {
+                        theme::border_strong()
+                    },
+                )
+                .focus_border(theme::accent())
+                .on_edit_opt(|s: &mut State| s.issue_compose_body_mut())
+                .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                    s.disarm_issue_compose_escape();
+                    tx.instant();
+                })
+                .on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Escape) {
+                        s.escape_issue_compose();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        )
+        .child(issue_property_bar(s, &target, "issue-compose-chip"))
+        .child(compose_toggle(
+            "issue-compose-details-toggle",
+            &toggle_label,
+            compose.details_open,
+            |s: &mut State| s.toggle_issue_compose_details(),
+        ));
     if compose.details_open {
         let mut details = col().key("issue-compose-details").w_full().gap(12.0);
-        let mut priority_row = row()
-            .key("issue-compose-priority")
-            .w_full()
-            .gap(2.0)
-            .center_y();
-        priority_row = priority_row.child(compose_option_fit(
-            "issue-compose-priority-none",
-            "None",
-            compose.priority.is_none(),
-            "Priority: none".to_string(),
-            |s: &mut State| s.set_issue_compose_priority(None),
-        ));
-        for priority in IssuePriority::ALL {
-            priority_row = priority_row.child(compose_option_fit(
-                &format!("issue-compose-priority-{}", priority.as_str()),
-                priority.label(),
-                compose.priority == Some(priority),
-                format!("Priority: {}", priority.label()),
-                move |s: &mut State| s.set_issue_compose_priority(Some(priority)),
-            ));
-        }
-        details = details.child(
-            col()
-                .key("issue-compose-priority-group")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text("Priority")
-                        .key("issue-compose-priority-caption")
-                        .font(theme::SMALL)
-                        .color(theme::muted()),
-                )
-                .child(priority_row),
-        );
-        details = details.child(compose_text_field(
-            "issue-compose-labels",
-            "Labels",
-            "Comma separated, e.g. bug, ui",
-            &compose.labels,
-            true,
-            State::issue_compose_labels_mut,
-        ));
         details = details.child(compose_text_field(
             "issue-compose-pr-url",
             "Pull request URL",
@@ -1302,49 +1395,6 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
             true,
             State::issue_compose_pull_request_mut,
         ));
-
-        let assignees = s.issue_compose_assignees(&compose.project);
-        if !assignees.is_empty() {
-            let current = compose
-                .assignee
-                .as_deref()
-                .and_then(|id| assignees.iter().find(|(known, _)| known == id))
-                .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| "Unassigned".to_string());
-            let open = compose.picker == Some(ComposePicker::Assignee);
-            let mut group = col().key("issue-compose-assignee-group").w_full().gap(4.0)
-                .child(text("Assignee").key("issue-compose-assignee-caption").font(theme::SMALL).color(theme::muted()))
-                .child(compose_picker_toggle(
-                    "issue-compose-assignee-toggle",
-                    &format!("Assignee: {current}"),
-                    open,
-                    |s: &mut State| s.toggle_issue_compose_picker(ComposePicker::Assignee),
-                ));
-            if open {
-                let mut options = col().key("issue-compose-assignee-options").w_full().gap(2.0)
-                    .px(6.0).py(4.0).radius(theme::RADIUS_CONTROL).fill(theme::panel());
-                options = options.child(compose_option(
-                    "issue-compose-assignee-none",
-                    "Unassigned",
-                    compose.assignee.is_none(),
-                    "Assignee: unassigned".to_string(),
-                    |s: &mut State| s.set_issue_compose_assignee(None),
-                ));
-                for (id, name) in assignees {
-                    let press_id = id.clone();
-                    options = options.child(compose_option(
-                        &format!("issue-compose-assignee-{id}"),
-                        &name,
-                        compose.assignee.as_deref() == Some(id.as_str()),
-                        format!("Assignee: {name}"),
-                        move |s: &mut State| s.set_issue_compose_assignee(Some(press_id.clone())),
-                    ));
-                }
-                group = group.child(options);
-            }
-            details = details.child(group);
-        }
-
         let dispatches = s.issue_compose_dispatches(&compose.project);
         if !dispatches.is_empty() {
             let current = compose
@@ -1386,7 +1436,6 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
             }
             details = details.child(group);
         }
-
         let threads = s.issue_compose_threads(&compose.project);
         if !threads.is_empty() {
             let current = compose
@@ -1440,26 +1489,135 @@ fn issue_compose_view(s: &State, compose: &IssueCompose) -> El {
                 .wrap(),
         );
     }
-    form = form.child(
-        row()
-            .key("issue-compose-actions")
-            .w_full()
-            .pt(4.0)
-            .gap(8.0)
-            .center_y()
-            .child(quiet_button("issue-compose-submit", "File issue", |s: &mut State| {
-                s.submit_issue_compose();
-            }))
-            .child(quiet_button("issue-compose-cancel", "Cancel", |s: &mut State| {
-                s.cancel_issue_compose();
-            })),
-    );
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(form)
+    let mut actions = row().key("issue-compose-actions").w_full().pt(4.0).gap(10.0).center_y();
+    if compose.escape_armed && compose.has_content() {
+        actions = actions.child(
+            text("Press Esc again to discard")
+                .key("issue-compose-discard-hint")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    actions = actions
+        .child(el().grow(1.0).min_w(0.0))
+        .child(create_more_toggle(compose.create_more))
+        .child(quiet_button("issue-compose-cancel", "Cancel", |s: &mut State| {
+            s.cancel_issue_compose();
+        }))
+        .child(
+            row()
+                .key("issue-compose-submit")
+                .shrink()
+                .px(14.0)
+                .py(8.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(theme::accent())
+                .role("button")
+                .label("Create issue")
+                .focusable(true)
+                .tab_always(true)
+                .focus_fill(theme::accent())
+                .focus_ring(1.0, 2.0, theme::accent())
+                .opacity(if compose.busy { 0.6 } else { 1.0 })
+                .on_press(|s: &mut State| s.submit_issue_compose())
+                .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.submit_issue_compose();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text(if compose.busy { "Filing…" } else { "Create issue" })
+                        .key("issue-compose-submit-label")
+                        .font(theme::LABEL)
+                        .color(theme::on_accent())
+                        .shrink(),
+                ),
+        );
+    form = form.child(actions);
+    let card = col()
+        .key("issue-compose-card")
+        .w(640.0)
+        .shrink()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::popover())
+        .border(1.0, theme::border())
+        .box_shadow(theme::overlay_shadow()[0])
+        .box_shadow(theme::overlay_shadow()[1])
+        .child(form);
+    row()
+        .key("issue-modal-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .justify_center()
+        .center_y()
+        .fill(theme::overlay())
+        .modal(true, |s: &mut State| {
+            s.escape_issue_compose();
+        })
+        .on_escape(|s: &mut State, _: &mut rune::Tx| {
+            s.escape_issue_compose();
+        })
+        .child(card)
+        .children(property_popover_layer(s))
+}
+
+fn create_more_toggle(on: bool) -> El {
+    let mut item = row()
+        .key("issue-compose-create-more")
+        .shrink()
+        .px(6.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("checkbox")
+        .label("Create more")
+        .checked(on)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.toggle_issue_compose_create_more())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_issue_compose_create_more();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            row()
+                .size(14.0, 14.0)
+                .justify_center()
+                .center_y()
+                .radius(theme::RADIUS_SM)
+                .fill(if on { theme::accent() } else { theme::clear() })
+                .border(1.0, if on { theme::accent() } else { theme::border_strong() })
+                .child(if on {
+                    check_mark("issue-compose-create-more-check".to_string(), theme::on_accent())
+                } else {
+                    el().key("issue-compose-create-more-empty").size(8.0, 8.0)
+                }),
+        )
+        .child(
+            text("Create more")
+                .key("issue-compose-create-more-label")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    item = item.transition(Transition::opacity());
+    item
 }
 
 fn compose_toggle<A>(key: &str, label: &str, open: bool, action: A) -> El
@@ -1500,38 +1658,6 @@ where
     let press = action.clone();
     let keys = action;
     row().key(key.to_string()).w_full().shrink().px(8.0).py(4.0)
-        .radius(theme::RADIUS_CONTROL)
-        .role("button").label(label).checked(selected)
-        .fill(if selected { theme::raised() } else { theme::clear() })
-        .focusable(true).tab_always(true).hover_fill(theme::hover())
-        .focus_ring(1.0, 2.0, theme::accent())
-        .on_press(move |s: &mut State| press(s))
-        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-            if matches!(event.key, rune::Key::Enter)
-                || matches!(&event.key, rune::Key::Text(value) if value == " ")
-            {
-                keys(s);
-                true
-            } else {
-                false
-            }
-        })
-        .child(
-            text(shown.to_string())
-                .key(format!("{key}-label"))
-                .font(theme::SMALL)
-                .color(if selected { theme::text() } else { theme::muted() })
-                .shrink(),
-        )
-}
-
-fn compose_option_fit<A>(key: &str, shown: &str, selected: bool, label: String, action: A) -> El
-where
-    A: Fn(&mut State) + Clone + 'static,
-{
-    let press = action.clone();
-    let keys = action;
-    row().key(key.to_string()).shrink().px(7.0).py(4.0)
         .radius(theme::RADIUS_CONTROL)
         .role("button").label(label).checked(selected)
         .fill(if selected { theme::raised() } else { theme::clear() })
@@ -1604,7 +1730,19 @@ fn compose_text_field(
             [0.0, 0.0, 1.0, 0.0],
             if value.focused { theme::accent() } else { theme::border_strong() },
         )
-        .on_edit_opt(edit);
+        .on_edit_opt(edit)
+        .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+            s.disarm_issue_compose_escape();
+            tx.instant();
+        })
+        .on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Escape) {
+                s.escape_issue_compose();
+                true
+            } else {
+                false
+            }
+        });
     if single_line {
         input = input.single_line();
     }
@@ -2643,67 +2781,817 @@ fn toggle_issue_group(s: &mut State, status: Status) {
     }
 }
 
-fn issue_detail(s: &State, issue: &IssueView) -> El {
-    let id = issue.qualified();
-    let keyboard_id = id.clone();
-    let mut body = col().key("issues-detail").w_full().px(14.0).pt(24.0).pb(24.0)
-        .child(text(issue.title.clone()).key("issues-detail-title")
-            .font(theme::TITLE).color(theme::text()).w_full().wrap())
-        .child(text(issue.short_id()).key("issues-detail-id")
-            .font(theme::SMALL).color(theme::muted()).pt(4.0));
-    if !issue.project.trim().is_empty() {
-        body = body.child(text(format!("in {}", s.project_name(&issue.project)))
-            .key("issues-detail-project")
-            .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().truncate());
+fn property_slug(kind: PropertyKind) -> &'static str {
+    match kind {
+        PropertyKind::Status => "status",
+        PropertyKind::Priority => "priority",
+        PropertyKind::Assignee => "assignee",
+        PropertyKind::Labels => "labels",
     }
-    body = body.child(text(format!("Filed by {}", filed_by(s, issue))).key("issues-detail-filed-by")
-            .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap())
-        .child(row().key("issues-detail-status").w_fit().mt(18.0).px(8.0).py(6.0).gap(6.0)
-            .radius(theme::RADIUS_CONTROL).fill(theme::raised())
-            .role("button").label(format!("Change status, {}", issue.status.label()))
-            .expanded(s.status_menu).focusable(true).tab_always(true)
-            .focus_ring(1.0, 2.0, theme::accent())
-            .on_press(|s: &mut State| s.toggle_status_menu())
-            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
-                if matches!(event.key, rune::Key::Enter)
-                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
-                {
-                    s.toggle_status_menu();
-                    true
-                } else { false }
-            })
-            .child(state_glyph(issue.status, "issues-detail-status-glyph".to_string()))
-            .child(text(issue.status.label()).font(theme::LABEL).color(issue.status.style().color))
-            .child(caret(s.status_menu).key("issues-detail-status-caret").w(12.0).h(12.0)));
-    if s.status_menu {
-        let mut menu = col().key("issues-status-menu").w_full().pt(8.0).gap(4.0)
-            .modal(true, |s: &mut State| s.status_menu = false);
-        for status in Status::ALL {
-            let press = id.clone();
-            let keyboard = keyboard_id.clone();
-            menu = menu.child(row().key(format!("issues-status-{}", status.as_str()))
-                .w_full().py(6.0).px(8.0).gap(8.0).center_y()
-                .role("button").label(status.label())
-                .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
-                .on_press(move |s: &mut State| s.set_status(&press, status))
+}
+
+fn property_shortcut(kind: PropertyKind) -> &'static str {
+    match kind {
+        PropertyKind::Status => "S",
+        PropertyKind::Priority => "P",
+        PropertyKind::Assignee => "A",
+        PropertyKind::Labels => "L",
+    }
+}
+
+fn property_prefix(s: &State, target: &PropertyTarget) -> &'static str {
+    match target {
+        PropertyTarget::Compose => "issue-compose-chip",
+        PropertyTarget::Issue(_) => {
+            if matches!(s.page, Page::Issue(_)) {
+                "issue-page"
+            } else {
+                "issues-detail"
+            }
+        }
+    }
+}
+
+fn property_chip_key(s: &State, target: &PropertyTarget, kind: PropertyKind) -> String {
+    format!("{}-{}", property_prefix(s, target), property_slug(kind))
+}
+
+fn property_add_key_for_prefix(prefix: &str) -> String {
+    match prefix {
+        "issue-compose-chip" => "issue-compose-add-property".to_string(),
+        _ => format!("{prefix}-add-property"),
+    }
+}
+
+fn property_add_key(s: &State, target: &PropertyTarget) -> String {
+    property_add_key_for_prefix(property_prefix(s, target))
+}
+
+fn issue_bot_name(s: &State, id: &str) -> String {
+    s.bot(id)
+        .map(|bot| bot.name.clone())
+        .or_else(|| {
+            s.snapshot
+                .captains
+                .iter()
+                .find(|captain| captain.id == id)
+                .map(|captain| captain.name.clone())
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn property_value_text(s: &State, target: &PropertyTarget, kind: PropertyKind) -> String {
+    match kind {
+        PropertyKind::Status => s
+            .target_status(target)
+            .map(|status| status.label().to_string())
+            .unwrap_or_default(),
+        PropertyKind::Priority => s
+            .target_priority(target)
+            .flatten()
+            .map(|priority| priority.label().to_string())
+            .unwrap_or_else(|| "None".to_string()),
+        PropertyKind::Assignee => s
+            .target_assignee(target)
+            .flatten()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| issue_bot_name(s, &id))
+            .unwrap_or_else(|| "Unassigned".to_string()),
+        PropertyKind::Labels => {
+            let labels = s.target_labels(target);
+            match labels.len() {
+                0 => "Labels".to_string(),
+                1 => labels[0].clone(),
+                count => format!("{} +{}", labels[0], count - 1),
+            }
+        }
+    }
+}
+
+fn priority_glyph(key: String, priority: Option<IssuePriority>) -> El {
+    let ink = priority.map(priority_ink).unwrap_or(theme::muted_3());
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        Shape::new().fill(disc(x, y, width.min(height) * 0.42), ink)
+    })
+    .key(key)
+    .w(10.0)
+    .h(10.0)
+    .shrink()
+}
+
+fn tag_glyph(key: String) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let ink = theme::muted();
+        let left = width * 0.14;
+        let right = width * 0.86;
+        let top = height * 0.18;
+        let bottom = height * 0.82;
+        let tip = width * 0.32;
+        Shape::new().stroke(
+            vec![
+                [left, top],
+                [width * 0.60, top],
+                [right, height * 0.5],
+                [width * 0.60, bottom],
+                [left, bottom],
+            ],
+            1.2,
+            ink,
+        )
+        .fill(disc(tip, height * 0.5, 1.2), ink)
+    })
+    .key(key)
+    .w(10.0)
+    .h(10.0)
+    .shrink()
+}
+
+fn issue_property_bar(s: &State, target: &PropertyTarget, prefix: &str) -> El {
+    let mut bar = row()
+        .key(format!("{prefix}-properties"))
+        .w_full()
+        .pt(14.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for kind in PropertyKind::ALL {
+        bar = bar.child(property_chip(s, target, kind, prefix));
+    }
+    let add_open = s
+        .issue_add_property
+        .as_ref()
+        .is_some_and(|menu| &menu.target == target);
+    bar = bar.child(add_property_button(s, target, prefix, add_open));
+    if s.issue_edit_busy && matches!(target, PropertyTarget::Issue(_)) {
+        bar = bar.child(
+            text("Saving…")
+                .key(format!("{prefix}-edit-busy"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    let mut area = col()
+        .key(format!("{prefix}-property-area"))
+        .w_full()
+        .gap(4.0)
+        .child(bar);
+    if matches!(target, PropertyTarget::Issue(_)) && let Some(error) = &s.issue_edit_error {
+        area = area.child(
+            text(error.clone())
+                .key(format!("{prefix}-edit-error"))
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        );
+    }
+    area
+}
+
+fn property_chip(s: &State, target: &PropertyTarget, kind: PropertyKind, prefix: &str) -> El {
+    let key = format!("{prefix}-{}", property_slug(kind));
+    let open = s
+        .issue_popover
+        .as_ref()
+        .is_some_and(|popover| &popover.target == target && popover.kind == kind);
+    let value = property_value_text(s, target, kind);
+    let action_label = match kind {
+        PropertyKind::Status => format!("{}, {}", kind.action(), value),
+        PropertyKind::Priority => format!("{}, {}", kind.action(), value),
+        PropertyKind::Assignee => format!("{}, {}", kind.action(), value),
+        PropertyKind::Labels => format!("{}, {}", kind.action(), value),
+    };
+    let target_press = target.clone();
+    let target_keys = target.clone();
+    let mut chip = row()
+        .key(key.clone())
+        .shrink()
+        .px(8.0)
+        .py(5.0)
+        .gap(5.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if open { theme::raised() } else { theme::clear() })
+        .border(1.0, if open { theme::border_strong() } else { theme::border() })
+        .role("button")
+        .label(action_label)
+        .help(kind.action())
+        .help_keys([property_shortcut(kind)])
+        .has_popup(HasPopup::Listbox)
+        .expanded(open)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::raised())
+        .hover_border(theme::border_strong())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_property_popover(target_press.clone(), kind))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_property_popover(target_keys.clone(), kind);
+                true
+            } else {
+                false
+            }
+        });
+    let text_color;
+    match kind {
+        PropertyKind::Status => {
+            let status = s.target_status(target).unwrap_or(Status::Todo);
+            chip = chip.child(state_glyph(status, format!("{key}-glyph")));
+            text_color = status.style().color;
+        }
+        PropertyKind::Priority => {
+            let priority = s.target_priority(target).flatten();
+            chip = chip.child(priority_glyph(format!("{key}-glyph"), priority));
+            text_color = priority.map(priority_ink).unwrap_or(theme::muted());
+        }
+        PropertyKind::Assignee => {
+            let assigned = s
+                .target_assignee(target)
+                .flatten()
+                .filter(|id| !id.trim().is_empty());
+            if let Some(id) = assigned {
+                chip = chip.child(bot_avatar(s, &id, 14.0).key(format!("{key}-avatar")));
+                text_color = theme::text();
+            } else {
+                text_color = theme::muted();
+            }
+        }
+        PropertyKind::Labels => {
+            chip = chip.child(tag_glyph(format!("{key}-glyph")));
+            let has_labels = !s.target_labels(target).is_empty();
+            text_color = if has_labels { theme::text() } else { theme::muted() };
+        }
+    }
+    chip = chip
+        .child(
+            text(value)
+                .key(format!("{key}-value"))
+                .font(theme::SMALL)
+                .color(text_color)
+                .max_w(190.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(caret(open).key(format!("{key}-caret")).w(12.0).h(12.0));
+    chip
+}
+
+fn add_property_button(s: &State, target: &PropertyTarget, prefix: &str, open: bool) -> El {
+    let key = property_add_key_for_prefix(prefix);
+    let target_press = target.clone();
+    let target_keys = target.clone();
+    let _ = s;
+    row()
+        .key(key)
+        .shrink()
+        .size(26.0, 26.0)
+        .justify_center()
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if open { theme::raised() } else { theme::clear() })
+        .border(1.0, if open { theme::border_strong() } else { theme::border() })
+        .role("button")
+        .label("Add property")
+        .help("Add property")
+        .expanded(open)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::raised())
+        .hover_border(theme::border_strong())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_add_property_menu(target_press.clone()))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_add_property_menu(target_keys.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .child(text("+").font(theme::LABEL).color(theme::muted()).shrink())
+}
+
+fn property_popover_layer(s: &State) -> Option<El> {
+    if let Some(open) = &s.issue_popover {
+        if matches!(open.target, PropertyTarget::Compose) && s.issue_compose.is_none() {
+            return None;
+        }
+        return Some(property_popover(s, &open.target, open.kind));
+    }
+    if let Some(menu) = &s.issue_add_property {
+        if matches!(menu.target, PropertyTarget::Compose) && s.issue_compose.is_none() {
+            return None;
+        }
+        return Some(add_property_menu(s, &menu.target));
+    }
+    None
+}
+
+fn popover_shell(key: &str, label: String, anchor: String, width: f32) -> El {
+    let [ring, drop] = theme::overlay_shadow();
+    col()
+        .key(key.to_string())
+        .w(width)
+        .shrink()
+        .padding(4.0)
+        .gap(2.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::popover())
+        .border(1.0, theme::border())
+        .box_shadow(ring)
+        .box_shadow(drop)
+        .role("listbox")
+        .label(label)
+        .anchored(anchor, Side::Bottom, Align::Start, 6.0)
+        .modal(true, |s: &mut State| s.close_issue_popover())
+        .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Escape) {
+                s.close_issue_popover();
+                true
+            } else {
+                false
+            }
+        })
+        .transition(Transition::offset(0.0, 4.0).combined(Transition::opacity()))
+        .transition_motion(theme::MOTION_FAST, theme::MOTION_FAST)
+}
+
+fn popover_caption(key: String, label: &str) -> El {
+    text(label.to_string())
+        .key(key)
+        .font(theme::CAPTION)
+        .color(theme::muted())
+        .w_full()
+        .px(8.0)
+        .pt(6.0)
+        .pb(2.0)
+}
+
+fn popover_option_row(key: String, label: String, selected: bool) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .shrink()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("option")
+        .label(label)
+        .checked(selected)
+        .fill(if selected { theme::selected() } else { theme::clear() })
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::raised())
+        .focus_ring(1.0, 2.0, theme::accent())
+}
+
+fn property_popover(s: &State, target: &PropertyTarget, kind: PropertyKind) -> El {
+    let prefix = property_prefix(s, target);
+    let anchor = property_chip_key(s, target, kind);
+    let width = match kind {
+        PropertyKind::Status => 236.0,
+        PropertyKind::Priority => 212.0,
+        PropertyKind::Assignee => 280.0,
+        PropertyKind::Labels => 264.0,
+    };
+    let mut menu = popover_shell(
+        "issues-property-popover",
+        format!("{} options", kind.label()),
+        anchor,
+        width,
+    );
+    match kind {
+        PropertyKind::Status => {
+            let current = s.target_status(target).unwrap_or(Status::Todo);
+            for (caption, group) in [
+                ("Open", vec![Status::Todo, Status::InProgress, Status::InReview]),
+                ("Closed", vec![Status::Done, Status::Canceled]),
+            ] {
+                let caption_key = format!("issues-status-group-{}", caption.to_lowercase());
+                menu = menu.child(popover_caption(caption_key, &caption.to_uppercase()));
+                for status in group {
+                    let key = format!("issues-status-{}", status.as_str());
+                    let selected = current == status;
+                    let press_target = target.clone();
+                    let key_target = target.clone();
+                    let row_el = popover_option_row(key.clone(), status.label().to_string(), selected)
+                        .on_press(move |s: &mut State| s.select_issue_status(press_target.clone(), status))
+                        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                            if matches!(event.key, rune::Key::Enter)
+                                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                            {
+                                s.select_issue_status(key_target.clone(), status);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .child(state_glyph(status, format!("{key}-glyph")))
+                        .child(
+                            text(status.label())
+                                .key(format!("{key}-label"))
+                                .font(theme::SMALL)
+                                .color(status.style().color)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        );
+                    let row_el = if selected {
+                        row_el.child(check_mark(format!("{key}-check"), theme::accent()))
+                    } else {
+                        row_el
+                    };
+                    menu = menu.child(row_el);
+                }
+            }
+        }
+        PropertyKind::Priority => {
+            let current = s.target_priority(target).flatten();
+            let option_prefix = match target {
+                PropertyTarget::Compose => "issue-compose-priority",
+                PropertyTarget::Issue(_) => "issues-priority",
+            };
+            let none_key = format!("{option_prefix}-none");
+            let press_target = target.clone();
+            let key_target = target.clone();
+            let row_el = popover_option_row(none_key.clone(), "No priority".to_string(), current.is_none())
+                .on_press(move |s: &mut State| s.select_issue_priority(press_target.clone(), None))
                 .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
                     if matches!(event.key, rune::Key::Enter)
                         || matches!(&event.key, rune::Key::Text(value) if value == " ")
                     {
-                        s.set_status(&keyboard, status);
+                        s.select_issue_priority(key_target.clone(), None);
                         true
-                    } else { false }
+                    } else {
+                        false
+                    }
                 })
-                .child(state_glyph(status, format!("issues-status-{}-glyph", status.as_str())))
-                .child(text(status.label()).font(theme::SMALL).color(status.style().color)));
+                .child(priority_glyph(format!("{none_key}-glyph"), None))
+                .child(
+                    text("No priority")
+                        .key(format!("{none_key}-label"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            menu = menu.child(if current.is_none() {
+                row_el.child(check_mark(format!("{none_key}-check"), theme::accent()))
+            } else {
+                row_el
+            });
+            for priority in IssuePriority::ALL {
+                let key = format!("{option_prefix}-{}", priority.as_str());
+                let selected = current == Some(priority);
+                let press_target = target.clone();
+                let key_target = target.clone();
+                let row_el = popover_option_row(key.clone(), priority.label().to_string(), selected)
+                    .on_press(move |s: &mut State| s.select_issue_priority(press_target.clone(), Some(priority)))
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.select_issue_priority(key_target.clone(), Some(priority));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(priority_glyph(format!("{key}-glyph"), Some(priority)))
+                    .child(
+                        text(priority.label())
+                            .key(format!("{key}-label"))
+                            .font(theme::SMALL)
+                            .color(priority_ink(priority))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    );
+                menu = menu.child(if selected {
+                    row_el.child(check_mark(format!("{key}-check"), theme::accent()))
+                } else {
+                    row_el
+                });
+            }
         }
-        body = body.child(menu);
+        PropertyKind::Assignee => {
+            let current = s
+                .target_assignee(target)
+                .flatten()
+                .filter(|id| !id.trim().is_empty());
+            let option_prefix = match target {
+                PropertyTarget::Compose => "issue-compose-assignee",
+                PropertyTarget::Issue(_) => "issues-assignee",
+            };
+            let none_key = format!("{option_prefix}-none");
+            let press_target = target.clone();
+            let key_target = target.clone();
+            let row_el = popover_option_row(none_key.clone(), "Unassigned".to_string(), current.is_none())
+                .on_press(move |s: &mut State| s.select_issue_assignee(press_target.clone(), None))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.select_issue_assignee(key_target.clone(), None);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    text("Unassigned")
+                        .key(format!("{none_key}-label"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            menu = menu.child(if current.is_none() {
+                row_el.child(check_mark(format!("{none_key}-check"), theme::accent()))
+            } else {
+                row_el
+            });
+            let options = s.property_assignee_options(target);
+            if options.is_empty() {
+                menu = menu.child(
+                    text("No bots are available to assign.")
+                        .key(format!("{option_prefix}-empty"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .wrap(),
+                );
+            } else {
+                menu = menu.child(popover_caption(
+                    format!("{option_prefix}-caption"),
+                    "BOTS",
+                ));
+            }
+            for (id, name) in options {
+                let key = format!("{option_prefix}-{id}");
+                let selected = current.as_deref() == Some(id.as_str());
+                let press_id = id.clone();
+                let press_target = target.clone();
+                let key_id = id.clone();
+                let key_target = target.clone();
+                let row_el = popover_option_row(key.clone(), name.clone(), selected)
+                    .on_press(move |s: &mut State| {
+                        s.select_issue_assignee(press_target.clone(), Some(press_id.clone()))
+                    })
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.select_issue_assignee(key_target.clone(), Some(key_id.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                let row_el = if s.bot(&id).is_some() || s.snapshot.captains.iter().any(|c| c.id == id)
+                {
+                    row_el.child(bot_avatar(s, &id, 18.0).key(format!("{key}-portrait")))
+                } else {
+                    row_el
+                };
+                let row_el = row_el.child(
+                    text(name)
+                        .key(format!("{key}-label"))
+                        .font(theme::SMALL)
+                        .color(theme::text())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+                menu = menu.child(if selected {
+                    row_el.child(check_mark(format!("{key}-check"), theme::accent()))
+                } else {
+                    row_el
+                });
+            }
+        }
+        PropertyKind::Labels => {
+            let input_key = match target {
+                PropertyTarget::Compose => "issue-compose-labels-input".to_string(),
+                PropertyTarget::Issue(_) => "issues-labels-input".to_string(),
+            };
+            let edit_target = target.clone();
+            let submit_target = target.clone();
+            let label_input = s.property_label_input(target).cloned().unwrap_or_default();
+            let mut field = text_input(&label_input, theme::SMALL)
+                .key(input_key.clone())
+                .label_static("Add a label")
+                .single_line()
+                .autofocus()
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(theme::raised())
+                .color(theme::text())
+                .placeholder("Type a name to create a label", theme::muted())
+                .border(1.0, theme::line())
+                .focus_border(theme::accent())
+                .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                    s.disarm_issue_compose_escape();
+                    tx.instant();
+                })
+                .on_edit_opt(move |s: &mut State| s.property_label_input_mut(&edit_target));
+            field = field.on_submit(move |s: &mut State, _: &mut rune::Tx| {
+                s.add_issue_label(submit_target.clone());
+            });
+            menu = menu.child(field);
+            let options = s.property_label_options(target);
+            if options.is_empty() {
+                menu = menu.child(
+                    text("No labels yet.")
+                        .key(format!("{prefix}-labels-empty"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0),
+                );
+            }
+            let current = s.target_labels(target);
+            for (index, label) in options.iter().enumerate() {
+                let key = format!("{prefix}-label-option-{index}");
+                let selected = current.iter().any(|known| known == label);
+                let press_target = target.clone();
+                let press_label = label.clone();
+                let key_target = target.clone();
+                let key_label = label.clone();
+                let row_el = popover_option_row(key.clone(), label.clone(), selected)
+                    .on_press(move |s: &mut State| {
+                        s.toggle_issue_label(press_target.clone(), &press_label)
+                    })
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.toggle_issue_label(key_target.clone(), &key_label);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(tag_glyph(format!("{key}-glyph")))
+                    .child(
+                        text(label.clone())
+                            .key(format!("{key}-label"))
+                            .font(theme::SMALL)
+                            .color(if selected { theme::text() } else { theme::muted() })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    );
+                menu = menu.child(if selected {
+                    row_el.child(check_mark(format!("{key}-check"), theme::accent()))
+                } else {
+                    row_el
+                });
+            }
+            if matches!(target, PropertyTarget::Issue(_))
+                && let Some(error) = &s.issue_edit_error
+            {
+                menu = menu.child(
+                    text(error.clone())
+                        .key(format!("{prefix}-labels-error"))
+                        .font(theme::SMALL)
+                        .color(theme::danger())
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .wrap(),
+                );
+            }
+        }
     }
+    menu
+}
+
+fn add_property_menu(s: &State, target: &PropertyTarget) -> El {
+    let anchor = property_add_key(s, target);
+    let mut menu = popover_shell(
+        "issues-add-property-menu",
+        "Add property".to_string(),
+        anchor,
+        220.0,
+    );
+    for kind in PropertyKind::ALL {
+        let value = property_value_text(s, target, kind);
+        let key = format!("issues-add-property-{}", property_slug(kind));
+        let press_target = target.clone();
+        let key_target = target.clone();
+        menu = menu.child(
+            popover_option_row(key.clone(), format!("{}: {value}", kind.label()), false)
+                .role("button")
+                .on_press(move |s: &mut State| s.open_property_from_add(press_target.clone(), kind))
+                .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                    if matches!(event.key, rune::Key::Enter)
+                        || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                    {
+                        s.open_property_from_add(key_target.clone(), kind);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .gap(0.0)
+                        .child(
+                            text(kind.label())
+                                .key(format!("{key}-label"))
+                                .font(theme::SMALL)
+                                .color(theme::text()),
+                        )
+                        .child(
+                            text(value)
+                                .key(format!("{key}-value"))
+                                .font(theme::SMALL)
+                                .color(theme::muted())
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+    menu
+}
+
+fn issue_detail(s: &State, issue: &IssueView) -> El {
+    let id = issue.qualified();
+    let target = PropertyTarget::Issue(id.clone());
+    let mut body = col()
+        .key(format!("issues-detail-content-{}", issue.id))
+        .w_full()
+        .px(14.0)
+        .pt(24.0)
+        .pb(24.0)
+        .child(
+            text(issue.title.clone())
+                .key("issues-detail-title")
+                .font(theme::TITLE)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(issue.short_id())
+                .key("issues-detail-id")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(4.0),
+        );
+    if !issue.project.trim().is_empty() {
+        body = body.child(
+            text(format!("in {}", s.project_name(&issue.project)))
+                .key("issues-detail-project")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(4.0)
+                .w_full()
+                .truncate(),
+        );
+    }
+    body = body
+        .child(
+            text(format!("Filed by {}", filed_by(s, issue)))
+                .key("issues-detail-filed-by")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(4.0)
+                .w_full()
+                .wrap(),
+        )
+        .child(issue_property_bar(s, &target, "issues-detail"));
     if let Some(error) = &s.issue_detail_error {
-        body = body.child(text(error.clone()).key("issues-detail-refresh-error")
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap().pt(8.0));
+        body = body.child(
+            text(error.clone())
+                .key("issues-detail-refresh-error")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap()
+                .pt(8.0),
+        );
     }
-    body = issue_properties(s, issue, "issues-detail", body);
     if !issue.pulls.is_empty() || !issue.dispatches.is_empty() || !issue.threads.is_empty() {
         body = body.child(issue_chips(s, issue, "issues-detail"));
     } else if let Some(url) = issue.pull_request.clone() {
@@ -2712,48 +3600,279 @@ fn issue_detail(s: &State, issue: &IssueView) -> El {
             Some(number) => format!("Pull request #{number}"),
             None => "Pull request".to_string(),
         };
-        body = body.child(row().key("issues-detail-pull").w_full().pt(12.0)
-            .child(quiet_button("issue-pull-request", &label, move |s: &mut State| {
-                s.open_pull(&press_url);
-            })));
+        body = body.child(
+            row()
+                .key("issues-detail-pull")
+                .w_full()
+                .pt(12.0)
+                .child(quiet_button("issue-pull-request", &label, move |s: &mut State| {
+                    s.open_pull(&press_url);
+                })),
+        );
     }
     body = body.child(match issue.body() {
         Some(body) => crate::parts::prose("issues-detail-body", body).mt(24.0),
-        None => text("No description yet.").key("issues-detail-body-empty")
-            .font(theme::BODY).color(theme::muted()).mt(24.0),
+        None => text("No description yet.")
+            .key("issues-detail-body-empty")
+            .font(theme::BODY)
+            .color(theme::muted())
+            .mt(24.0),
     });
-    col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body)
+    body = body.child(issue_comments(s, issue));
+    col()
+        .key("issues-detail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            col()
+                .key("issues-detail-scroll")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(body),
+        )
+        .child(issue_comment_composer(s, issue))
 }
 
-/// Priority and labels on an issue view, drawn only when the payload carries them.
-fn issue_properties(s: &State, issue: &IssueView, prefix: &str, mut body: El) -> El {
-    let _ = s;
-    if let Some(priority) = issue.priority {
-        body = body.child(row().key(format!("{prefix}-priority")).w_full().pt(10.0).gap(8.0).center_y()
-            .child(text("Priority").key(format!("{prefix}-priority-caption"))
-                .font(theme::SMALL).color(theme::muted()).shrink())
-            .child(text(priority.label()).key(format!("{prefix}-priority-value"))
-                .font(theme::SMALL).color(theme::text()).shrink()));
+/// The issue's activity: the comments the wire carries, one quiet card each. There are no
+/// other timeline entry kinds on the payload, so there are no filter tabs; a comment that a
+/// dispatch produced names that dispatch and opens it.
+fn issue_comments(s: &State, issue: &IssueView) -> El {
+    let mut section = col()
+        .key("issues-comments")
+        .w_full()
+        .pt(24.0)
+        .gap(10.0)
+        .child(
+            row()
+                .key("issues-comments-heading")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Activity")
+                        .key("issues-comments-caption")
+                        .font(theme::CAPTION)
+                        .color(theme::muted())
+                        .shrink(),
+                )
+                .child(
+                    text(if issue.comments.len() == 1 {
+                        "1 comment".to_string()
+                    } else {
+                        format!("{} comments", issue.comments.len())
+                    })
+                    .key("issues-comments-count")
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink(),
+                ),
+        );
+    if issue.comments.is_empty() {
+        return section.child(
+            text("No comments yet.")
+                .key("issues-comments-empty")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
     }
-    if !issue.labels.is_empty() {
-        let mut labels = row().key(format!("{prefix}-labels")).w_full().pt(8.0).gap(4.0).center_y()
-            .child(text("Labels").key(format!("{prefix}-labels-caption"))
-                .font(theme::SMALL).color(theme::muted()).shrink());
-        for (index, label) in issue.labels.iter().enumerate() {
-            labels = labels.child(
-                row().key(format!("{prefix}-label-{index}"))
+    for (index, comment) in issue.comments.iter().enumerate() {
+        let key = format!("issues-comment-{index}");
+        let mut head = row()
+            .key(format!("{key}-head"))
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(issue_bot_name(s, &comment.bot))
+                    .key(format!("{key}-bot"))
+                    .font(theme::LABEL)
+                    .color(theme::text())
+                    .shrink(),
+            );
+        if !comment.at.trim().is_empty() {
+            head = head.child(
+                text(comment.at.clone())
+                    .key(format!("{key}-at"))
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink(),
+            );
+        }
+        head = head.child(el().grow(1.0).min_w(0.0));
+        if let Some(dispatch) = comment
+            .dispatch
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let press_id = dispatch.to_string();
+            let key_id = dispatch.to_string();
+            head = head.child(
+                row()
+                    .key(format!("{key}-dispatch"))
                     .shrink()
                     .px(6.0)
                     .py(2.0)
                     .radius(theme::RADIUS_CONTROL)
-                    .fill(theme::raised())
-                    .child(text(label.clone()).key(format!("{prefix}-label-{index}-text"))
-                        .font(theme::SMALL).color(theme::muted()).shrink()),
+                    .border(1.0, theme::line())
+                    .role("button")
+                    .label(format!("Open dispatch {}", short_issue_id(dispatch)))
+                    .help("Open dispatch")
+                    .focusable(true)
+                    .tab_always(true)
+                    .hover_fill(theme::raised())
+                    .focus_ring(1.0, 2.0, theme::accent())
+                    .on_press(move |s: &mut State| {
+                        s.open_dispatch_diff(&press_id, None);
+                    })
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.open_dispatch_diff(&key_id, None);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(
+                        text(format!("dispatch {}", short_issue_id(dispatch)))
+                            .key(format!("{key}-dispatch-label"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink(),
+                    ),
             );
         }
-        body = body.child(labels);
+        let mut card = col()
+            .key(key.clone())
+            .w_full()
+            .shrink()
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(theme::RADIUS_CARD)
+            .fill(theme::panel())
+            .border(1.0, theme::line())
+            .child(head);
+        if !comment.body.trim().is_empty() {
+            card = card.child(crate::parts::prose(
+                &format!("{key}-body"),
+                comment.body.as_str(),
+            ));
+        }
+        section = section.child(card);
     }
-    body
+    section
+}
+
+/// The pinned comment composer: the draft stays in state, the posting bot is the filing bot
+/// (else the root bot) as the route requires, Post sends only when there are words, a refusal
+/// keeps the draft and shows the daemon's words, and a success clears it.
+fn issue_comment_composer(s: &State, issue: &IssueView) -> El {
+    let key = issue.qualified();
+    let submit_key = key.clone();
+    let bot = s.issue_comment_bot(issue);
+    let bot_name = bot
+        .as_deref()
+        .map(|id| issue_bot_name(s, id))
+        .unwrap_or_else(|| "no bot".to_string());
+    let busy = s.issue_comment_busy;
+    let ready = !s.issue_comment.text.trim().is_empty() && !busy && bot.is_some();
+    let field = text_input(&s.issue_comment, theme::SMALL)
+        .key("issue-comment-field")
+        .label_static("Comment on this issue")
+        .w_full()
+        .min_h(52.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(theme::RADIUS_CONTROL)
+        .fill(theme::raised())
+        .color(theme::text())
+        .placeholder("Write a comment", theme::muted())
+        .border(1.0, theme::line())
+        .focus_border(theme::accent())
+        .on_edit(|s: &mut State| &mut s.issue_comment)
+        .on_submit(move |s: &mut State, _: &mut rune::Tx| {
+            s.submit_issue_comment(&submit_key);
+        });
+    let press_key = key.clone();
+    let keyboard_key = key;
+    let submit_row = row()
+        .key("issue-comment-submit")
+        .shrink()
+        .px(10.0)
+        .py(6.0)
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if ready { theme::accent() } else { theme::clear() })
+        .role("button")
+        .label("Post comment")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(if ready { theme::accent() } else { theme::hover() })
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.submit_issue_comment(&press_key))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.submit_issue_comment(&keyboard_key);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(if busy { "Posting…" } else { "Post comment" })
+                .key("issue-comment-submit-label")
+                .font(theme::SMALL)
+                .color(if ready { theme::on_accent() } else { theme::muted() })
+                .shrink(),
+        );
+    let mut footer = col()
+        .key("issues-detail-composer")
+        .w_full()
+        .shrink()
+        .px(14.0)
+        .py(10.0)
+        .gap(6.0)
+        .fill(theme::panel())
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+        .child(field)
+        .child(
+            row()
+                .key("issue-comment-actions")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("Comment as {bot_name}"))
+                        .key("issue-comment-identity")
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(submit_row),
+        );
+    if let Some(error) = &s.issue_comment_error {
+        footer = footer.child(
+            text(error.clone())
+                .key("issue-comment-error")
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        );
+    }
+    footer
 }
 
 /// The issue payload's linked chips: pull requests, dispatches and threads, each section only
@@ -3195,7 +4314,7 @@ fn issue_page(s: &State, id: &str) -> El {
             }),
     );
 
-    let mut status_property = col()
+    let property_panel = col()
         .key("property-status")
         .w_full()
         .gap(6.0)
@@ -3204,32 +4323,13 @@ fn issue_page(s: &State, id: &str) -> El {
             text(caption)
                 .key("issue-properties-caption")
                 .font(theme::CAPTION)
-                .color(theme::muted())
-                ,
+                .color(theme::muted()),
         )
-        .child(
-            row()
-                .key("issue-status-row")
-                .w_full()
-                .pt(8.0)
-                .gap(12.0)
-                .border_sides([0.0, 0.5, 0.0, 0.0], theme::line())
-                .on_press(|s: &mut State| s.toggle_status_menu())
-                .child(
-                    text("Status")
-                        .key("property-status-name")
-                        .font(theme::SMALL)
-                        .color(theme::muted())
-                        .w(90.0),
-                )
-                .child(state_glyph(issue.status, "issue-status-glyph".to_string()))
-                .child(
-                    text(issue.status.label())
-                        .key("issue-status")
-                        .font(theme::BODY)
-                        .color(issue.status.style().color),
-                ),
-        );
+        .child(issue_property_bar(
+            s,
+            &PropertyTarget::Issue(issue.qualified()),
+            "issue-page",
+        ));
 
     let filed_property = col()
         .key("property-filed")
@@ -3257,43 +4357,6 @@ fn issue_page(s: &State, id: &str) -> El {
                         .color(theme::text()),
                 ),
         );
-
-    if s.status_menu {
-        let id = issue.qualified();
-        status_property = status_property.child(
-            col()
-                .key("status-menu")
-                .w_full()
-                .gap(1.0)
-                .pt(4.0)
-                .modal(true, |s: &mut State| s.status_menu = false)
-                .children(
-                    Status::ALL
-                        .into_iter()
-                        .filter(|status| *status != issue.status)
-                        .map(move |status| {
-                            let id = id.clone();
-                            row()
-                                .key(format!("status-{}", status.as_str()))
-                                .w_full()
-                                .h(24.0)
-                                .gap(6.0)
-                                .center_y()
-                                .on_press(move |s: &mut State| s.set_status(&id, status))
-                                .child(el_w(102.0))
-                                .child(state_glyph(
-                                    status,
-                                    format!("status-{}-glyph", status.as_str()),
-                                ))
-                                .child(
-                                    text(status.label())
-                                        .font(theme::BODY)
-                                        .color(status.style().color),
-                                )
-                        }),
-                ),
-        );
-    }
 
     let mut activity_rows = col().key("issue-activity").w_full().pt(8.0).gap(8.0);
     activity_rows = activity_rows.child(
@@ -3348,8 +4411,8 @@ fn issue_page(s: &State, id: &str) -> El {
                         .w(theme::MEASURE)
                         .shrink()
                         .children(error_strip(s).map(|strip| strip.pt(24.0)))
-                        .child(issue_properties(s, issue, "issue-page", reading))
-                        .child(status_property)
+                        .child(reading)
+                        .child(property_panel)
                         .child(filed_property)
                         .child(activity_rows),
                 ),

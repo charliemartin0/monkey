@@ -3960,7 +3960,7 @@ pub fn issue_compose_enriched_fixture_scene(state: &mut State) {
             "The nightly reconciliation sweep can outlive its 90-minute lease when the shared staging cluster is busy. The worker should stop at the lease and hand the remainder to the dead-letter path.",
         );
         compose.priority = Some(crate::state::IssuePriority::High);
-        compose.labels = rune::TextEdit::new("bug, queue, nightly");
+        compose.labels = vec!["bug".to_string(), "queue".to_string(), "nightly".to_string()];
         compose.assignee = Some("quality-lead".to_string());
         compose.pull_request = rune::TextEdit::new(FIXTURE_PULL_URL);
         compose.dispatch = Some("d-1".to_string());
@@ -4069,6 +4069,75 @@ pub fn issue_detail_chips_fixture_scene(state: &mut State) {
     let qualified = issue.qualified();
     state.selected_issue = Some(qualified.clone());
     state.last_issue = Some(qualified);
+}
+
+/// FIXTURE DATA: the enriched detail with one property popover open, for paired renders.
+fn issue_detail_popover_scene(state: &mut State, kind: crate::state::PropertyKind) {
+    issue_detail_chips_fixture_scene(state);
+    if let Some(key) = state.selected_issue.clone() {
+        state.toggle_property_popover(crate::state::PropertyTarget::Issue(key), kind);
+    }
+}
+
+pub fn issue_detail_status_fixture_scene(state: &mut State) {
+    issue_detail_popover_scene(state, crate::state::PropertyKind::Status);
+}
+
+pub fn issue_detail_priority_fixture_scene(state: &mut State) {
+    issue_detail_popover_scene(state, crate::state::PropertyKind::Priority);
+}
+
+pub fn issue_detail_assignee_fixture_scene(state: &mut State) {
+    issue_detail_popover_scene(state, crate::state::PropertyKind::Assignee);
+}
+
+pub fn issue_detail_labels_fixture_scene(state: &mut State) {
+    issue_detail_popover_scene(state, crate::state::PropertyKind::Labels);
+}
+
+/// FIXTURE DATA: the enriched detail with real comment cards and a draft in the pinned
+/// composer, one comment produced by a dispatch.
+pub fn issue_detail_comments_fixture_scene(state: &mut State) {
+    issue_detail_chips_fixture_scene(state);
+    let captain = state
+        .snapshot
+        .issues
+        .iter()
+        .find(|issue| issue.id == "01m9brk0001")
+        .map(|issue| issue.captain.clone())
+        .unwrap_or_else(|| "quality-lead".to_string());
+    if let Some(issue) = state.snapshot.issues.iter_mut().find(|issue| issue.id == "01m9brk0001") {
+        issue.body = "The nightly reconciliation sweep can outlive its 90-minute lease when the shared staging cluster is busy.".into();
+        issue.pull_request = None;
+        issue.pulls.clear();
+        issue.dispatches.clear();
+        issue.threads.clear();
+        issue.comments = vec![
+            crate::state::IssueCommentView {
+                id: "c1".into(),
+                bot: captain.clone(),
+                at: "14:32".into(),
+                body: "The sweep can outlive its lease when the staging cluster is busy. I can bound it and add a regression test.".into(),
+                dispatch: None,
+            },
+            crate::state::IssueCommentView {
+                id: "c2".into(),
+                bot: "monkey".into(),
+                at: "14:40".into(),
+                body: "A dispatch settled with a proposed cap. Review the changed worker before it lands.".into(),
+                dispatch: Some("dispatch-1".into()),
+            },
+        ];
+    }
+    state.issue_comment = rune::TextEdit::new("I'll bound the sweep and add a lease test.");
+}
+
+/// FIXTURE DATA: the issues surface opened full-width beside the rail.
+pub fn issues_full_fixture_scene(state: &mut State) {
+    issues_rows_fixture_scene(state);
+    state.rail_open = true;
+    state.issues_open = true;
+    state.issues_full = true;
 }
 
 /// FIXTURE DATA: the PR pane with the reverse `issues[]` links back to the issues it serves.

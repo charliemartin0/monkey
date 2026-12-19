@@ -1,9 +1,9 @@
-//! The window's keys: Ctrl+K anywhere, what the palette answers to, and the composer's
-//! suggestion rows while the draft field has focus.
+//! The window's keys: Ctrl+K anywhere, the issue detail's property shortcuts, what the
+//! palette answers to, and the composer's suggestion rows while the draft field has focus.
 
 use rune::{Key, KeyEvent, Tx};
 
-use crate::state::State;
+use crate::state::{PropertyKind, State};
 
 /// Handles a key the window owns. True when it consumed the key.
 pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
@@ -11,13 +11,35 @@ pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
         state.toggle_palette();
         return true;
     }
-    if state.status_menu && matches!(event.key, Key::Escape) {
-        state.status_menu = false;
-        return true;
+    if matches!(event.key, Key::Escape) {
+        if state.issue_popover.is_some() || state.issue_add_property.is_some() {
+            state.close_issue_popover();
+            return true;
+        }
+        if state.issue_compose.is_some() {
+            return state.escape_issue_compose();
+        }
     }
     if matches!(event.key, Key::Escape) && state.setup.as_ref().is_some_and(|flow| flow.rerun) {
         state.cancel_setup_rerun();
         return true;
+    }
+    if !event.mods.primary() && !event.mods.alt && !event.mods.ctrl && !event.mods.logo {
+        let kind = match &event.key {
+            Key::Text(value) if value.len() == 1 => match value.to_ascii_lowercase().as_str() {
+                "s" => Some(PropertyKind::Status),
+                "p" => Some(PropertyKind::Priority),
+                "a" => Some(PropertyKind::Assignee),
+                "l" => Some(PropertyKind::Labels),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(kind) = kind
+            && state.open_property_shortcut(kind)
+        {
+            return true;
+        }
     }
     false
 }
