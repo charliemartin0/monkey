@@ -94,6 +94,7 @@ impl Backend for Fake {
                 dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                 started_at: thread.live.started_at,
                 unread: None,
+                thinking_blocks: Vec::new(),
             })
             .collect();
         let captains = snapshot
@@ -546,11 +547,13 @@ fn gating_snapshot() -> Snapshot {
                             output: vec![r#"{"id":"d1","state":"queued"}"#.into()],
                             done: true,
                             exit_code: None, duration_ms: None,
+                            status: None,
                         },
                     ],
 
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 }],
                 live: Default::default(),
             }],
@@ -666,6 +669,7 @@ fn switching_engines_keeps_historical_crew_and_dispatch_parts() {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     });
     let capable = config(
         "",

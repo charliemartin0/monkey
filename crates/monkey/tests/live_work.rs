@@ -125,6 +125,7 @@ fn thinking_is_gone_once_the_turn_settles() {
             parts: vec![monkey::state::PartView::Text("The answer, settled.".into())],
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live = monkey::state::LiveView::default();
         tx.instant();

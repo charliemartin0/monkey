@@ -222,6 +222,8 @@ fn push_counting_tools(runtime: &mut Runtime<State>, names: &[&str]) {
                 lines: 0,
                 done: true,
                 duration_ms: None,
+                exit_code: None,
+                status: None,
             });
         });
         runtime.frame(1.0 / 60.0);
@@ -362,10 +364,12 @@ fn settled_tool_counts_freeze_and_detail_opens() {
                     output: vec![format!("{name} line {index}")],
                     done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
         }
         thread.entries.push(EntryView {
@@ -375,6 +379,7 @@ fn settled_tool_counts_freeze_and_detail_opens() {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         tx.instant();
     });
@@ -432,10 +437,12 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     output: vec!["ok".into()],
                     done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: format!("{id}-tool-2"),
@@ -447,10 +454,12 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     output: vec!["fn view".into()],
                     done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: format!("{id}-answer"),
@@ -459,6 +468,7 @@ fn two_tool_thread(id: &str) -> ThreadView {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ],
         live: Default::default(),

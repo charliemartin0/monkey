@@ -140,6 +140,7 @@ fn working_header_ticks_from_the_real_start_and_clears_on_settle() {
             parts: vec![PartView::Text("The eviction pool gives way first.".into())],
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         tx.instant();
     });
@@ -456,9 +457,11 @@ fn expanded_tool_rows_keep_the_virtualized_timeline_stable() {
                 done: true,
                 exit_code: None,
                 duration_ms: None,
+                status: None,
             }],
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         entries.push(EntryView {
             id: format!("note-{index}"),
@@ -466,6 +469,7 @@ fn expanded_tool_rows_keep_the_virtualized_timeline_stable() {
             parts: vec![PartView::Text(format!("Question {index}: what did step {index} find?"))],
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     }
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));

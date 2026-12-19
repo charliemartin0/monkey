@@ -548,6 +548,8 @@ fn snapshot_live_apply_mirrors_works_and_drops_settled_ones() {
                         lines: 4,
                         done: false,
                         duration_ms: None,
+                        exit_code: None,
+                        status: None,
                     }],
                     streaming: true,
                     settled: false,
@@ -555,6 +557,7 @@ fn snapshot_live_apply_mirrors_works_and_drops_settled_ones() {
                     last_tool: Some("read".into()),
                     last_activity: None,
                     started_at: None,
+                    thinking_blocks: Vec::new(),
                 },
                 WorkLive {
                     work: Some("d9".into()),

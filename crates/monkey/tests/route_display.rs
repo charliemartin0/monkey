@@ -164,6 +164,7 @@ fn entry_scene(route: Option<WorkRoute>) -> Runtime<State> {
                 parts: vec![PartView::Text("The answer is ready.".into())],
                 route,
                 reply_to: None,
+                duration_ms: None,
             }],
             live: LiveView::default(),
         }],

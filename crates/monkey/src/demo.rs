@@ -11,7 +11,7 @@ use crate::state::{
     Act, AskResolution, AskView, Backend, BotCatchUp, BotKind, BotView, CaptainView, ConversationDispatch, Cue, Cues,
     EntryView, HomeView, IssueView, LiveToolView, LiveView, Page, PartView, PlanGateView, PlanView,
     CitationView, ProjectView, ProposalState, ProposalView, SeriesView, Snapshot, State, Status,
-    ThreadBrief, ThreadView, TurnState, WorkLive,
+    ThinkingBlockView, ThreadBrief, ThreadView, TurnState, WorkLive,
 };
 
 /// The id of the thread whose turn the fixture drives, and of the entry the stream writes
@@ -243,6 +243,7 @@ pub fn snapshot() -> Snapshot {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     }],
                     live: LiveView::default(),
                 }],
@@ -273,6 +274,7 @@ fn worst_thread() -> Vec<EntryView> {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "e2".to_string(),
@@ -382,6 +384,7 @@ fn worst_thread() -> Vec<EntryView> {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "e3".to_string(),
@@ -393,6 +396,7 @@ fn worst_thread() -> Vec<EntryView> {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "01m9j81scf000".to_string(),
@@ -401,6 +405,7 @@ fn worst_thread() -> Vec<EntryView> {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "01m9j81va8001".to_string(),
@@ -409,6 +414,7 @@ fn worst_thread() -> Vec<EntryView> {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
     ]
 }
@@ -708,6 +714,7 @@ fn live_thread() -> ThreadView {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: "l2".to_string(),
@@ -725,6 +732,7 @@ fn live_thread() -> ThreadView {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ],
         live: LiveView {
@@ -1300,6 +1308,8 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             lines: 12,
             done: true,
             duration_ms: None,
+            exit_code: None,
+            status: None,
         },
         LiveToolView {
             call: "mission-turn-read-1".into(),
@@ -1309,6 +1319,8 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             lines: 40,
             done: false,
             duration_ms: None,
+            exit_code: None,
+            status: None,
         },
     ];
     state.snapshot.home_works = vec![
@@ -1328,6 +1340,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             last_activity: Some("14:31".into()),
             dispatch: None,
             started_at: start_seconds_ago(71 * 60 + 8),
+            thinking_blocks: Vec::new(),
         },
         HomeWork {
             thread: "monkey-thread".into(),
@@ -1346,6 +1359,8 @@ pub fn home_mission_fixture_scene(state: &mut State) {
                     lines: 21,
                     done: false,
                     duration_ms: None,
+                    exit_code: None,
+                    status: None,
                 },
             ],
             streaming: true,
@@ -1355,6 +1370,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             last_activity: Some("14:31".into()),
             dispatch: Some(active_dispatch),
             started_at: None,
+            thinking_blocks: Vec::new(),
         },
     ];
 }
@@ -1624,11 +1640,13 @@ fn cli_dispatch_scene(state: &mut State, status: &str) {
                 parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
             EntryView { id: "turn".into(), role: "captain".into(),
                 parts: vec![PartView::Text("I’ll look at it after lunch.".into())] ,
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
@@ -1677,6 +1695,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
         },
 
         route: None,
+        duration_ms: None,
     };
     let thread = ThreadView {
         id: "monkey-thread".into(), title: String::new(),
@@ -1685,15 +1704,18 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
                 parts: vec![PartView::Text("Review the queue worker before release.".into())] ,
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
             EntryView { id: "turn".into(), role: "captain".into(),
                 parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
                     call: "call-1".into(), name: "monkey.dispatch".into(), command: String::new(),
                     output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }] ,
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
         ],
         live: LiveView { dispatches: [(dispatch.id.clone(), dispatch)].into_iter().collect(), ..Default::default() },
@@ -1732,10 +1754,12 @@ fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView
             output: output.iter().map(|line| line.to_string()).collect(),
             done: true,
             exit_code: Some(0), duration_ms: Some(700),
+            status: None,
         }],
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }
 }
 
@@ -1754,6 +1778,7 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }];
     for (id, name, summary, output) in [
         ("tool-1", "bash", "cargo test --workspace", &["test result: ok. 377 passed", "test result: ok. 112 passed"][..]),
@@ -1780,6 +1805,7 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     });
     let thread = ThreadView {
         id: "busy-tools-thread".into(),
@@ -1816,6 +1842,8 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
         lines: 0,
         done: true,
         duration_ms: None,
+        exit_code: None,
+        status: None,
     };
     let tools = vec![
         tool("count-1", "bash", "rg -n 'eviction|keepalive' /var/log/queue/soak.err"),
@@ -1835,6 +1863,7 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         }],
         live: LiveView {
             streaming: true,
@@ -1897,6 +1926,7 @@ pub fn thinking_fixture_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: "c1".into(),
@@ -1905,6 +1935,7 @@ pub fn thinking_fixture_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ],
         live: LiveView {
@@ -1926,6 +1957,8 @@ pub fn thinking_fixture_scene(state: &mut State) {
                     lines: 40,
                     done: false,
                     duration_ms: None,
+                    exit_code: None,
+                    status: None,
                 }],
                 streaming: true,
                 settled: false,
@@ -1978,6 +2011,7 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         }],
         live: LiveView {
             streaming: true,
@@ -2008,6 +2042,8 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
                         lines: 0,
                         done: false,
                         duration_ms: None,
+                        exit_code: None,
+                        status: None,
                     }],
                     streaming: true,
                     settled: false,
@@ -2015,6 +2051,7 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
                     last_tool: Some("read".into()),
                     last_activity: None,
                     started_at: None,
+                    thinking_blocks: Vec::new(),
                 },
             ],
             ..LiveView::default()
@@ -2046,6 +2083,7 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }];
     for (id, status, text) in [
         ("queued", "queued", "Dispatch queued"),
@@ -2061,6 +2099,7 @@ pub fn dispatch_journal_fixture_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     }
     let thread = ThreadView {
@@ -2174,6 +2213,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "c1".into(),
@@ -2182,6 +2222,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
         EntryView {
             id: "pending-1".into(),
@@ -2190,6 +2231,7 @@ pub fn streaming_keeps_message_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         },
     ];
     thread.live.streaming = true;
@@ -2215,6 +2257,7 @@ pub fn streaming_settled_message_scene(state: &mut State) {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     });
     thread.live = LiveView::default();
 }
@@ -2533,6 +2576,7 @@ pub fn turns_scene(state: &mut State) {
         }),
 
         route: None,
+        duration_ms: None,
     };
     let mut thread = ThreadView {
         id: "turns-thread".into(),
@@ -2547,6 +2591,7 @@ pub fn turns_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -2562,11 +2607,13 @@ pub fn turns_scene(state: &mut State) {
                         output: vec![r#"{"id":"dispatch-turns","state":"settled"}"#.into()],
                         done: true,
                         exit_code: None, duration_ms: None,
+                        status: None,
                     },
                 ],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ],
         live: LiveView {
@@ -2700,6 +2747,7 @@ fn root_conversation(state: &mut State) {
 
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
                 EntryView {
                     id: "root-2".to_string(),
@@ -2712,6 +2760,7 @@ fn root_conversation(state: &mut State) {
 
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 },
             ],
             live: LiveView::default(),
@@ -2915,6 +2964,7 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: "c1".into(),
@@ -2926,6 +2976,7 @@ pub fn bot_conversation_closed_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ];
         thread.live = LiveView::default();
@@ -3003,6 +3054,7 @@ pub fn composer_sent_fixture(state: &mut State) {
             ],
             route: None,
             reply_to: Some("e2".to_string()),
+            duration_ms: None,
         });
     }
 }
@@ -3240,6 +3292,7 @@ pub fn dispatch_refusal_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
             EntryView {
                 id: "turn".into(),
@@ -3251,6 +3304,7 @@ pub fn dispatch_refusal_scene(state: &mut State) {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             },
         ],
         live: LiveView::default(),
@@ -3277,6 +3331,7 @@ fn timeline_long_thread() -> ThreadView {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }];
     for round in 0..40usize {
         entries.push(EntryView {
@@ -3288,6 +3343,7 @@ fn timeline_long_thread() -> ThreadView {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         let prose = match round % 4 {
             0 => format!("Round {round}. The eviction pool saturates before the retry path does, and the keepalive reaper is two sweeps behind. That is one failing pool against 12,000 descriptors."),
@@ -3302,6 +3358,7 @@ fn timeline_long_thread() -> ThreadView {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         for (step, (name, summary)) in [
             ("bash", format!("tail -n 200 /var/log/queue/soak-{round}.err")),
@@ -3322,10 +3379,12 @@ fn timeline_long_thread() -> ThreadView {
                     output: vec![format!("output line for round {round} step {step}")],
                     done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
         }
         entries.push(EntryView {
@@ -3335,6 +3394,7 @@ fn timeline_long_thread() -> ThreadView {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     }
     ThreadView {
@@ -3393,6 +3453,7 @@ fn reply_fixture_thread(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         }],
         live: LiveView::default(),
     };
@@ -3465,6 +3526,7 @@ pub fn reply_settled_scene(state: &mut State) {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live = LiveView {
             entry: "reply-live".into(),
@@ -4162,6 +4224,7 @@ pub fn issue_detail_chips_fixture_scene(state: &mut State) {
                 number: 81,
             }),
             at: "14:26".into(),
+            duration_ms: None,
         },
         crate::state::IssueDispatchChip {
             id: "d-1".into(),
@@ -4173,6 +4236,7 @@ pub fn issue_detail_chips_fixture_scene(state: &mut State) {
             summary: None,
             pull: None,
             at: "14:31".into(),
+            duration_ms: None,
         },
     ];
     issue.threads = vec![
@@ -4528,6 +4592,7 @@ impl Backend for DemoBackend {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         Ok(())
     }
@@ -4604,6 +4669,7 @@ impl Backend for DemoBackend {
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                     started_at: thread.live.started_at,
+                    thinking_blocks: Vec::new(),
                 });
             }
         }
@@ -4716,6 +4782,279 @@ pub fn route_view_fixture() -> serde_json::Value {
             "reason": null
         }
     })
+}
+
+/// Adds a fixture thread to the quality-lead bot and opens it, with the rail collapsed so the
+/// centred conversation column carries the scene.
+fn push_trace_thread(state: &mut State, id: &str, entries: Vec<EntryView>, live: LiveView) {
+    state.page = Page::Thread;
+    state.thread = id.to_string();
+    state.rail_open = false;
+    if let Some(captain) = state.snapshot.captains.iter_mut().find(|captain| captain.id == "quality-lead") {
+        captain.threads.push(ThreadView {
+            id: id.to_string(),
+            title: String::new(),
+            entries,
+            live,
+        });
+    }
+}
+
+/// FIXTURE DATA, not the daemon: a settled assistant turn whose wire entry carries the
+/// measured elapsed time (`duration_ms`) and a routing decision, so the settled line shows
+/// `Worked for 2m 14s` beside the whole route reason.
+pub fn trace_worked_fixture_scene(state: &mut State) {
+    push_trace_thread(
+        state,
+        "trace-worked-thread",
+        vec![
+            EntryView {
+                id: "trace-worked-person".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text("Can the retry ceiling land before Friday's release?".into())],
+                ..Default::default()
+            },
+            EntryView {
+                id: "trace-worked-answer".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text(
+                    "Yes — the ceiling is capped at thirty seconds, the restart path is covered, and the workspace suite is green.".into(),
+                )],
+                route: Some(route_fixture()),
+                duration_ms: Some(134_000),
+                ..Default::default()
+            },
+        ],
+        LiveView::default(),
+    );
+}
+
+/// FIXTURE DATA, not the daemon: two stored tool calls expanded to their terminal blocks —
+/// a successful call with `exit 0 · 0.7s` and a failed call with `exit 3 · 1.2s` in the
+/// danger tone, its row label also quiet danger.
+pub fn trace_tool_footer_fixture_scene(state: &mut State) {
+    push_trace_thread(
+        state,
+        "trace-tools-thread",
+        vec![
+            EntryView {
+                id: "trace-tools-person".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text("Run the suite and show me the failing run.".into())],
+                ..Default::default()
+            },
+            EntryView {
+                id: "trace-tool-ok".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Tool {
+                    call: "call-ok".into(),
+                    name: "bash".into(),
+                    command: "bash · cargo test --workspace".into(),
+                    output: vec!["test result: ok. 377 passed".into(), "test result: ok. 112 passed".into()],
+                    done: true,
+                    exit_code: Some(0),
+                    duration_ms: Some(700),
+                    status: Some("ok".into()),
+                }],
+                ..Default::default()
+            },
+            EntryView {
+                id: "trace-tool-failed".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Tool {
+                    call: "call-failed".into(),
+                    name: "bash".into(),
+                    command: "bash · cargo test -p queue-processor -- retry".into(),
+                    output: vec!["error: retry delay exceeded the ceiling".into(), "test result: FAILED. 18 passed; 1 failed".into()],
+                    done: true,
+                    exit_code: Some(3),
+                    duration_ms: Some(1200),
+                    status: Some("failed".into()),
+                }],
+                ..Default::default()
+            },
+        ],
+        LiveView::default(),
+    );
+    state.expanded_tools.push("tool-group-trace-tool-ok-tools".into());
+    state.expanded_tools.push("part-trace-tool-ok-0-row".into());
+    state.expanded_tools.push("part-trace-tool-failed-0-row".into());
+}
+
+/// FIXTURE DATA, not the daemon: a live thinking block whose engine reported a measured
+/// 19-second duration, rendering the settled `Thought for 19s` row wording.
+pub fn trace_thought_fixture_scene(state: &mut State) {
+    let thought = "The soak log says the eviction pool saturates before the retry path does. I should hold the count against the keepalive before naming it.";
+    push_trace_thread(
+        state,
+        "trace-thought-thread",
+        vec![EntryView {
+            id: "trace-thought-person".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Which limit gives way first?".into())],
+            ..Default::default()
+        }],
+        LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            works: vec![WorkLive {
+                work: None,
+                entry: "trace-thought-live".into(),
+                thinking: thought.into(),
+                thinking_blocks: vec![ThinkingBlockView {
+                    id: "msg-3".into(),
+                    text: thought.into(),
+                    started_at: None,
+                    duration_ms: Some(19_000),
+                }],
+                text: String::new(),
+                tools: Vec::new(),
+                streaming: true,
+                settled: false,
+                started_at: start_seconds_ago(19),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+}
+
+/// FIXTURE DATA, not the daemon: a live turn whose tools detail is open — one finished call
+/// carrying its measured 0.7s duration and `exit 0`, beside a call still running with every
+/// metric still null.
+pub fn trace_live_tool_fixture_scene(state: &mut State) {
+    push_trace_thread(
+        state,
+        "trace-live-tools-thread",
+        vec![EntryView {
+            id: "trace-live-tools-person".into(),
+            role: "person".into(),
+            parts: vec![PartView::Text("Check the soak log against the retry path.".into())],
+            ..Default::default()
+        }],
+        LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            works: vec![WorkLive {
+                work: None,
+                entry: "trace-live-tools".into(),
+                thinking: String::new(),
+                thinking_blocks: Vec::new(),
+                text: "Reading the soak log now.".into(),
+                tools: vec![
+                    LiveToolView {
+                        call: "call-soak".into(),
+                        name: "bash".into(),
+                        summary: "tail -n 200 /var/log/queue/soak.err".into(),
+                        tail: vec!["00:04:31.556 WARN eviction pool saturated: 12,000/12,000".into()],
+                        lines: 1,
+                        done: true,
+                        duration_ms: Some(700),
+                        exit_code: Some(0),
+                        status: Some("ok".into()),
+                    },
+                    LiveToolView {
+                        call: "call-retry".into(),
+                        name: "bash".into(),
+                        summary: "rg -n 'backoff|jitter' crates/queue".into(),
+                        tail: Vec::new(),
+                        lines: 0,
+                        done: false,
+                        duration_ms: None,
+                        exit_code: None,
+                        status: None,
+                    },
+                ],
+                streaming: true,
+                settled: false,
+                started_at: start_seconds_ago(19),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    state.expanded_tools.push("entry-trace-live-tools-tools".into());
+    state.expanded_tools.push("live-tool-call-soak-row".into());
+    state.expanded_tools.push("live-tool-call-retry-row".into());
+}
+
+/// FIXTURE DATA, not the daemon: the per-engine null honesty of Claude Code / Grok Build —
+/// a settled turn with a route but no `duration_ms` shows only the route line, a thinking
+/// block with no measured duration keeps the live word-count wording, and a tool with
+/// `status: "ok"` but null duration and exit code draws no duration and no footer.
+pub fn trace_null_engine_fixture_scene(state: &mut State) {
+    let thought = "Comparing the two retry implementations before naming the difference.";
+    push_trace_thread(
+        state,
+        "trace-null-thread",
+        vec![
+            EntryView {
+                id: "trace-null-person".into(),
+                role: "person".into(),
+                parts: vec![PartView::Text("Explain the retry path briefly.".into())],
+                ..Default::default()
+            },
+            EntryView {
+                id: "trace-null-answer".into(),
+                role: "captain".into(),
+                parts: vec![PartView::Text(
+                    "The retry waits 250ms, doubles, and stops at the ceiling.".into(),
+                )],
+                route: Some(route_fixture()),
+                duration_ms: None,
+                ..Default::default()
+            },
+        ],
+        LiveView {
+            streaming: true,
+            state: TurnState::Working,
+            works: vec![WorkLive {
+                work: None,
+                entry: "trace-null-live".into(),
+                thinking: thought.into(),
+                thinking_blocks: vec![ThinkingBlockView {
+                    id: "msg-claude".into(),
+                    text: thought.into(),
+                    started_at: None,
+                    duration_ms: None,
+                }],
+                text: String::new(),
+                tools: vec![LiveToolView {
+                    call: "call-claude".into(),
+                    name: "read".into(),
+                    summary: "crates/queue/src/retry.rs".into(),
+                    tail: vec!["fn retry_delay(attempt: u32)".into()],
+                    lines: 1,
+                    done: true,
+                    duration_ms: None,
+                    exit_code: None,
+                    status: Some("ok".into()),
+                }],
+                streaming: true,
+                settled: false,
+                started_at: start_seconds_ago(7),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    state.expanded_tools.push("entry-trace-null-live-tools".into());
+    state.expanded_tools.push("live-tool-call-claude-row".into());
+}
+
+/// FIXTURE DATA, not the daemon: a settled dispatch whose wire record carries a route
+/// decision and a measured 2m 3s duration.
+pub fn trace_dispatch_fixture_scene(state: &mut State) {
+    route_dispatch_fixture_scene(state);
+    if let Some(dispatch) = state
+        .snapshot
+        .captains
+        .last_mut()
+        .and_then(|captain| captain.threads.last_mut())
+        .and_then(|thread| thread.live.dispatches.get_mut("dispatch-1"))
+    {
+        dispatch.duration_ms = Some(123_000);
+    }
 }
 
 /// FIXTURE DATA: a settled dispatch whose wire record carries a route decision.
