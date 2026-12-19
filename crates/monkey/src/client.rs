@@ -58,6 +58,23 @@ pub struct UnixBackend {
     writing: Mutex<bool>,
 }
 
+/// The `GET /pulls` path for one read: no query for the default all-projects open view,
+/// `?project=` for a scope, `?state=closed` for recently closed rows, both joined when asked.
+fn pull_list_path(project: Option<&str>, state: Option<&str>) -> String {
+    let mut query: Vec<String> = Vec::new();
+    if let Some(project) = project.map(str::trim).filter(|project| !project.is_empty()) {
+        query.push(format!("project={project}"));
+    }
+    if let Some(state) = state.map(str::trim).filter(|state| !state.is_empty()) {
+        query.push(format!("state={state}"));
+    }
+    if query.is_empty() {
+        "/pulls".to_string()
+    } else {
+        format!("/pulls?{}", query.join("&"))
+    }
+}
+
 impl UnixBackend {
     pub fn new(socket: impl Into<PathBuf>, project: Option<String>) -> UnixBackend {
         UnixBackend {
@@ -972,6 +989,15 @@ impl Backend for UnixBackend {
             .and_then(|value| value.get("error").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| format!("monkeyd answered {status} for evidence {index}"));
         Err(message)
+    }
+
+    fn pull_list(
+        &self,
+        project: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<crate::state::PullListView, String> {
+        let value = self.get(&pull_list_path(project, state))?;
+        crate::state::parse_pull_list(&value)
     }
 
     fn pull_overview(&self, url: &str) -> Result<crate::state::PullOverviewView, String> {
@@ -2991,6 +3017,103 @@ mod pull_wire_tests {
         let edited = backend.edit_pull(URL, Some("New title"), Some("New body")).unwrap();
         assert_eq!(edited.title, "New title");
         assert_eq!(edited.body, "New body");
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pull_list_gets_the_exact_query_and_parses_the_response() {
+        let path = std::env::temp_dir().join(format!(
+            "monkey-pulls-list-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let body = json!({
+            "pulls": [{
+                "repo": "acme/demo",
+                "projects": ["p1"],
+                "number": 12,
+                "title": "List pulls",
+                "state": "open",
+                "draft": false,
+                "url": URL,
+                "author": "ada",
+                "base": "main",
+                "head": "feat/list",
+                "additions": 5,
+                "deletions": 1,
+                "created_at": "2026-12-19T09:00:00Z",
+                "updated_at": "2026-12-19T10:00:00Z",
+                "verdict": "passing",
+                "checks_total": 2,
+                "readable": true,
+                "error": null
+            }],
+            "repos": [{
+                "repo": "acme/demo",
+                "projects": ["p1"],
+                "readable": true,
+                "error": null,
+                "fetched_at": "2026-12-19T10:00:00.000Z"
+            }],
+            "cached": false,
+            "fetched_at": "2026-12-19T10:00:00.000Z",
+            "ttl_secs": 30,
+            "bounds": { "open_per_repo": 100, "closed_per_repo": 25 }
+        })
+        .to_string();
+        let expected = [
+            "GET /pulls HTTP/1.1",
+            "GET /pulls?project=p1 HTTP/1.1",
+            "GET /pulls?state=closed HTTP/1.1",
+            "GET /pulls?project=p1&state=closed HTTP/1.1",
+            "GET /pulls HTTP/1.1",
+        ];
+        let server = std::thread::spawn(move || {
+            for start in expected {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with(start), "{request}");
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            assert!(request.starts_with("GET /pulls?project=nope HTTP/1.1"), "{request}");
+            let refusal = json!({ "error": "project nope not found" }).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{refusal}",
+                refusal.len()
+            )
+            .unwrap();
+        });
+        let backend = UnixBackend::new(&path, None);
+        let list = backend.pull_list(None, None).unwrap();
+        assert_eq!(list.pulls.len(), 1);
+        assert_eq!(list.pulls[0].number, 12);
+        assert_eq!(list.pulls[0].checks_total, 2);
+        assert_eq!(list.repos[0].repo, "acme/demo");
+        assert_eq!(list.ttl_secs, 30);
+        assert_eq!(list.closed_per_repo, 25);
+        for (project, state) in [
+            (Some("p1"), None),
+            (None, Some("closed")),
+            (Some("p1"), Some("closed")),
+            (Some(" "), Some("")),
+        ] {
+            let list = backend.pull_list(project, state).unwrap();
+            assert_eq!(list.pulls[0].title, "List pulls");
+        }
+        let error = backend.pull_list(Some("nope"), None).unwrap_err();
+        assert_eq!(error, "project nope not found");
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

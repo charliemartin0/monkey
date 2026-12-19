@@ -857,6 +857,9 @@ fn empty_root_does_not_fall_back_to_another_conversation() {
 /// Runs the palette command whose label is exactly `label`, the way Enter does.
 fn run_command(runtime: &mut Runtime<State>, label: &str) {
     runtime.state.open_palette();
+    if let Some(palette) = runtime.state.palette.as_mut() {
+        palette.query = rune::TextEdit::new(label);
+    }
     runtime.frame(0.0);
     let index = runtime
         .state

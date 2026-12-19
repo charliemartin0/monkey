@@ -21,8 +21,9 @@ use crate::state::{
     AskView, CaptainView, ComposerSuggestion, ComposePicker, CompletedIssue, EntryView,
     HomePullStatus, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
     IssueView, Page, PartView, PrIssueRef, PropertyKind,
-    PropertyTarget, PullCheckView, PullCommentKind, PullCommentView, PullOverviewView, PullPane,
-    PullVerdict, State, StateGlyph, Status, ThreadView, TurnState, UpdateNotice,
+    PropertyTarget, PullCheckView, PullCommentKind, PullCommentView, PullGroup, PullListView,
+    PullListRow, PullOverviewView, PullPane, PullRepoRow, PullState, PullVerdict, State,
+    StateGlyph, Status, ThreadView, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -1032,6 +1033,7 @@ fn page(s: &State) -> El {
         Page::Work => work(s),
         Page::Triage => triage(s),
         Page::Settings => settings(s),
+        Page::Pulls => pulls_page(s),
     }
 }
 
@@ -2061,21 +2063,37 @@ fn pull_issues(s: &State, issues: &[PrIssueRef]) -> El {
     section
 }
 
+fn pull_state_ink(overview: &PullOverviewView) -> rune::Color {
+    if overview.draft && overview.state == "open" {
+        theme::muted()
+    } else {
+        match overview.state.as_str() {
+            "merged" => theme::purple(),
+            "closed" => theme::muted_2(),
+            _ => theme::text(),
+        }
+    }
+}
+
 fn pull_header(overview: &PullOverviewView, pane: &PullPane, url: &str) -> El {
     let branches = format!("{} → {}", overview.head, overview.base);
     let mut header = col().key("pr-header").w_full().gap(0.0)
         .child(text(overview.title.clone()).key("pr-title")
             .font(theme::TITLE).color(theme::text()).w_full().wrap())
         .child(row().key("pr-byline").w_full().pt(6.0).gap(8.0).center_y()
-            .child(text(overview.state_label()).key("pr-state")
-                .font(theme::LABEL).color(theme::text()).shrink())
+            .child(row().key("pr-state-badge").shrink().px(7.0).py(1.0)
+                .radius(theme::RADIUS_PILL).fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(text(overview.state_label()).key("pr-state")
+                    .font(theme::SMALL).color(pull_state_ink(overview)).shrink()))
             .child(text(format!("{}#{}", overview.repo, overview.number))
                 .key("pr-repo-number").font(theme::SMALL).color(theme::muted())
                 .grow(1.0).min_w(0.0).truncate()))
-        .child(text(branches).key("pr-branches")
-            .font(theme::SMALL).color(theme::muted()).pt(4.0).w_full().wrap())
-        .child(text(format!("+{} −{}", overview.additions, overview.deletions))
-            .key("pr-stats").font(theme::SMALL).color(theme::muted()).pt(2.0).w_full());
+        .child(row().key("pr-branch-row").w_full().pt(4.0).gap(10.0).center_y()
+            .child(text(branches).key("pr-branches")
+                .font(theme::CODE).color(theme::muted()).shrink().min_w(0.0).truncate())
+            .child(text(format!("+{} −{}", overview.additions, overview.deletions))
+                .key("pr-stats").font(theme::SMALL).color(theme::muted()).shrink()));
     if !pane.editing {
         let press_url = url.to_string();
         header = header.child(row().key("pr-actions").w_full().pt(8.0)
@@ -2135,9 +2153,45 @@ fn pull_editor(pane: &PullPane, url: &str) -> El {
 }
 
 fn pull_checks(pane: &PullPane, url: &str) -> El {
-    let mut section = col().key("pr-checks").w_full().gap(4.0).pt(22.0)
+    let open = pane.checks_open;
+    let toggle_label = if open { "Hide checks" } else { "Show checks" };
+    let press_url = url.to_string();
+    let key_url = url.to_string();
+    let toggle = row()
+        .key("pr-checks-toggle")
+        .w_fit()
+        .shrink()
+        .px(4.0)
+        .py(2.0)
+        .gap(6.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label(toggle_label)
+        .help(toggle_label)
+        .expanded(open)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_pull_checks(&press_url))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_pull_checks(&key_url);
+                true
+            } else {
+                false
+            }
+        })
+        .child(caret(open).key("pr-checks-caret"))
         .child(text("CHECKS").key("pr-checks-caption")
-            .font(theme::CAPTION).color(theme::muted()));
+            .font(theme::CAPTION).color(theme::muted()).shrink());
+    let mut section = col().key("pr-checks").w_full().gap(4.0).pt(22.0).child(toggle);
+    if !open {
+        return section;
+    }
     if let Some(error) = &pane.checks_error {
         let retry = url.to_string();
         section = section.child(col().key("pr-checks-refusal").w_full().pt(4.0).gap(6.0)
@@ -2155,21 +2209,30 @@ fn pull_checks(pane: &PullPane, url: &str) -> El {
         }
         return section;
     };
-    section = section.child(text(checks.verdict_line()).key("pr-checks-verdict")
-        .font(theme::BODY).color(pull_verdict_ink(checks.verdict)).w_full().wrap());
+    section = section.child(row().key("pr-checks-verdict-row").w_full().gap(6.0).center_y()
+        .child(home_verdict_glyph("pr-checks-verdict-glyph", checks.verdict))
+        .child(text(checks.verdict_line()).key("pr-checks-verdict")
+            .font(theme::BODY).color(pull_verdict_ink(checks.verdict))
+            .grow(1.0).min_w(0.0).wrap()));
     for (index, check) in checks.failing.iter().enumerate() {
         section = section.child(pull_check_row(
-            &format!("pr-check-failing-{index}"), check, theme::danger()));
+            &format!("pr-check-failing-{index}"), check, theme::danger(), PullVerdict::Failing));
     }
     for (index, check) in checks.pending.iter().enumerate() {
         section = section.child(pull_check_row(
-            &format!("pr-check-pending-{index}"), check, theme::warning()));
+            &format!("pr-check-pending-{index}"), check, theme::warning(), PullVerdict::Pending));
     }
     section
 }
 
-fn pull_check_row(key: &str, check: &PullCheckView, detail_ink: rune::Color) -> El {
+fn pull_check_row(
+    key: &str,
+    check: &PullCheckView,
+    detail_ink: rune::Color,
+    verdict: PullVerdict,
+) -> El {
     let mut line = row().key(key.to_string()).w_full().gap(8.0).pt(4.0).center_y()
+        .child(home_verdict_glyph(&format!("{key}-glyph"), verdict))
         .child(text(check.name.clone()).key(format!("{key}-name"))
             .font(theme::LABEL).color(theme::text()).grow(1.0).min_w(0.0).truncate());
     let detail = check.detail();
@@ -2282,6 +2345,1082 @@ fn pull_reply(pane: &PullPane, url: &str) -> El {
             .font(theme::SMALL).color(theme::danger()).w_full().wrap());
     }
     reply
+}
+
+/// The global pull request list: full width beside the rail. One header with the honest
+/// count, scope and state controls, a Refresh that asks once and reports freshness, and
+/// sections grouped only by what the wire proves (draft, checks verdict, merged/closed).
+/// Per-repository failures are never hidden and empty repositories stay quiet.
+fn pulls_page(s: &State) -> El {
+    let rows = s.filtered_pulls();
+    let list = s.pulls_list.as_ref();
+    let count_text = if s.pulls_closed {
+        format!("{} recently closed", rows.len())
+    } else {
+        format!("{} open", rows.len())
+    };
+    let mut title_row = row()
+        .key("pulls-title-row")
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(text("Pull requests").key("pulls-title").font(theme::HEADING).color(theme::text()).shrink());
+    if list.is_some() {
+        title_row = title_row.child(
+            text(count_text)
+                .key("pulls-count")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    title_row = title_row
+        .child(el().grow(1.0).min_w(0.0))
+        .child(pulls_back_button());
+    let header = col()
+        .key("pulls-header")
+        .w_full()
+        .shrink()
+        .px(24.0)
+        .pt(18.0)
+        .pb(12.0)
+        .gap(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+        .child(title_row)
+        .child(pulls_controls(s));
+    let body = pulls_content(s, list, &rows);
+    let scroll = col()
+        .key("pulls-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(
+            col()
+                .key("pulls-content")
+                .w_full()
+                .px(24.0)
+                .pt(10.0)
+                .pb(28.0)
+                .child(body),
+        );
+    let mut page = col()
+        .key("pulls-page")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(theme::panel())
+        .child(header)
+        .child(scroll);
+    if let Some(menu) = pulls_scope_popover(s) {
+        page = page.child(menu);
+    }
+    page
+}
+
+fn pulls_back_button() -> El {
+    row()
+        .key("pulls-back")
+        .shrink()
+        .size(26.0, 26.0)
+        .justify_center()
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label("Close pull requests")
+        .help("Close pull requests")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.close_pulls())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.close_pulls();
+                true
+            } else {
+                false
+            }
+        })
+        .child(issues_expand_glyph(true).key("pulls-back-glyph"))
+}
+
+fn pulls_controls(s: &State) -> El {
+    let all_active = s.pulls_scope.is_none();
+    let scope_name = s.pulls_scope.as_deref().map(|id| s.project_name(id));
+    let scope_active = scope_name.is_some();
+    let menu_open = s.pulls_scope_menu_open;
+    let scope_accessible = match &scope_name {
+        Some(name) => format!("Filter by project, {name}"),
+        None => "Filter by project".to_string(),
+    };
+    let all = row()
+        .key("pulls-scope-all")
+        .shrink()
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(theme::RADIUS_PILL)
+        .fill(if all_active { theme::accent() } else { theme::clear() })
+        .role("button")
+        .label("Show pull requests from all projects")
+        .checked(all_active)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(if all_active { theme::accent() } else { theme::raised() })
+        .focus_ring(1.0, 2.0, theme::link())
+        .on_press(|s: &mut State| s.set_pulls_scope(None))
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.set_pulls_scope(None);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("All projects")
+                .key("pulls-scope-all-label")
+                .font(theme::SMALL)
+                .color(if all_active { theme::on_accent() } else { theme::muted() })
+                .shrink(),
+        );
+    let scope = row()
+        .key("pulls-scope-menu")
+        .shrink()
+        .max_w(180.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(theme::RADIUS_PILL)
+        .fill(if scope_active || menu_open { theme::raised() } else { theme::clear() })
+        .role("button")
+        .label(scope_accessible)
+        .expanded(menu_open)
+        .checked(scope_active)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::link())
+        .on_press(|s: &mut State| s.toggle_pulls_scope_menu())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_pulls_scope_menu();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(scope_name.unwrap_or_else(|| "Project".to_string()))
+                .key("pulls-scope-menu-label")
+                .font(theme::SMALL)
+                .color(if scope_active { theme::text() } else { theme::muted() })
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(caret(menu_open).key("pulls-scope-menu-caret").w(12.0).h(12.0));
+    let mut right = row().key("pulls-freshness-row").shrink().gap(6.0).center_y();
+    if let Some(fresh) = pulls_freshness(s) {
+        right = right
+            .child(text(fresh).key("pulls-freshness").font(theme::SMALL).color(theme::muted()).shrink())
+            .child(text("·").key("pulls-freshness-sep").font(theme::SMALL).color(theme::muted_2()).shrink());
+    }
+    if s.pulls_loading && s.pulls_list.is_some() {
+        right = right.child(
+            text("Refreshing…")
+                .key("pulls-refreshing")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    let refresh_label = "Refresh";
+    right = right.child(
+        row()
+            .key("pulls-refresh")
+            .shrink()
+            .px(8.0)
+            .py(4.0)
+            .radius(theme::RADIUS_CONTROL)
+            .role("button")
+            .label(refresh_label)
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(theme::hover())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .opacity(if s.pulls_loading { 0.6 } else { 1.0 })
+            .on_press(|s: &mut State| s.refresh_pulls())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.refresh_pulls();
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(
+                text(refresh_label)
+                    .key("pulls-refresh-label")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            ),
+    );
+    row()
+        .key("pulls-controls")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(all)
+        .child(scope)
+        .child(pulls_state_pill(
+            "pulls-state-open",
+            "Open",
+            "Show open pull requests",
+            !s.pulls_closed,
+            false,
+        ))
+        .child(pulls_state_pill(
+            "pulls-state-closed",
+            "Recently closed",
+            "Show recently closed and merged pull requests",
+            s.pulls_closed,
+            true,
+        ))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(right)
+}
+
+fn pulls_state_pill(
+    key: &str,
+    label: &str,
+    accessible: &str,
+    active: bool,
+    closed: bool,
+) -> El {
+    row()
+        .key(key.to_string())
+        .shrink()
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(theme::RADIUS_PILL)
+        .fill(if active { theme::accent() } else { theme::clear() })
+        .role("button")
+        .label(accessible)
+        .checked(active)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(if active { theme::accent() } else { theme::raised() })
+        .focus_ring(1.0, 2.0, theme::link())
+        .on_press(move |s: &mut State| s.set_pulls_closed(closed))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.set_pulls_closed(closed);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(label.to_string())
+                .key(format!("{key}-label"))
+                .font(theme::SMALL)
+                .color(if active { theme::on_accent() } else { theme::muted() })
+                .shrink(),
+        )
+}
+
+fn pulls_scope_popover(s: &State) -> Option<El> {
+    if !s.pulls_scope_menu_open {
+        return None;
+    }
+    let current = s.pulls_scope.clone();
+    let mut menu = popover_shell(
+        "pulls-scope-popover",
+        "Project scope".to_string(),
+        "pulls-scope-menu".to_string(),
+        240.0,
+    );
+    let all_selected = current.is_none();
+    let all = popover_option_row(
+        "pulls-scope-option-all".to_string(),
+        "All projects".to_string(),
+        all_selected,
+    )
+    .on_press(|s: &mut State| s.set_pulls_scope(None))
+    .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+        if matches!(event.key, rune::Key::Enter)
+            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+        {
+            s.set_pulls_scope(None);
+            true
+        } else {
+            false
+        }
+    })
+    .child(
+        text("All projects")
+            .key("pulls-scope-option-all-label")
+            .font(theme::SMALL)
+            .color(if all_selected { theme::text() } else { theme::muted() })
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    let all = if all_selected {
+        all.child(check_mark("pulls-scope-option-all-check".to_string(), theme::accent()))
+    } else {
+        all
+    };
+    menu = menu.child(all);
+    for (id, name) in s.palette_projects() {
+        let selected = current.as_deref() == Some(id.as_str());
+        let press_id = id.clone();
+        let key_id = id.clone();
+        let option = popover_option_row(
+            format!("pulls-scope-option-{id}"),
+            name.clone(),
+            selected,
+        )
+        .on_press(move |s: &mut State| s.set_pulls_scope(Some(press_id.clone())))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.set_pulls_scope(Some(key_id.clone()));
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text(name)
+                .key(format!("pulls-scope-option-{id}-label"))
+                .font(theme::SMALL)
+                .color(if selected { theme::text() } else { theme::muted() })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+        let option = if selected {
+            option.child(check_mark(format!("pulls-scope-option-{id}-check"), theme::accent()))
+        } else {
+            option
+        };
+        menu = menu.child(option);
+    }
+    Some(menu)
+}
+
+fn pulls_freshness(s: &State) -> Option<String> {
+    let list = s.pulls_list.as_ref()?;
+    let stamp = list
+        .fetched_at
+        .as_deref()
+        .and_then(crate::state::parse_epoch_ms)?;
+    let age = crate::state::relative_age(crate::state::now_ms().saturating_sub(stamp));
+    let line = crate::state::freshness_line(&age);
+    Some(if list.cached {
+        format!("Cached · {line}")
+    } else {
+        line
+    })
+}
+
+fn pull_row_age(row: &PullListRow) -> Option<String> {
+    row.age_ms(crate::state::now_ms())
+        .map(crate::state::relative_age)
+}
+
+fn pull_row_state_ink(row: &PullListRow) -> rune::Color {
+    if row.draft && row.state == PullState::Open {
+        theme::muted()
+    } else {
+        match row.state {
+            PullState::Merged => theme::purple(),
+            PullState::Closed => theme::muted_2(),
+            PullState::Open => theme::text(),
+        }
+    }
+}
+
+fn pull_group_ink(group: PullGroup) -> rune::Color {
+    match group {
+        PullGroup::ChecksFailing => theme::danger(),
+        PullGroup::ChecksPending => theme::warning(),
+        PullGroup::ChecksPassing => theme::success(),
+        PullGroup::Merged => theme::purple(),
+        PullGroup::Draft | PullGroup::NoChecks => theme::muted(),
+        PullGroup::Closed => theme::muted_2(),
+    }
+}
+
+fn pull_merged_glyph(key: &str) -> El {
+    canvas_with(|size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.45;
+        Shape::new().stroke(
+            vec![
+                [x - radius * 0.72, y + radius * 0.02],
+                [x - radius * 0.18, y + radius * 0.56],
+                [x + radius * 0.78, y - radius * 0.52],
+            ],
+            1.5,
+            theme::purple(),
+        )
+    })
+    .key(key.to_string())
+    .w(10.0)
+    .h(10.0)
+    .shrink()
+}
+
+fn pull_closed_glyph(key: &str) -> El {
+    canvas_with(|size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let radius = width.min(height) * 0.5 - 0.45;
+        let ink = theme::muted_2();
+        Shape::new()
+            .stroke(vec![[x - radius, y - radius], [x + radius, y + radius]], 1.2, ink)
+            .stroke(vec![[x + radius, y - radius], [x - radius, y + radius]], 1.2, ink)
+    })
+    .key(key.to_string())
+    .w(10.0)
+    .h(10.0)
+    .shrink()
+}
+
+fn pull_group_glyph(key: &str, group: PullGroup) -> El {
+    match group {
+        PullGroup::ChecksFailing => home_verdict_glyph(key, PullVerdict::Failing),
+        PullGroup::ChecksPending => home_verdict_glyph(key, PullVerdict::Pending),
+        PullGroup::ChecksPassing => home_verdict_glyph(key, PullVerdict::Passing),
+        PullGroup::Draft | PullGroup::NoChecks => home_verdict_glyph(key, PullVerdict::None),
+        PullGroup::Merged => pull_merged_glyph(key),
+        PullGroup::Closed => pull_closed_glyph(key),
+    }
+}
+
+fn pulls_content(s: &State, list: Option<&PullListView>, rows: &[&PullListRow]) -> El {
+    let mut content = col().key("pulls-body").w_full().gap(0.0);
+    if let Some(error) = &s.pulls_error {
+        content = content.child(pulls_error_strip(error));
+    }
+    let Some(list) = list else {
+        if s.pulls_loading {
+            content = content.child(
+                text("Loading pulls…")
+                    .key("pulls-loading")
+                    .font(theme::BODY)
+                    .color(theme::muted())
+                    .pt(12.0)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        return content;
+    };
+    let repos = s.filtered_pull_repos();
+    let unreadable = s.unreadable_pull_repos();
+    let empty_repos = s.empty_pull_repos();
+    if repos.is_empty() && rows.is_empty() {
+        return content.child(pulls_no_repos_card());
+    }
+    if !unreadable.is_empty() {
+        content = content.child(pulls_unavailable_group(&unreadable));
+    }
+    if s.pulls_all_unreadable() && rows.is_empty() {
+        return content.child(
+            text("No repository could be read. Resolve the error above, then Refresh.")
+                .key("pulls-degraded-hint")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .pt(12.0)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if rows.is_empty() {
+        let title = if s.pulls_closed {
+            "No recently closed pull requests"
+        } else {
+            "No open pull requests"
+        };
+        let note = if s.pulls_closed {
+            if list.closed_per_repo > 0 {
+                format!(
+                    "The {} most recently updated closed or merged pull requests per repository show up here.",
+                    list.closed_per_repo
+                )
+            } else {
+                "Recently closed and merged pull requests show up here.".to_string()
+            }
+        } else {
+            "Open pull requests from your GitHub repositories show up here.".to_string()
+        };
+        return content.child(pulls_empty_card(title, &note, &empty_repos, s.pulls_closed));
+    }
+    let groups = crate::state::pull_groups(rows, s.pulls_closed);
+    for (index, (group, group_rows)) in groups.iter().enumerate() {
+        content = content.child(pulls_group_strip(s, *group, group_rows.len(), index == 0));
+        if s.pull_group_open(*group) {
+            for row in group_rows {
+                content = content.child(pulls_row(s, row));
+            }
+        }
+    }
+    if !empty_repos.is_empty() {
+        content = content.child(pulls_empty_group(s, &empty_repos));
+    }
+    content
+}
+
+fn pulls_error_strip(error: &str) -> El {
+    col()
+        .key("pulls-error-strip")
+        .w_full()
+        .pt(10.0)
+        .gap(6.0)
+        .child(
+            text(error.to_string())
+                .key("pulls-error")
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        )
+        .child(quiet_button("pulls-retry", "Try again", |s: &mut State| {
+            s.refresh_pulls();
+        }))
+}
+
+fn pulls_no_repos_card() -> El {
+    col()
+        .key("pulls-empty-norepos")
+        .w_full()
+        .padding(16.0)
+        .gap(4.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::raised())
+        .border(1.0, theme::line())
+        .child(
+            text("No repositories configured")
+                .key("pulls-empty-norepos-title")
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
+        .child(
+            text("Add a project with a GitHub origin and its pull requests will show up here.")
+                .key("pulls-empty-norepos-line")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn pulls_empty_card(title: &str, note: &str, repos: &[&PullRepoRow], closed: bool) -> El {
+    let mut card = col()
+        .key("pulls-empty")
+        .w_full()
+        .padding(16.0)
+        .gap(4.0)
+        .radius(theme::RADIUS_CARD)
+        .fill(theme::raised())
+        .border(1.0, theme::line())
+        .child(
+            text(title.to_string())
+                .key("pulls-empty-title")
+                .font(theme::LABEL)
+                .color(theme::text()),
+        )
+        .child(
+            text(note.to_string())
+                .key("pulls-empty-line")
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    if !repos.is_empty() {
+        let repo_note = if closed {
+            "No recently closed pull requests"
+        } else {
+            "No open pull requests"
+        };
+        let mut list = col().key("pulls-empty-repos").w_full().pt(8.0).gap(2.0);
+        for repo in repos {
+            let key = format!("pulls-empty-repo-{}", repo.repo);
+            list = list.child(
+                row()
+                    .key(key.clone())
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(repo.repo.clone())
+                            .key(format!("{key}-name"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink(),
+                    )
+                    .child(
+                        text("·")
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .shrink(),
+                    )
+                    .child(
+                        text(repo_note)
+                            .key(format!("{key}-note"))
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .shrink(),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+    card
+}
+
+fn pulls_unavailable_group(repos: &[&PullRepoRow]) -> El {
+    let mut section = col().key("pulls-unavailable").w_full().pt(10.0).gap(0.0).child(
+        row()
+            .key("pulls-unavailable-strip")
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(theme::raised())
+            .radius(theme::RADIUS_CONTROL)
+            .child(home_verdict_glyph("pulls-unavailable-glyph", PullVerdict::Failing))
+            .child(
+                text("Repositories unavailable")
+                    .key("pulls-unavailable-label")
+                    .font(theme::SMALL)
+                    .color(theme::danger())
+                    .shrink(),
+            )
+            .child(
+                text(repos.len().to_string())
+                    .key("pulls-unavailable-count")
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink(),
+            ),
+    );
+    for repo in repos {
+        let key = format!("pulls-repo-error-{}", repo.repo);
+        let error = repo
+            .error
+            .clone()
+            .unwrap_or_else(|| "Could not be read.".to_string());
+        section = section.child(
+            col()
+                .key(key.clone())
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(2.0)
+                .child(
+                    text(repo.repo.clone())
+                        .key(format!("{key}-name"))
+                        .font(theme::LABEL)
+                        .color(theme::text())
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(error)
+                        .key(format!("{key}-error"))
+                        .font(theme::SMALL)
+                        .color(theme::danger())
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+    section
+}
+
+fn pulls_empty_group(s: &State, repos: &[&PullRepoRow]) -> El {
+    let open = s.pulls_empty_open;
+    let label = if s.pulls_closed {
+        "No recently closed pull requests"
+    } else {
+        "No open pull requests"
+    };
+    let mut group = col().key("pulls-empty-group").w_full().pt(10.0).gap(0.0).child(
+        row()
+            .key("pulls-group-empty")
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(theme::raised())
+            .radius(theme::RADIUS_CONTROL)
+            .role("button")
+            .label(format!("{label} · {}", repos.len()))
+            .expanded(open)
+            .focusable(true)
+            .tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.toggle_pulls_empty_group())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.toggle_pulls_empty_group();
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(caret(open).key("pulls-group-empty-caret").w(12.0).h(12.0))
+            .child(home_verdict_glyph("pulls-group-empty-glyph", PullVerdict::None))
+            .child(
+                text(label)
+                    .key("pulls-group-empty-label")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            )
+            .child(
+                text(repos.len().to_string())
+                    .key("pulls-group-empty-count")
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink(),
+            ),
+    );
+    if open {
+        let repo_note = if s.pulls_closed {
+            "No recently closed pull requests"
+        } else {
+            "No open pull requests"
+        };
+        for repo in repos {
+            let key = format!("pulls-empty-repo-{}", repo.repo);
+            group = group.child(
+                row()
+                    .key(key.clone())
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(repo.repo.clone())
+                            .key(format!("{key}-name"))
+                            .font(theme::SMALL)
+                            .color(theme::muted())
+                            .shrink(),
+                    )
+                    .child(
+                        text("·")
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .shrink(),
+                    )
+                    .child(
+                        text(repo_note)
+                            .key(format!("{key}-note"))
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .shrink(),
+                    ),
+            );
+        }
+    }
+    group
+}
+
+fn pulls_group_strip(s: &State, group: PullGroup, count: usize, first: bool) -> El {
+    let open = s.pull_group_open(group);
+    let key = format!("pulls-group-{}", group.key());
+    row()
+        .key(key.clone())
+        .w_full()
+        .h(30.0)
+        .mt(if first { 0.0 } else { 10.0 })
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .fill(theme::raised())
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label(format!("{} · {count}", group.label()))
+        .expanded(open)
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.toggle_pulls_group(group))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.toggle_pulls_group(group);
+                true
+            } else {
+                false
+            }
+        })
+        .child(caret(open).key(format!("{key}-caret")).w(12.0).h(12.0))
+        .child(pull_group_glyph(&format!("{key}-glyph"), group))
+        .child(
+            text(group.label())
+                .key(format!("{key}-label"))
+                .font(theme::SMALL)
+                .color(pull_group_ink(group))
+                .shrink(),
+        )
+        .child(
+            text(count.to_string())
+                .key(format!("{key}-count"))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        )
+}
+
+fn pulls_row(s: &State, pull: &PullListRow) -> El {
+    let row_id = pull.key();
+    let id_key = format!("pulls-row-{row_id}");
+    let selected = s.pulls_selected.as_deref() == Some(row_id.as_str());
+    let mut accessible = vec![
+        format!("Open pull request {row_id}"),
+        pull.title.clone(),
+        pull.state_label().to_string(),
+    ];
+    if pull.checks_total > 0 {
+        accessible.push(format!(
+            "{} {}",
+            pull.checks_total,
+            match pull.verdict {
+                PullVerdict::Failing => "checks failing",
+                PullVerdict::Pending => "checks pending",
+                PullVerdict::Passing => "checks passing",
+                PullVerdict::None => "checks",
+            }
+        ));
+    }
+    let label = accessible.join(" · ");
+    let press_url = pull.url.clone();
+    let press_key = row_id.clone();
+    let key_url = pull.url.clone();
+    let key_key = row_id.clone();
+    let line1 = row()
+        .key(format!("{id_key}-line1"))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .key(format!("{id_key}-id-pill"))
+                .shrink()
+                .px(6.0)
+                .py(1.0)
+                .radius(theme::RADIUS_SM)
+                .fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(
+                    text(row_id.clone())
+                        .key(format!("{id_key}-id"))
+                        .font(theme::CODE)
+                        .color(theme::muted())
+                        .shrink(),
+                ),
+        )
+        .child(
+            text(pull.title.clone())
+                .key(format!("{id_key}-title"))
+                .font(theme::LABEL)
+                .color(theme::text())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key(format!("{id_key}-state-badge"))
+                .shrink()
+                .px(6.0)
+                .py(1.0)
+                .radius(theme::RADIUS_PILL)
+                .fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(
+                    text(pull.state_label())
+                        .key(format!("{id_key}-state"))
+                        .font(theme::SMALL)
+                        .color(pull_row_state_ink(pull))
+                        .shrink(),
+                ),
+        );
+    let mut line2 = row()
+        .key(format!("{id_key}-meta"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(pull.author.clone())
+                .key(format!("{id_key}-author"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .max_w(140.0)
+                .shrink()
+                .truncate(),
+        );
+    if !pull.base.is_empty() || !pull.head.is_empty() {
+        line2 = line2
+            .child(
+                text("·")
+                    .key(format!("{id_key}-sep-branches"))
+                    .font(theme::SMALL)
+                    .color(theme::muted_2())
+                    .shrink(),
+            )
+            .child(
+                text(format!("{} → {}", pull.head, pull.base))
+                    .key(format!("{id_key}-branches"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .max_w(220.0)
+                    .shrink()
+                    .truncate(),
+            );
+    }
+    line2 = line2
+        .child(
+            text("·")
+                .key(format!("{id_key}-sep-stats"))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        )
+        .child(
+            text(format!("+{}", pull.additions))
+                .key(format!("{id_key}-additions"))
+                .font(theme::SMALL)
+                .color(if pull.additions > 0 { theme::success() } else { theme::muted_2() })
+                .shrink(),
+        )
+        .child(
+            text(format!("−{}", pull.deletions))
+                .key(format!("{id_key}-deletions"))
+                .font(theme::SMALL)
+                .color(if pull.deletions > 0 { theme::danger() } else { theme::muted_2() })
+                .shrink(),
+        );
+    for (index, project) in pull.projects.iter().enumerate() {
+        let name = s.project_name(project);
+        line2 = line2.child(
+            row()
+                .key(format!("{id_key}-project-{index}"))
+                .shrink()
+                .px(5.0)
+                .py(1.0)
+                .radius(theme::RADIUS_SM)
+                .fill(theme::panel())
+                .border(1.0, theme::line())
+                .child(
+                    text(name)
+                        .key(format!("{id_key}-project-{index}-text"))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .max_w(110.0)
+                        .shrink()
+                        .truncate(),
+                ),
+        );
+    }
+    let words = col()
+        .key(format!("{id_key}-words"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(line1)
+        .child(line2);
+    let mut right = row()
+        .key(format!("{id_key}-right"))
+        .shrink()
+        .gap(8.0)
+        .center_y()
+        .child(home_verdict_glyph(
+            &format!("{id_key}-verdict-glyph"),
+            pull.verdict,
+        ));
+    if pull.checks_total > 0 {
+        let count = if pull.checks_total == 1 {
+            "1 check".to_string()
+        } else {
+            format!("{} checks", pull.checks_total)
+        };
+        right = right.child(
+            text(count)
+                .key(format!("{id_key}-checks"))
+                .font(theme::SMALL)
+                .color(pull_verdict_ink(pull.verdict))
+                .shrink(),
+        );
+    }
+    if let Some(age) = pull_row_age(pull) {
+        right = right.child(
+            text(age)
+                .key(format!("{id_key}-age"))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        );
+    }
+    row()
+        .key(id_key)
+        .w_full()
+        .shrink()
+        .min_h(48.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(if selected { theme::selected() } else { theme::clear() })
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.open_pull_from_list(&press_url, &press_key))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_pull_from_list(&key_url, &key_key);
+                true
+            } else {
+                false
+            }
+        })
+        .child(words)
+        .child(right)
 }
 
 fn issue_list(s: &State) -> El {
@@ -7702,25 +8841,72 @@ fn home(s: &State) -> El {
 fn home_dashboard(s: &State) -> El {
     let mut body = col().key("home-bands").w_full().gap(0.0);
     body = body.child(home_lead(s));
-    body = body.child(home_section("inbox", "Inbox", home_inbox(s)));
-    body = body.child(home_section("landing", "Landing", home_landing_section(s)));
+    body = body.child(home_section("inbox", "Inbox", None, home_inbox(s)));
+    body = body.child(home_section(
+        "landing",
+        "Landing",
+        Some(home_pulls_expand()),
+        home_landing_section(s),
+    ));
     body
 }
 
-fn home_section(key: &str, caption: &str, body: El) -> El {
+fn home_section(key: &str, caption: &str, action: Option<El>, body: El) -> El {
+    let mut head = row()
+        .key(format!("home-caption-{key}-row"))
+        .w_full()
+        .gap(8.0)
+        .center_y();
+    head = head.child(
+        text(caption.to_string())
+            .key(format!("home-caption-{key}"))
+            .font(theme::CAPTION)
+            .color(theme::muted())
+            .shrink(),
+    );
+    if let Some(action) = action {
+        head = head
+            .child(el().grow(1.0).min_w(0.0))
+            .child(action);
+    }
     col()
         .key(format!("home-section-{key}"))
         .w_full()
         .pt(32.0)
         .gap(12.0)
-        .child(
-            text(caption.to_string())
-                .key(format!("home-caption-{key}"))
-                .font(theme::CAPTION)
-                .color(theme::muted())
-                .w_full(),
-        )
+        .child(head)
         .child(body)
+}
+
+/// The quiet expand control beside Landing's caption: opens the full-width global pull
+/// request list, the same way the issues pane's expand opens its full page.
+fn home_pulls_expand() -> El {
+    row()
+        .key("home-pulls-expand")
+        .shrink()
+        .size(26.0, 26.0)
+        .justify_center()
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label("Open all pull requests")
+        .help("Open all pull requests")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| s.open_pulls(None))
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_pulls(None);
+                true
+            } else {
+                false
+            }
+        })
+        .child(issues_expand_glyph(false).key("home-pulls-expand-glyph"))
 }
 
 fn home_root_name(s: &State) -> String {

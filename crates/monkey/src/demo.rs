@@ -4122,6 +4122,132 @@ pub fn pr_issue_link_fixture_scene(state: &mut State) {
     state.last_issue = Some("01m9brk0001".to_string());
 }
 
+/// FIXTURE DATA: the PR pane with its Checks section folded.
+pub fn pr_checks_collapsed_fixture_scene(state: &mut State) {
+    pr_pane_scene(state);
+    if let Some(pane) = state.pull_mut(FIXTURE_PULL_URL) {
+        pane.checks_open = false;
+    }
+}
+
+/// The wire-shaped fixtures for the global pull request list: readable, unreadable and
+/// empty repositories; open rows across every verdict group; a draft; closed and merged
+/// rows; and null timestamps.
+const PULLS_LIST_FIXTURE: &str = include_str!("../tests/fixtures/pulls-list.json");
+
+/// FIXTURE DATA: the parsed `/pulls` answer from the checked-in JSON fixture.
+pub fn pulls_list_fixture() -> crate::state::PullListView {
+    serde_json::from_str::<serde_json::Value>(PULLS_LIST_FIXTURE)
+        .ok()
+        .and_then(|value| crate::state::parse_pull_list(&value).ok())
+        .unwrap_or_default()
+}
+
+fn pulls_fixture_scene(state: &mut State) {
+    bot_conversation_closed_scene(state);
+    if let Some(project) = state.snapshot.project.as_mut() {
+        project.name = "monkey".to_string();
+    }
+    state.snapshot.project_names = vec![
+        ("brk1".to_string(), "monkey".to_string()),
+        ("billing".to_string(), "billing".to_string()),
+        ("queue".to_string(), "queue".to_string()),
+    ];
+    state.rail_open = true;
+    state.page = Page::Pulls;
+    state.issues_full = false;
+    state.pulls_list = Some(pulls_list_fixture());
+    state.pulls_loading = false;
+    state.pulls_error = None;
+    state.pulls_scope = None;
+    state.pulls_closed = false;
+    state.pulls_selected = None;
+    state.pulls_scope_menu_open = false;
+    state.pulls_folded.clear();
+    state.pulls_empty_open = false;
+    state.pulls_from = Some(Page::Home);
+}
+
+/// FIXTURE DATA: the global pull request list across every honest group and repo state.
+pub fn pulls_list_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+}
+
+/// FIXTURE DATA: the global list scoped to one project (`monkey`).
+pub fn pulls_scoped_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    state.pulls_scope = Some("brk1".to_string());
+}
+
+/// FIXTURE DATA: the global list on its Recently closed view, with merged and closed rows.
+pub fn pulls_closed_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    state.pulls_closed = true;
+}
+
+/// FIXTURE DATA: one unreadable repository beside readable ones and their rows.
+pub fn pulls_unreadable_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    state.pulls_scope = Some("billing".to_string());
+}
+
+/// FIXTURE DATA: a 200 whose every repository is unreadable, with the daemon's own errors.
+pub fn pulls_all_unreadable_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    let mut list = pulls_list_fixture();
+    list.pulls.clear();
+    list.cached = true;
+    list.repos = vec![
+        crate::state::PullRepoRow {
+            repo: "acme/alpha".to_string(),
+            projects: vec!["brk1".to_string()],
+            readable: false,
+            error: Some("gh is not logged in; run `gh auth login` on this machine".to_string()),
+            fetched_at: Some("2026-12-19T15:58:00.000Z".to_string()),
+        },
+        crate::state::PullRepoRow {
+            repo: "acme/beta".to_string(),
+            projects: vec!["brk1".to_string(), "billing".to_string()],
+            readable: false,
+            error: Some("gh refused: HTTP 502: upstream rejected https://***@github.com/acme/beta.git denied ***".to_string()),
+            fetched_at: Some("2026-12-19T15:58:00.000Z".to_string()),
+        },
+    ];
+    state.pulls_list = Some(list);
+}
+
+/// FIXTURE DATA: readable repositories with no pull requests at all.
+pub fn pulls_empty_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    let mut list = pulls_list_fixture();
+    list.pulls.clear();
+    list.repos.retain(|repo| repo.readable);
+    list.repos.truncate(3);
+    state.pulls_list = Some(list);
+}
+
+/// FIXTURE DATA: no repositories configured at all.
+pub fn pulls_no_repos_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    let mut list = pulls_list_fixture();
+    list.pulls.clear();
+    list.repos.clear();
+    state.pulls_list = Some(list);
+}
+
+/// FIXTURE DATA: the read in flight before any answer has landed.
+pub fn pulls_loading_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    state.pulls_list = None;
+    state.pulls_loading = true;
+}
+
+/// FIXTURE DATA: the project scope popover open over the list.
+pub fn pulls_scope_menu_fixture_scene(state: &mut State) {
+    pulls_fixture_scene(state);
+    state.pulls_scope_menu_open = true;
+}
+
 /// Uses the projects' plain names in these scenes so the project tags read cleanly.
 fn name_fixture_projects(state: &mut State) {
     if let Some(project) = state.snapshot.project.as_mut() {

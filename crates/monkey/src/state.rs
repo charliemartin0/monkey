@@ -1027,11 +1027,12 @@ impl PullOverviewView {
 }
 
 /// The check rollup's verdict, exactly the daemon's four words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PullVerdict {
     Passing,
     Failing,
     Pending,
+    #[default]
     None,
 }
 
@@ -1131,6 +1132,255 @@ pub struct PullCommentsView {
     pub repo: String,
     pub number: u64,
     pub comments: Vec<PullCommentView>,
+}
+
+/// The lifecycle word on a global list row, exactly the daemon's three values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PullState {
+    #[default]
+    Open,
+    Closed,
+    Merged,
+}
+
+impl PullState {
+    pub fn parse(value: &str) -> Option<PullState> {
+        match value {
+            "open" => Some(PullState::Open),
+            "closed" => Some(PullState::Closed),
+            "merged" => Some(PullState::Merged),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PullState::Open => "Open",
+            PullState::Closed => "Closed",
+            PullState::Merged => "Merged",
+        }
+    }
+}
+
+/// One row of `GET /pulls`'s `pulls[]`: every field the wire carries, optional ones kept
+/// absent rather than invented.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullListRow {
+    pub repo: String,
+    pub projects: Vec<String>,
+    pub number: u64,
+    pub title: String,
+    pub state: PullState,
+    pub draft: bool,
+    pub url: String,
+    pub author: String,
+    pub base: String,
+    pub head: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub verdict: PullVerdict,
+    pub checks_total: u64,
+    pub readable: bool,
+    pub error: Option<String>,
+}
+
+impl PullListRow {
+    /// The row's stable identity: `repo#number`.
+    pub fn key(&self) -> String {
+        format!("{}#{}", self.repo, self.number)
+    }
+
+    /// The state word a row shows: an open draft reads `Draft`, anything else its own state.
+    pub fn state_label(&self) -> &'static str {
+        if self.draft && self.state == PullState::Open {
+            "Draft"
+        } else {
+            self.state.label()
+        }
+    }
+
+    /// The timestamp the row's age reads: `updated_at` when it parses, else `created_at`.
+    pub fn age_stamp(&self) -> Option<&str> {
+        self.updated_at
+            .as_deref()
+            .filter(|stamp| parse_epoch_ms(stamp).is_some())
+            .or_else(|| {
+                self.created_at
+                    .as_deref()
+                    .filter(|stamp| parse_epoch_ms(stamp).is_some())
+            })
+    }
+
+    /// The row's age in milliseconds against `now_ms`, absent when both stamps are absent
+    /// or unreadable.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.age_stamp()
+            .and_then(parse_epoch_ms)
+            .map(|stamp| now_ms.saturating_sub(stamp))
+    }
+}
+
+/// One row of `GET /pulls`'s `repos[]`: one per discovered repository, readable or not.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullRepoRow {
+    pub repo: String,
+    pub projects: Vec<String>,
+    pub readable: bool,
+    pub error: Option<String>,
+    pub fetched_at: Option<String>,
+}
+
+/// `GET /pulls`'s exact response shape, as the window reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullListView {
+    pub pulls: Vec<PullListRow>,
+    pub repos: Vec<PullRepoRow>,
+    pub cached: bool,
+    pub fetched_at: Option<String>,
+    pub ttl_secs: u64,
+    pub open_per_repo: u64,
+    pub closed_per_repo: u64,
+}
+
+/// The honest sections the global list groups rows under: what the wire's verdict, draft
+/// flag and state can prove, never a merge or review claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PullGroup {
+    Draft,
+    ChecksFailing,
+    ChecksPending,
+    ChecksPassing,
+    NoChecks,
+    Merged,
+    Closed,
+}
+
+impl PullGroup {
+    pub const OPEN_ORDER: [PullGroup; 5] = [
+        PullGroup::Draft,
+        PullGroup::ChecksFailing,
+        PullGroup::ChecksPending,
+        PullGroup::ChecksPassing,
+        PullGroup::NoChecks,
+    ];
+    pub const CLOSED_ORDER: [PullGroup; 2] = [PullGroup::Merged, PullGroup::Closed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PullGroup::Draft => "Draft",
+            PullGroup::ChecksFailing => "Checks failing",
+            PullGroup::ChecksPending => "Checks pending",
+            PullGroup::ChecksPassing => "Checks passing",
+            PullGroup::NoChecks => "No checks",
+            PullGroup::Merged => "Merged",
+            PullGroup::Closed => "Closed",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PullGroup::Draft => "draft",
+            PullGroup::ChecksFailing => "checks-failing",
+            PullGroup::ChecksPending => "checks-pending",
+            PullGroup::ChecksPassing => "checks-passing",
+            PullGroup::NoChecks => "no-checks",
+            PullGroup::Merged => "merged",
+            PullGroup::Closed => "closed",
+        }
+    }
+}
+
+/// The one section a row belongs to. Precedence: a closed or merged row by its state; an
+/// open draft is Draft whatever its checks say; otherwise the wire's verdict picks the group.
+pub fn pull_group(row: &PullListRow) -> PullGroup {
+    match row.state {
+        PullState::Merged => PullGroup::Merged,
+        PullState::Closed => PullGroup::Closed,
+        PullState::Open => {
+            if row.draft {
+                PullGroup::Draft
+            } else {
+                match row.verdict {
+                    PullVerdict::Failing => PullGroup::ChecksFailing,
+                    PullVerdict::Pending => PullGroup::ChecksPending,
+                    PullVerdict::Passing => PullGroup::ChecksPassing,
+                    PullVerdict::None => PullGroup::NoChecks,
+                }
+            }
+        }
+    }
+}
+
+/// Whether a row belongs to the current state view and project scope. The wire already
+/// scopes its answer; this keeps a stale answer or a fixture honest.
+pub fn pull_matches_view(row: &PullListRow, scope: Option<&str>, closed_view: bool) -> bool {
+    let in_view = if closed_view {
+        matches!(row.state, PullState::Closed | PullState::Merged)
+    } else {
+        row.state == PullState::Open
+    };
+    let in_scope = scope.is_none_or(|project| row.projects.iter().any(|id| id == project));
+    in_view && in_scope
+}
+
+/// Whether a repository row belongs to the current project scope.
+pub fn pull_repo_matches_scope(repo: &PullRepoRow, scope: Option<&str>) -> bool {
+    scope.is_none_or(|project| repo.projects.iter().any(|id| id == project))
+}
+
+/// The non-empty sections for the current view, in group order, keeping the wire's row
+/// order inside each section. Empty groups disappear.
+pub fn pull_groups<'a>(
+    rows: &[&'a PullListRow],
+    closed_view: bool,
+) -> Vec<(PullGroup, Vec<&'a PullListRow>)> {
+    let order: &[PullGroup] = if closed_view {
+        &PullGroup::CLOSED_ORDER
+    } else {
+        &PullGroup::OPEN_ORDER
+    };
+    order
+        .iter()
+        .filter_map(|&group| {
+            let matching: Vec<&PullListRow> = rows
+                .iter()
+                .copied()
+                .filter(|row| pull_matches_view(row, None, closed_view) && pull_group(row) == group)
+                .collect();
+            (!matching.is_empty()).then_some((group, matching))
+        })
+        .collect()
+}
+
+/// A compact relative age from milliseconds: `just now`, `12s`, `5m`, `2h`, `3d`, `2mo`, `1y`.
+pub fn relative_age(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else if secs < 2_592_000 {
+        format!("{}d", secs / 86_400)
+    } else if secs < 31_536_000 {
+        format!("{}mo", secs / 2_592_000)
+    } else {
+        format!("{}y", secs / 31_536_000)
+    }
+}
+
+/// The quiet freshness line a relative age becomes: `Updated 12s ago`, `Updated just now`.
+pub fn freshness_line(age: &str) -> String {
+    if age == "just now" {
+        "Updated just now".to_string()
+    } else {
+        format!("Updated {age} ago")
+    }
 }
 
 fn pull_field_error(what: &str, field: &str, expected: &str) -> String {
@@ -1358,6 +1608,111 @@ pub fn parse_pull_comments(value: &serde_json::Value) -> Result<PullCommentsView
     })
 }
 
+fn pull_list_strings(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pull_list_opt_text(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn pull_list_opt_stamp(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|stamp| !stamp.is_empty())
+        .map(str::to_string)
+}
+
+fn pull_list_row(row: &serde_json::Value) -> PullListRow {
+    let state = row["state"]
+        .as_str()
+        .and_then(PullState::parse)
+        .unwrap_or_default();
+    PullListRow {
+        repo: row["repo"].as_str().unwrap_or_default().to_string(),
+        projects: pull_list_strings(&row["projects"]),
+        number: row["number"].as_u64().unwrap_or(0),
+        title: row["title"].as_str().unwrap_or_default().to_string(),
+        state,
+        draft: row["draft"].as_bool().unwrap_or(false),
+        url: row["url"].as_str().unwrap_or_default().to_string(),
+        author: pull_list_opt_text(&row["author"]).unwrap_or_else(|| "unknown".to_string()),
+        base: row["base"].as_str().unwrap_or_default().to_string(),
+        head: row["head"].as_str().unwrap_or_default().to_string(),
+        additions: row["additions"].as_u64().unwrap_or(0),
+        deletions: row["deletions"].as_u64().unwrap_or(0),
+        created_at: pull_list_opt_stamp(&row["created_at"]),
+        updated_at: pull_list_opt_stamp(&row["updated_at"]),
+        verdict: row["verdict"].as_str().and_then(PullVerdict::parse).unwrap_or_default(),
+        checks_total: row["checks_total"].as_u64().unwrap_or(0),
+        readable: row["readable"].as_bool().unwrap_or(true),
+        error: pull_list_opt_text(&row["error"]),
+    }
+}
+
+fn pull_list_repo(row: &serde_json::Value) -> PullRepoRow {
+    PullRepoRow {
+        repo: row["repo"].as_str().unwrap_or_default().to_string(),
+        projects: pull_list_strings(&row["projects"]),
+        readable: row["readable"].as_bool().unwrap_or(true),
+        error: pull_list_opt_text(&row["error"]),
+        fetched_at: pull_list_opt_stamp(&row["fetched_at"]),
+    }
+}
+
+/// Reads `GET /pulls`'s answer into the window's typed list. Optional fields and nulls read
+/// as absent or zero; a malformed row never invents a value the wire did not carry.
+pub fn parse_pull_list(value: &serde_json::Value) -> Result<PullListView, String> {
+    let what = "pull request list";
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("{what} is not an object"))?;
+    let pulls = map
+        .get("pulls")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| rows.iter().map(pull_list_row).collect())
+        .unwrap_or_default();
+    let repos = map
+        .get("repos")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| rows.iter().map(pull_list_repo).collect())
+        .unwrap_or_default();
+    let bounds = map.get("bounds");
+    Ok(PullListView {
+        pulls,
+        repos,
+        cached: map.get("cached").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        fetched_at: map
+            .get("fetched_at")
+            .and_then(pull_list_opt_stamp),
+        ttl_secs: map.get("ttl_secs").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        open_per_repo: bounds
+            .and_then(|bounds| bounds.get("open_per_repo"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        closed_per_repo: bounds
+            .and_then(|bounds| bounds.get("closed_per_repo"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
 /// One open pull request in the side pane, keyed by the URL it was opened from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PullPane {
@@ -1377,6 +1732,8 @@ pub struct PullPane {
     pub edit_body: rune::TextEdit,
     pub edit_saving: bool,
     pub edit_error: Option<String>,
+    /// Whether the Checks section is open. Collapsible; open until the person folds it.
+    pub checks_open: bool,
 }
 
 impl PullPane {
@@ -1398,6 +1755,7 @@ impl PullPane {
             edit_body: rune::TextEdit::default(),
             edit_saving: false,
             edit_error: None,
+            checks_open: true,
         }
     }
 
@@ -2107,6 +2465,8 @@ pub enum Page {
     /// The mark's own page: the lockup the empty state draws, and the plate every size and
     /// both surfaces are proven on. Nothing a person reaches by clicking.
     Mark,
+    /// The global pull request list, full width beside the rail.
+    Pulls,
     /// One bot's own page: its conversation when it has one, its charter when it has not.
     Bot(String),
 }
@@ -2119,6 +2479,7 @@ pub enum PaletteAction {
     ToggleRail,
     TogglePlan,
     Home,
+    Pulls,
     Talk(String),
     Issues(String),
     FileIssue(String),
@@ -2147,7 +2508,11 @@ impl PaletteCommand {
     /// the bots, then each project's navigation and actions.
     pub fn group(&self) -> &'static str {
         match &self.action {
-            PaletteAction::Settings | PaletteAction::ToggleRail | PaletteAction::TogglePlan | PaletteAction::Home => "Commands",
+            PaletteAction::Settings
+            | PaletteAction::ToggleRail
+            | PaletteAction::TogglePlan
+            | PaletteAction::Home
+            | PaletteAction::Pulls => "Commands",
             PaletteAction::Talk(_) => "Bots",
             PaletteAction::Issues(_) | PaletteAction::FileIssue(_) | PaletteAction::Dispatch(_) => "Projects",
         }
@@ -2161,6 +2526,7 @@ impl PaletteCommand {
             PaletteAction::ToggleRail => "Show or hide the bots sidebar",
             PaletteAction::TogglePlan => "Show or hide the plan sidebar",
             PaletteAction::Home => "See what needs you and what is running",
+            PaletteAction::Pulls => "Browse open pull requests across projects",
             PaletteAction::Talk(_) => "Open conversation",
             PaletteAction::Issues(_) => "Browse issues in this project",
             PaletteAction::FileIssue(_) => "Draft a new issue with this bot",
@@ -2216,6 +2582,10 @@ pub fn commands(
         PaletteCommand {
             action: PaletteAction::Home,
             label: "Home".to_string(),
+        },
+        PaletteCommand {
+            action: PaletteAction::Pulls,
+            label: "Pull requests".to_string(),
         },
     ];
     commands.extend(captains.iter().map(|captain| PaletteCommand {
@@ -2757,6 +3127,15 @@ pub trait Backend: Send + Sync {
     fn dispatch_evidence_raw(&self, id: &str, index: usize) -> Result<std::sync::Arc<[u8]>, String> {
         Err(format!("the evidence route is unavailable for {id} at {index}"))
     }
+    /// `GET /pulls`, optionally scoped to one project and asking for recently closed rows.
+    /// Read-only: the window asks on open and on Refresh, never on a timer.
+    fn pull_list(
+        &self,
+        _project: Option<&str>,
+        _state: Option<&str>,
+    ) -> Result<PullListView, String> {
+        Err("listing pull requests is unavailable".into())
+    }
     /// `POST /pulls/get` with the pull request URL the window was handed.
     fn pull_overview(&self, _url: &str) -> Result<PullOverviewView, String> {
         Err("pull request reading is unavailable".into())
@@ -3057,6 +3436,11 @@ enum Command {
     /// Read one captured evidence artifact's raw bytes by index, once, off the poll thread.
     EvidenceRaw { id: String, index: usize },
     LoadPull(String),
+    /// Read the global pull request list once for the given scope and state filter.
+    LoadPulls {
+        project: Option<String>,
+        state: Option<String>,
+    },
     /// Read one linked pull request's status for Home's Landing list: overview and checks
     /// only, once per URL, never the comments and never on a timer.
     LoadHomePull(String),
@@ -3154,6 +3538,11 @@ pub enum Message {
         url: String,
         overview: Result<PullOverviewView, String>,
         checks: Result<PullChecksView, String>,
+    },
+    PullListLoaded {
+        project: Option<String>,
+        state: Option<String>,
+        result: Result<PullListView, String>,
     },
     PullCommented {
         url: String,
@@ -3436,6 +3825,11 @@ impl Link {
         let _ = self.commands.send(Command::LoadPull(url));
     }
 
+    /// Asks once for the global pull request list. Never repeats on a timer.
+    pub fn load_pulls(&self, project: Option<String>, state: Option<String>) {
+        let _ = self.commands.send(Command::LoadPulls { project, state });
+    }
+
     pub fn load_home_pull(&self, url: String) {
         let _ = self.commands.send(Command::LoadHomePull(url));
     }
@@ -3575,6 +3969,7 @@ impl Link {
                     }
                     Ok(
                         pull @ (Command::LoadPull(_)
+                        | Command::LoadPulls { .. }
                         | Command::LoadHomePull(_)
                         | Command::PostPullComment(..)
                         | Command::EditPull(..)),
@@ -3939,6 +4334,14 @@ fn offload_pull(
                     overview,
                     checks,
                     comments,
+                }
+            }
+            Command::LoadPulls { project, state } => {
+                let result = backend.pull_list(project.as_deref(), state.as_deref());
+                Message::PullListLoaded {
+                    project,
+                    state,
+                    result,
                 }
             }
             Command::LoadHomePull(url) => {
@@ -4856,6 +5259,24 @@ pub struct State {
     pub active_pull: Option<String>,
     /// Home's linked pull request statuses, read once per visible URL and cached by URL.
     pub home_pulls: std::collections::BTreeMap<String, HomePullStatus>,
+    /// The global pull request list's last answer, its in-flight flag and refusal.
+    pub pulls_list: Option<PullListView>,
+    pub pulls_loading: bool,
+    pub pulls_error: Option<String>,
+    /// The project id the global list is scoped to, when one is chosen.
+    pub pulls_scope: Option<String>,
+    /// Whether the global list asks for recently closed and merged rows.
+    pub pulls_closed: bool,
+    /// The row the pointer or keyboard last selected, by `repo#number`.
+    pub pulls_selected: Option<String>,
+    /// Whether the project scope popover is open.
+    pub pulls_scope_menu_open: bool,
+    /// Pull groups the person folded, by group.
+    pub pulls_folded: Vec<PullGroup>,
+    /// Whether the quiet zero-PR repositories footer group is unfolded.
+    pub pulls_empty_open: bool,
+    /// The page the global list was opened from, restored by its back control.
+    pub pulls_from: Option<Page>,
 }
 
 impl crate::onboarding::FlowHost for State {
@@ -5051,6 +5472,16 @@ impl State {
             pulls: Vec::new(),
             active_pull: None,
             home_pulls: std::collections::BTreeMap::new(),
+            pulls_list: None,
+            pulls_loading: false,
+            pulls_error: None,
+            pulls_scope: None,
+            pulls_closed: false,
+            pulls_selected: None,
+            pulls_scope_menu_open: false,
+            pulls_folded: Vec::new(),
+            pulls_empty_open: false,
+            pulls_from: None,
         }
     }
 
@@ -6812,6 +7243,7 @@ impl State {
         }
         self.page = page;
         self.issues_full = false;
+        self.pulls_scope_menu_open = false;
         self.close_issue_popover();
     }
 
@@ -7134,6 +7566,206 @@ impl State {
         self.active_pull.as_deref().and_then(|url| self.pull(url))
     }
 
+    /// Opens the global pull request list full width beside the rail. One read is asked for
+    /// on open; the list never polls. The page it was opened from is kept for its return.
+    pub fn open_pulls(&mut self, project: Option<&str>) {
+        if self.page != Page::Pulls {
+            self.pulls_from = Some(self.page.clone());
+        }
+        self.page = Page::Pulls;
+        self.issues_full = false;
+        self.close_issue_popover();
+        self.pulls_scope = project
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+            .map(str::to_string);
+        self.pulls_closed = false;
+        self.pulls_selected = None;
+        self.pulls_folded.clear();
+        self.pulls_empty_open = false;
+        self.pulls_scope_menu_open = false;
+        self.pulls_list = None;
+        self.pulls_error = None;
+        self.request_pulls();
+    }
+
+    /// Returns from the global pull request list to the page it was opened from.
+    pub fn close_pulls(&mut self) {
+        self.pulls_scope_menu_open = false;
+        if self.page == Page::Pulls {
+            self.page = self.pulls_from.take().unwrap_or(Page::Home);
+        }
+    }
+
+    fn pulls_state_param(&self) -> Option<String> {
+        self.pulls_closed.then(|| "closed".to_string())
+    }
+
+    fn request_pulls(&mut self) {
+        self.pulls_loading = true;
+        self.pulls_error = None;
+        self.pulls_scope_menu_open = false;
+        if self.fixture || self.scripted {
+            self.pulls_loading = false;
+            return;
+        }
+        self.link.load_pulls(self.pulls_scope.clone(), self.pulls_state_param());
+    }
+
+    /// Re-requests the current scope and state filter. No timer: only the person's press or
+    /// a scope/state change asks again.
+    pub fn refresh_pulls(&mut self) {
+        if self.pulls_loading {
+            return;
+        }
+        self.request_pulls();
+    }
+
+    /// Narrows the global list to one project, or all projects when `None`; asks again.
+    pub fn set_pulls_scope(&mut self, project: Option<String>) {
+        let project = project
+            .map(|project| project.trim().to_string())
+            .filter(|project| !project.is_empty());
+        self.pulls_scope_menu_open = false;
+        if self.pulls_scope == project {
+            return;
+        }
+        self.pulls_scope = project;
+        self.pulls_selected = None;
+        self.pulls_folded.clear();
+        self.pulls_empty_open = false;
+        self.pulls_list = None;
+        self.pulls_error = None;
+        self.request_pulls();
+    }
+
+    /// Switches between open rows and recently closed/merged rows; asks the wire for
+    /// `?state=closed` when the closed view is chosen.
+    pub fn set_pulls_closed(&mut self, closed: bool) {
+        if self.pulls_closed == closed {
+            return;
+        }
+        self.pulls_closed = closed;
+        self.pulls_selected = None;
+        self.pulls_folded.clear();
+        self.pulls_empty_open = false;
+        self.pulls_list = None;
+        self.pulls_error = None;
+        self.request_pulls();
+    }
+
+    pub fn toggle_pulls_scope_menu(&mut self) {
+        if self.pulls_scope_menu_open {
+            self.pulls_scope_menu_open = false;
+        } else {
+            self.close_issue_popover();
+            self.pulls_scope_menu_open = true;
+        }
+    }
+
+    pub fn toggle_pulls_group(&mut self, group: PullGroup) {
+        if self.pulls_folded.contains(&group) {
+            self.pulls_folded.retain(|known| *known != group);
+        } else {
+            self.pulls_folded.push(group);
+        }
+    }
+
+    pub fn pull_group_open(&self, group: PullGroup) -> bool {
+        !self.pulls_folded.contains(&group)
+    }
+
+    pub fn toggle_pulls_empty_group(&mut self) {
+        self.pulls_empty_open = !self.pulls_empty_open;
+    }
+
+    /// Records one `GET /pulls` answer. A stale answer for an older scope or state filter is
+    /// dropped; a refusal keeps the previous list on screen beside its own words.
+    pub fn record_pull_list_loaded(
+        &mut self,
+        project: Option<&str>,
+        state: Option<&str>,
+        result: Result<PullListView, String>,
+    ) -> bool {
+        if self.page != Page::Pulls
+            || self.pulls_scope.as_deref() != project
+            || self.pulls_state_param().as_deref() != state
+        {
+            return false;
+        }
+        self.pulls_loading = false;
+        match result {
+            Ok(list) => {
+                if let Some(selected) = &self.pulls_selected
+                    && !list.pulls.iter().any(|row| row.key() == *selected)
+                {
+                    self.pulls_selected = None;
+                }
+                self.pulls_list = Some(list);
+                self.pulls_error = None;
+            }
+            Err(error) => self.pulls_error = Some(error),
+        }
+        true
+    }
+
+    /// The rows the global list draws in its current scope and state view, in wire order.
+    pub fn filtered_pulls(&self) -> Vec<&PullListRow> {
+        self.pulls_list
+            .as_ref()
+            .map(|list| {
+                list.pulls
+                    .iter()
+                    .filter(|row| pull_matches_view(row, self.pulls_scope.as_deref(), self.pulls_closed))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The repository rows in the current scope, readable or not.
+    pub fn filtered_pull_repos(&self) -> Vec<&PullRepoRow> {
+        self.pulls_list
+            .as_ref()
+            .map(|list| {
+                list.repos
+                    .iter()
+                    .filter(|repo| pull_repo_matches_scope(repo, self.pulls_scope.as_deref()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Repositories that could not be read: always rendered as honest error rows.
+    pub fn unreadable_pull_repos(&self) -> Vec<&PullRepoRow> {
+        self.filtered_pull_repos()
+            .into_iter()
+            .filter(|repo| !repo.readable)
+            .collect()
+    }
+
+    /// Readable repositories with no rows in the current view: kept quiet in the footer.
+    pub fn empty_pull_repos(&self) -> Vec<&PullRepoRow> {
+        let rows = self.filtered_pulls();
+        self.filtered_pull_repos()
+            .into_iter()
+            .filter(|repo| repo.readable)
+            .filter(|repo| !rows.iter().any(|row| row.repo == repo.repo))
+            .collect()
+    }
+
+    /// A 200 whose every repository is unreadable: typed degradation, not a generic failure.
+    pub fn pulls_all_unreadable(&self) -> bool {
+        let repos = self.filtered_pull_repos();
+        !repos.is_empty() && repos.iter().all(|repo| !repo.readable)
+    }
+
+    /// Opens one global list row in the existing single-PR pane. Selecting the row is kept so
+    /// the return to the list still marks it.
+    pub fn open_pull_from_list(&mut self, url: &str, key: &str) {
+        self.pulls_selected = Some(key.to_string());
+        self.open_pull(url);
+    }
+
     /// Opens a pull request in the side pane, reading its overview, checks and comments.
     pub fn open_pull(&mut self, url: &str) {
         let url = url.trim();
@@ -7143,6 +7775,10 @@ impl State {
         let known = self.pulls.iter().any(|pane| pane.url == url);
         if !known {
             self.pulls.push(PullPane::new(url));
+        }
+        if self.page == Page::Pulls {
+            self.page = self.pulls_from.take().unwrap_or(Page::Home);
+            self.pulls_scope_menu_open = false;
         }
         if !matches!(self.page, Page::Home | Page::Thread) {
             self.go_home();
@@ -7593,6 +8229,13 @@ impl State {
         }
     }
 
+    /// Folds or unfolds one open pull request pane's Checks section.
+    pub fn toggle_pull_checks(&mut self, url: &str) {
+        if let Some(pane) = self.pull_mut(url) {
+            pane.checks_open = !pane.checks_open;
+        }
+    }
+
     /// Opens or closes the title and description editor for one pane.
     pub fn toggle_pull_edit(&mut self, url: &str) {
         let Some(pane) = self.pull_mut(url) else { return };
@@ -7747,7 +8390,13 @@ impl State {
     /// the rail closed still says where the person is.
     pub fn conversation_title(&self) -> Option<String> {
         match &self.page {
-            Page::Home | Page::Work | Page::Triage | Page::Issue(_) | Page::Mark | Page::Settings => None,
+            Page::Home
+            | Page::Work
+            | Page::Triage
+            | Page::Issue(_)
+            | Page::Mark
+            | Page::Settings
+            | Page::Pulls => None,
             Page::Bot(_) | Page::Thread => self
                 .shown_bot()
                 .map(|bot| bot.name.clone())
@@ -8532,6 +9181,11 @@ impl State {
                 self.record_home_pull_loaded(&url, overview, checks);
                 true
             }
+            Some(Message::PullListLoaded {
+                project,
+                state,
+                result,
+            }) => self.record_pull_list_loaded(project.as_deref(), state.as_deref(), result),
             Some(Message::PullCommented {
                 url,
                 posted,
@@ -9025,11 +9679,13 @@ impl State {
         (!says_what_to_do).then_some("Check that monkeyd is running, then try again.")
     }
 
-    /// Closes any property popover, the "+" menu and the compatibility status flag.
+    /// Closes any property popover, the "+" menu, the compatibility status flag and the
+    /// pulls scope menu.
     pub fn close_issue_popover(&mut self) {
         self.issue_popover = None;
         self.issue_add_property = None;
         self.status_menu = false;
+        self.pulls_scope_menu_open = false;
     }
 
     fn sync_status_menu(&mut self) {
@@ -9631,6 +10287,10 @@ impl State {
             }
             PaletteAction::Home => {
                 self.go_home();
+                None
+            }
+            PaletteAction::Pulls => {
+                self.open_pulls(None);
                 None
             }
             PaletteAction::Talk(id) => {
@@ -10353,6 +11013,7 @@ mod tests {
                 "Settings",
                 "Open bots sidebar",
                 "Home",
+                "Pull requests",
                 "Talk to monkey",
                 "Talk to reviewer",
                 "Issues in demo",
