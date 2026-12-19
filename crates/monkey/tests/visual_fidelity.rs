@@ -235,6 +235,152 @@ fn a_filing_mark_is_a_step_larger_and_the_status_pill_carries_a_caret() {
 }
 
 #[test]
+fn composer_box_uses_the_raised_step_ring_and_quiet_control_row() {
+    let runtime = scene((1080.0, 720.0), demo::composer_empty_fixture);
+    let field = element(&runtime, "composer-field");
+    assert_eq!(field.fill, theme::raised(), "the composer sits on the raised step");
+    assert_eq!(field.radius, theme::RADIUS_COMPOSER, "the box takes the 12pt corner");
+    assert_eq!(field.border_color, Some(theme::line()), "resting hairline is white .09");
+    assert!(field.rect[2] <= theme::MEASURE + 0.5, "the box keeps the reading measure");
+    assert_eq!(element(&runtime, "composer-attach").role, "button");
+    assert_eq!(element(&runtime, "composer-attach-label").text.as_deref(), Some("Attach"));
+    let send = element(&runtime, "send");
+    assert_eq!(send.role, "button");
+    assert!(send.focusable, "Send is in the keyboard order");
+    assert_ne!(send.fill, theme::accent(), "nothing to send leaves Send unfilled");
+    assert_eq!(element(&runtime, "send-label").text_color, Some(theme::muted()));
+    let draft = element(&runtime, "draft");
+    assert_eq!(draft.label.as_deref(), Some("Message the captain"));
+    assert_eq!(draft.text_color, Some(theme::text()));
+    assert!(
+        runtime.elements().iter().all(|element| element.exiting
+            || element.key.as_deref().is_none_or(|key| !key.contains("stop"))),
+        "no stop control is drawn while no stop route exists"
+    );
+    assert!(runtime.elements().iter().all(|element| element.exiting
+        || element.key.as_deref() != Some("composer-meta-project")));
+    assert!(runtime.elements().iter().all(|element| element.exiting
+        || element.key.as_deref() != Some("composer-meta")));
+}
+
+#[test]
+fn pending_chips_and_reply_bar_grow_upward_without_moving_the_composer_box() {
+    let empty = scene((1080.0, 720.0), demo::composer_empty_fixture);
+    let plain = element(&empty, "composer-field");
+    let pending = scene((1080.0, 720.0), demo::composer_pending_fixture);
+    let boxed = element(&pending, "composer-field");
+    assert_eq!(boxed.rect[0], plain.rect[0], "the box keeps its left edge");
+    assert_eq!(boxed.rect[2], plain.rect[2], "and its width");
+    assert_eq!(boxed.rect[3], plain.rect[3], "and its height");
+    assert_eq!(boxed.rect[1], plain.rect[1], "chips sit above it without shifting it");
+    assert_eq!(element(&pending, "send").fill, theme::accent());
+    assert!(element(&pending, "composer-reply-bar").rect[1] + element(&pending, "composer-reply-bar").rect[3]
+        <= element(&pending, "composer-attachments").rect[1] + 0.5);
+    assert!(element(&pending, "composer-attachments").rect[1] + element(&pending, "composer-attachments").rect[3]
+        <= boxed.rect[1] + 0.5);
+}
+
+#[test]
+fn focused_composer_border_and_send_fill_change_without_moving_the_box() {
+    let mut runtime = scene((1080.0, 720.0), demo::composer_draft_fixture);
+    let resting = element(&runtime, "composer-field");
+    let send_before = element(&runtime, "send").rect;
+    click(&mut runtime, "draft");
+    let focused = element(&runtime, "composer-field");
+    assert_eq!(focused.rect, resting.rect, "focus paints the edge, it never moves the box");
+    assert_eq!(focused.border_color, Some(theme::border()), "focus-within steps the hairline to .14");
+    assert_eq!(element(&runtime, "send").fill, theme::accent(), "typed text earns the accent fill");
+    assert_eq!(
+        element(&runtime, "send-label").text_color,
+        Some(theme::on_accent()),
+        "the label on accent is white, never text ink"
+    );
+    assert_eq!(element(&runtime, "send").rect, send_before, "enabling Send never moves it");
+}
+
+#[test]
+fn composer_metadata_reads_only_real_fields_and_keeps_the_live_line_exact() {
+    let runtime = scene((1080.0, 720.0), demo::composer_metadata_fixture);
+    assert!(element(&runtime, "composer-metadata").rect[3] > 0.0);
+    let bot = element(&runtime, "composer-meta-bot");
+    assert_eq!(bot.text.as_deref(), Some("Monkey"));
+    assert_eq!(bot.text_color, Some(theme::muted_2()));
+    let engine = element(&runtime, "composer-meta-engine");
+    assert_eq!(engine.text.as_deref(), Some("omp"));
+    assert_eq!(engine.text_color, Some(theme::muted_2()));
+    let model = element(&runtime, "composer-meta-model");
+    assert_eq!(model.text.as_deref(), Some("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+    assert_eq!(model.text_color, Some(theme::muted_2()));
+    let live = element(&runtime, "composer-meta");
+    assert_eq!(live.text.as_deref(), Some("Context 38% · 2 queued"));
+    assert_eq!(live.text_color, Some(theme::muted_2()));
+    assert!(runtime.elements().iter().all(|element| element.exiting
+        || element.key.as_deref() != Some("composer-meta-project")));
+
+    let running = scene((1080.0, 720.0), demo::composer_running_fixture);
+    let project = element(&running, "composer-meta-project-label");
+    assert_eq!(project.text.as_deref(), Some("Aleksandra Wiśniewska-Kowalczyk"));
+    assert_eq!(project.text_color, Some(theme::muted_2()));
+    assert_eq!(element(&running, "composer-meta").text.as_deref(), Some("Context 94% · 3 queued"));
+    assert!(element(&running, "composer-no-steer").rect[3] > 0.0);
+    assert_ne!(element(&running, "send").fill, theme::accent(), "a turn this engine cannot steer stays disabled");
+}
+
+fn composer_without_real_metadata(state: &mut State) {
+    demo::composer_empty_fixture(state);
+    state.snapshot.bots.clear();
+    state.snapshot.captains.clear();
+    state.snapshot.home = Default::default();
+    state.engine = Default::default();
+}
+
+#[test]
+fn composer_metadata_row_is_omitted_when_nothing_real_is_present() {
+    let runtime = scene((1080.0, 720.0), composer_without_real_metadata);
+    assert!(element(&runtime, "composer-field").rect[3] > 0.0);
+    assert!(runtime.elements().iter().all(|element| element.exiting
+        || !matches!(
+            element.key.as_deref(),
+            Some("composer-metadata" | "composer-meta" | "composer-meta-bot" | "composer-meta-model")
+        )));
+}
+
+#[test]
+fn suggestion_and_palette_popovers_carry_real_descriptions_and_elevation_tokens() {
+    let slash = scene((1080.0, 720.0), demo::slash_suggestions_keyboard_scene);
+    let popover = element(&slash, "composer-suggestions");
+    assert_eq!(popover.fill, theme::popover());
+    assert_eq!(popover.border_color, Some(theme::border()));
+    assert_eq!(popover.radius, theme::RADIUS_CARD);
+    let hint = element(&slash, "slash-suggestion-0-hint");
+    assert_eq!(hint.text.as_deref(), Some("send a dispatch to this bot"));
+    assert_eq!(hint.text_color, Some(theme::muted_2()));
+    assert_eq!(element(&slash, "slash-suggestion-1").fill, theme::selected());
+    assert_eq!(element(&slash, "slash-suggestion-1-mark").fill, theme::accent());
+    assert!(slash.elements().iter().all(|element| element.exiting
+        || element.key.as_deref().is_none_or(|key| !key.contains("chevron"))));
+
+    let mention = scene((1080.0, 720.0), demo::mention_suggestions_keyboard_scene);
+    let detail = element(&mention, "mention-suggestion-2-detail");
+    assert_eq!(detail.text.as_deref(), Some("specialist bot · Aleksandra Wiśniewska-Kowalczyk"));
+    assert_eq!(detail.text_color, Some(theme::muted_2()));
+    assert_eq!(element(&mention, "mention-suggestion-0-detail").text.as_deref(), Some("root bot"));
+    assert_eq!(element(&mention, "mention-suggestion-2").fill, theme::selected());
+
+    let palette = scene((1080.0, 720.0), demo::palette_scene);
+    let card = element(&palette, "palette");
+    assert_eq!(card.fill, theme::popover());
+    assert_eq!(card.border_color, Some(theme::border()));
+    assert_eq!(card.radius, theme::RADIUS_CARD);
+    let description = element(&palette, "palette-item-0-description");
+    assert_eq!(description.text.as_deref(), Some("Choose the engine and review setup"));
+    assert_eq!(description.text_color, Some(theme::muted_2()));
+    assert_eq!(element(&palette, "palette-item-2").fill, theme::selected());
+    assert!(palette.elements().iter().all(|element| element.exiting
+        || element.key.as_deref().is_none_or(|key| !key.contains("chevron"))));
+}
+
+#[test]
 fn the_plan_keeps_its_floor_clear() {
     let runtime = scene((1080.0, 720.0), |state| {
         demo::thread_scene(state);

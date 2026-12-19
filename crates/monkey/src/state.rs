@@ -2107,6 +2107,21 @@ impl PaletteCommand {
     pub fn is_action(&self) -> bool {
         matches!(self.action, PaletteAction::FileIssue(_) | PaletteAction::Dispatch(_))
     }
+
+    /// What choosing the row does, in the quiet second column. Every word names behavior the
+    /// window already has; nothing here is a preview of a command that does not exist.
+    pub fn description(&self) -> &'static str {
+        match &self.action {
+            PaletteAction::Settings => "Choose the engine and review setup",
+            PaletteAction::ToggleRail => "Show or hide the bots sidebar",
+            PaletteAction::TogglePlan => "Show or hide the plan sidebar",
+            PaletteAction::Home => "See what needs you and what is running",
+            PaletteAction::Talk(_) => "Open conversation",
+            PaletteAction::Issues(_) => "Browse issues in this project",
+            PaletteAction::FileIssue(_) => "Draft a new issue with this bot",
+            PaletteAction::Dispatch(_) => "Send a dispatch to this bot",
+        }
+    }
 }
 
 /// Whether the two sidebars are open, so a toggle says what it will do.
@@ -2430,6 +2445,8 @@ pub fn slash_suggestions(text: &str) -> Vec<(&'static str, &'static str)> {
 pub struct MentionSuggestion {
     pub id: String,
     pub name: String,
+    /// The bot's kind and project as the bot read carries them, when that read was the source.
+    pub detail: Option<String>,
 }
 
 /// The fragment after an active `@`, when the person is still typing that mention: the last
@@ -2457,7 +2474,7 @@ pub fn insert_mention(text: &str, name: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerSuggestion {
     Slash { name: &'static str, hint: &'static str },
-    Mention { id: String, name: String },
+    Mention { id: String, name: String, detail: Option<String> },
 }
 
 impl ComposerSuggestion {
@@ -2473,7 +2490,10 @@ impl ComposerSuggestion {
     pub fn label(&self) -> String {
         match self {
             ComposerSuggestion::Slash { name, hint } => format!("{name} — {hint}"),
-            ComposerSuggestion::Mention { name, .. } => format!("Mention {name}"),
+            ComposerSuggestion::Mention { name, detail, .. } => match detail {
+                Some(detail) => format!("Mention {name} — {detail}"),
+                None => format!("Mention {name}"),
+            },
         }
     }
 }
@@ -9691,6 +9711,7 @@ impl State {
                 .map(|suggestion| ComposerSuggestion::Mention {
                     id: suggestion.id,
                     name: suggestion.name,
+                    detail: suggestion.detail,
                 }),
         );
         rows
@@ -9728,7 +9749,7 @@ impl State {
                 self.complete_slash(name);
                 true
             }
-            ComposerSuggestion::Mention { id, name } => {
+            ComposerSuggestion::Mention { id, name, .. } => {
                 self.pick_mention(&id, &name);
                 true
             }
@@ -9756,22 +9777,30 @@ impl State {
             return Vec::new();
         };
         let fragment = fragment.to_lowercase();
-        let bots: Vec<(String, String)> = if !self.snapshot.bots.is_empty() {
+        let bots: Vec<(String, String, Option<String>)> = if !self.snapshot.bots.is_empty() {
             self.snapshot
                 .bots
                 .iter()
-                .map(|bot| (bot.id.clone(), bot.name.clone()))
+                .map(|bot| {
+                    let detail = match &bot.project {
+                        Some(project) if !project.is_empty() => {
+                            format!("{} · {}", bot.kind.label(), self.project_name(project))
+                        }
+                        _ => bot.kind.label().to_string(),
+                    };
+                    (bot.id.clone(), bot.name.clone(), Some(detail))
+                })
                 .collect()
         } else {
             self.snapshot
                 .captains
                 .iter()
-                .map(|captain| (captain.id.clone(), captain.name.clone()))
+                .map(|captain| (captain.id.clone(), captain.name.clone(), None))
                 .collect()
         };
         bots.into_iter()
-            .filter(|(_, name)| fragment.is_empty() || name.to_lowercase().contains(&fragment))
-            .map(|(id, name)| MentionSuggestion { id, name })
+            .filter(|(_, name, _)| fragment.is_empty() || name.to_lowercase().contains(&fragment))
+            .map(|(id, name, detail)| MentionSuggestion { id, name, detail })
             .collect()
     }
 
@@ -10393,6 +10422,45 @@ mod tests {
         state.suggestions_changed();
         assert_eq!(state.suggestion_rows().len(), 2, "typing opens the list again");
         assert_eq!(state.highlighted_suggestion(), Some(0));
+    }
+
+    #[test]
+    fn suggestion_details_and_palette_descriptions_name_real_behavior() {
+        let mut state = demo_state();
+        state.draft = TextEdit::new("@");
+        let suggestions = state.mention_suggestions();
+        let root = suggestions.iter().find(|item| item.name == "Monkey").expect("root bot");
+        assert_eq!(root.detail.as_deref(), Some("root bot"));
+        let project = suggestions
+            .iter()
+            .find(|item| item.name == "Performance Reviews Quarterly Insights")
+            .expect("project bot");
+        assert_eq!(
+            project.detail.as_deref(),
+            Some("project bot · Aleksandra Wiśniewska-Kowalczyk")
+        );
+        let rows = state.suggestion_rows();
+        assert!(rows.iter().any(|row| row.label().contains("root bot")));
+
+        let projects = state.palette_projects();
+        let commands = commands(&state.snapshot.captains, &projects, state.places());
+        assert_eq!(
+            commands
+                .iter()
+                .find(|command| command.label == "Settings")
+                .expect("settings command")
+                .description(),
+            "Choose the engine and review setup"
+        );
+        assert!(
+            commands
+                .iter()
+                .find(|command| command.label == "Dispatch in Aleksandra Wiśniewska-Kowalczyk")
+                .expect("dispatch command")
+                .description()
+                .contains("dispatch")
+        );
+        assert!(commands.iter().all(|command| !command.description().is_empty()));
     }
 
     #[test]

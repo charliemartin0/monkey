@@ -357,6 +357,8 @@ pub const RADIUS_CONTROL: f32 = 6.0;
 pub const RADIUS_CARD: f32 = 10.0;
 /// The composer field's corners: the 10 step.
 pub const RADIUS_FIELD: f32 = 10.0;
+/// The composer box's outer corners: the catalog's 12 step.
+pub const RADIUS_COMPOSER: f32 = 12.0;
 /// A pill or icon chip: fully rounded.
 pub const RADIUS_PILL: f32 = 999.0;
 
@@ -533,6 +535,7 @@ mod tests {
         assert_eq!(RADIUS_CONTROL, 6.0);
         assert_eq!(RADIUS_CARD, 10.0);
         assert_eq!(RADIUS_FIELD, 10.0);
+        assert_eq!(RADIUS_COMPOSER, 12.0);
         const { assert!(RADIUS_PILL > RADIUS_CARD, "pills are fully rounded") };
     }
 
