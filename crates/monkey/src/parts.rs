@@ -119,8 +119,7 @@ pub fn tool(
         output.len(),
         expanded,
         interactive.then(|| Press::Part(key.to_string())),
-        exit_code,
-        duration_ms,
+        ToolFooter { exit_code, duration_ms },
     )
 }
 
@@ -143,8 +142,7 @@ pub fn live_tool(
         total.max(output.len()),
         expanded,
         call.map(|call| Press::Live(call.to_string())),
-        None,
-        duration_ms,
+        ToolFooter { exit_code: None, duration_ms },
     )
 }
 
@@ -155,6 +153,12 @@ enum Press {
     Live(String),
 }
 
+/// The optional footer facts a tool block draws only when the payload carries them.
+struct ToolFooter {
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+}
+
 /// The block itself, over however much of the output is in hand and the count of all of it.
 fn tool_block(
     key: &str,
@@ -163,9 +167,9 @@ fn tool_block(
     total: usize,
     expanded: bool,
     press: Option<Press>,
-    exit_code: Option<i32>,
-    duration_ms: Option<u64>,
+    footer: ToolFooter,
 ) -> El {
+    let ToolFooter { exit_code, duration_ms } = footer;
     let (hidden, shown) = tail_of(output, total, expanded);
     let has_footer = exit_code.is_some() || duration_ms.is_some();
     if command.is_empty() && output.is_empty() && !has_footer && hidden == 0 {

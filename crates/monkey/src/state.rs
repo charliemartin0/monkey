@@ -143,7 +143,7 @@ pub fn tool_duration_label(ms: u64) -> String {
         return format!("{:.1}s", ms as f64 / 1000.0);
     }
     if ms < 60_000 {
-        if ms % 1000 == 0 {
+        if ms.is_multiple_of(1000) {
             return format!("{}s", ms / 1000);
         }
         return format!("{:.1}s", ms as f64 / 1000.0);

@@ -6089,9 +6089,7 @@ fn trace_row(
 /// The line a tool trace row reads: its tool name followed by its command or summary, never
 /// doubled when the stored command already carries the name as its prefix.
 fn tool_row_label(name: &str, command: &str) -> String {
-    if name.is_empty() {
-        command.to_string()
-    } else if command.starts_with(&format!("{name} · ")) || command == name {
+    if name.is_empty() || command.starts_with(&format!("{name} · ")) || command == name {
         command.to_string()
     } else if command.is_empty() {
         name.to_string()
