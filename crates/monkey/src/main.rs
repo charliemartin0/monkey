@@ -78,6 +78,7 @@ element tree.
 ";
 
 fn main() {
+    monkey::perf::init();
     let launch = match launch() {
         Ok(Some(launch)) => launch,
         Ok(None) => return,
@@ -88,7 +89,7 @@ fn main() {
     };
     let _ = LAUNCH.set(launch);
 
-    rune::run(AppSpec {
+    let app = rune::App::new(AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         scenes: SCENES,
@@ -97,6 +98,7 @@ fn main() {
         families: ("Inter", "Adwaita Mono"),
         ..AppSpec::new("Monkey", (1080.0, 720.0), init, monkey::view::view)
     });
+    monkey::perf::attach(app).run();
 }
 
 /// One named state of the window.
@@ -358,6 +360,7 @@ fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
+    monkey::perf::observe(state);
     let toast_before = state.toast_id();
     let arrived = state.advance(t);
     let mut changed = arrived || state.apply();
