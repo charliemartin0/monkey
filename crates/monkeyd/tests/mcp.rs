@@ -318,13 +318,24 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     );
     assert_eq!(running["state"], "running");
     assert_eq!(running["progress"]["text"], "reading the notes");
+    assert_eq!(running["thread"], bot_thread);
+    let linked = until(
+        "the issue execution thread to be linked",
+        || mcp.call("issues_get", json!({ "project": project_id, "issue": issue_id })),
+        |value| value["threads"].as_array().is_some_and(|threads| {
+            threads.iter().any(|thread| thread["id"] != bot_thread)
+        }),
+    );
+    let execution_thread = linked["threads"].as_array().unwrap().iter()
+        .find(|thread| thread["id"] != bot_thread)
+        .unwrap()["id"].as_str().unwrap().to_string();
 
     let live = until(
         "the live works to show the dispatch",
         || {
             mcp.call(
                 "bots_thread_live",
-                json!({ "bot": project_bot, "thread": bot_thread }),
+                json!({ "bot": project_bot, "thread": execution_thread }),
             )
         },
         |value| {
@@ -438,7 +449,7 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         || {
             mcp.call(
                 "bots_thread_get",
-                json!({ "bot": project_bot, "thread": bot_thread }),
+                json!({ "bot": project_bot, "thread": execution_thread }),
             )
         },
         |journal| {
@@ -487,7 +498,7 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         || {
             mcp.call(
                 "bots_thread_live",
-                json!({ "bot": project_bot, "thread": bot_thread }),
+                json!({ "bot": project_bot, "thread": execution_thread }),
             )
         },
         |live| live["works"].as_array().is_some_and(Vec::is_empty),

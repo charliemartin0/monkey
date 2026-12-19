@@ -229,6 +229,14 @@ impl ProjectStore for MemoryStore {
         Ok(())
     }
 
+    fn create_thread_if_missing(&self, thread: &Thread) -> Result<(), StoreError> {
+        let mut threads = self.threads.lock().unwrap();
+        if !threads.iter().any(|known| known.id() == thread.id()) {
+            threads.push(thread.clone());
+        }
+        Ok(())
+    }
+
     fn save_thread_seen(&self, bot: &Id, thread: &Id, seen: usize) -> Result<(), StoreError> {
         let mut threads = self.threads.lock().unwrap();
         let stored = threads
@@ -2729,6 +2737,66 @@ fn dispatch_launch_reads_only_its_current_explicit_issue() {
     let goals = dispatcher.goals.lock().unwrap();
     assert_eq!(goals[0], Some((project.id().to_string(), issue.id().to_string(), "Current title".into(), "Current goal".into())));
     assert_eq!(goals[1], None);
+}
+
+#[test]
+fn issue_dispatches_have_separate_execution_threads_and_keep_the_handoff() {
+    let store = MemoryStore::with_rules(rules());
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let handing = thread_of(&store, &project);
+    let first = use_cases::create_issue(&store, &FixedClock, project.id().as_str(), bot.as_str(), "First", "first goal").unwrap();
+    let second = use_cases::create_issue(&store, &FixedClock, project.id().as_str(), bot.as_str(), "Second", "second goal").unwrap();
+    let file = |issue: &Id, assignment: &str| {
+        use_cases::file_dispatch_linked(&store, &FixedClock, bot.as_str(), project.id().as_str(), assignment, Some(handing.as_str()), Some(issue.as_str())).unwrap()
+    };
+    let a = file(first.id(), "first assignment");
+    let b = file(second.id(), "second assignment");
+    let (a_thread, b_thread) = std::thread::scope(|scope| {
+        let a_run = scope.spawn(|| use_cases::dispatch_execution_start(&store, &FixedClock, &a).unwrap());
+        let b_run = scope.spawn(|| use_cases::dispatch_execution_start(&store, &FixedClock, &b).unwrap());
+        (a_run.join().unwrap(), b_run.join().unwrap())
+    });
+    assert_ne!(a_thread, b_thread);
+    assert_ne!(a_thread, handing);
+    assert_ne!(b_thread, handing);
+    for (thread, expected, unexpected) in [
+        (&a_thread, "first assignment", "second assignment"),
+        (&b_thread, "second assignment", "first assignment"),
+    ] {
+        let transcript = store.thread(&bot, thread).unwrap();
+        assert!(transcript.entries().iter().any(|entry| entry.text() == expected));
+        assert!(!transcript.entries().iter().any(|entry| entry.text() == unexpected));
+    }
+    let retry = file(first.id(), "first retry");
+    assert_eq!(use_cases::dispatch_execution_start(&store, &FixedClock, &retry).unwrap(), a_thread);
+    assert_eq!(retry.thread(), Some(&handing));
+    let mut ended = a.clone();
+    ended.fail("timeout", None).unwrap();
+    let mut other_ended = b.clone();
+    other_ended.fail("other failure", None).unwrap();
+    use_cases::dispatch_execution_status(&store, &FixedClock, &ended, &a_thread).unwrap();
+    use_cases::dispatch_execution_status(&store, &FixedClock, &other_ended, &b_thread).unwrap();
+    use_cases::report_dispatch_terminal(&store, &FixedClock, &ended).unwrap();
+    assert!(store.thread(&bot, &handing).unwrap().entries().iter().any(|entry| entry.work() == Some(a.id())));
+    assert!(!store.thread(&bot, &b_thread).unwrap().entries().iter().any(|entry| entry.work() == Some(a.id())));
+    assert!(store.thread(&bot, &a_thread).unwrap().entries().iter().any(|entry| entry.work() == Some(a.id()) && entry.work_state() == Some("failed")));
+    assert!(store.thread(&bot, &b_thread).unwrap().entries().iter().any(|entry| entry.work() == Some(b.id()) && entry.work_state() == Some("failed")));
+}
+
+#[test]
+fn a_dispatch_tied_to_an_issue_after_start_keeps_its_execution_thread() {
+    let store = MemoryStore::with_rules(rules());
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let handed = thread_of(&store, &project);
+    let mut dispatch = use_cases::file_dispatch(&store, &FixedClock, bot.as_str(), project.id().as_str(), "Unlinked work", Some(handed.as_str())).unwrap();
+    assert_eq!(use_cases::dispatch_execution_start(&store, &FixedClock, &dispatch).unwrap(), handed);
+    let issue = use_cases::create_issue(&store, &FixedClock, project.id().as_str(), bot.as_str(), "Follow-up", "").unwrap();
+    dispatch.tie(issue.id().clone()).unwrap();
+    assert_eq!(use_cases::dispatch_execution_start(&store, &FixedClock, &dispatch).unwrap(), handed);
+    let issue_thread = use_cases::issue_execution_thread_id(&dispatch).unwrap().unwrap();
+    assert!(!use_cases::dispatch_belongs_to_thread(&store, &dispatch, &issue_thread));
 }
 
 #[test]

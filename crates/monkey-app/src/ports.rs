@@ -714,6 +714,14 @@ pub trait ProjectStore: Send + Sync {
     /// Writes a thread's own record, so a new thread exists on disk before
     /// anything is said in it.
     fn save_thread(&self, thread: &Thread) -> Result<(), StoreError>;
+    /// Creates a thread only if it does not already exist.
+    fn create_thread_if_missing(&self, thread: &Thread) -> Result<(), StoreError> {
+        match self.thread(thread.bot(), thread.id()) {
+            Ok(_) => Ok(()),
+            Err(StoreError::NotFound { .. }) => self.save_thread(thread),
+            Err(error) => Err(error),
+        }
+    }
     /// Advances a thread's seen cursor to at least `seen` entries without
     /// rewriting its transcript or other record fields. The cursor never moves
     /// backwards.
