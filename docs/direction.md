@@ -96,14 +96,16 @@ bot first (through the handing thread when one is given, else mirrored by the
 daemon into the parent thread), and only a question the parent cannot answer
 becomes an ask for the person.
 
-A dispatch's changes stay on its branch (`omp/task/<dispatch id>`), with
-`task.isolation.apply: false`. Nothing lands on the project folder and no pull
-request is opened until the person chooses, per dispatch, to apply it or open a
-**draft** pull request. A daemon that stops mid-dispatch fails it at next boot
-rather than leaving it looking alive. Live work streams in the executing bot's
-own conversation and the dispatch record with progress appears in the handing
-thread (a bot can have several dispatches at once); the child's whole session is
-not copied into the store.
+A dispatch's changes stay on their branch (`omp/task/<dispatch id>`), with
+`task.isolation.apply: false`. Nothing is applied to the project folder unless
+the person chooses, per dispatch, to apply it. Since 2026-12-19 a dispatch that
+settles with changes pushes its branch and opens its own **draft** pull request
+(see the 2026-12-19 section); marking a PR ready, merging it, or approving it is
+never done from background work. A daemon that stops mid-dispatch fails it at
+next boot rather than leaving it looking alive. Live work streams in the
+executing bot's own conversation and the dispatch record with progress appears
+in the handing thread (a bot can have several dispatches at once); the child's
+whole session is not copied into the store.
 
 **What this means for contributors.**
 
@@ -112,9 +114,11 @@ not copied into the store.
   live-question/resume API, a bridge can be designed then.
 - Do not infer a result from prose. The schema is the contract; a result without a
   summary or outside the schema fails the dispatch.
-- Landing is two explicit person actions (`apply`, `pull`). Never mark a pull
-  request ready or merge it from background work, and never write into a dirty
-  project tree. `files` and `diff` reads are read-only.
+- Applying is the person's explicit action (`apply`), at settle time or later; a
+  settled dispatch with changes opens its own draft pull request by itself
+  (2026-12-19). Never mark a pull request ready, merge it or approve it from
+  background work, and never write into a dirty project tree. `files` and `diff`
+  reads are read-only.
 - A cancelled or failed dispatch cannot land. A late engine frame must never walk
   back a cancellation — writes from the driver go through compare-and-set.
 
@@ -138,8 +142,11 @@ gate, not a hidden prompt, not an automatic action.
   dismissing it closes the ask and dismisses the pattern.
 - A tool-approval dialog is **not** an ask. The adapter auto-approves it with the
   engine's allow response; there are no approval prompts and no approval ask.
-- Nothing lands unasked: no merge, no apply to the project tree, no draft pull
-  request, unless the person chose that action for that dispatch.
+- Nothing lands unasked: no merge, no apply to the project tree, and no PR is
+  marked ready, merged or approved unless the person chose that action. The one
+  thing background work does itself is opening a settled dispatch's draft pull
+  request (2026-12-19), which asks nothing of the person and decides nothing
+  for them.
 
 ## 2026-12-16 — Home is mission control (superseded 2026-12-18)
 
@@ -343,6 +350,40 @@ project's GitHub repositories, optionally scoped by `?project=<id>` with
 - Additive only: the single-PR `/pulls/get|checks|comments|comment|edit|create`
   routes are unchanged.
 
+## 2026-12-19 — Settle reaches the person: In-review and a draft of its own
+
+**Decision.** A settled dispatch must surface on the person's own reads, not
+only in the bot's conversation. When a dispatch tied to an issue settles —
+changed or not — the issue moves to **In review**: a set-aside state the person
+can see, never overwriting a state the person chose themselves (Done and
+Canceled stay exactly as they are). A dispatch that settles with a question
+keeps the question ladder and issue status unchanged. A dispatch that settles with a non-empty
+`changed` set, including one with questions, pushes its worktree branch and opens its own **draft** pull
+request against the repository's default base — recorded on the dispatch
+(`pull`), linked on the issue (`pull_request`), journalled in the executing
+bot's thread. Investigation results (no changed files) open nothing.
+
+**What this means for contributors.**
+
+- The status move lives in the domain (`Issue::begin_review`): a settle-driven
+  move may take an issue from Todo or In progress into In review, never off
+  Done or Canceled. It happens exactly once per dispatch, with the terminal
+  issue comment, so a restart or reconciliation cannot move a status again.
+- Existing wire surfaces carry it with no route changes and no new fields:
+  `issues[]` reads `in_review`, and the terminal report and journal entries
+  push the bot's threads' unread past the person's seen cursor, so Home and
+  list rows surface the settled work.
+- The draft pull is opened at settle time through the same landing port the
+  person's own routes use: push, then `gh pr create --draft`, reusing an
+  already-open draft rather than opening a second one. It is a draft only;
+  background work never marks a PR ready, never merges, never approves.
+- Degradation is typed and honest. If `git` has no repository under the
+  project roots, the push is refused, or `gh` is not authenticated, the settle
+  still succeeds: the dispatch's `pull` stays null, the typed reason is
+  journalled in the executing bot's thread (`pull_refused`), and the retry
+  belongs to the person through the existing `apply`/`pull` routes. On restart,
+  an already-open draft is reconciled without pushing or creating another pull.
+
 ## What is built vs planned (2026-12-17)
 
 Built and verified against `main`:
@@ -359,8 +400,10 @@ Built and verified against `main`:
   endpoint.
 - Issues with statuses, bot comments, assignee, linked pull request and poll asks.
 - Dispatches: worktree isolation, typed result, steering and cancellation, live
-  projection and bot-thread journal, questions answered by the parent before escalation, apply/draft-pull
-  landing, issue tie-in, files/diff reads.
+  projection and bot-thread journal, questions answered by the parent before
+  escalation, apply/draft-pull landing, issue tie-in, files/diff reads,
+  settle-time In-review and the settled dispatch's own draft pull request with
+  typed refusal degradation.
 - omp 19.6.1 adapter over RPC, process laws, idle parking and resume, host tools,
   recorded-frame tests; plain OpenAI-compatible model endpoint fallback.
 - Claude Code (`monkey-claude`), Codex CLI (`monkey-codex`) and Grok Build

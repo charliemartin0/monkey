@@ -805,6 +805,29 @@ fn an_issue_round_trips_and_keeps_its_status_after_reopening() {
 }
 
 #[test]
+fn stale_issue_compare_and_set_does_not_overwrite_person_status() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path().join("state")).unwrap();
+    let made = created(&store, &tmp, "demo");
+    let issue = use_cases::create_issue(
+        &store,
+        &FixedClock,
+        made.project.as_str(),
+        made.bot.as_str(),
+        "Review work",
+        "",
+    )
+    .unwrap();
+    let mut stale = issue.clone();
+    stale.begin_review(FixedClock.now());
+    let mut decided = issue.clone();
+    decided.set_status(IssueStatus::Done, FixedClock.now());
+    store.save_issue(&made.project, &decided).unwrap();
+    assert!(!store.save_issue_if_unchanged(&made.project, &issue, &stale).unwrap());
+    assert_eq!(store.issue(&made.project, issue.id()).unwrap().status(), IssueStatus::Done);
+}
+
+#[test]
 fn a_completed_issue_round_trips_its_completion_time_and_legacy_files_still_load() {
     let tmp = TempDir::new().unwrap();
     let state = tmp.path().join("state");

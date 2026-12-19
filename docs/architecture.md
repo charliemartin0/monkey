@@ -947,7 +947,21 @@ alongside it.
    `/live` route carries the work stream (text, tools) under `works`, and the
    dispatch record with its progress is listed on the handing thread's `/live` and
    `/home`. The child's whole session transcript is not copied into the store.
-9. **Landing, only when chosen.** The branch stays. `POST /dispatches/:id/apply`
+9. **Settle moves the issue and opens a draft.** When a dispatch tied to an
+   issue settles without questions, the issue moves to In review (`Issue::
+   begin_review`: never off Done or Canceled) in the same once-only step as its
+   terminal issue comment, so restarts and reconciliation never move it twice.
+   When a dispatch settles with a non-empty `changed` set, even with questions, the
+   daemon's driving thread calls `settle_dispatch_changes`, which pushes the
+   branch and opens a **draft** pull request through the same landing port as
+   the person's own routes (reusing an already-open draft), records it on the
+   dispatch (`pull`), links it on the issue (`pull_request`), and journals a
+   `pull_opened` entry in the executing bot's thread. A refused push, a missing
+   repository under the roots or unauthenticated `gh` degrades: the settle
+   stands, `pull` stays null and the typed reason is journalled as `pull_refused`;
+   the retry belongs to the person. Neither the settle-time path nor a person
+   route ever marks a PR ready, merges or approves.
+10. **Landing routes.** The branch stays. `POST /dispatches/:id/apply`
    checks the dispatch is settled and not applied, finds the branch's changed paths
    against its merge base with `HEAD`, refuses if any of those paths are dirty in
    the project, and copies the changes with `git restore --source <branch>

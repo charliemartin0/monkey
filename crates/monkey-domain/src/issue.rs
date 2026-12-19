@@ -478,6 +478,15 @@ impl Issue {
         self.status = status;
     }
 
+    /// A settled dispatch moves its issue into review. A state the person
+    /// chose themselves — Done or Canceled — is never overwritten; every other
+    /// state may enter review, and one already in review stays.
+    pub fn begin_review(&mut self, at: Timestamp) {
+        if !matches!(self.status, IssueStatus::Done | IssueStatus::Canceled) {
+            self.set_status(IssueStatus::InReview, at);
+        }
+    }
+
     /// Assigns the issue to the bot that is doing the work.
     pub fn assign(&mut self, bot: Id) {
         self.assignee = Some(bot);
@@ -610,8 +619,29 @@ mod tests {
     }
 
     #[test]
-    fn done_stamps_completion_and_leaving_done_clears_it() {
+    fn a_settled_dispatch_moves_its_issue_into_review_but_never_off_done_or_canceled() {
         let mut issue = Issue::new(id("i1"), id("c1"), "Ship it", "").unwrap();
+        issue.begin_review(at(10));
+        assert_eq!(issue.status(), IssueStatus::InReview);
+        issue.set_status(IssueStatus::InProgress, at(20));
+        issue.begin_review(at(30));
+        assert_eq!(issue.status(), IssueStatus::InReview);
+        assert_eq!(issue.completed_at(), None);
+        issue.begin_review(at(40));
+        assert_eq!(issue.status(), IssueStatus::InReview, "review is idempotent");
+
+        issue.set_status(IssueStatus::Done, at(50));
+        issue.begin_review(at(60));
+        assert_eq!(issue.status(), IssueStatus::Done, "the person's Done stays");
+        assert_eq!(issue.completed_at(), Some(at(50)));
+
+        issue.set_status(IssueStatus::Canceled, at(70));
+        issue.begin_review(at(80));
+        assert_eq!(issue.status(), IssueStatus::Canceled, "the person's Canceled stays");
+    }
+
+    #[test]
+    fn done_stamps_completion_and_leaving_done_clears_it() {        let mut issue = Issue::new(id("i1"), id("c1"), "Ship it", "").unwrap();
         assert_eq!(issue.completed_at(), None);
         issue.set_status(IssueStatus::InProgress, at(10));
         assert_eq!(issue.completed_at(), None, "open states hold no completion time");

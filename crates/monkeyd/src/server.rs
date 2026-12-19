@@ -125,6 +125,8 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         .map_err(|error| ServerError::Engine(error.to_string()))?;
     use_cases::reconcile_dispatch_journals(&*store_port, &*clock)
         .map_err(|error| ServerError::Engine(error.to_string()))?;
+    use_cases::reconcile_dispatch_pulls(&*store_port, &*clock, &crate::landing::GitLanding)
+        .map_err(|error| ServerError::Engine(error.to_string()))?;
     let orphaned_answers = use_cases::reconcile_parent_answers(&*store_port, &*clock)
         .map_err(|error| ServerError::Engine(error.to_string()))?;
     if orphaned_answers > 0 {

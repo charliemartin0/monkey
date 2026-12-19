@@ -3438,19 +3438,10 @@ fn record_what_it_did(
     if !dispatch.state().is_terminal() {
         return Ok(());
     }
-    let mut issue = store.issue(project, issue_id)?;
-    if issue
-        .comments()
-        .iter()
-        .any(|comment| comment.dispatch() == Some(dispatch.id()))
-    {
-        return Ok(());
-    }
+    let review = dispatch.state() == DispatchState::Settled
+        && dispatch.result().is_some_and(|result| result.questions().is_empty());
     let body = match dispatch.state() {
-        DispatchState::Settled => dispatch
-            .result()
-            .map(|result| result.summary().to_string())
-            .unwrap_or_else(|| "settled".to_string()),
+        DispatchState::Settled => dispatch.result().expect("a settled dispatch carries its result").summary().to_string(),
         DispatchState::Failed | DispatchState::Cancelled => {
             format!(
                 "stopped: {}",
@@ -3461,9 +3452,20 @@ fn record_what_it_did(
     };
     let comment = IssueComment::new(new_id(clock)?, dispatch.bot().clone(), clock.now(), body)?
         .for_dispatch(dispatch.id().clone());
-    issue.comment(comment)?;
-    store.save_issue(project, &issue)?;
-    Ok(())
+    loop {
+        let expected = store.issue(project, issue_id)?;
+        if expected.comments().iter().any(|comment| comment.dispatch() == Some(dispatch.id())) {
+            return Ok(());
+        }
+        let mut issue = expected.clone();
+        if review {
+            issue.begin_review(clock.now());
+        }
+        issue.comment(comment.clone())?;
+        if store.save_issue_if_unchanged(project, &expected, &issue)? {
+            return Ok(());
+        }
+    }
 }
 
 /// Fails every dispatch a stopped daemon left live. Work does not survive a
@@ -3596,7 +3598,10 @@ pub fn reconcile_dispatch_journals(store: &dyn ProjectStore, clock: &dyn Clock) 
     for dispatch in store.dispatches()?.into_iter().filter(|dispatch| dispatch.state().is_terminal()) {
         for named in store.threads()?.into_iter().filter(|thread| thread.bot == *dispatch.bot()) {
             let thread = store.thread(&named.bot, &named.thread)?;
-            let last = thread.entries().iter().rev().find(|entry| entry.work() == Some(dispatch.id()) && entry.work_state().is_some());
+            let last = thread.entries().iter().rev().find(|entry| {
+                entry.work() == Some(dispatch.id())
+                    && matches!(entry.work_state(), Some("queued" | "running" | "settled" | "failed" | "cancelled"))
+            });
             if let Some(last) = last && last.work_state() != Some(dispatch.state().as_str()) {
                 dispatch_execution_status(store, clock, &dispatch, &named.thread)?;
             }
@@ -3840,6 +3845,130 @@ fn issue_title(assignment: &str) -> String {
         cut.push('…');
     }
     cut
+}
+
+/// What a dispatch that settled with changes owes the person right away: the
+/// branch is pushed and a draft pull request is opened through the landing
+/// port, recorded on the dispatch and linked on its issue, with a journal
+/// entry in the executing bot's thread. Questions do not prevent a draft;
+/// an investigation that changed nothing has nothing to open. A push or `gh` the machine
+/// refuses degrades honestly: the settle stands, nothing is recorded on the
+/// dispatch, the typed reason lands in the journal, and the retry belongs to
+/// the person through the landing routes. The draft is never marked ready
+/// and never merged; only the person decides that.
+pub fn settle_dispatch_changes(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    landing: &dyn Landing,
+    dispatch: &Dispatch,
+) -> Result<Option<Dispatch>, UseCaseError> {
+    let Some(result) = dispatch.result() else {
+        return Ok(None);
+    };
+    if dispatch.state() != DispatchState::Settled
+        || result.changed().is_empty()
+    {
+        return Ok(None);
+    }
+    let opened = match open_dispatch_pull(store, clock, landing, dispatch.id().as_str()) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let kind = match &error {
+                UseCaseError::Landing(LandingError::GitHub(crate::GitHubError::GhMissing)) => "gh_missing",
+                UseCaseError::Landing(LandingError::GitHub(crate::GitHubError::NotLoggedIn)) => "gh_not_logged_in",
+                UseCaseError::Landing(LandingError::GitHub(crate::GitHubError::NotFound)) => "github_not_found",
+                UseCaseError::Landing(LandingError::GitHub(crate::GitHubError::Refused(_))) => "github_refused",
+                UseCaseError::Landing(LandingError::Refused(_)) => "landing_refused",
+                _ => "dispatch_error",
+            };
+            journal_dispatch_pull(store, clock, dispatch, None, &format!("{kind}: {error}"))?;
+            return Ok(None);
+        }
+    };
+    link_dispatch_pull(store, clock, &opened)?;
+    Ok(Some(opened))
+}
+
+fn link_dispatch_pull(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    opened: &Dispatch,
+) -> Result<(), UseCaseError> {
+    if let (Some(project), Some(issue), Some(pull)) =
+        (opened.project(), opened.issue(), opened.pull())
+    {
+        loop {
+            let expected = store.issue(project, issue)?;
+            let mut record = expected.clone();
+            record.link_pull_request(pull.url())?;
+            if store.save_issue_if_unchanged(project, &expected, &record)? {
+                break;
+            }
+        }
+        journal_dispatch_pull(store, clock, opened, Some(pull.url()), "")?;
+    }
+    Ok(())
+}
+
+/// Reconciles already-open drafts without pushing or creating a new pull.
+pub fn reconcile_dispatch_pulls(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    landing: &dyn Landing,
+) -> Result<(), UseCaseError> {
+    for mut dispatch in store.dispatches()? {
+        if dispatch.state() != DispatchState::Settled
+            || !dispatch.result().is_some_and(|result| !result.changed().is_empty())
+        {
+            continue;
+        }
+        if dispatch.pull().is_none() {
+            let (Some(branch), Some(project)) = (dispatch.branch(), dispatch.project()) else {
+                continue;
+            };
+            let project = store.project(project)?;
+            let Ok(Some(pull)) = landing.find_draft(project.roots(), branch) else {
+                continue;
+            };
+            let issue = issue_for_pull(store, clock, &project, &dispatch)?;
+            dispatch.tie(issue.id().clone())?;
+            dispatch.record_pull(pull.url, pull.number)?;
+            store.save_dispatch(&dispatch)?;
+        }
+        link_dispatch_pull(store, clock, &dispatch)?;
+    }
+    Ok(())
+}
+
+/// The journal entry a settle owes its dispatch's conversation for its draft:
+/// the pull request that was opened, or the typed reason none could be.
+/// Appended once per dispatch and outcome, so a restart cannot duplicate it.
+fn journal_dispatch_pull(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    dispatch: &Dispatch,
+    opened: Option<&str>,
+    refused: &str,
+) -> Result<(), UseCaseError> {
+    let thread = executing_thread(store, clock, dispatch)?;
+    let (prefix, state, text) = match opened {
+        Some(url) => (
+            "dispatch-pull",
+            "pull_opened",
+            format!("Draft pull request opened: {url}"),
+        ),
+        None => (
+            "dispatch-pull-refused",
+            "pull_refused",
+            format!("Draft pull request not opened: {refused}"),
+        ),
+    };
+    let id = derived_id(prefix, &[dispatch.id().as_str()])?;
+    let entry = Entry::new(id, clock.now(), Role::System, &text)?
+        .with_work(Some(dispatch.id().clone()))
+        .with_work_state(Some(state.to_string()));
+    store.append_entry_once(dispatch.bot(), &thread, &entry)?;
+    Ok(())
 }
 
 fn pull_body(dispatch: &Dispatch, issue: &str) -> String {

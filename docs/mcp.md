@@ -290,7 +290,10 @@ the JSON object inside the line) and the next line is the response.
    {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"dispatches_diff","arguments":{"dispatch":"01m..."}}}
    ```
 
-   Only if the person chooses it for that dispatch, land it explicitly:
+   Landing is an explicit choice: `apply` writes into the project tree, and
+   `pull` reuses (or opens) the dispatch's **draft** pull request — a settled
+   dispatch that changed files has already opened one by itself. Neither ever
+   marks a PR ready or merges:
 
    ```json
    {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"dispatches_land","arguments":{"dispatch":"01m...","as":"apply"}}}

@@ -43,13 +43,17 @@ has the full build, test and PR workflow.
   dispatch cannot ask mid-work — its `questions` become asks after settlement.
 - **No tool-approval prompts.** A tool call is never gated on the person; the
   engine adapter auto-approves a permission dialog with the engine's allow
-  response rather than surfacing an ask. Nothing lands on the project tree or as
-  a pull request until the person chooses `apply`/`pull` for that dispatch. Never
-  mark a PR ready or merge from background work.
+  response rather than surfacing an ask. Nothing is applied to the project tree
+  until the person chooses `apply` for that dispatch; a dispatch that settles
+  with changes pushes its branch and opens its own **draft** pull request, and
+  a refusal degrades honestly (the typed reason is journalled, `pull` stays
+  null, the person retries). Never mark a PR ready, merge or approve from
+  background work.
 - **Dispatches are isolated background work.** One `task` item in a worktree,
   typed result (`summary` required; `changed`, `findings`, `questions`, `report`),
-  terminal state only. A late frame must not walk back a cancel. Do not infer a
-  result from prose.
+  terminal state only. When a dispatch tied to an issue settles without
+  questions, the issue moves to In review (never off Done or Canceled). A late
+  frame must not walk back a cancel. Do not infer a result from prose.
 - **Engines behind one port.** `omp` 19.6.1 is the default and is never forked or
   vendored; `monkeyd` owns every child and the window never talks to omp. Claude
   Code (`monkey-claude`), Codex CLI (`monkey-codex`) and Grok Build (`monkey-grok`)

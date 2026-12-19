@@ -1283,6 +1283,7 @@ impl GhGuard {
         fs::create_dir_all(&bin).unwrap();
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" = repo ] && [ \"$2\" = view ]; then\n  printf '%s\\n' 'main'\n  exit 0\nfi\n\
              if [ \"$1\" = pr ] && [ \"$2\" = list ]; then\n  printf '%s\\n' '[]'\n  exit 0\nfi\n\
              if [ \"$1\" = pr ] && [ \"$2\" = create ]; then\n\
              case \" $* \" in\n    *\" --draft \"*) ;;\n    *) echo 'refusing a pull request that is not a draft' >&2; exit 1 ;;\n  esac\n\
@@ -1291,6 +1292,29 @@ impl GhGuard {
              echo \"unexpected gh $*\" >&2\nexit 1\n",
             log = log.display()
         );
+        GhGuard::install_script(lock, dir, script)
+    }
+
+    /// A gh that is present but will not serve the account: every call is
+    /// logged and refused with the message an unauthenticated gh prints.
+    fn install_failing(dir: &Path, log: &Path, message: &str) -> GhGuard {
+        let lock = GH_LOCK.lock().unwrap();
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\necho '{message}' >&2\nexit 1\n",
+            log = log.display(),
+            message = message,
+        );
+        GhGuard::install_script(lock, dir, script)
+    }
+
+    fn install_script(
+        lock: std::sync::MutexGuard<'static, ()>,
+        dir: &Path,
+        script: String,
+    ) -> GhGuard {
+        let bin = dir.join("bin");
         let path = bin.join("gh");
         fs::write(&path, script).unwrap();
         #[cfg(unix)]
@@ -1300,6 +1324,7 @@ impl GhGuard {
             permissions.set_mode(0o755);
             fs::set_permissions(&path, permissions).unwrap();
         }
+        let bin = dir.join("bin");
         let old = std::env::var("PATH").ok();
         let next = match &old {
             Some(old) => format!("{}:{old}", bin.display()),
@@ -1410,6 +1435,7 @@ fn a_draft_pull_is_idempotent_against_a_fake_gh_and_files_one_issue() {
     let logged = fs::read_to_string(&log).unwrap();
     assert_eq!(logged.lines().filter(|line| line.contains("pr create")).count(), 1, "{logged}");
     assert!(logged.contains("--draft"), "{logged}");
+    assert!(logged.contains("--base main"), "{logged}");
     assert!(
         !logged.lines().any(|line| line.starts_with("pr ready") || line.starts_with("pr merge")),
         "{logged}"
@@ -1829,5 +1855,574 @@ fn host_tools_read_and_open_a_draft_pull_through_the_github_port() {
     assert_eq!(
         stored.pull_request(),
         Some("https://github.com/acme/demo/pull/12")
+    );
+}
+
+// --- settle reaches the person: In-review and a draft of its own ------------
+
+fn file_issue_on(fixture: &Fixture, title: &str) -> String {
+    let (status, issue) = post(
+        &fixture.api,
+        &format!("/projects/{}/issues", fixture.project),
+        json!({ "title": title, "body": "the work's goal" }),
+    );
+    assert_eq!(status, 201, "{issue}");
+    issue["id"].as_str().unwrap().to_string()
+}
+
+fn dispatch_on_issue(fixture: &Fixture, issue: &str, thread: Option<&str>) -> String {
+    let mut body = json!({
+        "bot": fixture.bot,
+        "project": fixture.project,
+        "instruction": "fix the settle path and write notes",
+        "issue": issue,
+    });
+    if let Some(thread) = thread {
+        body["thread"] = json!(thread);
+    }
+    let (status, dispatch) = post(&fixture.api, "/dispatches", body);
+    assert_eq!(status, 201, "{dispatch}");
+    dispatch["id"].as_str().unwrap().to_string()
+}
+
+fn issue_row(fixture: &Fixture, issue: &str) -> Value {
+    let (status, listed) = get(
+        &fixture.api,
+        &format!("/projects/{}/issues", fixture.project),
+    );
+    assert_eq!(status, 200, "{listed}");
+    listed["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(issue))
+        .cloned()
+        .expect("the issue is listed")
+}
+
+/// Waits, with slack, for the issue surface to say the settle-side write
+/// landed — the terminal comment and any status move are written after the
+/// dispatch record already reads settled.
+fn until_issue(
+    fixture: &Fixture,
+    issue: &str,
+    done: impl Fn(&Value) -> bool,
+    slack: Duration,
+) -> Value {
+    let deadline = Instant::now() + slack;
+    loop {
+        let row = issue_row(fixture, issue);
+        if done(&row) {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the issue never said it: {row}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn settle_commented(row: &Value) -> bool {
+    row["comments"].as_array().is_some_and(|comments| {
+        comments
+            .iter()
+            .any(|comment| comment["body"] == json!("did the work"))
+    })
+}
+
+fn settle_event(branch: Option<&str>, changed: Vec<String>, questions: Vec<String>) -> DispatchEvent {
+    DispatchEvent::Settled {
+        result: DispatchResult::new("did the work", changed, Vec::new(), questions, None).unwrap(),
+        branch: branch.map(str::to_string),
+        artifact: None,
+        cost: None,
+    }
+}
+
+/// Whether the executing bot's threads hold any settle-time pull journal
+/// entry (opened or refused) for this dispatch.
+fn any_pull_journal_entry(fixture: &Fixture, dispatch: &str) -> bool {
+    let work = monkey_domain::Id::parse(dispatch).unwrap();
+    let bot = monkey_domain::Id::parse(&fixture.bot).unwrap();
+    fixture
+        .api
+        .store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .filter(|named| named.bot == bot)
+        .any(|named| {
+            fixture
+                .api
+                .store
+                .thread(&bot, &named.thread)
+                .map(|thread| {
+                    thread.entries().iter().any(|entry| {
+                        entry.work() == Some(&work)
+                            && matches!(entry.work_state(), Some("pull_opened" | "pull_refused"))
+                    })
+                })
+                .unwrap_or(false)
+        })
+}
+
+/// Waits with slack for something the driving thread does after the record
+/// already reads settled: the settle-time draft, or its refusal.
+fn until_journal_entry(
+    fixture: &Fixture,
+    dispatch: &str,
+    state: &str,
+    slack: Duration,
+) -> String {
+    let work = monkey_domain::Id::parse(dispatch).unwrap();
+    let bot = monkey_domain::Id::parse(&fixture.bot).unwrap();
+    let deadline = Instant::now() + slack;
+    loop {
+        let named = fixture
+            .api
+            .store
+            .threads()
+            .unwrap()
+            .into_iter()
+            .filter(|named| named.bot == bot)
+            .flat_map(|named| {
+                fixture
+                    .api
+                    .store
+                    .thread(&bot, &named.thread)
+                    .ok()
+                    .map(|thread| (named, thread))
+            })
+            .collect::<Vec<_>>();
+        if let Some((_, thread)) = named.iter().find(|(_, thread)| {
+            thread.entries().iter().any(|entry| {
+                entry.work() == Some(&work) && entry.work_state() == Some(state)
+            })
+        }) && let Some(entry) = thread
+            .entries()
+            .iter()
+            .rev()
+            .find(|entry| entry.work() == Some(&work) && entry.work_state() == Some(state))
+        {
+            return entry.text();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {state} journal entry for dispatch {dispatch}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn remote_branches(dir: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-remote", "origin"])
+        .output()
+        .map(|output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_settle_with_changes_moves_its_issue_to_review_and_opens_a_draft_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = tmp.path();
+    init_repo(root);
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(root, &["push", "origin", "main"]);
+    let root_bot = fixture
+        .api
+        .store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let handing = fixture
+        .api
+        .store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| named.bot == *root_bot.id())
+        .unwrap()
+        .thread;
+    let before = get(&fixture.api, &format!("/bots/{}/threads/{}", root_bot.id(), handing)).1;
+    let before_unread = before["unread_count"].as_u64().unwrap();
+
+    let issue = file_issue_on(&fixture, "Fix the settle path");
+    let id = dispatch_on_issue(&fixture, &issue, Some(handing.as_str()));
+    let branch = format!("omp/task/{id}");
+    branch_with_changes(root, &branch);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    fixture
+        .dispatcher
+        .event(settle_event(Some(&branch), vec!["notes.txt".to_string()], Vec::new()));
+
+    // The settle stands on its own; the draft follows it with some slack.
+    let settled = until_dispatch(&fixture.api, &id, |dispatch| dispatch["pull"].is_object());
+    assert_eq!(settled["state"], json!("settled"), "{settled}");
+    assert_eq!(settled["pull"]["url"], json!("https://github.com/example/repo/pull/7"));
+    assert_eq!(settled["pull"]["number"], json!(7));
+    assert_eq!(settled["applied"], json!(false), "a draft is never applied");
+    assert_eq!(settled["issue"], json!(issue));
+
+    let row = until_issue(
+        &fixture,
+        &issue,
+        |row| {
+            row["status"] == json!("in_review")
+                && row["pull_request"] == json!("https://github.com/example/repo/pull/7")
+        },
+        Duration::from_secs(20),
+    );
+    assert!(
+        row["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|comment| comment["body"] == json!("did the work")),
+        "the settle still comments once: {row}"
+    );
+
+    let journal = until_journal_entry(
+        &fixture,
+        &id,
+        "pull_opened",
+        Duration::from_secs(20),
+    );
+    assert!(
+        journal.contains("https://github.com/example/repo/pull/7"),
+        "{journal}"
+    );
+
+    let remotes = remote_branches(root);
+    assert!(remotes.contains(&format!("refs/heads/{branch}")), "{remotes}");
+    assert!(
+        git(root, &["show-ref", "--verify", &format!("refs/heads/{branch}")])
+            .contains("refs/heads"),
+        "the local branch stays"
+    );
+
+    let logged = fs::read_to_string(&log).unwrap();
+    let creates = logged
+        .lines()
+        .filter(|line| line.contains("pr create"))
+        .count();
+    assert_eq!(creates, 1, "{logged}");
+    assert!(logged.contains("--draft"), "{logged}");
+    assert!(
+        !logged.lines().any(|line| {
+            line.starts_with("pr ready") || line.starts_with("pr merge") || line.contains("approve")
+        }),
+        "settle never readies, merges or approves: {logged}"
+    );
+
+    let (status, thread) = get(
+        &fixture.api,
+        &format!("/bots/{}/threads/{}", root_bot.id(), handing),
+    );
+    assert_eq!(status, 200, "{thread}");
+    assert!(
+        thread["unread_count"].as_u64().unwrap() > before_unread,
+        "the settle bumps the parent's unread: {thread}"
+    );
+
+    let home = get(&fixture.api, "/home").1;
+    let changed = home["changed"]["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(id))
+        .expect("home carries the settled dispatch");
+    assert_eq!(changed["pull"]["number"], json!(7));
+}
+
+#[test]
+fn a_settle_without_changes_moves_its_issue_to_review_and_opens_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let issue = file_issue_on(&fixture, "Investigate the flake");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    assert_eq!(
+        issue_row(&fixture, &issue)["status"],
+        json!("in_progress"),
+        "filing the dispatch puts it in progress"
+    );
+
+    fixture
+        .dispatcher
+        .event(settle_event(None, Vec::new(), Vec::new()));
+    let settled = until_dispatch(&fixture.api, &id, |dispatch| {
+        dispatch["state"] == json!("settled")
+    });
+    assert_eq!(settled["pull"], json!(null), "nothing to review, no draft");
+
+    let row = until_issue(
+        &fixture,
+        &issue,
+        |row| row["status"] == json!("in_review"),
+        Duration::from_secs(20),
+    );
+    assert_eq!(row["pull_request"], json!(null));
+    assert!(!any_pull_journal_entry(&fixture, &id), "an investigation journalled no pull attempt");
+    // Exactly once: reconciliation after a restart moves and opens nothing more.
+    use_cases::reconcile_dispatch_journals(&*fixture.api.store, &SystemClock).unwrap();
+    let row = issue_row(&fixture, &issue);
+    assert_eq!(row["status"], json!("in_review"));
+    assert_eq!(row["comments"].as_array().unwrap().len(), 1, "{row}");
+    assert_eq!(
+        get(&fixture.api, &format!("/dispatches/{id}")).1["pull"],
+        json!(null)
+    );
+}
+
+#[test]
+fn a_settle_never_moves_an_issue_off_done_or_canceled() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let issue = file_issue_on(&fixture, "Already decided");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    let (status, moved) = post(
+        &fixture.api,
+        &format!("/projects/{}/issues/{}/status", fixture.project, issue),
+        json!({"status": "done"}),
+    );
+    assert_eq!(status, 200, "{moved}");
+
+    fixture
+        .dispatcher
+        .event(settle_event(None, Vec::new(), Vec::new()));
+    let settled = until_dispatch(&fixture.api, &id, |dispatch| {
+        dispatch["state"] == json!("settled")
+    });
+    assert_eq!(settled["pull"], json!(null));
+
+    let row = until_issue(&fixture, &issue, settle_commented, Duration::from_secs(20));
+    assert_eq!(row["status"], json!("done"), "the person's Done stays: {row}");
+
+    let second = file_issue_on(&fixture, "Dropped work");
+    dispatch_on_issue(&fixture, &second, None);
+    let (status, _) = post(
+        &fixture.api,
+        &format!("/projects/{}/issues/{}/status", fixture.project, second),
+        json!({"status": "canceled"}),
+    );
+    assert_eq!(status, 200);
+    fixture
+        .dispatcher
+        .event(settle_event(None, Vec::new(), Vec::new()));
+    let row = until_issue(&fixture, &second, settle_commented, Duration::from_secs(20));
+    assert_eq!(row["status"], json!("canceled"), "{row}");
+}
+
+#[test]
+fn a_settle_with_a_question_moves_nothing_and_opens_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let issue = file_issue_on(&fixture, "Needs a person");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+
+    fixture.dispatcher.event(settle_event(
+        None,
+        Vec::new(),
+        vec!["Which branch should this target?".to_string()],
+    ));
+    let settled = until_dispatch(&fixture.api, &id, |dispatch| {
+        dispatch["state"] == json!("settled")
+    });
+    assert_eq!(settled["pull"], json!(null), "nothing lands while a question waits");
+
+    let row = until_issue(&fixture, &issue, settle_commented, Duration::from_secs(20));
+    assert_eq!(
+        row["status"],
+        json!("in_progress"),
+        "the question ladder is unchanged: {row}"
+    );
+    assert_eq!(row["pull_request"], json!(null));
+
+    let questions = use_cases::pending_child_questions(&*fixture.api.store).unwrap();
+    assert_eq!(questions.len(), 1, "the question still reaches the parent");
+    assert!(
+        !any_pull_journal_entry(&fixture, &id),
+        "a question-settle attempts no pull"
+    );
+}
+
+#[test]
+fn changed_question_settle_opens_draft_without_moving_issue() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = tmp.path();
+    init_repo(root);
+    let bare = root.join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(root, &["push", "origin", "main"]);
+    let issue = file_issue_on(&fixture, "Work with a question");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    let branch = format!("omp/task/{id}");
+    branch_with_changes(root, &branch);
+    let _gh = GhGuard::install(root, &root.join("gh.log"));
+    fixture.dispatcher.event(settle_event(
+        Some(&branch),
+        vec!["notes.txt".into()],
+        vec!["Which option?".into()],
+    ));
+    until_journal_entry(&fixture, &id, "pull_opened", Duration::from_secs(20));
+    let row = issue_row(&fixture, &issue);
+    assert_eq!(row["status"], json!("in_progress"));
+    assert_eq!(row["pull_request"], json!("https://github.com/example/repo/pull/7"));
+    assert_eq!(use_cases::pending_child_questions(&*fixture.api.store).unwrap().len(), 1);
+}
+
+#[test]
+fn recovery_relinks_an_existing_draft_without_pushing_or_creating() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, false);
+    let root = tmp.path();
+    init_repo(root);
+    branch_with_changes(root, "omp/task/recovery");
+    save_dispatch(&fixture, "01m9tland000000000000001", Some("omp/task/recovery"), false);
+    let log = root.join("gh.log");
+    let lock = GH_LOCK.lock().unwrap();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '[{{\"number\":7,\"url\":\"https://github.com/example/repo/pull/7\",\"isDraft\":true}}]'\n",
+        log.display()
+    );
+    let _gh = GhGuard::install_script(lock, root, script);
+    for _ in 0..2 {
+        use_cases::reconcile_dispatch_pulls(
+            &*fixture.api.store,
+            &SystemClock,
+            &monkeyd::landing::GitLanding,
+        ).unwrap();
+    }
+    let dispatch = get(&fixture.api, "/dispatches/01m9tland000000000000001").1;
+    assert_eq!(dispatch["pull"]["number"], json!(7));
+    let issue = dispatch["issue"].as_str().unwrap();
+    assert_eq!(issue_row(&fixture, issue)["pull_request"], json!("https://github.com/example/repo/pull/7"));
+    let logged = fs::read_to_string(log).unwrap();
+    assert_eq!(logged.lines().filter(|line| line.starts_with("pr list")).count(), 1, "{logged}");
+    assert!(!logged.contains("pr create"), "{logged}");
+}
+
+#[test]
+fn a_refused_push_degrades_the_settle_to_a_journalled_retry() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = tmp.path();
+    init_repo(root);
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    let hook = bare.join("hooks").join("pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'fatal: https://x-access-token:ghp_supersecret@github.com/example/repo.git denied' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).unwrap();
+    }
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let issue = file_issue_on(&fixture, "Push will be refused");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    let branch = format!("omp/task/{id}");
+    branch_with_changes(root, &branch);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install(tmp.path(), &log);
+
+    fixture
+        .dispatcher
+        .event(settle_event(Some(&branch), vec!["notes.txt".to_string()], Vec::new()));
+
+    let refused = until_journal_entry(&fixture, &id, "pull_refused", Duration::from_secs(20));
+    assert!(refused.contains("cannot push"), "{refused}");
+    assert!(!refused.contains("ghp_supersecret"), "{refused}");
+
+    let settled = get(&fixture.api, &format!("/dispatches/{id}")).1;
+    assert_eq!(settled["state"], json!("settled"), "the settle stands: {settled}");
+    assert_eq!(settled["pull"], json!(null));
+    let row = issue_row(&fixture, &issue);
+    assert_eq!(row["status"], json!("in_review"), "the person still sees the work: {row}");
+    assert_eq!(row["pull_request"], json!(null));
+    assert!(
+        fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "a refused push never calls gh"
+    );
+
+    // The retry belongs to the person and it is the same typed answer.
+    let (status, body) = post(&fixture.api, &format!("/dispatches/{id}/pull"), json!({}));
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("cannot push"), "{body}");
+}
+
+#[test]
+fn an_unauthenticated_gh_degrades_the_settle_and_keeps_the_push() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let root = tmp.path();
+    init_repo(root);
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(root, &["push", "origin", "main"]);
+    let issue = file_issue_on(&fixture, "gh will not answer");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    let branch = format!("omp/task/{id}");
+    branch_with_changes(root, &branch);
+    let log = tmp.path().join("gh.log");
+    let _gh = GhGuard::install_failing(
+        tmp.path(),
+        &log,
+        "To get started with GitHub CLI, please run:  gh auth login",
+    );
+
+    fixture
+        .dispatcher
+        .event(settle_event(Some(&branch), vec!["notes.txt".to_string()], Vec::new()));
+
+    let refused = until_journal_entry(&fixture, &id, "pull_refused", Duration::from_secs(20));
+    assert!(refused.contains("gh_not_logged_in"), "{refused}");
+    assert!(refused.contains("gh auth login"), "{refused}");
+
+    let settled = get(&fixture.api, &format!("/dispatches/{id}")).1;
+    assert_eq!(settled["state"], json!("settled"), "{settled}");
+    assert_eq!(settled["pull"], json!(null));
+    let remotes = remote_branches(root);
+    assert!(
+        remotes.contains(&format!("refs/heads/{branch}")),
+        "the push itself succeeded and stays: {remotes}"
+    );
+    let row = issue_row(&fixture, &issue);
+    assert_eq!(row["status"], json!("in_review"), "{row}");
+    assert_eq!(row["pull_request"], json!(null));
+    assert_eq!(
+        row["comments"].as_array().unwrap().len(),
+        1,
+        "the terminal comment is written once: {row}"
     );
 }

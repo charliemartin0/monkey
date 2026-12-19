@@ -68,27 +68,35 @@ impl Landing for GitLanding {
         if let Some(existing) = find_draft(&root, branch)? {
             return Ok(existing);
         }
-        let output = gh(
-            &root,
+        let base = crate::github::run_in(
+            Some(&root),
+            &["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"],
+        )?;
+        let base = base.trim();
+        check_branch(base)?;
+        let output = crate::github::run_in(
+            Some(&root),
             &[
                 "pr",
                 "create",
                 "--draft",
                 "--head",
                 branch,
+                "--base",
+                base,
                 "--title",
                 title,
                 "--body",
                 body,
             ],
         )?;
-        if !output.status.success() {
-            return Err(LandingError::Refused(format!(
-                "cannot open a draft pull request: {}",
-                redact(&stderr(&output))
-            )));
-        }
-        pull_from_url(&stdout(&output))
+        pull_from_url(&output)
+    }
+
+    fn find_draft(&self, roots: &[String], branch: &str) -> Result<Option<OpenedPull>, LandingError> {
+        let root = git_root(roots)?;
+        check_branch(branch)?;
+        find_draft(&root, branch)
     }
 
     fn changes(&self, roots: &[String], branch: &str) -> Result<Vec<ChangedPath>, LandingError> {
@@ -369,8 +377,8 @@ fn write_changes(root: &Path, branch: &str, changes: &[Change]) -> Result<(), La
 }
 
 fn find_draft(root: &Path, branch: &str) -> Result<Option<OpenedPull>, LandingError> {
-    let output = gh(
-        root,
+    let text = crate::github::run_in(
+        Some(root),
         &[
             "pr",
             "list",
@@ -379,16 +387,9 @@ fn find_draft(root: &Path, branch: &str) -> Result<Option<OpenedPull>, LandingEr
             "--state",
             "open",
             "--json",
-            "number,url",
+            "number,url,isDraft",
         ],
     )?;
-    if !output.status.success() {
-        return Err(LandingError::Refused(format!(
-            "cannot see whether {branch} already has a pull request: {}",
-            redact(&stderr(&output))
-        )));
-    }
-    let text = stdout(&output);
     if text.trim().is_empty() {
         return Ok(None);
     }
@@ -401,6 +402,11 @@ fn find_draft(root: &Path, branch: &str) -> Result<Option<OpenedPull>, LandingEr
     let Some(row) = rows.first() else {
         return Ok(None);
     };
+    if row.get("isDraft").and_then(Value::as_bool) != Some(true) {
+        return Err(LandingError::Refused(format!(
+            "{branch} already has an open pull request that is not confirmed as a draft"
+        )));
+    }
     let url = row.get("url").and_then(Value::as_str).unwrap_or("");
     let number = row.get("number").and_then(Value::as_u64).unwrap_or(0);
     if url.is_empty() || number == 0 {
@@ -461,16 +467,6 @@ fn git(root: &Path, args: &[&str]) -> Result<Output, LandingError> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|error| LandingError::Refused(format!("cannot run git: {error}")))?;
-    Ok(output)
-}
-
-fn gh(root: &Path, args: &[&str]) -> Result<Output, LandingError> {
-    let output = Command::new("gh")
-        .args(args)
-        .current_dir(root)
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|error| LandingError::Refused(format!("cannot run gh: {error}")))?;
     Ok(output)
 }
 
