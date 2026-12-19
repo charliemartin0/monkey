@@ -371,7 +371,10 @@ fn suggestion_and_palette_popovers_carry_real_descriptions_and_elevation_tokens(
     let card = element(&palette, "palette");
     assert_eq!(card.fill, theme::popover());
     assert_eq!(card.border_color, Some(theme::border()));
-    assert_eq!(card.radius, theme::RADIUS_CARD);
+    assert_eq!(card.radius, theme::RADIUS_COMPOSER, "the palette is a modal on the composer's 12 step");
+    assert_eq!(card.rect[2], 720.0, "the palette is the 720-point modal");
+    let layer = element(&palette, "palette-layer");
+    assert_eq!(layer.fill, theme::overlay(), "over the 65% black backdrop");
     let description = element(&palette, "palette-item-0-description");
     assert_eq!(description.text.as_deref(), Some("Choose the engine and review setup"));
     assert_eq!(description.text_color, Some(theme::muted_2()));

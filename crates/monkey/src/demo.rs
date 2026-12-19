@@ -3244,6 +3244,16 @@ pub fn palette_keyboard_scene(state: &mut State) {
     }
 }
 
+/// The palette with a typed query: only the matching Bots section remains, with the middle
+/// match highlighted.
+pub fn palette_search_fixture_scene(state: &mut State) {
+    state.open_palette();
+    if let Some(palette) = state.palette.as_mut() {
+        palette.query = rune::TextEdit::new("talk to");
+        palette.selected = 1;
+    }
+}
+
 /// FIXTURE DATA: enough captains and projects that the palette scrolls, with the selected
 /// row near the end so the list shows it scrolled into view.
 pub fn palette_scroll_fixture_scene(state: &mut State) {
@@ -5076,4 +5086,11 @@ pub fn settings_route_fixture_scene(state: &mut State) {
         reading: crate::route::RouteReading::from_json(&route_view_fixture()).ok(),
         error: None,
     };
+}
+
+/// Settings with no engine read yet; the render script scrolls to the Shortcuts section at
+/// the foot of the page.
+pub fn settings_shortcuts_fixture_scene(state: &mut State) {
+    state.page = Page::Settings;
+    state.thread = "worst-thread".to_string();
 }

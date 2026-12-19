@@ -19,7 +19,7 @@
 //! set, so prose reads at arm's length instead of whatever the glyph box defaults to. UI
 //! copy uses Rune's bundled Inter; code keeps the window's mono slot.
 
-use rune::{Color, Shadow};
+use rune::{Color, HelpLook, Shadow};
 use rune::tok::Family;
 use rune::tok::TextStyle;
 use rune::{Curve, Easing, Spring};
@@ -160,6 +160,41 @@ pub fn overlay() -> Color {
     Color::BLACK.alpha(0.65)
 }
 
+// ---- keycaps ---------------------------------------------------------------------------
+
+/// A keycap badge's height: one compact line, tall enough to read as a key and short enough
+/// to sit inside a row without pushing it.
+pub const KEYCAP_HEIGHT: f32 = 20.0;
+/// A keycap's inner horizontal padding.
+pub const KEYCAP_PAD_X: f32 = 5.0;
+/// A keycap's corner radius: the small step.
+pub const KEYCAP_RADIUS: f32 = RADIUS_SM;
+/// Points between two keycaps in one chord.
+pub const KEYCAP_GAP: f32 = 3.0;
+/// Points between a tooltip's words and its first keycap.
+pub const KEYCAP_LEAD: f32 = 6.0;
+
+/// The fill under a keycap badge: the raised step over whatever surface carries it.
+pub fn keycap_fill() -> Color {
+    raised()
+}
+
+/// The tooltip look: popover surface, hairline outline, small type, and keycaps drawn on the
+/// same raised fill, mono step and small radius as the window's own keycap widget.
+pub fn help_look() -> HelpLook {
+    HelpLook::system(true)
+        .fill(popover())
+        .ink(text())
+        .ring(1.0, border())
+        .radius(RADIUS_CONTROL)
+        .padding(8.0, 5.0)
+        .font(SMALL)
+        .gap(6.0)
+        .keycaps(keycap_fill(), text(), KEYCAP, false)
+        .keycap_shape(KEYCAP_HEIGHT, KEYCAP_PAD_X, KEYCAP_RADIUS, KEYCAP_GAP, KEYCAP_LEAD)
+        .shadows(overlay_shadow())
+}
+
 // ---- diff viewer -----------------------------------------------------------------------
 
 /// Added-line surface: the green-tinted dark step.
@@ -297,6 +332,8 @@ pub const YOU: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(17.0);
 pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
 /// A section word: 12/500 with a small tracking step, so a caption reads apart from a body line.
 pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.4);
+/// A keycap's label: 11/500 mono with tight tracking, the small key step.
+pub const KEYCAP: TextStyle = TextStyle::new(11.0, 500.0).family(MONO).lh(14.0).tracking(0.2);
 /// A trace row's label: 13/500 on 20, the catalogue's trace-row step.
 pub const TRACE: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(20.0);
 /// Expanded thought prose: 13/400 on 21, muted and comfortable under its row.
@@ -582,5 +619,20 @@ mod tests {
         assert_eq!(ring.color.a, 0.14);
         assert_eq!((drop.y, drop.blur, drop.spread), (8.0, 24.0, 0.0));
         assert_eq!(drop.color.a, 0.5);
+    }
+
+    #[test]
+    fn keycaps_sit_on_the_raised_step_with_the_mono_small_step() {
+        assert_eq!(KEYCAP_HEIGHT, 20.0);
+        assert_eq!(KEYCAP_PAD_X, 5.0);
+        assert_eq!(KEYCAP_RADIUS, RADIUS_SM);
+        assert_eq!(KEYCAP_GAP, 3.0);
+        assert_eq!(KEYCAP_LEAD, 6.0);
+        assert_eq!(keycap_fill().hex(), raised().hex(), "a keycap is the raised step");
+        assert_eq!(KEYCAP.size, 11.0);
+        assert_eq!(KEYCAP.weight, 500.0);
+        assert!(matches!(KEYCAP.family, Family::Mono));
+        assert_eq!(KEYCAP.tracking, 0.2);
+        assert!(contrast("#ebebec", "#1a1a1b") >= 4.5, "a keycap label clears AA on its fill");
     }
 }
