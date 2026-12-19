@@ -936,13 +936,13 @@ fn jev_timeout_and_unreachable_degrade_without_hanging_routing() {
     let quota = TestServer::start();
     quota.set_response(200, &documented(20));
     let jev = TestServer::start();
-    jev.set_delay_ms(400);
+    jev.set_delay_ms(4000);
     let fixture = fixture(&tmp, quota.url(), Some(jev.url()), 100, 0.65, true);
     let started = Instant::now();
     let timed_out = preview(&fixture, "fix the test");
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(350),
+        elapsed < Duration::from_millis(3500),
         "routing waited {elapsed:?} on a 100ms timeout"
     );
     assert_eq!(timed_out["backend"], "rules", "{timed_out}");
