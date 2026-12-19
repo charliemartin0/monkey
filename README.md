@@ -421,12 +421,13 @@ Register it with any MCP client that spawns stdio servers:
 }
 ```
 
-There are 44 tools grouped by noun: projects, issues (file, update, list, get,
+There are 45 tools grouped by noun: projects, issues (file, update, list, get,
 status, assign, link a pull, comment), bots (threads, rules, live,
 say with attachments and reply_to), dispatches (file, get, list, steer, cancel,
 land, files, diff), pull
 requests (list, get, checks, comments, create a draft, comment, edit), asks, routines,
-read-only plans, and `home_get`. External agents use them to exercise
+read-only plans, `home_get`, and `activity_get` (the read-only snapshot behind
+`GET /activity`, contract in [docs/activity.md](docs/activity.md)). External agents use them to exercise
 real workflows end to end — file an issue, dispatch it, read progress, the typed
 result and the journal in the bot's thread — and review what changed before
 anything lands. Configuration and credentials, daemon lifecycle, bot creation,

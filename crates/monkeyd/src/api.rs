@@ -223,6 +223,9 @@ impl Api {
                 Ok(Response::ok(&value))
             }
 
+            // --- activity: one cheap poll for the server TUI ----------------
+            ("GET", ["activity"]) => crate::activity::snapshot(self),
+
             // --- dispatches: background work, not a conversation -----------
             ("GET", ["dispatches"]) => {
                 let dispatches = use_cases::dispatches(self.store())?;
@@ -1738,7 +1741,7 @@ fn open_ask_json(open: &use_cases::OpenAsk) -> Value {
     open_ask_with_proposal(open, &[])
 }
 
-fn open_ask_with_proposal(
+pub(crate) fn open_ask_with_proposal(
     open: &use_cases::OpenAsk,
     proposals: &[monkey_domain::Proposal],
 ) -> Value {
@@ -1988,7 +1991,7 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch, state_root: &std::path::Pat
 
 /// One recently completed issue on home. `completed_at` is omitted for legacy
 /// Done issues that never had a completion time.
-fn recently_completed_json(issue: &Issue) -> Value {
+pub(crate) fn recently_completed_json(issue: &Issue) -> Value {
     let mut value = json!({
         "id": issue.id().as_str(),
         "title": issue.title(),
@@ -2171,7 +2174,7 @@ fn avatar_content_type(file: &str) -> &'static str {
 
 /// One thread's live view. Always an object: a thread with no turn in flight
 /// reads as settled and empty, so a 100 ms poll binds the same fields either way.
-fn live_view_json(view: &monkey_app::LiveView) -> Value {
+pub(crate) fn live_view_json(view: &monkey_app::LiveView) -> Value {
     json!({
         "work": view.work.as_ref().map(|id| id.as_str()),
         "message_id": view.message_id.as_ref().map(|id| id.as_str()),

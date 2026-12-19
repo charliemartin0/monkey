@@ -1404,6 +1404,17 @@ fn home_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
     get(client, "/home")
 }
 
+// --- activity ---------------------------------------------------------------
+
+fn activity_get_schema() -> Value {
+    object(json!({}), &[])
+}
+
+fn activity_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&[])?;
+    get(client, "/activity")
+}
+
 // --- the table --------------------------------------------------------------
 
 pub static TOOLS: &[Tool] = &[
@@ -1670,5 +1681,11 @@ pub static TOOLS: &[Tool] = &[
         description: "Read home: what needs the person (open asks with decision times, bot proposals with proposing bot and created_at), what changed (bots, dispatches, plans), and every thread with its status, unread and unread_count.",
         schema: home_get_schema,
         call: home_get,
+    },
+    Tool {
+        name: "activity_get",
+        description: "Read one cheap, read-only activity snapshot: daemon health (version, uptime, cached engine states), the roster (bots with kind and threads with status/unread/unread_count), works in flight with live progress, active and recent dispatches per bot, pending child questions and open escalations, open person asks, recent routine records and wakes, and recently completed issues. Mirrors GET /activity.",
+        schema: activity_get_schema,
+        call: activity_get,
     },
 ];

@@ -198,6 +198,16 @@ impl Dispatches {
         *self.engines.write().expect("engine registry lock poisoned") = Some(registry);
     }
 
+    /// The daemon's cached probes of every engine kind, when a registry is
+    /// bound. A read-only snapshot reads these instead of probing again.
+    pub fn engine_probes(&self) -> Option<Vec<(EngineKind, crate::engine::Probe)>> {
+        self.engines
+            .read()
+            .expect("engine registry lock poisoned")
+            .as_ref()
+            .map(|registry| registry.probes())
+    }
+
     fn engine_candidates(
         &self,
         policy: &RoutePolicy,
