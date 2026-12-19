@@ -611,13 +611,8 @@ fn the_state_vocabulary_reaches_the_detail_chip_and_work_rows() {
         element(&runtime, "issues-detail-status-glyph").label.as_deref(),
         Some("In progress")
     );
-    let label = runtime
-        .elements()
-        .into_iter()
-        .find(|element| !element.exiting
-            && element.text.as_deref() == Some("In progress")
-            && element.key.is_none())
-        .expect("the chip's state label");
+    let label = element(&runtime, "issues-detail-status-value");
+    assert_eq!(label.text.as_deref(), Some("In progress"));
     assert_eq!(label.text_color, Some(theme::warning()));
 
     click(&mut runtime, "issues-detail-status");

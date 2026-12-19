@@ -277,6 +277,17 @@ pub struct IssueThreadChip {
     pub unread_count: usize,
 }
 
+/// One comment on an issue payload's `comments[]`: a bot's words, when it wrote them, and
+/// the dispatch that produced them when there was one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueCommentView {
+    pub id: String,
+    pub bot: String,
+    pub at: String,
+    pub body: String,
+    pub dispatch: Option<String>,
+}
+
 /// One issue, as the daemon said it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueView {
@@ -297,6 +308,7 @@ pub struct IssueView {
     pub pulls: Vec<IssuePullChip>,
     pub dispatches: Vec<IssueDispatchChip>,
     pub threads: Vec<IssueThreadChip>,
+    pub comments: Vec<IssueCommentView>,
 }
 
 /// The id a row shows: four characters, in capitals. An id is a time-ordered prefix followed
@@ -326,6 +338,7 @@ impl Default for IssueView {
             pulls: Vec::new(),
             dispatches: Vec::new(),
             threads: Vec::new(),
+            comments: Vec::new(),
         }
     }
 }
@@ -369,6 +382,7 @@ impl IssueView {
 pub struct IssueCreate {
     pub title: String,
     pub description: String,
+    pub status: Option<Status>,
     pub priority: Option<IssuePriority>,
     pub labels: Vec<String>,
     pub assignee: Option<String>,
@@ -2081,7 +2095,7 @@ pub struct ComposerTarget {
     pub project: Option<String>,
 }
 
-/// Which optional picker in the issue compose is open.
+/// Which optional enrichment picker inside the modal's quiet disclosure is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposePicker {
     Assignee,
@@ -2089,36 +2103,93 @@ pub enum ComposePicker {
     Thread,
 }
 
-/// The issue compose a palette action opens: a small form in the issues pane, prefilled
-/// from the conversation that asked for it. Title and description stay the primary fields;
-/// priority, labels, assignee, pull request, dispatch and thread sit behind one quiet
-/// disclosure and are sent only when the person set them.
+/// The four editable issue properties a popover changes (and the compose modal's chips).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyKind {
+    Status,
+    Priority,
+    Assignee,
+    Labels,
+}
+
+impl PropertyKind {
+    pub const ALL: [PropertyKind; 4] = [
+        PropertyKind::Status,
+        PropertyKind::Priority,
+        PropertyKind::Assignee,
+        PropertyKind::Labels,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PropertyKind::Status => "Status",
+            PropertyKind::Priority => "Priority",
+            PropertyKind::Assignee => "Assignee",
+            PropertyKind::Labels => "Labels",
+        }
+    }
+
+    /// The tooltip's verb: what choosing the chip does.
+    pub fn action(self) -> &'static str {
+        match self {
+            PropertyKind::Status => "Change status",
+            PropertyKind::Priority => "Change priority",
+            PropertyKind::Assignee => "Change assignee",
+            PropertyKind::Labels => "Change labels",
+        }
+    }
+}
+
+/// What a property popover edits: one open issue's detail, or the new-issue modal's draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropertyTarget {
+    Issue(String),
+    Compose,
+}
+
+/// The one popover open over the window, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPopover {
+    pub target: PropertyTarget,
+    pub kind: PropertyKind,
+}
+
+/// Whether the detail's "+" add-property menu is open; the menu lists only the four
+/// wire-backed properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAddProperty {
+    pub target: PropertyTarget,
+}
+
+/// The issue compose modal: prefilled from the conversation that asked for it, with the
+/// property chips in the open (status default Todo, priority, labels, assignee) and the
+/// optional pull request, dispatch and thread pickers in one quiet "More fields" disclosure.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueCompose {
     pub project: String,
     pub bot: Option<String>,
     pub title: TextEdit,
     pub body: TextEdit,
+    pub status: Status,
     pub priority: Option<IssuePriority>,
-    pub labels: TextEdit,
+    pub labels: Vec<String>,
+    pub label_input: TextEdit,
     pub assignee: Option<String>,
     pub pull_request: TextEdit,
     pub dispatch: Option<String>,
     pub thread: Option<String>,
     pub details_open: bool,
     pub picker: Option<ComposePicker>,
+    pub create_more: bool,
+    pub escape_armed: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
 
 impl IssueCompose {
-    /// How many optional fields the person has set, for the disclosure's quiet count.
+    /// How many fields the "More fields" disclosure hides and the person has set.
     pub fn optional_count(&self) -> usize {
-        let labels = parse_labels(&self.labels.text);
         [
-            self.priority.is_some(),
-            !labels.is_empty(),
-            self.assignee.is_some(),
             !self.pull_request.text.trim().is_empty(),
             self.dispatch.is_some(),
             self.thread.is_some(),
@@ -2126,6 +2197,20 @@ impl IssueCompose {
         .into_iter()
         .filter(|set| *set)
         .count()
+    }
+
+    /// Whether closing now would lose something the person typed or chose.
+    pub fn has_content(&self) -> bool {
+        !self.title.text.trim().is_empty()
+            || !self.body.text.trim().is_empty()
+            || self.status != Status::Todo
+            || self.priority.is_some()
+            || !self.labels.is_empty()
+            || !self.label_input.text.trim().is_empty()
+            || self.assignee.is_some()
+            || !self.pull_request.text.trim().is_empty()
+            || self.dispatch.is_some()
+            || self.thread.is_some()
     }
 }
 
@@ -2733,6 +2818,23 @@ enum Command {
         issue: String,
         key: String,
     },
+    /// `POST /issues/{project}/{issue}/edit`: only the changed key travels, and the
+    /// route's issue is the answer.
+    EditIssue {
+        target: PropertyTarget,
+        project: String,
+        issue: String,
+        changes: IssueChanges,
+        clear_label_input: bool,
+    },
+    /// `POST /issues/{project}/{issue}/comments`: a bot's comment, answered with the issue.
+    CommentIssue {
+        key: String,
+        project: String,
+        issue: String,
+        bot: String,
+        body: String,
+    },
     AnswerAsk(String, Option<String>, bool),
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
@@ -2798,6 +2900,23 @@ pub enum Message {
     },
     /// One canonical issue detail read, answered off the poll thread.
     IssueDetail {
+        key: String,
+        project: String,
+        issue: String,
+        result: Result<IssueView, String>,
+    },
+    /// One issue edit's answer: the route's issue, or its refusal, and whether the labels
+    /// input that asked for it should clear once it lands.
+    IssueEdited {
+        target: PropertyTarget,
+        project: String,
+        issue: String,
+        result: Result<IssueView, String>,
+        clear_label_input: bool,
+    },
+    /// One issue comment's answer: the route's issue (with the new comment), or a refusal
+    /// that keeps the draft.
+    IssueCommented {
         key: String,
         project: String,
         issue: String,
@@ -3018,6 +3137,43 @@ impl Link {
         let _ = self
             .commands
             .send(Command::SetStatus { project, issue, status });
+    }
+
+    /// One partial issue edit through `POST /issues/{project}/{issue}/edit`. The answer is
+    /// the route's full issue; nothing is guessed while it travels.
+    pub fn edit_issue(
+        &self,
+        target: PropertyTarget,
+        project: String,
+        issue: String,
+        changes: IssueChanges,
+        clear_label_input: bool,
+    ) {
+        let _ = self.commands.send(Command::EditIssue {
+            target,
+            project,
+            issue,
+            changes,
+            clear_label_input,
+        });
+    }
+
+    /// One issue comment through `POST /issues/{project}/{issue}/comments`.
+    pub fn comment_issue(
+        &self,
+        key: String,
+        project: String,
+        issue: String,
+        bot: String,
+        body: String,
+    ) {
+        let _ = self.commands.send(Command::CommentIssue {
+            key,
+            project,
+            issue,
+            bot,
+            body,
+        });
     }
 
     pub fn answer_ask(&self, ask: String, answer: Option<String>, decline: bool) {
@@ -3243,6 +3399,48 @@ impl Link {
                         );
                         None
                     }
+                    Ok(Command::EditIssue {
+                        target,
+                        project,
+                        issue,
+                        changes,
+                        clear_label_input,
+                    }) => {
+                        offload_issue_edit(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            IssueEditJob {
+                                target,
+                                project,
+                                issue,
+                                changes,
+                                clear_label_input,
+                            },
+                        );
+                        None
+                    }
+                    Ok(Command::CommentIssue {
+                        key,
+                        project,
+                        issue,
+                        bot,
+                        body,
+                    }) => {
+                        offload_issue_comment(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            IssueCommentJob {
+                                key,
+                                project,
+                                issue,
+                                bot,
+                                body,
+                            },
+                        );
+                        None
+                    }
                     Ok(Command::SetStatus {
                         project,
                         issue,
@@ -3450,6 +3648,67 @@ fn offload_issue_detail(
             key,
             project,
             issue,
+            result,
+        });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+    });
+}
+
+struct IssueEditJob {
+    target: PropertyTarget,
+    project: String,
+    issue: String,
+    changes: IssueChanges,
+    clear_label_input: bool,
+}
+
+struct IssueCommentJob {
+    key: String,
+    project: String,
+    issue: String,
+    bot: String,
+    body: String,
+}
+
+/// Applies one issue edit beside the poll: its answer carries the route's full issue (the
+/// route may read GitHub for the linked chips), so it never blocks a frame.
+fn offload_issue_edit(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    job: IssueEditJob,
+) {
+    thread::spawn(move || {
+        let result = backend.edit_issue(&job.project, &job.issue, &job.changes);
+        inbox.lock().expect("inbox lock").push_back(Message::IssueEdited {
+            target: job.target,
+            project: job.project,
+            issue: job.issue,
+            result,
+            clear_label_input: job.clear_label_input,
+        });
+        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+            wake();
+        }
+    });
+}
+
+/// Posts one issue comment beside the poll. The answer is the route's full issue, so the
+/// new comment lands from the daemon's own record.
+fn offload_issue_comment(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    job: IssueCommentJob,
+) {
+    thread::spawn(move || {
+        let result = backend.comment_issue(&job.project, &job.issue, &job.bot, &job.body);
+        inbox.lock().expect("inbox lock").push_back(Message::IssueCommented {
+            key: job.key,
+            project: job.project,
+            issue: job.issue,
             result,
         });
         if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
@@ -4262,12 +4521,28 @@ pub struct State {
     /// Escape put the list away for the current draft.
     pub suggestion_selected: usize,
     pub suggestions_dismissed: bool,
-    /// The issue compose, when the issues pane is filing a new issue.
+    /// The issue compose modal, when the window is filing a new issue.
     pub issue_compose: Option<IssueCompose>,
     /// A project the issue list is pinned to, when the palette opened "Issues in <project>".
     pub issue_pin: Option<String>,
     /// The last canonical detail read's refusal for the open issue, when one failed.
     pub issue_detail_error: Option<String>,
+    /// The property popover currently open over the issue detail or the compose modal.
+    pub issue_popover: Option<OpenPopover>,
+    /// The detail's "+" add-property menu, when open.
+    pub issue_add_property: Option<OpenAddProperty>,
+    /// The last edit refusal, shown inline under the property bar; the current value stays.
+    pub issue_edit_error: Option<String>,
+    /// An issue edit or comment is on its way to the daemon; a second submit waits.
+    pub issue_edit_busy: bool,
+    /// What is typed in the labels popover's add field on the issue detail.
+    pub issue_label_input: TextEdit,
+    /// The pinned comment composer's draft, its in-flight flag and last refusal.
+    pub issue_comment: TextEdit,
+    pub issue_comment_busy: bool,
+    pub issue_comment_error: Option<String>,
+    /// Whether the issues surface is open full-width beside the rail.
+    pub issues_full: bool,
     /// Whether an issue's status menu is open.
     pub status_menu: bool,
     /// The bot the issues list is filtered to by assignee, when one is chosen. `None` is All.
@@ -4503,6 +4778,15 @@ impl State {
             issue_compose: None,
             issue_pin: None,
             issue_detail_error: None,
+            issue_popover: None,
+            issue_add_property: None,
+            issue_edit_error: None,
+            issue_edit_busy: false,
+            issue_label_input: TextEdit::default(),
+            issue_comment: TextEdit::default(),
+            issue_comment_busy: false,
+            issue_comment_error: None,
+            issues_full: false,
             status_menu: false,
             issue_assignee_filter: None,
             issue_assignee_menu_open: false,
@@ -4616,7 +4900,7 @@ impl State {
             self.go_home();
         }
         self.issues_open = false;
-        self.status_menu = false;
+        self.close_issue_popover();
         let mut pane = crate::dispatch_diff::Pane::pending(id, &requested, path);
         pane.tab = tab;
         self.dispatch_diff = Some(pane);
@@ -6312,7 +6596,8 @@ impl State {
             self.load_composer("__home");
         }
         self.page = page;
-        self.status_menu = false;
+        self.issues_full = false;
+        self.close_issue_popover();
     }
 
     pub fn conversation_key(&self) -> String {
@@ -6366,7 +6651,8 @@ impl State {
         self.thread = id.to_string();
         self.load_composer(id);
         self.page = Page::Thread;
-        self.status_menu = false;
+        self.issues_full = false;
+        self.close_issue_popover();
         self.seen_refused.retain(|(known, _)| known != id);
         let _ = self.note_thread_opened(id);
     }
@@ -6555,7 +6841,12 @@ impl State {
         self.selected_issue = Some(selected.clone());
         self.last_issue = Some(selected.clone());
         self.issues_open = true;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
+        self.issue_edit_busy = false;
+        self.issue_comment = TextEdit::default();
+        self.issue_comment_error = None;
+        self.issue_comment_busy = false;
         self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
         if !self.fixture && !self.scripted {
@@ -6644,7 +6935,7 @@ impl State {
         self.dispatch_diff = None;
         self.active_pull = Some(url.to_string());
         self.issues_open = true;
-        self.status_menu = false;
+        self.close_issue_popover();
         if !known {
             self.read_pull(url);
         }
@@ -6668,7 +6959,11 @@ impl State {
     pub fn show_issue_list(&mut self) {
         self.active_pull = None;
         self.selected_issue = None;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
+        self.issue_edit_busy = false;
+        self.issue_comment_error = None;
+        self.issue_comment_busy = false;
         self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
     }
@@ -6685,7 +6980,12 @@ impl State {
         self.selected_issue = Some(selected.clone());
         self.last_issue = Some(selected.clone());
         self.issues_open = true;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
+        self.issue_edit_busy = false;
+        self.issue_comment = TextEdit::default();
+        self.issue_comment_error = None;
+        self.issue_comment_busy = false;
         self.issue_assignee_menu_open = false;
         self.issue_detail_error = None;
         if !self.fixture && !self.scripted {
@@ -6819,6 +7119,102 @@ impl State {
         }
     }
 
+    /// Upserts one full issue the daemon answered with, keeping the list's row, the
+    /// selected/last keys and Home's project rows in step with the route's record.
+    fn store_issue(&mut self, full: IssueView) {
+        let qualified = full.qualified();
+        if let Some(existing) = self
+            .snapshot
+            .issues
+            .iter_mut()
+            .find(|known| known.matches_key(&qualified) || known.matches_key(&full.id))
+        {
+            *existing = full.clone();
+        } else {
+            self.snapshot.issues.push(full.clone());
+        }
+        if self
+            .selected_issue
+            .as_deref()
+            .is_some_and(|key| full.matches_key(key) || key == qualified)
+        {
+            self.selected_issue = Some(qualified.clone());
+        }
+        if self
+            .last_issue
+            .as_deref()
+            .is_some_and(|key| full.matches_key(key) || key == qualified)
+        {
+            self.last_issue = Some(qualified);
+        }
+        for project in &mut self.snapshot.home.projects {
+            for row in project.issues.iter_mut().filter(|row| {
+                row.id == full.id
+                    && (row.project == full.project
+                        || row.project.is_empty()
+                        || full.project.is_empty())
+            }) {
+                row.title = full.title.clone();
+                row.status = full.status.as_str().to_string();
+                row.priority = full.priority;
+                row.labels = full.labels.clone();
+                row.assignee = full.assignee.clone();
+                row.pull_request = full.pull_request.clone();
+            }
+        }
+    }
+
+    /// Records one edit route answer. A success replaces the list's copy with the route's
+    /// issue and clears the last refusal; a refusal keeps the current value and shows the
+    /// daemon's words inline under the property bar.
+    pub fn record_issue_edit(
+        &mut self,
+        target: &PropertyTarget,
+        result: Result<IssueView, String>,
+        clear_label_input: bool,
+    ) -> bool {
+        self.issue_edit_busy = false;
+        match result {
+            Ok(full) => {
+                self.store_issue(full);
+                self.issue_edit_error = None;
+                if clear_label_input {
+                    match target {
+                        PropertyTarget::Issue(_) => {
+                            self.issue_label_input = TextEdit::default();
+                        }
+                        PropertyTarget::Compose => {
+                            if let Some(compose) = self.issue_compose.as_mut() {
+                                compose.label_input = TextEdit::default();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.issue_edit_error = Some(error);
+            }
+        }
+        true
+    }
+
+    /// Records one comment route answer. A success lands the route's issue (with the new
+    /// comment) and clears the draft; a refusal keeps the draft and shows its words.
+    pub fn record_issue_comment(&mut self, result: Result<IssueView, String>) -> bool {
+        self.issue_comment_busy = false;
+        match result {
+            Ok(full) => {
+                self.store_issue(full);
+                self.issue_comment = TextEdit::default();
+                self.issue_comment_error = None;
+            }
+            Err(error) => {
+                self.issue_comment_error = Some(error);
+            }
+        }
+        true
+    }
+
     /// Shows one open pull request tab in the side pane.
     pub fn show_pull(&mut self, url: &str) {
         if self.pull(url).is_none() {
@@ -6828,7 +7224,7 @@ impl State {
         self.dispatch_diff = None;
         self.active_pull = Some(url.to_string());
         self.issues_open = true;
-        self.status_menu = false;
+        self.close_issue_popover();
     }
 
     /// Records one linked-PR status answer for Home's Landing list, keeping the typed
@@ -7722,7 +8118,6 @@ impl State {
                 }
                 match result {
                     Ok(issue) => {
-                        self.issue_compose = None;
                         let key = issue.qualified();
                         if let Some(existing) = self
                             .snapshot
@@ -7745,7 +8140,16 @@ impl State {
                             self.issue_pin = None;
                         }
                         self.dismiss_error();
-                        self.show_issue(&key);
+                        if self
+                            .issue_compose
+                            .as_ref()
+                            .is_some_and(|compose| compose.create_more)
+                        {
+                            self.reset_issue_compose_after_create();
+                        } else {
+                            self.issue_compose = None;
+                            self.show_issue(&key);
+                        }
                     }
                     Err(error) => {
                         if let Some((key, text)) = restore {
@@ -7769,6 +8173,19 @@ impl State {
                 issue,
                 result,
             }) => self.record_issue_detail(&key, &project, &issue, result),
+            Some(Message::IssueEdited {
+                target,
+                project: _,
+                issue: _,
+                result,
+                clear_label_input,
+            }) => self.record_issue_edit(&target, result, clear_label_input),
+            Some(Message::IssueCommented {
+                key: _,
+                project: _,
+                issue: _,
+                result,
+            }) => self.record_issue_comment(result),
             // One live call's whole output, asked for by a person opening its tail. A call
             // whose turn settled answers so: the store's own tool row is the output then,
             // and it is already in the transcript.
@@ -7991,13 +8408,19 @@ impl State {
             self.refuse_in_composer(refusal);
             return true;
         };
+        if word == "/issue" {
+            self.open_issue_compose(
+                &project,
+                Some(target.bot.clone()),
+                rest.to_string(),
+                String::new(),
+            );
+            self.draft = TextEdit::default();
+            self.dismiss_error();
+            return true;
+        }
         if rest.is_empty() {
-            let refusal = if word == "/dispatch" {
-                "Write an instruction after /dispatch."
-            } else {
-                "Write a title after /issue."
-            };
-            self.refuse_in_composer(refusal);
+            self.refuse_in_composer("Write an instruction after /dispatch.");
             return true;
         }
         let restore = (self.conversation_key(), self.draft.text.clone());
@@ -8010,17 +8433,8 @@ impl State {
         if !self.scripted {
             self.send_in_flight.push(key);
         }
-        if word == "/dispatch" {
-            self.link
-                .dispatch(target.bot, project, rest.to_string(), target.thread, restore);
-        } else {
-            let fields = IssueCreate {
-                title: rest.to_string(),
-                ..IssueCreate::default()
-            };
-            self.link
-                .file_issue(project, Some(target.bot), fields, Some(restore));
-        }
+        self.link
+            .dispatch(target.bot, project, rest.to_string(), target.thread, restore);
         true
     }
 
@@ -8302,7 +8716,7 @@ impl State {
     /// Opens the palette over whatever page is showing.
     pub fn open_palette(&mut self) {
         self.palette = Some(Palette::open());
-        self.status_menu = false;
+        self.close_issue_popover();
     }
 
     pub fn close_palette(&mut self) {
@@ -8352,52 +8766,509 @@ impl State {
         (!says_what_to_do).then_some("Check that monkeyd is running, then try again.")
     }
 
-    /// Opens or closes the menu under an issue's status.
-    pub fn toggle_status_menu(&mut self) {
-        self.status_menu = !self.status_menu;
+    /// Closes any property popover, the "+" menu and the compatibility status flag.
+    pub fn close_issue_popover(&mut self) {
+        self.issue_popover = None;
+        self.issue_add_property = None;
+        self.status_menu = false;
     }
 
-    /// Moves an issue between Todo, In progress, In review, Done and Canceled, and closes the
-    /// menu it came from. Addresses the issue's own project through the canonical
-    /// `/issues/{project}/{issue}/status` route; the optimistic copy keeps Home's rows and
-    /// the snapshot's reading in step until the next poll confirms it.
-    pub fn set_status(&mut self, key: &str, status: Status) {
-        let found = self.issue_by_key(key).cloned();
-        let project = found
+    fn sync_status_menu(&mut self) {
+        self.status_menu = matches!(
+            &self.issue_popover,
+            Some(OpenPopover {
+                target: PropertyTarget::Issue(_),
+                kind: PropertyKind::Status,
+            })
+        );
+    }
+
+    /// Opens or closes one property popover over the detail or the compose modal.
+    pub fn toggle_property_popover(&mut self, target: PropertyTarget, kind: PropertyKind) {
+        let same = self
+            .issue_popover
             .as_ref()
-            .map(|issue| issue.project.clone())
-            .filter(|project| !project.is_empty())
-            .or_else(|| self.snapshot.project.as_ref().map(|project| project.id.clone()))
-            .unwrap_or_default();
-        let issue_id = found
-            .as_ref()
-            .map(|issue| issue.id.clone())
-            .unwrap_or_else(|| key.to_string());
-        let qualified = found
-            .as_ref()
-            .map(IssueView::qualified)
-            .unwrap_or_else(|| key.to_string());
-        if let Some(issue) = self
-            .snapshot
-            .issues
-            .iter_mut()
-            .find(|issue| issue.matches_key(key) || issue.matches_key(&qualified))
-        {
-            issue.status = status;
-        }
-        for home_project in &mut self.snapshot.home.projects {
-            let home_key = if home_project.id == project { project.as_str() } else { "" };
-            for issue in home_project.issues.iter_mut().filter(|issue| {
-                issue.id == issue_id
-                    && (issue.project == project
-                        || (issue.project.is_empty() && (home_key == project || key == issue_id)))
-            }) {
-                issue.status = status.as_str().to_string();
+            .is_some_and(|open| open.target == target && open.kind == kind);
+        self.issue_add_property = None;
+        if same {
+            self.issue_popover = None;
+        } else {
+            if matches!(kind, PropertyKind::Labels) {
+                self.reset_label_input(&target);
             }
+            self.issue_popover = Some(OpenPopover { target, kind });
+            self.issue_edit_error = None;
+        }
+        self.sync_status_menu();
+    }
+
+    /// Opens or closes the detail's "+" add-property menu.
+    pub fn toggle_add_property_menu(&mut self, target: PropertyTarget) {
+        if self.issue_add_property.is_some() {
+            self.issue_add_property = None;
+        } else {
+            self.issue_popover = None;
+            self.issue_add_property = Some(OpenAddProperty { target });
         }
         self.status_menu = false;
+    }
+
+    /// Picks one of the four properties from the "+" menu: swaps to its popover.
+    pub fn open_property_from_add(&mut self, target: PropertyTarget, kind: PropertyKind) {
+        self.issue_add_property = None;
+        if matches!(kind, PropertyKind::Labels) {
+            self.reset_label_input(&target);
+        }
+        self.issue_popover = Some(OpenPopover { target, kind });
+        self.issue_edit_error = None;
+        self.sync_status_menu();
+    }
+
+    fn reset_label_input(&mut self, target: &PropertyTarget) {
+        match target {
+            PropertyTarget::Issue(_) => self.issue_label_input = TextEdit::default(),
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_mut() {
+                    compose.label_input = TextEdit::default();
+                }
+            }
+        }
+    }
+
+    /// The label input's TextEdit for whichever popover is editing labels.
+    pub fn property_label_input(&self, target: &PropertyTarget) -> Option<&TextEdit> {
+        match target {
+            PropertyTarget::Issue(_) => Some(&self.issue_label_input),
+            PropertyTarget::Compose => self.issue_compose.as_ref().map(|compose| &compose.label_input),
+        }
+    }
+
+    pub fn property_label_input_mut(&mut self, target: &PropertyTarget) -> Option<&mut TextEdit> {
+        match target {
+            PropertyTarget::Issue(_) => Some(&mut self.issue_label_input),
+            PropertyTarget::Compose => self.issue_compose.as_mut().map(|compose| &mut compose.label_input),
+        }
+    }
+
+    pub fn target_status(&self, target: &PropertyTarget) -> Option<Status> {
+        match target {
+            PropertyTarget::Issue(key) => self.issue_by_key(key).map(|issue| issue.status),
+            PropertyTarget::Compose => self.issue_compose.as_ref().map(|compose| compose.status),
+        }
+    }
+
+    pub fn target_priority(&self, target: &PropertyTarget) -> Option<Option<IssuePriority>> {
+        match target {
+            PropertyTarget::Issue(key) => self.issue_by_key(key).map(|issue| issue.priority),
+            PropertyTarget::Compose => self.issue_compose.as_ref().map(|compose| compose.priority),
+        }
+    }
+
+    pub fn target_assignee(&self, target: &PropertyTarget) -> Option<Option<String>> {
+        match target {
+            PropertyTarget::Issue(key) => self.issue_by_key(key).map(|issue| issue.assignee.clone()),
+            PropertyTarget::Compose => self.issue_compose.as_ref().map(|compose| compose.assignee.clone()),
+        }
+    }
+
+    pub fn target_labels(&self, target: &PropertyTarget) -> Vec<String> {
+        match target {
+            PropertyTarget::Issue(key) => self
+                .issue_by_key(key)
+                .map(|issue| issue.labels.clone())
+                .unwrap_or_default(),
+            PropertyTarget::Compose => self
+                .issue_compose
+                .as_ref()
+                .map(|compose| compose.labels.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Labels the popover offers: the current ones, then every label in use across the
+    /// loaded issues, first-seen order kept and duplicates dropped.
+    pub fn property_label_options(&self, target: &PropertyTarget) -> Vec<String> {
+        let mut rows = self.target_labels(target);
+        for issue in &self.snapshot.issues {
+            for label in &issue.labels {
+                let label = label.trim();
+                if !label.is_empty() && !rows.iter().any(|known| known == label) {
+                    rows.push(label.to_string());
+                }
+            }
+        }
+        rows
+    }
+
+    /// The assignee roster: the real bots read for an issue, the compose project's own bots
+    /// plus the root bot for the modal.
+    pub fn property_assignee_options(&self, target: &PropertyTarget) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = Vec::new();
+        match target {
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_ref() {
+                    return self.issue_compose_assignees(&compose.project);
+                }
+            }
+            PropertyTarget::Issue(_) => {}
+        }
+        for bot in &self.snapshot.bots {
+            if rows.iter().any(|(id, _)| id == &bot.id) {
+                continue;
+            }
+            rows.push((bot.id.clone(), bot.name.clone()));
+        }
+        if rows.is_empty() {
+            for captain in &self.snapshot.captains {
+                if !rows.iter().any(|(id, _)| id == &captain.id) {
+                    rows.push((captain.id.clone(), captain.name.clone()));
+                }
+            }
+        }
+        rows
+    }
+
+    /// Whether any text field currently holds focus, so a single-key property shortcut never
+    /// steals a letter from typing.
+    pub fn text_input_focused(&self) -> bool {
+        self.draft.focused
+            || self.attach_path.focused
+            || self.project_repo.focused
+            || self.project_folder.focused
+            || self.issue_search.focused
+            || self.issue_label_input.focused
+            || self.issue_comment.focused
+            || self.palette.as_ref().is_some_and(|palette| palette.query.focused)
+            || self.home_ask_drafts.values().any(|draft| draft.focused)
+            || self.conversation_drafts.values().any(|draft| draft.focused)
+            || self.issue_compose.as_ref().is_some_and(|compose| {
+                compose.title.focused
+                    || compose.body.focused
+                    || compose.label_input.focused
+                    || compose.pull_request.focused
+            })
+    }
+
+    /// Opens the matching detail property popover from its single-key shortcut (`S`, `P`,
+    /// `A`, `L`) when the issue detail is focused and no text input has focus.
+    pub fn open_property_shortcut(&mut self, kind: PropertyKind) -> bool {
+        if self.issue_compose.is_some()
+            || self.active_pull.is_some()
+            || !self.issues_open
+            || !matches!(self.page, Page::Home | Page::Thread)
+            || self.text_input_focused()
+        {
+            return false;
+        }
+        let Some(target) = self
+            .selected_issue
+            .as_deref()
+            .and_then(|key| self.issue_by_key(key))
+            .map(|issue| PropertyTarget::Issue(issue.qualified()))
+        else {
+            return false;
+        };
+        if matches!(kind, PropertyKind::Labels) {
+            self.reset_label_input(&target);
+        }
+        self.issue_add_property = None;
+        self.issue_popover = Some(OpenPopover { target, kind });
+        self.issue_edit_error = None;
+        self.sync_status_menu();
+        true
+    }
+
+    fn apply_issue_changes_local(&mut self, key: &str, changes: &IssueChanges) -> bool {
+        let Some(mut issue) = self.issue_by_key(key).cloned() else {
+            return false;
+        };
+        if let Some(title) = &changes.title {
+            issue.title = title.clone();
+        }
+        if let Some(description) = &changes.description {
+            issue.body = description.clone();
+        }
+        if let Some(status) = &changes.status {
+            issue.status = Status::parse(status);
+        }
+        if let Some(assignee) = &changes.assignee {
+            issue.assignee = assignee.clone();
+        }
+        if let Some(priority) = &changes.priority {
+            issue.priority = *priority;
+        }
+        if let Some(labels) = &changes.labels {
+            issue.labels = labels.clone();
+        }
+        self.store_issue(issue);
+        true
+    }
+
+    /// Sends one partial edit through `POST /issues/{project}/{issue}/edit` with only the
+    /// changed key; in fixture scenes the issue updates locally. A second submit while one
+    /// is in flight is ignored, and the current value is never changed before the answer.
+    fn send_issue_edit(
+        &mut self,
+        target: &PropertyTarget,
+        changes: IssueChanges,
+        clear_label_input: bool,
+        close_popover: bool,
+    ) -> bool {
+        let PropertyTarget::Issue(key) = target else {
+            return false;
+        };
+        let Some(issue) = self.issue_by_key(key).cloned() else {
+            return false;
+        };
+        if self.fixture || self.scripted {
+            let qualified = issue.qualified();
+            if !self.apply_issue_changes_local(&qualified, &changes) {
+                return false;
+            }
+            if clear_label_input {
+                self.issue_label_input = TextEdit::default();
+            }
+            if close_popover {
+                self.close_issue_popover();
+            }
+            return true;
+        }
+        if self.issue_edit_busy {
+            return false;
+        }
+        let project = if !issue.project.trim().is_empty() {
+            issue.project.clone()
+        } else {
+            self.snapshot
+                .project
+                .as_ref()
+                .map(|project| project.id.clone())
+                .unwrap_or_default()
+        };
+        self.issue_edit_busy = true;
+        self.issue_edit_error = None;
+        if close_popover {
+            self.close_issue_popover();
+        }
         self.link
-            .set_status(project, issue_id, status.as_str().to_string());
+            .edit_issue(target.clone(), project, issue.id.clone(), changes, clear_label_input);
+        true
+    }
+
+    /// Chooses a status from the popover: sends `{"status": ...}` through the edit route.
+    pub fn select_issue_status(&mut self, target: PropertyTarget, status: Status) {
+        match &target {
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_mut() {
+                    compose.status = status;
+                    compose.escape_armed = false;
+                }
+                self.close_issue_popover();
+            }
+            PropertyTarget::Issue(key) => {
+                if self.issue_by_key(key).map(|issue| issue.status) == Some(status) {
+                    self.close_issue_popover();
+                    return;
+                }
+                let changes = IssueChanges {
+                    status: Some(status.as_str().to_string()),
+                    ..IssueChanges::default()
+                };
+                let _ = self.send_issue_edit(&target, changes, false, true);
+            }
+        }
+    }
+
+    /// Chooses a priority (or None to clear): sends `{"priority": ...}` or null.
+    pub fn select_issue_priority(&mut self, target: PropertyTarget, priority: Option<IssuePriority>) {
+        match &target {
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_mut() {
+                    compose.priority = priority;
+                    compose.escape_armed = false;
+                }
+                self.close_issue_popover();
+            }
+            PropertyTarget::Issue(key) => {
+                if self.issue_by_key(key).map(|issue| issue.priority) == Some(priority) {
+                    self.close_issue_popover();
+                    return;
+                }
+                let changes = IssueChanges {
+                    priority: Some(priority),
+                    ..IssueChanges::default()
+                };
+                let _ = self.send_issue_edit(&target, changes, false, true);
+            }
+        }
+    }
+
+    /// Chooses an assignee bot (or None to unassign): sends `{"assignee": bot}` or null.
+    pub fn select_issue_assignee(&mut self, target: PropertyTarget, assignee: Option<String>) {
+        let assignee = assignee.filter(|value| !value.trim().is_empty());
+        match &target {
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_mut() {
+                    compose.assignee = assignee;
+                    compose.escape_armed = false;
+                }
+                self.close_issue_popover();
+            }
+            PropertyTarget::Issue(key) => {
+                if self.issue_by_key(key).map(|issue| issue.assignee.clone()) == Some(assignee.clone()) {
+                    self.close_issue_popover();
+                    return;
+                }
+                let changes = IssueChanges {
+                    assignee: Some(assignee),
+                    ..IssueChanges::default()
+                };
+                let _ = self.send_issue_edit(&target, changes, false, true);
+            }
+        }
+    }
+
+    fn send_issue_labels(&mut self, target: &PropertyTarget, labels: Vec<String>, clear_label_input: bool) {
+        match target {
+            PropertyTarget::Compose => {
+                if let Some(compose) = self.issue_compose.as_mut() {
+                    compose.labels = labels;
+                    compose.escape_armed = false;
+                    if clear_label_input {
+                        compose.label_input = TextEdit::default();
+                    }
+                }
+            }
+            PropertyTarget::Issue(_) => {
+                let changes = IssueChanges {
+                    labels: Some(labels),
+                    ..IssueChanges::default()
+                };
+                let _ = self.send_issue_edit(target, changes, clear_label_input, false);
+            }
+        }
+    }
+
+    /// Toggles one label off or on, sending the whole resulting list (empty clears labels).
+    pub fn toggle_issue_label(&mut self, target: PropertyTarget, label: &str) {
+        if self.issue_edit_busy {
+            return;
+        }
+        let label = label.trim();
+        if label.is_empty() {
+            return;
+        }
+        let mut labels = self.target_labels(&target);
+        if let Some(index) = labels.iter().position(|known| known == label) {
+            labels.remove(index);
+        } else {
+            labels.push(label.to_string());
+        }
+        self.send_issue_labels(&target, labels, false);
+    }
+
+    /// Removes one label; removing the last sends `[]`, which clears the issue's labels.
+    pub fn remove_issue_label(&mut self, target: PropertyTarget, label: &str) {
+        if self.issue_edit_busy {
+            return;
+        }
+        let labels = self.target_labels(&target);
+        let next: Vec<String> = labels.into_iter().filter(|known| known != label).collect();
+        self.send_issue_labels(&target, next, false);
+    }
+
+    /// Adds the trimmed label typed in the popover's input on Enter. Blank or duplicate
+    /// input sends nothing.
+    pub fn add_issue_label(&mut self, target: PropertyTarget) {
+        if self.issue_edit_busy {
+            return;
+        }
+        let Some(raw) = self
+            .property_label_input(&target)
+            .map(|input| input.text.trim().to_string())
+        else {
+            return;
+        };
+        if raw.is_empty() {
+            return;
+        }
+        let mut labels = self.target_labels(&target);
+        if labels.iter().any(|known| known == &raw) {
+            self.reset_label_input(&target);
+            return;
+        }
+        labels.push(raw);
+        self.send_issue_labels(&target, labels, true);
+    }
+
+    /// The bot that posts a comment on an issue: the filing bot as the payload names it,
+    /// else the root bot. No person identity is invented.
+    pub fn issue_comment_bot(&self, issue: &IssueView) -> Option<String> {
+        let filing = issue.captain.trim();
+        if !filing.is_empty() {
+            return Some(filing.to_string());
+        }
+        if let Some(root) = self.snapshot.bots.iter().find(|bot| bot.kind == BotKind::Root) {
+            return Some(root.id.clone());
+        }
+        let home_root = self.snapshot.home.root_bot.trim();
+        (!home_root.is_empty()).then(|| home_root.to_string())
+    }
+
+    /// Posts the pinned comment composer's draft through the existing comment route. A
+    /// refusal keeps the draft and shows the daemon's words; a success clears it.
+    pub fn submit_issue_comment(&mut self, key: &str) {
+        if self.issue_comment_busy {
+            return;
+        }
+        let body = self.issue_comment.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let Some(issue) = self.issue_by_key(key).cloned() else {
+            return;
+        };
+        let Some(bot) = self.issue_comment_bot(&issue) else {
+            self.issue_comment_error =
+                Some("No bot is available to comment on this issue.".to_string());
+            return;
+        };
+        let project = if !issue.project.trim().is_empty() {
+            issue.project.clone()
+        } else {
+            self.snapshot
+                .project
+                .as_ref()
+                .map(|project| project.id.clone())
+                .unwrap_or_default()
+        };
+        if self.fixture || self.scripted {
+            let mut full = issue.clone();
+            full.comments.push(IssueCommentView {
+                id: format!("local-{}", full.comments.len() + 1),
+                bot,
+                at: String::new(),
+                body,
+                dispatch: None,
+            });
+            self.store_issue(full);
+            self.issue_comment = TextEdit::default();
+            self.issue_comment_error = None;
+            return;
+        }
+        self.issue_comment_busy = true;
+        self.issue_comment_error = None;
+        self.link
+            .comment_issue(issue.qualified(), project, issue.id.clone(), bot, body);
+    }
+
+    /// Opens or closes the issues surface full-width beside the rail.
+    pub fn toggle_issues_full(&mut self) {
+        self.issues_full = !self.issues_full;
+        if self.issues_full {
+            self.issues_open = true;
+            self.close_issue_popover();
+        }
     }
 
     /// Opens one issue from a Home or Work row: leaves a page that has no sidebar for
@@ -8535,10 +9406,12 @@ impl State {
         self.issue_compose = None;
         self.active_pull = None;
         self.selected_issue = None;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
         self.issue_detail_error = None;
         self.issue_pin = (!project.trim().is_empty()).then(|| project.to_string());
         self.issues_open = true;
+        self.issues_full = false;
     }
 
     /// The bot the composer would speak to on this page, with its conversation and project.
@@ -8797,28 +9670,45 @@ impl State {
                     .find(|bot| bot.project.as_deref() == Some(project))
                     .map(|bot| bot.id.clone())
             });
+        self.open_issue_compose(project, bot, seed.0, seed.1);
+    }
+
+    /// Opens the new-issue modal over the window for one project and bot, prefilled with
+    /// the title and description given (the conversation's words or a slash command's).
+    pub fn open_issue_compose(
+        &mut self,
+        project: &str,
+        bot: Option<String>,
+        title: String,
+        body: String,
+    ) {
         if !matches!(self.page, Page::Home | Page::Thread) {
             self.go_home();
         }
         self.issue_compose = Some(IssueCompose {
             project: project.to_string(),
             bot,
-            title: TextEdit::new(seed.0),
-            body: TextEdit::new(seed.1),
+            title: TextEdit::new(title),
+            body: TextEdit::new(body),
+            status: Status::Todo,
             priority: None,
-            labels: TextEdit::default(),
+            labels: Vec::new(),
+            label_input: TextEdit::default(),
             assignee: None,
             pull_request: TextEdit::default(),
             dispatch: None,
             thread: None,
             details_open: false,
             picker: None,
+            create_more: false,
+            escape_armed: false,
             busy: false,
             error: None,
         });
         self.active_pull = None;
         self.selected_issue = None;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
         self.issue_detail_error = None;
         self.issues_open = true;
     }
@@ -8988,8 +9878,9 @@ impl State {
         let fields = IssueCreate {
             title,
             description: compose.body.text.trim().to_string(),
+            status: (compose.status != Status::Todo).then_some(compose.status),
             priority: compose.priority,
-            labels: parse_labels(&compose.labels.text),
+            labels: compose.labels.clone(),
             assignee: compose.assignee.clone().filter(|value| !value.trim().is_empty()),
             pull_request: (!pull_request.is_empty()).then_some(pull_request),
             dispatch: compose.dispatch.clone().filter(|value| !value.trim().is_empty()),
@@ -9000,9 +9891,54 @@ impl State {
         self.link.file_issue(project, bot, fields, None);
     }
 
+    /// Clears the modal's fields after a successful filing while "Create more" is on,
+    /// keeping the modal open for the next issue.
+    pub fn reset_issue_compose_after_create(&mut self) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.title = TextEdit::default();
+            compose.body = TextEdit::default();
+            compose.status = Status::Todo;
+            compose.priority = None;
+            compose.labels.clear();
+            compose.label_input = TextEdit::default();
+            compose.assignee = None;
+            compose.pull_request = TextEdit::default();
+            compose.dispatch = None;
+            compose.thread = None;
+            compose.picker = None;
+            compose.escape_armed = false;
+            compose.busy = false;
+            compose.error = None;
+        }
+        self.close_issue_popover();
+        self.issue_edit_error = None;
+    }
+
     pub fn cancel_issue_compose(&mut self) {
         self.issue_compose = None;
-        self.status_menu = false;
+        self.close_issue_popover();
+        self.issue_edit_error = None;
+    }
+
+    /// Escape in the new-issue modal: closes at once when nothing would be lost; otherwise
+    /// the first press only arms close and a second Escape closes. Cancel always closes.
+    pub fn escape_issue_compose(&mut self) -> bool {
+        let Some(compose) = self.issue_compose.as_mut() else {
+            return false;
+        };
+        if !compose.has_content() || compose.escape_armed {
+            self.cancel_issue_compose();
+            return true;
+        }
+        compose.escape_armed = true;
+        true
+    }
+
+    pub fn toggle_issue_compose_create_more(&mut self) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.create_more = !compose.create_more;
+            compose.escape_armed = false;
+        }
     }
 
     pub fn issue_compose_title_mut(&mut self) -> Option<&mut TextEdit> {
@@ -9013,17 +9949,22 @@ impl State {
         Some(&mut self.issue_compose.as_mut()?.body)
     }
 
-    pub fn issue_compose_labels_mut(&mut self) -> Option<&mut TextEdit> {
-        Some(&mut self.issue_compose.as_mut()?.labels)
-    }
-
     pub fn issue_compose_pull_request_mut(&mut self) -> Option<&mut TextEdit> {
         Some(&mut self.issue_compose.as_mut()?.pull_request)
+    }
+
+    /// Typing in any compose field disarms the modal's second-Escape-to-discard guard: the
+    /// content changed, so a fresh close is asked for again.
+    pub fn disarm_issue_compose_escape(&mut self) {
+        if let Some(compose) = self.issue_compose.as_mut() {
+            compose.escape_armed = false;
+        }
     }
 
     pub fn toggle_issue_compose_details(&mut self) {
         if let Some(compose) = self.issue_compose.as_mut() {
             compose.details_open = !compose.details_open;
+            compose.escape_armed = false;
             if !compose.details_open {
                 compose.picker = None;
             }
@@ -9033,6 +9974,7 @@ impl State {
     pub fn toggle_issue_compose_picker(&mut self, picker: ComposePicker) {
         if let Some(compose) = self.issue_compose.as_mut() {
             compose.details_open = true;
+            compose.escape_armed = false;
             compose.picker = if compose.picker == Some(picker) {
                 None
             } else {
@@ -9041,24 +9983,11 @@ impl State {
         }
     }
 
-    pub fn set_issue_compose_priority(&mut self, priority: Option<IssuePriority>) {
-        if let Some(compose) = self.issue_compose.as_mut() {
-            compose.priority = priority;
-            compose.picker = None;
-        }
-    }
-
-    pub fn set_issue_compose_assignee(&mut self, assignee: Option<String>) {
-        if let Some(compose) = self.issue_compose.as_mut() {
-            compose.assignee = assignee;
-            compose.picker = None;
-        }
-    }
-
     pub fn set_issue_compose_dispatch(&mut self, dispatch: Option<String>) {
         if let Some(compose) = self.issue_compose.as_mut() {
             compose.dispatch = dispatch;
             compose.picker = None;
+            compose.escape_armed = false;
         }
     }
 
@@ -9066,6 +9995,7 @@ impl State {
         if let Some(compose) = self.issue_compose.as_mut() {
             compose.thread = thread;
             compose.picker = None;
+            compose.escape_armed = false;
         }
     }
 

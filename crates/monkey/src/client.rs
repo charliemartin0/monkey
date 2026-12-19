@@ -766,6 +766,9 @@ impl Backend for UnixBackend {
         if let Some(bot) = bot.filter(|bot| !bot.is_empty()) {
             body["bot"] = json!(bot);
         }
+        if let Some(status) = fields.status {
+            body["status"] = json!(status.as_str());
+        }
         if let Some(priority) = fields.priority {
             body["priority"] = json!(priority.as_str());
         }
@@ -1242,6 +1245,10 @@ fn issue_view(issue: &Value) -> crate::state::IssueView {
         .as_array()
         .map(|threads| threads.iter().map(issue_thread_chip).collect())
         .unwrap_or_default();
+    let comments = issue["comments"]
+        .as_array()
+        .map(|comments| comments.iter().map(issue_comment_view).collect())
+        .unwrap_or_default();
     IssueView {
         id,
         project,
@@ -1265,6 +1272,18 @@ fn issue_view(issue: &Value) -> crate::state::IssueView {
         pulls,
         dispatches,
         threads,
+        comments,
+    }
+}
+
+fn issue_comment_view(value: &Value) -> crate::state::IssueCommentView {
+    use crate::state::IssueCommentView;
+    IssueCommentView {
+        id: value["id"].as_str().unwrap_or_default().to_string(),
+        bot: value["bot"].as_str().unwrap_or_default().to_string(),
+        at: value["at"].as_str().unwrap_or_default().to_string(),
+        body: value["body"].as_str().unwrap_or_default().to_string(),
+        dispatch: optional_text(&value["dispatch"]),
     }
 }
 
@@ -3235,6 +3254,7 @@ mod pull_wire_tests {
                 &crate::state::IssueCreate {
                     title: "T".into(),
                     description: "D".into(),
+                    status: None,
                     priority: Some(crate::state::IssuePriority::High),
                     labels: vec!["bug".into(), "ui".into()],
                     assignee: Some("b1".into()),

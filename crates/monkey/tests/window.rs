@@ -22,6 +22,7 @@ struct Fake {
     sent: Mutex<Vec<String>>,
     sent_messages: Mutex<Vec<monkey::state::OutgoingMessage>>,
     statuses: Mutex<Vec<(String, String)>>,
+    edits: Mutex<Vec<(String, String, monkey::state::IssueChanges)>>,
     /// The answer route's calls, as (ask, answer, decline).
     answers: Mutex<Vec<(String, Option<String>, bool)>>,
     /// What the answer route refuses with, when it refuses: the decision never lands.
@@ -198,6 +199,7 @@ impl Fake {
             sent: Mutex::new(Vec::new()),
             sent_messages: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
+            edits: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             answer_failure: Mutex::new(None),
             send_hold: Mutex::new(None),
@@ -368,6 +370,7 @@ requests.\n\nEvidence:\nt1: wrote the release note by hand\nt1: asked for the li
             sent: Mutex::new(Vec::new()),
             sent_messages: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
+            edits: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             answer_failure: Mutex::new(None),
             send_hold: Mutex::new(None),
@@ -549,6 +552,57 @@ impl Backend for Fake {
             found.status = Status::parse(status);
         }
         Ok(())
+    }
+
+    fn edit_issue(
+        &self,
+        project: &str,
+        issue: &str,
+        changes: &monkey::state::IssueChanges,
+    ) -> Result<IssueView, String> {
+        self.edits.lock().unwrap().push((
+            project.to_string(),
+            issue.to_string(),
+            changes.clone(),
+        ));
+        let mut guard = self.snapshot.lock().unwrap();
+        let snapshot = guard.as_mut().map_err(|error| error.clone())?;
+        let found = snapshot
+            .issues
+            .iter_mut()
+            .find(|known| {
+                known.matches_key(issue)
+                    && (project.is_empty() || known.project.is_empty() || known.project == project)
+            })
+            .ok_or_else(|| format!("no issue {issue}"))?;
+        if let Some(title) = &changes.title {
+            found.title = title.clone();
+        }
+        if let Some(description) = &changes.description {
+            found.body = description.clone();
+        }
+        if let Some(status) = &changes.status {
+            found.status = Status::parse(status);
+        }
+        if let Some(assignee) = &changes.assignee {
+            found.assignee = assignee.clone();
+        }
+        if let Some(priority) = &changes.priority {
+            found.priority = *priority;
+        }
+        if let Some(labels) = &changes.labels {
+            found.labels = labels.clone();
+        }
+        if let Some(pull_request) = &changes.pull_request {
+            found.pull_request = pull_request.clone();
+        }
+        if let Some(dispatch) = &changes.dispatch {
+            found.dispatch = dispatch.clone();
+        }
+        if let Some(thread) = &changes.thread {
+            found.thread = thread.clone();
+        }
+        Ok(found.clone())
     }
 
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String> {
@@ -1385,13 +1439,17 @@ fn a_status_changes_from_the_issue_pane() {
     click(&mut runtime, "issues-status-done");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && fake.statuses.lock().unwrap().is_empty() {
+    while Instant::now() < deadline && fake.edits.lock().unwrap().is_empty() {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        fake.statuses.lock().unwrap().as_slice(),
-        [("01m9scn0001".to_string(), "done".to_string())]
-    );
+    let edits = fake.edits.lock().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].0, "p1");
+    assert_eq!(edits[0].1, "01m9scn0001");
+    assert_eq!(edits[0].2.status.as_deref(), Some("done"));
+    assert_eq!(edits[0].2.priority, None, "only the changed key travels");
+    assert_eq!(edits[0].2.assignee, None);
+    assert_eq!(edits[0].2.labels, None);
 }
 
 #[test]
@@ -2983,6 +3041,11 @@ fn slash_issue_files_with_the_conversation_bot_and_opens_the_detail() {
     type_text(&mut runtime, "/issue Bound the retry backoff");
     runtime.key(key(Key::Enter));
     runtime.frame(0.0);
+    let compose = runtime.state.issue_compose.as_ref().expect("the new-issue modal opens");
+    assert_eq!(compose.title.text, "Bound the retry backoff");
+    assert_eq!(runtime.state.draft.text, "");
+    assert!(fake.filed.lock().unwrap().is_empty(), "the modal waits for Create issue");
+    click(&mut runtime, "issue-compose-submit");
     wait_for(&mut runtime.state, |state| {
         state.selected_issue.as_deref() == Some("01m9new0001")
     });
