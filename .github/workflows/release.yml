@@ -42,6 +42,52 @@ jobs:
           components: clippy
       - name: Test the workspace
         run: cargo test --workspace
+      - name: Render-regression renderer and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fonts-dejavu-core fonts-wqy-zenhei
+          mkdir -p "$RUNNER_TEMP/swiftshader"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/chromium-headless-shell.zip" \
+            "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip"
+          python3 - "$RUNNER_TEMP/chromium-headless-shell.zip" "$RUNNER_TEMP/swiftshader" <<'PY'
+          import hashlib, pathlib, sys, zipfile
+          zip_path, out = sys.argv[1], pathlib.Path(sys.argv[2])
+          want = {
+              "libvk_swiftshader.so": "a72984211c716a8a59604c73a78b689cf4e430290e4837c4a4fa5904c80c68ac",
+              "libvulkan.so.1": "e28989b2153bce2b3b1b49518afde779e83bcd0f81d40ee23a3348e5717e2652",
+              "vk_swiftshader_icd.json": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd",
+          }
+          with zipfile.ZipFile(zip_path) as archive:
+              names = archive.namelist()
+              for name, expected in want.items():
+                  matches = [entry for entry in names if entry.endswith("/" + name)]
+                  if not matches:
+                      raise SystemExit(f"missing {name} in chromium headless shell archive")
+                  data = archive.read(matches[0])
+                  actual = hashlib.sha256(data).hexdigest()
+                  if actual != expected:
+                      raise SystemExit(f"{name}: sha256 {actual} != pinned {expected}")
+                  (out / name).write_bytes(data)
+          print("swiftshader pinned files ready:", sorted(p.name for p in out.iterdir()))
+          PY
+          fc-match monospace || true
+          fc-list :lang=zh | head -3 || true
+      - name: Render-regression gate
+        env:
+          VK_ICD_FILENAMES: ${{ runner.temp }}/swiftshader/vk_swiftshader_icd.json
+          VK_DRIVER_FILES: ${{ runner.temp }}/swiftshader/vk_swiftshader_icd.json
+          LD_LIBRARY_PATH: ${{ runner.temp }}/swiftshader
+        run: |
+          cargo build -p monkey --features rune/tooling
+          scripts/render-regression.sh --bin target/debug/monkey --no-build --check
+      - name: Upload render-regression artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-regression
+          path: target/render-regression
+          if-no-files-found: ignore
+          retention-days: 7
 
   release:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')

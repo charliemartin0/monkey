@@ -2,7 +2,7 @@
 //! and the worker thread that keeps the daemon off the frame.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,8 +35,18 @@ const STREAM_PACE_CAP: f64 = 720.0;
 const STREAM_TICK_DELTA_MAX: f64 = 0.05;
 
 /// The wall clock in epoch milliseconds: the working header ticks against the wire's
-/// `started_at` with it. A clock before the epoch reads as zero rather than panicking.
+/// `started_at` with it and pull rows read their age against it. A clock before the epoch
+/// reads as zero rather than panicking. `MONKEY_NOW_MS` pins the clock for the
+/// render-regression harness; unset, it reads the wall clock.
 pub fn now_ms() -> u64 {
+    static PINNED: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(ms) = *PINNED.get_or_init(|| {
+        std::env::var("MONKEY_NOW_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    }) {
+        return ms;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
