@@ -45,7 +45,7 @@ jobs:
       - name: Render-regression renderer and fonts
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends fonts-dejavu-core
+          sudo apt-get install -y -qq --no-install-recommends fonts-dejavu-core fonts-wqy-zenhei
           mkdir -p "$RUNNER_TEMP/swiftshader"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/chromium-headless-shell.zip" \
             "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-headless-shell-linux64.zip"
@@ -71,6 +71,7 @@ jobs:
           print("swiftshader pinned files ready:", sorted(p.name for p in out.iterdir()))
           PY
           fc-match monospace || true
+          fc-list :lang=zh | head -3 || true
       - name: Render-regression gate
         env:
           VK_ICD_FILENAMES: ${{ runner.temp }}/swiftshader/vk_swiftshader_icd.json

@@ -100,13 +100,15 @@ record its golden.
 The `test` job in `.github/workflows/release.yml` runs the gate on `ubuntu-latest` for
 pull requests after `cargo test --workspace` (so the debug target is warm). It downloads
 the three pinned SwiftShader files from the Playwright Chromium headless shell build
-that rendered the goldens, verifies their sha256, installs `fonts-dejavu-core` for the
-monospace fallback, builds `monkey` with `--features rune/tooling`, then runs
-`scripts/render-regression.sh --check` and uploads `target/render-regression/` (rendered
-PNGs, logs, diff artifacts) as an artifact. There is no silent skip: a missing driver,
-font or binary fails the step. The golden authority is this SwiftShader + DejaVu
-environment; if a future change swaps the renderer, regenerate the goldens in that
-environment and update the pinned files here in the same PR.
+that rendered the goldens, verifies their sha256, installs `fonts-dejavu-core` (the
+monospace fallback) and `fonts-wqy-zenhei` (the CJK fallback the Credits names need;
+its `wqy-zenhei.ttc` is byte-identical to the font the server used), builds `monkey`
+with `--features rune/tooling`, then runs `scripts/render-regression.sh --check` and
+uploads `target/render-regression/` (rendered PNGs, logs, diff artifacts) as an
+artifact. There is no silent skip: a missing driver, font or binary fails the step. The
+golden authority is this SwiftShader + DejaVu + WenQuanYi Zen Hei environment; if a
+future change swaps the renderer or fonts, regenerate the goldens in that environment
+and update the pinned files here in the same PR.
 
 The fixtures here are window scenes, not a live daemon or the private Capy reference
 capture. Live-state behaviour stays covered by the existing window integration tests,
