@@ -214,6 +214,7 @@ fn wait_for(state: &mut State, ready: impl Fn(&State) -> bool) {
 
 fn runtime_with(fake: Arc<Fake>, size: (f32, f32)) -> Runtime<State> {
     let mut state = State::new(Link::new(fake));
+    state.rail_open = false;
     wait_for(&mut state, |state| state.snapshot.project.is_some() || state.error.is_some());
     let mut runtime = Runtime::new(state, view, size, Env::new(true, 1.0));
     runtime.frame(0.0);

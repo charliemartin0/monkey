@@ -27,8 +27,12 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),
         PartView::Tool {
-            command, output, ..
-        } => tool(key, command, output, false, false),
+            command,
+            output,
+            exit_code,
+            duration_ms,
+            ..
+        } => tool(key, command, output, false, false, *exit_code, *duration_ms),
         PartView::Crew { name, line } => crew_line(key, name, line),
         PartView::File { name, size, path } => file_chip(key, name, *size, path),
         PartView::WorkJournal { .. } => col().key(key).w_full(),
@@ -94,26 +98,28 @@ fn crew_line(key: &str, name: &str, line: &str) -> El {
         .wrap()
 }
 
-/// A tool call: the command as one mono line, then what it printed under it. The shape is
-/// the same in flight as it is ended — the command line never moves, and the output settles
-/// in beside it. Past the tail the window keeps, the newest lines stay and the rest is one
-/// count with a way to see it all: the block keeps its height while output streams, and
-/// expanding it grows it in place. Never a card, never a jump.
+/// A tool call rendered as the catalog's terminal block: raised fill, a hairline border, the
+/// mono slot, a `$ <command>` first line, stdout under it, and a footer with the exit code and
+/// duration when the wire carries them. The shape stays the same in flight as settled: the
+/// command line never moves and stdout settles in beneath it. Past the tail the window keeps,
+/// the newest lines stay and the rest is one count with a way to see it all.
 pub fn tool(
     key: &str,
     command: &str,
     output: &[String],
     expanded: bool,
     interactive: bool,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
 ) -> El {
     tool_block(
         key,
         command,
-        0,
         output,
         output.len(),
         expanded,
         interactive.then(|| Press::Part(key.to_string())),
+        ToolFooter { exit_code, duration_ms },
     )
 }
 
@@ -124,19 +130,19 @@ pub fn live_tool(
     key: &str,
     call: Option<&str>,
     command: &str,
-    head: usize,
     output: &[String],
     total: usize,
     expanded: bool,
+    duration_ms: Option<u64>,
 ) -> El {
     tool_block(
         key,
         command,
-        head,
         output,
         total.max(output.len()),
         expanded,
         call.map(|call| Press::Live(call.to_string())),
+        ToolFooter { exit_code: None, duration_ms },
     )
 }
 
@@ -147,44 +153,54 @@ enum Press {
     Live(String),
 }
 
+/// The optional footer facts a tool block draws only when the payload carries them.
+struct ToolFooter {
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+}
+
 /// The block itself, over however much of the output is in hand and the count of all of it.
 fn tool_block(
     key: &str,
     command: &str,
-    head: usize,
     output: &[String],
     total: usize,
     expanded: bool,
     press: Option<Press>,
+    footer: ToolFooter,
 ) -> El {
+    let ToolFooter { exit_code, duration_ms } = footer;
     let (hidden, shown) = tail_of(output, total, expanded);
-    let spans = if head > 0 && head < command.len() {
-        vec![rune::Span::new(0, head).color(theme::text())]
-    } else {
-        Vec::new()
-    };
-    let command_line = rune::rich(command.to_string(), spans)
-        .key(format!("{key}-command"))
-        .font(theme::CODE)
-        .color(theme::muted())
-        .w_full()
-        .wrap();
-    let block = col()
-        .key(key)
-        .w_full()
-        .gap(2.0)
-        .child(command_line);
-    if output.is_empty() {
-        return block;
+    let has_footer = exit_code.is_some() || duration_ms.is_some();
+    if command.is_empty() && output.is_empty() && !has_footer && hidden == 0 {
+        return col().key(key).w_full();
     }
-    let mut lines = col()
-        .key(format!("{key}-lines"))
+    let mut terminal = col()
+        .key(format!("{key}-terminal"))
         .w_full()
         .fill(theme::raised())
+        .border(1.0, theme::line())
         .radius(theme::RADIUS_CONTROL)
         .py(10.0)
-        .px(14.0)
+        .px(12.0)
         .gap(2.0);
+    if !command.is_empty() {
+        let command_line = text(command.to_string())
+            .key(format!("{key}-command"))
+            .font(theme::CODE)
+            .color(theme::text())
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap();
+        terminal = terminal.child(
+            row()
+                .key(format!("{key}-command-line"))
+                .w_full()
+                .gap(6.0)
+                .child(text("$").key(format!("{key}-prompt")).font(theme::CODE).color(theme::muted_2()).shrink())
+                .child(command_line),
+        );
+    }
     // Three readings of the same clamp: what is above the tail and a way to see it, what is
     // above a tail already being fetched, and the way back from the whole output.
     let clamp_words = if hidden > 0 && !expanded {
@@ -201,7 +217,7 @@ fn tool_block(
             .key(format!("{key}-clamp"))
             .font(theme::SMALL)
             .color(theme::muted())
-            .pb(6.0)
+            .pb(4.0)
             .w_full()
             .wrap();
         if let Some(press) = &press {
@@ -214,11 +230,11 @@ fn tool_block(
                 .py(2.0)
                 .pr(6.0);
         }
-        lines = lines.child(clamp);
+        terminal = terminal.child(clamp);
     }
     let first = total - shown.len();
     for (index, line) in shown.into_iter().enumerate() {
-        lines = lines.child(
+        terminal = terminal.child(
             text(line.clone())
                 .key(format!("{key}-out-{}", first + index))
                 .font(theme::CODE)
@@ -227,7 +243,37 @@ fn tool_block(
                 .wrap(),
         );
     }
-    block.child(lines)
+    if has_footer {
+        let mut footer = row()
+            .key(format!("{key}-footer"))
+            .w_full()
+            .pt(6.0)
+            .center_y()
+            .border_sides([0.5, 0.0, 0.0, 0.0], theme::line());
+        if let Some(code) = exit_code {
+            footer = footer.child(
+                text(format!("exit {code}"))
+                    .key(format!("{key}-exit"))
+                    .font(theme::CODE)
+                    .color(if code == 0 { theme::success() } else { theme::danger() })
+                    .shrink(),
+            );
+        }
+        if exit_code.is_some() && duration_ms.is_some() {
+            footer = footer.child(text(" · ").font(theme::CODE).color(theme::muted_3()).shrink());
+        }
+        if let Some(ms) = duration_ms {
+            footer = footer.child(
+                text(crate::state::tool_duration_label(ms))
+                    .key(format!("{key}-duration"))
+                    .font(theme::CODE)
+                    .color(theme::muted())
+                    .shrink(),
+            );
+        }
+        terminal = terminal.child(footer);
+    }
+    col().key(key).w_full().child(terminal)
 }
 
 /// The lines a tool's output shows: the whole of what is in hand when it fits or the person

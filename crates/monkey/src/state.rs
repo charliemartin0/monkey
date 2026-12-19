@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{TextEdit, Waker};
 
@@ -33,6 +33,123 @@ const STREAM_PACE_CAP: f64 = 720.0;
 /// The longest clock step a single tick may turn into characters, so a thread left hidden for
 /// seconds does not burst its whole backlog onto one frame when the view returns.
 const STREAM_TICK_DELTA_MAX: f64 = 0.05;
+
+/// The wall clock in epoch milliseconds: the working header ticks against the wire's
+/// `started_at` with it. A clock before the epoch reads as zero rather than panicking.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// An RFC3339 stamp as epoch milliseconds. The daemon writes UTC with milliseconds
+/// (`2026-12-19T01:05:46.593Z`); offsets, a bare `Z` and up to nine fractional digits also read.
+/// Anything else is `None` so the window never invents a start time.
+pub fn parse_epoch_ms(stamp: &str) -> Option<u64> {
+    let stamp = stamp.trim();
+    let (date, rest) = stamp.split_once('T').or_else(|| stamp.split_once(' '))?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time, offset_secs) = if let Some(time) = rest.strip_suffix('Z') {
+        (time, 0i64)
+    } else if let Some(index) = rest.rfind(['+', '-']) {
+        let (time, zone) = rest.split_at(index);
+        let sign = if zone.starts_with('-') { -1i64 } else { 1i64 };
+        let mut zone_parts = zone[1..].split(':');
+        let hours: i64 = zone_parts.next()?.parse().ok()?;
+        let minutes: i64 = zone_parts.next()?.parse().ok()?;
+        if zone_parts.next().is_some() || hours > 23 || minutes > 59 {
+            return None;
+        }
+        (time, sign * (hours * 3600 + minutes * 60))
+    } else {
+        (rest, 0)
+    };
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second_part = time_parts.next()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+    let (second_text, fraction) = match second_part.split_once('.') {
+        Some((seconds, fraction)) => (seconds, Some(fraction)),
+        None => (second_part, None),
+    };
+    let second: i64 = second_text.parse().ok()?;
+    if second > 60 {
+        return None;
+    }
+    let millis = match fraction {
+        None => 0i64,
+        Some(digits) => {
+            if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let first = digits.as_bytes().iter().take(3).map(|byte| *byte as char).collect::<String>();
+            let padded = format!("{first:0<3}");
+            padded.parse::<i64>().ok()?
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_secs;
+    u64::try_from(seconds * 1000 + millis).ok()
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's civil calendar).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let doy = (153 * shifted_month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A running span as a person reads it: `0s`, `19s`, `1m 8s`, `1h 11m`. Whole seconds only.
+pub fn elapsed_label(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs >= 3600 {
+        let hours = secs / 3600;
+        let minutes = (secs % 3600) / 60;
+        if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {minutes}m")
+        }
+    } else if secs >= 60 {
+        let minutes = secs / 60;
+        let seconds = secs % 60;
+        if seconds == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {seconds}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// A tool's duration as the terminal footer writes it: `0.7s`, `1s`, `6s`, `1m 8s`.
+pub fn tool_duration_label(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    if ms < 60_000 {
+        if ms.is_multiple_of(1000) {
+            return format!("{}s", ms / 1000);
+        }
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    elapsed_label(ms)
+}
 
 /// A project as the window shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -461,13 +578,17 @@ pub enum PartView {
     Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },
     /// One tool call: the command on one line, and what it printed, kept whole. While the call
-    /// is in flight `done` is false and `output` is what has arrived so far.
+    /// is in flight `done` is false and `output` is what has arrived so far. Exit code and
+    /// duration are read when the wire carries them; today's daemon does not, so they stay
+    /// absent and the terminal footer is not drawn.
     Tool {
         call: String,
         name: String,
         command: String,
         output: Vec<String>,
         done: bool,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
     },
     /// One crew member on the roster, one line: its name and where its life stands.
     Crew { name: String, line: String },
@@ -621,6 +742,9 @@ pub struct LiveView {
     /// The daemon's own words for the turn: it is writing, and it has come to rest.
     pub streaming: bool,
     pub settled: bool,
+    /// The turn's start as epoch milliseconds, from the wire's `started_at`; the working
+    /// header ticks against it. Absent on a payload that does not carry one.
+    pub started_at: Option<u64>,
     /// Every work item in flight, in start order. A conversation turn and a dispatch are
     /// separate rows; the top-level fields above are the most recently begun work, kept so
     /// a daemon that predates `works` still draws its turn.
@@ -648,6 +772,8 @@ pub struct WorkLive {
     pub steps: Option<u64>,
     pub last_tool: Option<String>,
     pub last_activity: Option<String>,
+    /// This work item's start as epoch milliseconds, from the wire's `started_at`.
+    pub started_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1314,6 +1440,9 @@ pub struct LiveToolView {
     pub tail: Vec<String>,
     pub lines: usize,
     pub done: bool,
+    /// The call's duration when the wire carries one; today's live tool row does not, so
+    /// the right-aligned duration and terminal footer stay absent.
+    pub duration_ms: Option<u64>,
 }
 
 /// Counts of each real tool name in first-seen order. An unnamed call is skipped: the window
@@ -1347,6 +1476,7 @@ pub struct ThreadLive {
     pub entry: String,
     pub streaming: bool,
     pub settled: bool,
+    pub started_at: Option<u64>,
     pub text: String,
     pub thinking: String,
     pub tools: Vec<LiveToolView>,
@@ -1836,6 +1966,7 @@ pub struct HomeWork {
     pub last_tool: Option<String>,
     pub last_activity: Option<String>,
     pub dispatch: Option<ConversationDispatch>,
+    pub started_at: Option<u64>,
 }
 
 impl HomeWork {
@@ -1859,6 +1990,7 @@ impl HomeWork {
             steps: self.steps,
             last_tool: self.last_tool.clone(),
             last_activity: self.last_activity.clone(),
+            started_at: self.started_at,
         }
     }
 }
@@ -2633,6 +2765,7 @@ impl Snapshot {
                 };
                 thread.live.streaming = reading.streaming;
                 thread.live.settled = reading.settled;
+                thread.live.started_at = reading.started_at;
                 thread.live.text = reading.text.clone();
                 thread.live.thinking = reading.thinking.clone();
                 thread.live.tools = reading.tools.clone();
@@ -2741,6 +2874,7 @@ impl Snapshot {
                     last_tool: work.last_tool.clone(),
                     last_activity: work.last_activity.clone(),
                     dispatch,
+                    started_at: work.started_at,
                 });
             }
         } else if reading.streaming
@@ -2758,6 +2892,7 @@ impl Snapshot {
                 tools: reading.tools.clone(),
                 streaming: reading.streaming,
                 settled: reading.settled,
+                started_at: reading.started_at,
                 ..HomeWork::default()
             });
         }
@@ -4427,6 +4562,7 @@ pub struct LiveWorkRow {
     pub steps: Option<u64>,
     pub last_tool: Option<String>,
     pub last_activity: Option<String>,
+    pub started_at: Option<u64>,
 }
 
 /// What the window has to say about a published release. It is not a daemon ask:
@@ -4594,6 +4730,9 @@ pub struct State {
     pub fixture: bool,
     /// The run's clock as the last poll saw it. Cues armed by the person are timed from it.
     pub clock: f64,
+    /// The last wall-clock second the working header's duration was committed for, so the
+    /// poll wakes the view once a second while a turn runs and not otherwise.
+    working_tick: Option<u64>,
     /// The entry whose Copy control shows its brief "Copied" state, when one was just copied.
     pub copied_entry: Option<CopiedEntry>,
     /// The streamed block being held across a settle, when there is one.
@@ -4799,7 +4938,7 @@ impl State {
             home_ask_drafts: std::collections::BTreeMap::new(),
             conversation_scrolls: std::collections::BTreeMap::new(),
             transcript_at_bottom: std::collections::BTreeMap::new(),
-            rail_open: false,
+            rail_open: true,
             plan_open: false,
             issues_open: false,
             selected_issue: None,
@@ -4813,6 +4952,7 @@ impl State {
             scripted: false,
             fixture: false,
             clock: 0.0,
+            working_tick: None,
             copied_entry: None,
             held_live: None,
             stream_pace: std::collections::BTreeMap::new(),
@@ -5920,6 +6060,7 @@ impl State {
                         command: command.to_string(),
                         output: Vec::new(),
                         done: false,
+                        exit_code: None, duration_ms: None,
                     });
             }
             Act::Out(lines) => {
@@ -7867,6 +8008,7 @@ impl State {
                 steps: work.steps,
                 last_tool: work.last_tool.clone(),
                 last_activity: work.last_activity.clone(),
+                started_at: work.started_at,
             });
         }
         if !thread.live.works.is_empty() {
@@ -7884,9 +8026,46 @@ impl State {
                 steps: None,
                 last_tool: None,
                 last_activity: None,
+                started_at: thread.live.started_at,
             });
         }
         rows
+    }
+
+    /// Whether any live row is still running, so the poll keeps a one-second wake armed
+    /// for the working header's duration.
+    pub fn has_running_work(&self) -> bool {
+        self.live_works().iter().any(|row| row.running)
+    }
+
+    /// Whether the working header's displayed second changed since the last tick: the poll
+    /// then commits an instant view so the duration ticks from the real start while the
+    /// turn runs. False when nothing is running or the second has not moved.
+    pub fn tick_working_duration(&mut self) -> bool {
+        let running = self
+            .live_works()
+            .iter()
+            .any(|row| row.running && row.started_at.is_some());
+        let tick = running.then(|| now_ms() / 1000);
+        if tick != self.working_tick {
+            self.working_tick = tick;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The shown turn's wire start, from the live conversation work item when it carries
+    /// one and the legacy top-level live reading otherwise. `None` when no turn is running.
+    pub fn running_turn_started_at(&self) -> Option<u64> {
+        let thread = self.shown_thread()?;
+        thread
+            .live
+            .works
+            .iter()
+            .find(|work| work.work.is_none() && !work.settled && (work.streaming || !work.text.is_empty() || !work.thinking.is_empty() || !work.tools.is_empty()))
+            .and_then(|work| work.started_at)
+            .or(thread.live.started_at)
     }
 
     /// Whether a dispatch is already drawn as its own live row. Its record is then said once,

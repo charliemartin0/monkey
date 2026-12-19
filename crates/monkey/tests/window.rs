@@ -428,6 +428,7 @@ impl Backend for Fake {
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                    started_at: thread.live.started_at,
                     unread: None,
                 });
             }
@@ -682,6 +683,7 @@ fn runtime_collapsed(fake: Arc<Fake>) -> Runtime<State> {
     wait_for(&mut state, |state| {
         state.snapshot.project.is_some() || state.error.is_some()
     });
+    state.rail_open = false;
     let mut runtime = Runtime::new(state, view, (1080.0, 720.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime
@@ -798,6 +800,7 @@ fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
             parts: vec![PartView::Tool {
                 call: "call".into(), name: "monkey.dispatch".into(), command: String::new(),
                 output: vec![r#"{"id":"d1","state":"queued"}"#.into()], done: true,
+                exit_code: None, duration_ms: None,
             }],
 
             route: None,
@@ -1680,6 +1683,7 @@ fn stream(fake: &Fake, text: &str) {
         tail: (981..=1000).map(|n| format!("line {n}")).collect(),
         lines: 1000,
         done: false,
+        duration_ms: None,
     }];
     thread.live.context_percent = Some(94);
     thread.live.queued = 3;
@@ -2113,6 +2117,8 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
     );
     click(&mut runtime, "entry-e77-tools-header");
     settle(&mut runtime);
+    click(&mut runtime, "live-tool-call-1-header");
+    settle(&mut runtime);
     let shown = texts(&runtime);
     assert!(
         shown.iter().any(|line| line == "… 997 lines above · Show all 1000"),
@@ -2135,7 +2141,7 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
             ToolOutput::Lines((1..=1000).map(|n| format!("line {n}")).collect()),
         );
     }
-    click(&mut runtime, "live-tool-call-1-clamp");
+    click(&mut runtime, "live-tool-call-1-output-clamp");
     pump(&mut runtime, |state| state.live_output("call-1").is_some());
     assert_eq!(
         fake.asked.lock().unwrap().as_slice(),
@@ -2167,6 +2173,7 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
                     command: "bash · tail -n 200 /var/log/queue/soak.err".into(),
                     output: (1..=40).map(|n| format!("stored {n}")).collect(),
                     done: true,
+                    exit_code: None, duration_ms: None,
                 }],
 
                 route: None,
@@ -2189,13 +2196,16 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
             tail: vec!["stored 38".into(), "stored 39".into(), "stored 40".into()],
             lines: 40,
             done: true,
+            duration_ms: None,
         }];
     }
     runtime.state.link.refresh();
     pump(&mut runtime, |state| {
         state.live_row().is_some_and(|row| row.tools.iter().any(|tool| tool.call == "call-2"))
     });
-    click(&mut runtime, "live-tool-call-2-clamp");
+    click(&mut runtime, "live-tool-call-2-header");
+    settle(&mut runtime);
+    click(&mut runtime, "live-tool-call-2-output-clamp");
     pump(&mut runtime, |state| state.live_output("call-2").is_some());
     assert!(
         texts(&runtime).iter().any(|line| line == "stored 1"),
@@ -2718,6 +2728,7 @@ fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() 
                 command: String::new(),
                 output: vec![r#"{"id":"d1","state":"settled"}"#.into()],
                 done: true,
+                exit_code: None, duration_ms: None,
             }],
 
             route: None,

@@ -420,6 +420,7 @@ fn evidence_snapshot(dispatches: Vec<ConversationDispatch>) -> Snapshot {
                             command: String::new(),
                             output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()],
                             done: true,
+                            exit_code: None, duration_ms: None,
                         },
                     ],
                     reply_to: None,

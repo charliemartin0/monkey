@@ -242,6 +242,7 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
                 command: format!("bash · run step {index}"),
                 output: vec![format!("output {index}")],
                 done: true,
+                exit_code: None, duration_ms: None,
             }],
 
             route: None,
