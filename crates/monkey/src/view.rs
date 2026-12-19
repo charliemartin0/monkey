@@ -20,7 +20,7 @@ use crate::state::short_issue_id;
 use crate::state::{
     AskView, CaptainView, ComposerSuggestion, ComposePicker, CompletedIssue, EntryView,
     HomePullStatus, IssueDispatchChip, IssuePriority, IssuePullChip, IssueThreadChip,
-    IssueView, Page, PaletteAction, PartView, PrIssueRef, PropertyKind,
+    IssueView, Page, PartView, PrIssueRef, PropertyKind,
     PropertyTarget, PullCheckView, PullCommentKind, PullCommentView, PullOverviewView, PullPane,
     PullVerdict, State, StateGlyph, Status, ThreadView, TurnState, UpdateNotice,
 };
@@ -56,15 +56,20 @@ const UNREAD_SLOT_H: f32 = 18.0;
 const SUGGESTION_ROW_H: f32 = 28.0;
 const SUGGESTION_GAP: f32 = 2.0;
 const SUGGESTION_VISIBLE_ROWS: usize = 6;
-/// The palette's rows: height and gap, the breath before the destinations and actions groups,
-/// and the tallest list before it scrolls the selected row into view.
+/// The palette's rows: height and gap, each section's muted label row, the breath between
+/// sections, the list's bottom air, and the tallest list before it scrolls the selected row
+/// into view.
 const PALETTE_ROW_H: f32 = 30.0;
 const PALETTE_GAP: f32 = 2.0;
+const PALETTE_SECTION_H: f32 = 26.0;
 const PALETTE_GROUP_GAP: f32 = 10.0;
+const PALETTE_PAD_BOTTOM: f32 = 8.0;
 const PALETTE_MAX_H: f32 = 320.0;
+const PALETTE_W: f32 = 720.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.set_view_reduced_motion(cx.is_reduced_motion());
+    cx.help_look(theme::help_look());
     if let Some(flow) = &s.setup {
         let health = if !flow.rerun && flow.step == crate::onboarding::Step::Engine {
             Some(crate::doctor::onboarding_section(s))
@@ -1098,6 +1103,7 @@ fn title_bar(s: &State) -> El {
                 .child(text("×").font(theme::LABEL).color(theme::muted()))));
     }
     bar = bar.child(row().grow(1.0).min_w(0.0).h_full().scroll_x().child(tabs));
+    bar = bar.child(palette_trigger());
     if matches!(s.page, Page::Home | Page::Thread) && s.has_issue_surface() {
         bar = bar.child(sidebar_control(
             "titlebar-issues",
@@ -1113,6 +1119,68 @@ fn title_bar(s: &State) -> El {
         ));
     }
     bar
+}
+
+/// The title bar's command-palette trigger: a quiet magnifier that opens the palette and
+/// carries the real Ctrl K chord in its tooltip, drawn in the shared keycap style.
+fn palette_trigger() -> El {
+    row()
+        .key("titlebar-palette")
+        .shrink()
+        .px(8.0)
+        .py(4.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .role("button")
+        .label("Command palette")
+        .help("Command palette")
+        .help_keys(["Ctrl", "K"])
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .hover_fill(theme::hover())
+        .focus_fill(theme::hover())
+        .on_press(|s: &mut State| s.open_palette())
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_palette();
+                true
+            } else {
+                false
+            }
+        })
+        .child(search_glyph("titlebar-palette-glyph"))
+}
+
+/// A small magnifier in muted ink, the command palette's mark in the title bar.
+fn search_glyph(key: &str) -> El {
+    canvas_with(|size, _scale| {
+        let [width, height] = size;
+        let (cx, cy) = (width * 0.44, height * 0.44);
+        let radius = width.min(height) * 0.28;
+        let ring: Vec<[f32; 2]> = (0..=20)
+            .map(|step| {
+                let angle = step as f32 / 20.0 * std::f32::consts::TAU;
+                [cx + radius * angle.cos(), cy + radius * angle.sin()]
+            })
+            .collect();
+        Shape::new()
+            .stroke(ring, 1.3, theme::muted())
+            .stroke(
+                vec![
+                    [cx + radius * 0.70, cy + radius * 0.70],
+                    [width * 0.82, height * 0.82],
+                ],
+                1.3,
+                theme::muted(),
+            )
+    })
+    .key(key.to_string())
+    .w(14.0)
+    .h(14.0)
+    .shrink()
 }
 
 fn page_with_sidebar(s: &State) -> El {
@@ -4274,6 +4342,7 @@ fn settings(s: &State) -> El {
         })
         .child(text("Run setup again").font(theme::LABEL).color(theme::text())));
     content = content.child(settings_credits());
+    content = content.child(crate::shortcuts::settings_section());
     col().key("settings").w_full().grow(1.0).min_h(0.0).min_w(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(row().key("settings-center").w_full().justify_center().child(content))
@@ -7428,6 +7497,8 @@ fn composer(s: &State) -> El {
         .motion(theme::SPRING_FAST)
         .role("button")
         .label("Send")
+        .help("Send")
+        .help_keys(["Enter"])
         .focusable(true)
         .tab_always(true)
         .focus_ring(1.0, 2.0, theme::accent())
@@ -9205,7 +9276,9 @@ fn ask_row(s: &State, ask: &AskView) -> El {
     block
 }
 
-/// The command palette: the one floating layer, centred over the column.
+/// The command palette: a 720-point centred modal on the dimmed backdrop, with a padded
+/// query row, quiet section labels over real groups, the selected row's accent mark and
+/// Enter keycap, and a footer of the keys the palette actually answers to.
 fn palette(s: &State) -> El {
     let Some(palette) = &s.palette else {
         return col();
@@ -9214,24 +9287,17 @@ fn palette(s: &State) -> El {
     let items = palette.items(&s.snapshot.captains, &projects, s.places());
     let selected_index = (!items.is_empty()).then(|| palette.selected.min(items.len() - 1));
     let selected_key = selected_index.map(|index| format!("palette-item-{index}"));
-    // The destinations start after the two window controls, and the actions after a breath
-    // of their own, so Settings and the sidebar toggle lead and the two prefilled flows read
-    // as their own group.
-    let first_home = items
-        .iter()
-        .position(|command| command.action == PaletteAction::Home);
-    let first_action = items.iter().position(|command| command.is_action());
     let mut query = text_input(&palette.query, theme::BODY)
         .key("palette-query")
         .label_static("Command palette")
-        .placeholder("Search commands", theme::muted())
+        .placeholder("Search commands, bots and projects", theme::muted())
         .color(theme::text())
         .single_line()
         .autofocus()
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::border_strong())
+        .px(18.0)
+        .py(14.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
         .role("combobox")
         .has_popup(HasPopup::Listbox)
         .auto_complete(AutoComplete::List)
@@ -9251,16 +9317,24 @@ fn palette(s: &State) -> El {
     let [ring, drop] = theme::overlay_shadow();
     let mut card = col()
         .key("palette")
-        .w(520.0)
+        .w(PALETTE_W)
         .h_fit()
         .shrink()
-        .padding(6.0)
-        .gap(PALETTE_GAP)
-        .radius(theme::RADIUS_CARD)
+        .gap(0.0)
+        .radius(theme::RADIUS_COMPOSER)
         .fill(theme::popover())
         .border(1.0, theme::border())
         .box_shadow(ring)
         .box_shadow(drop)
+        .role("dialog")
+        .label("Command palette")
+        .modal(true, |s: &mut State| s.close_palette())
+        .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            crate::shortcuts::palette(s, event, tx)
+        })
+        .instant_entrances()
+        .transition(Transition::opacity())
+        .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(query);
 
     if items.is_empty() {
@@ -9269,102 +9343,175 @@ fn palette(s: &State) -> El {
                 .key("palette-empty")
                 .font(theme::SMALL)
                 .color(theme::muted())
-                .px(10.0)
-                .py(8.0),
+                .px(18.0)
+                .py(14.0),
         );
     } else {
-        let content_h = items.len() as f32 * PALETTE_ROW_H
-            + items.len().saturating_sub(1) as f32 * PALETTE_GAP
-            + if first_home.is_some_and(|index| index > 0) { PALETTE_GROUP_GAP } else { 0.0 }
-            + if first_action.is_some() { PALETTE_GROUP_GAP } else { 0.0 };
+        let mut groups: Vec<(&'static str, Vec<usize>)> = Vec::new();
+        for (index, command) in items.iter().enumerate() {
+            let group = command.group();
+            if let Some(last) = groups.last_mut().filter(|last| last.0 == group) {
+                last.1.push(index);
+            } else {
+                groups.push((group, vec![index]));
+            }
+        }
+        let mut content_h = PALETTE_PAD_BOTTOM;
+        for (_, indices) in &groups {
+            let count = indices.len() as f32;
+            content_h += PALETTE_SECTION_H + count * PALETTE_ROW_H + count * PALETTE_GAP;
+        }
+        content_h += groups.len().saturating_sub(1) as f32 * PALETTE_GROUP_GAP;
         let mut list = col()
             .key("palette-list")
             .w_full()
             .h(content_h.min(PALETTE_MAX_H))
-            .gap(PALETTE_GAP)
+            .px(8.0)
+            .pb(PALETTE_PAD_BOTTOM)
+            .gap(PALETTE_GROUP_GAP)
             .role("listbox")
             .label("Commands")
             .scroll(ScrollSpec { stick_bottom: false })
             .on_mount(|s: &mut State, tx: &mut rune::Tx| {
                 crate::shortcuts::reveal_palette(s, tx);
             });
-        for (index, command) in items.iter().enumerate() {
-            let selected = selected_index == Some(index);
-            let mut item = row()
-                .key(format!("palette-item-{index}"))
+        for (group, indices) in &groups {
+            let mut section = col()
+                .key(format!("palette-group-{}", group.to_ascii_lowercase()))
                 .w_full()
-                .h(PALETTE_ROW_H)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .radius(theme::RADIUS_CONTROL)
-                .role("option")
-                .label(command.label.clone())
-                .checked(selected)
-                .focus_selected(selected)
-                .position_in_set(index + 1, items.len())
-                .fill(if selected { theme::selected() } else { theme::clear() })
-                .hover_fill(theme::raised())
-                .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                    if let Some(palette) = &mut s.palette {
-                        palette.selected = index;
-                    }
-                    if let Some(focus) = s.run_palette() {
-                        tx.focus_when_shown(focus, true);
-                    }
-                });
-            if (first_home == Some(index) && index > 0) || first_action == Some(index) {
-                item = item.mt(PALETTE_GROUP_GAP);
-            }
-            if selected {
-                item = item.child(
-                    el()
-                        .key(format!("palette-item-{index}-mark"))
-                        .absolute(0.0, 9.0)
-                        .size(2.0, 12.0)
-                        .fill(theme::accent()),
+                .gap(PALETTE_GAP)
+                .child(
+                    row()
+                        .key(format!("palette-group-{}-label-row", group.to_ascii_lowercase()))
+                        .w_full()
+                        .h(PALETTE_SECTION_H)
+                        .px(4.0)
+                        .center_y()
+                        .child(
+                            text((*group).to_string())
+                                .key(format!("palette-group-{}-label", group.to_ascii_lowercase()))
+                                .font(theme::CAPTION)
+                                .color(theme::muted()),
+                        ),
                 );
+            for &index in indices {
+                let command = &items[index];
+                let selected = selected_index == Some(index);
+                let mut item = row()
+                    .key(format!("palette-item-{index}"))
+                    .w_full()
+                    .h(PALETTE_ROW_H)
+                    .px(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(theme::RADIUS_CONTROL)
+                    .role("option")
+                    .label(command.label.clone())
+                    .checked(selected)
+                    .focus_selected(selected)
+                    .position_in_set(index + 1, items.len())
+                    .fill(if selected { theme::selected() } else { theme::clear() })
+                    .hover_fill(theme::raised())
+                    .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                        if let Some(palette) = &mut s.palette {
+                            palette.selected = index;
+                        }
+                        if let Some(focus) = s.run_palette() {
+                            tx.focus_when_shown(focus, true);
+                        }
+                    });
+                if selected {
+                    item = item.child(
+                        el()
+                            .key(format!("palette-item-{index}-mark"))
+                            .absolute(0.0, 9.0)
+                            .size(2.0, 12.0)
+                            .fill(theme::accent()),
+                    );
+                }
+                item = item
+                    .child(
+                        text(command.label.clone())
+                            .key(format!("palette-item-{index}-label"))
+                            .font(theme::BODY)
+                            .color(theme::text())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(command.description())
+                            .key(format!("palette-item-{index}-description"))
+                            .font(theme::SMALL)
+                            .color(theme::muted_2())
+                            .shrink()
+                            .max_w(280.0)
+                            .truncate(),
+                    );
+                if selected {
+                    item = item.child(crate::shortcuts::keycap(
+                        format!("palette-item-{index}-hint"),
+                        "Enter",
+                    ));
+                }
+                section = section.child(item);
             }
-            list = list.child(
-                item.child(
-                    text(command.label.clone())
-                        .key(format!("palette-item-{index}-label"))
-                        .font(theme::BODY)
-                        .color(theme::text())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    text(command.description())
-                        .key(format!("palette-item-{index}-description"))
-                        .font(theme::SMALL)
-                        .color(theme::muted_2())
-                        .shrink()
-                        .max_w(250.0)
-                        .truncate(),
-                )
-                .child(
-                    text(if selected { "Enter" } else { "" })
-                        .key(format!("palette-item-{index}-hint"))
-                        .font(theme::SMALL)
-                        .color(theme::muted())
-                        .shrink(),
-                ),
-            );
+            list = list.child(section);
         }
         card = card.child(list);
     }
+    card = card.child(palette_footer());
 
     row()
         .key("palette-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pt(84.0)
         .justify_center()
+        .center_y()
         .fill(theme::overlay())
-        .modal(true, |s: &mut State| s.close_palette())
-        .chain_on_key_preview(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
-            crate::shortcuts::palette(s, event, tx)
-        })
+        .instant_entrances()
+        .transition(Transition::opacity())
+        .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         .child(card)
+}
+
+/// One footer hint: the keycap badges for a real palette key and its short word.
+fn palette_hint(id: &str, keys: &[&str], label: &str) -> El {
+    let mut caps = row()
+        .key(format!("palette-footer-{id}-keys"))
+        .shrink()
+        .gap(theme::KEYCAP_GAP)
+        .center_y();
+    for (index, key) in keys.iter().enumerate() {
+        caps = caps.child(crate::shortcuts::keycap(format!("palette-footer-{id}-key-{index}"), key));
+    }
+    row()
+        .key(format!("palette-footer-{id}"))
+        .shrink()
+        .gap(theme::KEYCAP_LEAD)
+        .center_y()
+        .child(caps)
+        .child(
+            text(label.to_string())
+                .key(format!("palette-footer-{id}-label"))
+                .font(theme::SMALL)
+                .color(theme::muted_2())
+                .shrink(),
+        )
+}
+
+/// The palette footer: only the keys the palette handles — arrows move, Enter runs, Escape
+/// closes. Everything else the window binds lives in Settings → Shortcuts.
+fn palette_footer() -> El {
+    row()
+        .key("palette-footer")
+        .w_full()
+        .shrink()
+        .px(14.0)
+        .py(8.0)
+        .gap(16.0)
+        .center_y()
+        .border_sides([0.5, 0.0, 0.0, 0.0], theme::line())
+        .child(palette_hint("nav", &["↑", "↓"], "Navigate"))
+        .child(palette_hint("run", &["Enter"], "Run"))
+        .child(palette_hint("close", &["Esc"], "Close"))
 }

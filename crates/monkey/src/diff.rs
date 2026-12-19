@@ -146,11 +146,11 @@ impl Hunk {
             }
             let mut removed = Vec::new();
             let mut added: HashMap<&str, Vec<usize>> = HashMap::new();
-            for at in start..index {
-                match self.lines[at].kind {
+            for (at, line) in self.lines.iter().enumerate().take(index).skip(start) {
+                match line.kind {
                     LineKind::Removed => removed.push(at),
                     LineKind::Added => added
-                        .entry(self.lines[at].text.trim())
+                        .entry(line.text.trim())
                         .or_default()
                         .push(at),
                     LineKind::Context => {}

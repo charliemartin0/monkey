@@ -2143,6 +2143,16 @@ impl PaletteCommand {
         matches!(self.action, PaletteAction::FileIssue(_) | PaletteAction::Dispatch(_))
     }
 
+    /// The quiet section the row belongs under in the palette: the window's own places,
+    /// the bots, then each project's navigation and actions.
+    pub fn group(&self) -> &'static str {
+        match &self.action {
+            PaletteAction::Settings | PaletteAction::ToggleRail | PaletteAction::TogglePlan | PaletteAction::Home => "Commands",
+            PaletteAction::Talk(_) => "Bots",
+            PaletteAction::Issues(_) | PaletteAction::FileIssue(_) | PaletteAction::Dispatch(_) => "Projects",
+        }
+    }
+
     /// What choosing the row does, in the quiet second column. Every word names behavior the
     /// window already has; nothing here is a preview of a command that does not exist.
     pub fn description(&self) -> &'static str {
