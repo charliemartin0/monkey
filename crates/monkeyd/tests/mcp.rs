@@ -345,6 +345,10 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         .expect("the executing thread's live works name the dispatch");
     assert_eq!(working["text"], "reading the notes");
     assert_eq!(working["tools"][0]["name"], "read");
+    assert!(
+        working["thinking_blocks"].is_array(),
+        "the live work carries the additive thinking-blocks list: {working}"
+    );
 
     let steered = mcp.call(
         "dispatches_steer",
@@ -421,6 +425,10 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
         settled["progress"].is_null(),
         "a settled dispatch reports no live progress"
     );
+    assert!(
+        settled["duration_ms"].as_u64().is_some(),
+        "a settled dispatch carries its elapsed time: {settled}"
+    );
 
     // --- the journal entry in the executing bot's thread ---------------------
     // The daemon writes the settled journal entry just after the dispatch
@@ -462,6 +470,10 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     assert_eq!(
         settled_entry["dispatch_result"]["summary"],
         "Read the notes and found the retry loop."
+    );
+    assert!(
+        settled_entry["duration_ms"].as_u64().is_some(),
+        "the terminal journal entry carries its elapsed time: {settled_entry}"
     );
     assert_eq!(settled_entry["dispatch_result"]["changed"][0], "notes.txt");
     assert!(

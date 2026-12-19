@@ -497,6 +497,13 @@ rather than missing.
       "context_percent": 8.1,
       "queued": 0,
       "text": "the answer as it streams",
+      "thinking": "the thought as it streams",
+      "thinking_blocks": [{
+        "id": "msg-3",
+        "text": "the thought as it streams",
+        "started_at": "2026-12-14T09:59:59.600Z",
+        "duration_ms": 860
+      }],
       "tools": [{
         "call": "toolu_1",
         "call_id": "toolu_1",
@@ -505,7 +512,10 @@ rather than missing.
         "tail": "21\n22\n…\n40",
         "lines": 40,
         "done": false,
-        "at": "2026-12-14T10:00:00.000Z"
+        "at": "2026-12-14T10:00:00.000Z",
+        "duration_ms": null,
+        "exit_code": null,
+        "status": null
       }],
       "started_at": "2026-12-14T09:59:59.500Z"
     }
@@ -527,7 +537,17 @@ thread would otherwise name the same entry twice.
 
 `tools[]` is every call the turn has made, finished ones included, each with its
 output cut to a tail — the last 20 lines, at most 4 KiB, whole lines, never half
-a character — and `lines`, the count of the whole output. `tail` is what a poll may
+a character — and `lines`, the count of the whole output. A finished call also
+carries `duration_ms`, `exit_code` and `status` (`"ok"`/`"failed"`) when the
+engine reported them; all three are `null` while running or when the engine
+reported none. Each work in flight (and the top-level live view) carries
+`thinking_blocks[]` with one `{ "id", "text", "started_at", "duration_ms" }` per
+thought block; `duration_ms` is the engine's own figure when it reported one
+(omp does; the vendor adapters leave it `null`). A stored transcript entry
+carries `duration_ms` when it completes a turn or terminal dispatch work, a
+stored tool part carries the same optional `duration_ms`, `exit_code` and
+`status`, and a terminal dispatch carries `duration_ms` from `at` to its
+terminal state. `tail` is what a poll may
 draw; the whole thing is one fetch away:
 
 ```text

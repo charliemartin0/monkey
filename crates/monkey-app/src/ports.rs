@@ -480,6 +480,14 @@ pub enum EngineEvent {
         id: String,
         text: String,
     },
+    /// A finished thinking block, under the engine id its message had.
+    /// `duration_ms` is how long the engine says the block took, when it
+    /// reported one; an engine that only streams deltas leaves it unset.
+    Thinking {
+        id: String,
+        text: String,
+        duration_ms: Option<u64>,
+    },
     /// One finished assistant message, under the same engine id its deltas came
     /// with.
     Text {
@@ -499,12 +507,16 @@ pub enum EngineEvent {
         output: String,
     },
     /// A tool ran: what it was asked to do, and everything it printed.
+    /// `duration_ms` and `exit_code` are the engine's own figures when its
+    /// stream carried them; unset means the engine did not report one.
     Tool {
         call: String,
         name: String,
         command: String,
         output: String,
         is_error: bool,
+        duration_ms: Option<u64>,
+        exit_code: Option<i32>,
     },
     /// The engine is blocked until the person answers.
     Ask(AskDraft),

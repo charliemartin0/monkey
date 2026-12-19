@@ -6,7 +6,8 @@ use std::time::Duration;
 use monkey_domain::{
     Annotation, AnnotationKind, AVATAR_FILE, Avatar, AvatarSource, Bot, BotKind, Dispatch,
     DispatchEngine, DispatchResult, DispatchState, DomainError, Entry, Evidence, EvidenceSource, Gate,
-    Id, Plan, Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
+    Id, Part, Plan, Project, Proposal, ProposalState, Role, Routine, SessionId, Thread, Timestamp,
+    ToolStatus,
 };
 
 fn id(value: &str) -> Id {
@@ -223,6 +224,42 @@ fn an_entry_can_name_the_work_it_belongs_to_and_the_state_it_reached() {
 
     let cleared = journaled.with_work(None).with_work_state(None);
     assert_eq!(cleared, plain, "clearing the work leaves the entry as it was");
+}
+
+#[test]
+fn tool_status_and_entry_duration_are_optional_and_additive() {
+    assert_eq!(ToolStatus::Ok.as_str(), "ok");
+    assert_eq!(ToolStatus::Failed.as_str(), "failed");
+    assert_eq!(ToolStatus::parse(" ok "), Some(ToolStatus::Ok));
+    assert_eq!(ToolStatus::parse("failed"), Some(ToolStatus::Failed));
+    assert_eq!(ToolStatus::parse("other"), None);
+
+    let part = Part::Tool {
+        call: "c1".into(),
+        name: "bash".into(),
+        command: "false".into(),
+        output: vec!["boom".into()],
+        duration_ms: Some(700),
+        exit_code: Some(3),
+        status: Some(ToolStatus::Failed),
+    };
+    assert_eq!(part.summary(), "[tool: bash, 1 lines]");
+    let legacy = Part::Tool {
+        call: "c2".into(),
+        name: "read".into(),
+        command: "src/main.rs".into(),
+        output: vec![],
+        duration_ms: None,
+        exit_code: None,
+        status: None,
+    };
+    assert_eq!(legacy.summary(), "[tool: read, 0 lines]");
+
+    let plain = Entry::new(id("e1"), Timestamp::from_millis(3), Role::Captain, "done").unwrap();
+    assert_eq!(plain.duration_ms(), None, "an ordinary entry carries no duration");
+    let timed = plain.clone().with_duration_ms(Some(1200));
+    assert_eq!(timed.duration_ms(), Some(1200));
+    assert_eq!(timed.with_duration_ms(None), plain);
 }
 
 #[test]

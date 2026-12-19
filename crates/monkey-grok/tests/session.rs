@@ -177,6 +177,8 @@ fn a_turn_maps_thought_text_tools_and_settles_and_resumes_by_session_id() {
         command: "src/main.rs".into(),
         output: "fn main() {}".into(),
         is_error: false,
+        duration_ms: None,
+        exit_code: None,
     }));
     assert_eq!(events.last(), Some(&EngineEvent::Settled));
     let cost = session.cost().unwrap().expect("Grok reports spend on end");

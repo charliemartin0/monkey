@@ -541,7 +541,7 @@ fn read(
                     drop(progress);
                     let _ = outbox.send(DispatchEvent::Progress(event));
                 }
-                EngineEvent::ThinkingDelta { .. } => {
+                EngineEvent::ThinkingDelta { .. } | EngineEvent::Thinking { .. } => {
                     let _ = outbox.send(DispatchEvent::Progress(event));
                 }
                 EngineEvent::ToolStarted {
@@ -557,7 +557,13 @@ fn read(
                     drop(progress);
                     let _ = outbox.send(DispatchEvent::Progress(event));
                 }
-                EngineEvent::Tool { ref call, .. } => {
+                EngineEvent::Tool {
+                    ref call,
+                    ref duration_ms,
+                    ref exit_code,
+                    ref is_error,
+                    ..
+                } => {
                     progress
                         .lock()
                         .expect("progress lock poisoned")
@@ -568,7 +574,9 @@ fn read(
                         name: String::new(),
                         command: String::new(),
                         output: String::new(),
-                        is_error: false,
+                        is_error: *is_error,
+                        duration_ms: *duration_ms,
+                        exit_code: *exit_code,
                     }));
                 }
                 EngineEvent::ToolUpdate { .. } => {

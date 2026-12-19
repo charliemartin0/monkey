@@ -238,6 +238,8 @@ impl Projection {
                 command,
                 output,
                 is_error,
+                duration_ms: None,
+                exit_code: None,
             });
         }
     }
@@ -453,6 +455,8 @@ mod tests {
             command: "ls -la".into(),
             output: "file1\nfile2".into(),
             is_error: false,
+            duration_ms: None,
+            exit_code: None,
         }));
         assert!(events.contains(&EngineEvent::Text {
             id: "msg_2".into(),
@@ -472,6 +476,35 @@ mod tests {
             event,
             EngineEvent::ThinkingDelta { text, .. } if text == "Let me check."
         )));
+    }
+
+    #[test]
+    fn a_tool_result_carries_completion_state_without_an_exit_code_or_duration() {
+        let mut projection = Projection::new();
+        projection.line(&json!({
+            "type":"assistant",
+            "message":{"id":"msg_1","role":"assistant","content":[
+                {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"false"}}
+            ]}
+        }));
+        let step = projection.line(&json!({
+            "type":"user",
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_1","content":"boom","is_error":true}
+            ]}
+        }));
+        assert_eq!(
+            step.events,
+            vec![EngineEvent::Tool {
+                call: "toolu_1".into(),
+                name: "Bash".into(),
+                command: "false".into(),
+                output: "boom".into(),
+                is_error: true,
+                duration_ms: None,
+                exit_code: None,
+            }]
+        );
     }
 
     #[test]

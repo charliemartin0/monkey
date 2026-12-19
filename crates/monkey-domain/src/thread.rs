@@ -67,6 +67,31 @@ impl Series {
     }
 }
 
+/// How a finished tool call ended, as the engine reported it. Separate from an
+/// exit code: a call without a process still reports whether it succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Ok,
+    Failed,
+}
+
+impl ToolStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolStatus::Ok => "ok",
+            ToolStatus::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<ToolStatus> {
+        match value.trim() {
+            "ok" => Some(ToolStatus::Ok),
+            "failed" => Some(ToolStatus::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// One part of a transcript entry.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
@@ -80,12 +105,17 @@ pub enum Part {
     Report { title: String, body: String },
     /// One tool call the captain made: which call it was, what ran, and every
     /// line it printed. A tool part is written when the call ends, so it is
-    /// always finished.
+    /// always finished. Duration, exit code and completion status are optional:
+    /// engines that do not report them, and rows written before they were
+    /// recorded, leave them unset.
     Tool {
         call: String,
         name: String,
         command: String,
         output: Vec<String>,
+        duration_ms: Option<u64>,
+        exit_code: Option<i32>,
+        status: Option<ToolStatus>,
     },
     /// A file the person attached to their message: its display name, size in
     /// bytes, and where the daemon copied it inside durable state.
@@ -208,6 +238,7 @@ pub struct Entry {
     dispatch_result: Option<DispatchResult>,
     route: Option<RouteRecord>,
     reply_to: Option<Id>,
+    duration_ms: Option<u64>,
 }
 
 impl Entry {
@@ -244,6 +275,7 @@ impl Entry {
             dispatch_result: None,
             route: None,
             reply_to: None,
+            duration_ms: None,
         })
     }
 
@@ -328,6 +360,20 @@ impl Entry {
     /// ordinary entry that replies to nothing.
     pub fn with_reply_to(mut self, reply_to: Option<Id>) -> Entry {
         self.reply_to = reply_to;
+        self
+    }
+
+    /// How long the turn or work took, when this entry completes it. `None` on
+    /// ordinary entries, non-terminal journal rows and rows written before
+    /// durations were recorded.
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// Carries the elapsed milliseconds on the entry that completes a turn or
+    /// work. `None` leaves it an ordinary entry.
+    pub fn with_duration_ms(mut self, duration_ms: Option<u64>) -> Entry {
+        self.duration_ms = duration_ms;
         self
     }
 

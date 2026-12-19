@@ -158,6 +158,8 @@ fn a_session_maps_thinking_text_tools_and_cost_and_keeps_one_process() {
         command: "ls -la".into(),
         output: "file1\nfile2".into(),
         is_error: false,
+        duration_ms: None,
+        exit_code: None,
     }));
     assert!(events.contains(&EngineEvent::Text {
         id: "msg_2".into(),

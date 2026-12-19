@@ -100,6 +100,47 @@ fn every_recorded_frame_decodes_and_the_fanout_reads_as_one_turn() {
 }
 
 #[test]
+fn recorded_frames_carry_omp_thought_and_tool_metrics() {
+    let events = replay(FANOUT);
+    let thoughts: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::Thinking { duration_ms, .. } => *duration_ms,
+            _ => None,
+        })
+        .collect();
+    assert!(
+        thoughts.contains(&860),
+        "the recorded msg-4 thought carries omp's 860 ms: {thoughts:?}"
+    );
+    assert!(
+        thoughts.contains(&2620),
+        "the recorded msg-6 thought carries omp's 2620 ms: {thoughts:?}"
+    );
+
+    let tool_durations: Vec<(Option<u64>, Option<i32>, bool)> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::Tool {
+                duration_ms,
+                exit_code,
+                is_error,
+                ..
+            } => Some((*duration_ms, *exit_code, *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tool_durations.iter().any(|(duration, ..)| duration.is_some()),
+        "the recorded task result carries omp's totalDurationMs: {tool_durations:?}"
+    );
+    assert!(
+        tool_durations.iter().any(|(duration, exit, is_error)| duration.is_none() && exit.is_none() && !is_error),
+        "a recorded end without details leaves metrics unset: {tool_durations:?}"
+    );
+}
+
+#[test]
 fn the_permission_frame_never_creates_an_ask() {
     let events = replay(APPROVAL);
     assert!(!events.iter().any(|event| matches!(event, EngineEvent::Ask(_))));

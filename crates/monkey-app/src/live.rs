@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use monkey_domain::{Id, Timestamp};
+use monkey_domain::{Id, Timestamp, ToolStatus};
 
 use crate::ports::{EngineEvent, EngineState};
 use crate::tail::Tail;
@@ -79,6 +79,22 @@ pub struct LiveTool {
     /// Whether the call has finished. A finished call keeps its row until the
     /// turn settles, so its output can be read while the rest of the turn runs.
     pub done: bool,
+    /// How long the call took, when the engine reported one.
+    pub duration_ms: Option<u64>,
+    /// The call's process exit code, when the engine reported one.
+    pub exit_code: Option<i32>,
+    /// Whether the call succeeded, once it finished.
+    pub status: Option<ToolStatus>,
+}
+
+/// One thinking block the engine streamed: its text, when its first delta
+/// arrived, and how long the engine says it took when it reported one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveThinking {
+    pub id: String,
+    pub text: String,
+    pub started_at: Option<Timestamp>,
+    pub duration_ms: Option<u64>,
 }
 
 /// One turn in flight: the message being streamed, the tools still running, and
@@ -93,6 +109,7 @@ pub struct LiveTurn {
     message_id: Option<Id>,
     text: String,
     thinking: String,
+    thinking_blocks: Vec<LiveThinking>,
     steps: usize,
     last_tool: Option<String>,
     last_activity: Option<Timestamp>,
@@ -119,6 +136,7 @@ impl LiveTurn {
             message_id: None,
             text: String::new(),
             thinking: String::new(),
+            thinking_blocks: Vec::new(),
             steps: 0,
             last_tool: None,
             last_activity: None,
@@ -160,6 +178,10 @@ impl LiveTurn {
         &self.thinking
     }
 
+    pub fn thinking_blocks(&self) -> &[LiveThinking] {
+        &self.thinking_blocks
+    }
+
     pub fn tools(&self) -> &[LiveTool] {
         &self.tools
     }
@@ -191,19 +213,60 @@ impl LiveTurn {
             }
             EngineEvent::ThinkingDelta { id, text } => {
                 self.streaming = true;
-                let previous = self.message_id.clone();
                 self.name_message(id);
-                if !self.thinking.is_empty() && self.message_id != previous {
-                    self.thinking.push_str("\n\n");
+                let continuing = self
+                    .thinking_blocks
+                    .last_mut()
+                    .filter(|block| block.id == *id && block.duration_ms.is_none());
+                match continuing {
+                    Some(block) => {
+                        block.text.push_str(text);
+                        crate::tail::bound_stream(&mut block.text);
+                    }
+                    None => self.thinking_blocks.push(LiveThinking {
+                        id: id.clone(),
+                        text: text.clone(),
+                        started_at: Some(at),
+                        duration_ms: None,
+                    }),
                 }
-                self.thinking.push_str(text);
-                crate::tail::bound_stream(&mut self.thinking);
+                self.sync_thinking();
+            }
+            EngineEvent::Thinking {
+                id,
+                text,
+                duration_ms,
+            } => {
+                self.streaming = true;
+                let continuing = self
+                    .thinking_blocks
+                    .last_mut()
+                    .filter(|block| block.id == *id && block.duration_ms.is_none());
+                match continuing {
+                    Some(block) => {
+                        if !text.is_empty() {
+                            block.text = text.clone();
+                            crate::tail::bound_stream(&mut block.text);
+                        }
+                        if duration_ms.is_some() {
+                            block.duration_ms = *duration_ms;
+                        }
+                    }
+                    None => self.thinking_blocks.push(LiveThinking {
+                        id: id.clone(),
+                        text: text.clone(),
+                        started_at: None,
+                        duration_ms: *duration_ms,
+                    }),
+                }
+                self.sync_thinking();
             }
             EngineEvent::Text { id, .. } => {
                 // The message is finished and stored; the next delta starts a new one.
                 self.name_message(id);
                 self.text.clear();
                 self.thinking.clear();
+                self.thinking_blocks.clear();
                 self.streaming = false;
             }
             EngineEvent::ToolStarted {
@@ -214,12 +277,15 @@ impl LiveTurn {
                 self.steps += 1;
                 self.last_tool = Some(name.clone());
                 self.tools.push(LiveTool {
-                call: call.clone(),
-                name: name.clone(),
-                summary: summary.clone(),
-                started_at: at,
-                tail: Tail::default(),
-                done: false,
+                    call: call.clone(),
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    started_at: at,
+                    tail: Tail::default(),
+                    done: false,
+                    duration_ms: None,
+                    exit_code: None,
+                    status: None,
                 });
             }
             EngineEvent::ToolUpdate { call, output } => {
@@ -228,12 +294,26 @@ impl LiveTurn {
                 }
                 self.outputs.insert(call.clone(), output.clone());
             }
-            EngineEvent::Tool { call, output, .. } => {
+            EngineEvent::Tool {
+                call,
+                output,
+                is_error,
+                duration_ms,
+                exit_code,
+                ..
+            } => {
                 // A finished call keeps its row until the turn settles: the
                 // count freezes, and its output stays readable.
                 if let Some(tool) = self.tools.iter_mut().find(|tool| tool.call == *call) {
                     tool.tail = Tail::of(output);
                     tool.done = true;
+                    tool.duration_ms = *duration_ms;
+                    tool.exit_code = *exit_code;
+                    tool.status = Some(if *is_error {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Ok
+                    });
                 }
                 self.outputs.insert(call.clone(), output.clone());
             }
@@ -245,9 +325,20 @@ impl LiveTurn {
                 self.streaming = false;
                 self.text.clear();
                 self.thinking.clear();
+                self.thinking_blocks.clear();
             }
             EngineEvent::Subagents(_) => {}
         }
+    }
+
+    fn sync_thinking(&mut self) {
+        self.thinking = self
+            .thinking_blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        crate::tail::bound_stream(&mut self.thinking);
     }
 
     /// Names the message a piece belongs to, when the engine named it.
@@ -283,6 +374,7 @@ pub struct LiveView {
     pub queued: usize,
     pub text: String,
     pub thinking: String,
+    pub thinking_blocks: Vec<LiveThinking>,
     pub steps: usize,
     pub last_tool: Option<String>,
     pub last_activity: Option<Timestamp>,
@@ -303,6 +395,7 @@ impl LiveView {
             queued: 0,
             text: String::new(),
             thinking: String::new(),
+            thinking_blocks: Vec::new(),
             steps: 0,
             last_tool: None,
             last_activity: None,
@@ -322,6 +415,7 @@ impl LiveView {
             queued: turn.queued,
             text: turn.text.clone(),
             thinking: turn.thinking.clone(),
+            thinking_blocks: turn.thinking_blocks.clone(),
             steps: if turn.work.is_some() { turn.reported_steps } else { turn.steps },
             last_tool: if turn.work.is_some() { turn.reported_tool.clone() } else { turn.last_tool.clone() },
             last_activity: turn.last_activity,
@@ -685,6 +779,8 @@ mod tests {
                 command: "seq 1 40".to_string(),
                 output: numbered(40),
                 is_error: false,
+                duration_ms: None,
+                exit_code: None,
             },
             at(5),
         );
@@ -724,6 +820,8 @@ mod tests {
                 command: "seq 1 40".to_string(),
                 output: numbered(40),
                 is_error: false,
+                duration_ms: None,
+                exit_code: None,
             },
             at(3),
         );
@@ -849,6 +947,141 @@ mod tests {
         );
         assert_eq!(Activity::Waiting.worst(Activity::Idle), Activity::Waiting);
         assert_eq!(Activity::Idle.worst(Activity::Idle), Activity::Idle);
+    }
+
+    #[test]
+    fn a_finished_tool_keeps_duration_exit_and_status_on_the_live_row() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
+        turn.observe(
+            &EngineEvent::ToolStarted {
+                call: "c1".into(),
+                name: "bash".into(),
+                summary: "false".into(),
+            },
+            at(2),
+        );
+        assert_eq!(turn.tools()[0].status, None, "a running call has no status yet");
+        turn.observe(
+            &EngineEvent::Tool {
+                call: "c1".into(),
+                name: "bash".into(),
+                command: "false".into(),
+                output: "boom".into(),
+                is_error: true,
+                duration_ms: Some(700),
+                exit_code: Some(3),
+            },
+            at(3),
+        );
+        let tool = &turn.tools()[0];
+        assert!(tool.done);
+        assert_eq!(tool.duration_ms, Some(700));
+        assert_eq!(tool.exit_code, Some(3));
+        assert_eq!(tool.status, Some(ToolStatus::Failed));
+    }
+
+    #[test]
+    fn a_tool_without_engine_metrics_reads_as_absent_on_the_live_row() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
+        turn.observe(
+            &EngineEvent::ToolStarted {
+                call: "c1".into(),
+                name: "read".into(),
+                summary: "src/main.rs".into(),
+            },
+            at(2),
+        );
+        turn.observe(
+            &EngineEvent::Tool {
+                call: "c1".into(),
+                name: "read".into(),
+                command: "src/main.rs".into(),
+                output: "fn main() {}".into(),
+                is_error: false,
+                duration_ms: None,
+                exit_code: None,
+            },
+            at(3),
+        );
+        let tool = &turn.tools()[0];
+        assert_eq!(tool.duration_ms, None);
+        assert_eq!(tool.exit_code, None);
+        assert_eq!(tool.status, Some(ToolStatus::Ok));
+    }
+
+    #[test]
+    fn thinking_blocks_keep_per_block_timing_and_engine_duration() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
+        turn.observe(
+            &EngineEvent::ThinkingDelta {
+                id: "msg-2".into(),
+                text: "Weighing ".into(),
+            },
+            at(2),
+        );
+        turn.observe(
+            &EngineEvent::ThinkingDelta {
+                id: "msg-2".into(),
+                text: "it.".into(),
+            },
+            at(3),
+        );
+        turn.observe(
+            &EngineEvent::Thinking {
+                id: "msg-2".into(),
+                text: "Weighing it.".into(),
+                duration_ms: Some(860),
+            },
+            at(4),
+        );
+        let blocks = turn.thinking_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].id, "msg-2");
+        assert_eq!(blocks[0].text, "Weighing it.");
+        assert_eq!(blocks[0].started_at, Some(at(2)));
+        assert_eq!(blocks[0].duration_ms, Some(860));
+        assert_eq!(turn.thinking(), "Weighing it.");
+        assert_eq!(turn.thinking_blocks()[0].duration_ms, Some(860));
+
+        turn.observe(
+            &EngineEvent::ThinkingDelta {
+                id: "msg-4".into(),
+                text: "And again.".into(),
+            },
+            at(5),
+        );
+        assert_eq!(turn.thinking_blocks().len(), 2);
+        assert_eq!(turn.thinking_blocks()[1].duration_ms, None);
+        assert_eq!(turn.thinking(), "Weighing it.\n\nAnd again.");
+    }
+
+    #[test]
+    fn thinking_blocks_clear_on_settle_and_with_the_text() {
+        let mut turn = LiveTurn::new(ids().0, ids().1, None, at(1));
+        turn.observe(
+            &EngineEvent::ThinkingDelta {
+                id: "msg-2".into(),
+                text: "A thought.".into(),
+            },
+            at(2),
+        );
+        turn.observe(
+            &EngineEvent::Text {
+                id: "msg-2".into(),
+                text: "An answer.".into(),
+            },
+            at(3),
+        );
+        assert!(turn.thinking_blocks().is_empty());
+        turn.observe(
+            &EngineEvent::ThinkingDelta {
+                id: "msg-4".into(),
+                text: "Another.".into(),
+            },
+            at(4),
+        );
+        turn.observe(&EngineEvent::Settled, at(5));
+        assert!(turn.thinking_blocks().is_empty());
     }
 
     #[test]

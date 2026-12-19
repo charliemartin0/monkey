@@ -29,6 +29,22 @@ impl Clock for FixedClock {
     }
 }
 
+/// A clock that moves 25 ms every time it is read, so an elapsed time is exact
+/// to the timestamps the entries carry.
+struct TickingClock(AtomicU64);
+
+impl TickingClock {
+    fn new() -> TickingClock {
+        TickingClock(AtomicU64::new(1_700_000_000_000))
+    }
+}
+
+impl Clock for TickingClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millis(self.0.fetch_add(25, Ordering::SeqCst))
+    }
+}
+
 #[derive(Default)]
 struct MemoryStore {
     projects: Mutex<Vec<Project>>,
@@ -2226,6 +2242,8 @@ impl Session for ToolsTurn {
                     command: "seq 1 40".into(),
                     output: numbers(40),
                     is_error: false,
+                    duration_ms: Some(700),
+                    exit_code: Some(0),
                 }
             }
             4 => {
@@ -2290,6 +2308,7 @@ fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
     )
     .unwrap();
     assert_eq!(turn.answer.text(), "all forty lines are there");
+    assert_eq!(turn.answer.duration_ms(), Some(0));
 
     let stored = store
         .thread(&bot_of(&project), &thread_of(&store, &project))
@@ -2309,12 +2328,18 @@ fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
             name,
             command,
             output,
+            duration_ms,
+            exit_code,
+            status,
         } => {
             assert_eq!(call, "call_1");
             assert_eq!(name, "bash");
             assert_eq!(command, "seq 1 40");
             assert_eq!(output.len(), 40, "the store keeps every line, not the tail");
             assert_eq!(output[39], "40");
+            assert_eq!(*duration_ms, Some(700));
+            assert_eq!(*exit_code, Some(0));
+            assert_eq!(*status, Some(monkey_domain::ToolStatus::Ok));
         }
         other => panic!("unexpected part: {other:?}"),
     }
@@ -2329,6 +2354,49 @@ fn a_tool_call_becomes_a_row_of_its_own_with_every_line_it_printed() {
         use_cases::tool_entry(&store, id.as_str(), thread.as_str(), "nobody").unwrap(),
         None
     );
+}
+
+#[test]
+fn a_settled_turn_carries_its_elapsed_time_on_the_answer_entry() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/timed").unwrap();
+    let id = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let clock = TickingClock::new();
+    let engine = FakeEngine::new(FakeScript {
+        plain: true,
+        ..FakeScript::default()
+    });
+    let turn = use_cases::take_turn(
+        &store,
+        &engine,
+        &clock,
+        id.as_str(),
+        thread.as_str(),
+        "time this turn",
+    )
+    .unwrap();
+    let elapsed = turn
+        .answer
+        .at()
+        .millis()
+        .saturating_sub(turn.message.at().millis());
+    assert!(elapsed > 0, "the ticking clock moved between start and answer");
+    assert_eq!(turn.answer.duration_ms(), Some(elapsed));
+
+    let stored = store.thread(&bot_of(&project), &thread).unwrap();
+    let answer = stored
+        .entries()
+        .iter()
+        .find(|entry| entry.id() == turn.answer.id())
+        .expect("the answer is in the thread");
+    assert_eq!(answer.duration_ms(), Some(elapsed));
+    let message = stored
+        .entries()
+        .iter()
+        .find(|entry| entry.id() == turn.message.id())
+        .expect("the person's message is in the thread");
+    assert_eq!(message.duration_ms(), None, "only the completing entry carries it");
 }
 
 /// An image endpoint that answers with what the test says, and can be told to
@@ -2794,6 +2862,7 @@ fn a_dispatch_that_fails_says_why_and_a_cancel_is_its_own_state() {
     .unwrap();
     assert_eq!(failed.state(), monkey_domain::DispatchState::Failed);
     assert_eq!(failed.reason(), Some("the agent exited with code 1"));
+    assert_eq!(failed.duration_ms(), Some(0), "a terminal dispatch carries its elapsed time");
     assert!(failed.result().is_none(), "nothing was inferred from prose");
 
     // Cancelled: the record the person reads says cancelled, and the driver
@@ -2813,7 +2882,7 @@ fn a_dispatch_that_fails_says_why_and_a_cancel_is_its_own_state() {
         let store = Arc::clone(&store);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            use_cases::cancel_dispatch(&*store, &id, "the person stopped it").unwrap();
+            use_cases::cancel_dispatch(&*store, &FixedClock, &id, "the person stopped it").unwrap();
         })
     };
     let ended = use_cases::drive_dispatch(
@@ -2827,6 +2896,8 @@ fn a_dispatch_that_fails_says_why_and_a_cancel_is_its_own_state() {
     cancelling.join().unwrap();
     assert_eq!(ended.state(), monkey_domain::DispatchState::Cancelled);
     assert_eq!(ended.reason(), Some("the person stopped it"));
+    assert_eq!(ended.duration_ms(), Some(0));
+    assert_eq!(store.dispatch(ended.id()).unwrap().duration_ms(), Some(0));
     assert_eq!(
         store.dispatch(ended.id()).unwrap().state(),
         monkey_domain::DispatchState::Cancelled,
@@ -4154,7 +4225,7 @@ fn failed_cancelled_and_start_failed_dispatches_report_to_parent_once() {
         Some(root_thread.as_str()),
     )
     .unwrap();
-    use_cases::cancel_dispatch(&store, created.dispatch.id().as_str(), "the person stopped it")
+    use_cases::cancel_dispatch(&store, &FixedClock, created.dispatch.id().as_str(), "the person stopped it")
         .unwrap();
     let parent = store.thread(&root, &root_thread).unwrap();
     let cancelled = parent

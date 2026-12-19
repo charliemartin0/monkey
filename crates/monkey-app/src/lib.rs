@@ -15,7 +15,7 @@ pub mod tail;
 pub mod use_cases;
 
 pub use avatar::{AVATAR_BRIEF, AvatarGeneration, avatar_prompt, generate_avatar};
-pub use live::{Activity, Live, LiveTool, LiveTurn, LiveView};
+pub use live::{Activity, Live, LiveThinking, LiveTool, LiveTurn, LiveView};
 pub use monkey_domain::{JevRecord, RouteBackend, RouteRecord};
 pub use data::{
     ABILITIES_JSON, AbilityRow, AbilityTable, EffectivePrice, PriceAlias, PriceOrigin,
