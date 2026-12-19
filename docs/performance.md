@@ -1,5 +1,8 @@
 # Performance budget
 
+Visual drift is gated separately by the golden-scene pixel check in
+[render-regression.md](render-regression.md).
+
 The window's budget has three numbers: a cold start under 2 s, a 1000-entry thread
 scrolling at 60 fps, and under 300 MB idle. This note is how to measure them
 against the real window, the real daemon socket and a real state root, with no

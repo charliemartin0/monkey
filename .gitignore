@@ -7,5 +7,6 @@ model.key
 !packaging/**/*.png
 !crates/monkey/assets/avatars/*.png
 !crates/monkey/assets/evidence/*.png
+!crates/monkey/tests/goldens/*.png
 !.github/
 .capy-managed.json
