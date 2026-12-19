@@ -102,14 +102,19 @@ The rule is layering, not preference:
   `onboarding.rs` handle configuration and endpoint clients; `quota.rs` holds the
   `SyntheticQuota` adapter. `landing.rs` implements
   `Landing` with `git` and `gh`. `pulls.rs` implements `PullReader` with `gh pr
-  view`. `github.rs` implements `GitHub` with `gh pr view/create/comment/edit` and
-  `gh api` (issue comments plus GraphQL review threads for resolved state): it
+  view`. `github.rs` implements `GitHub` with `gh pr view/list/create/comment/edit`
+  and `gh api` (issue comments plus GraphQL review threads for resolved state): it
   strips token env vars so the machine's own `gh` login is used, types `gh`
   missing/not logged in/not found/refused, redacts credentials, and never merges,
-  marks ready or approves. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
+  marks ready or approves. `pull_list.rs` builds the cross-project list for
+  `GET /pulls` (and MCP `pulls_list`): it discovers repositories from project
+  roots' GitHub `origin` remotes, reuses the checks rollup, reports a failed
+  repository as a readable:false row with a scrubbed error, and serves each
+  repository from a 30-second in-process TTL cache (immediate serve, no
+  background refresh). `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `mcp/mod.rs` and
-  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 43 typed tools
+  `mcp/tools.rs` implement `monkeyd mcp`, a stdio MCP server with 44 typed tools
   that sends one request per tool to the same socket the CLI uses; it opens no
   store and owns no state.
 - **`monkey`** — the Rune window. `client.rs` and `state.rs` poll the daemon and
@@ -395,7 +400,7 @@ the daemon is asked. Daemon failures return `isError: true` with
 `daemon_protocol_error`. A missing daemon is `daemon_not_running` naming the
 socket and the command to start it.
 
-The 43 tools are grouped by noun:
+The 44 tools are grouped by noun:
 
 - **projects (3):** `projects_list`, `projects_create`, `projects_get`.
 - **issues (8):** `issues_file`, `issues_update`, `issues_list`, `issues_get`,
@@ -409,10 +414,11 @@ The 43 tools are grouped by noun:
 - **dispatches (9):** `dispatches_file`, `dispatches_get`, `dispatches_list`,
   `dispatches_steer`, `dispatches_cancel`, `dispatches_land`, `dispatches_files`,
   `dispatches_diff`, `dispatches_evidence`.
-- **pull requests (6):** `pr_get`, `pr_checks`, `pr_comments`, `pr_create`,
-  `pr_comment`, `pr_edit`. They use the machine's `gh` login; the same six are
-  registered as `monkey.pr_*` omp host tools. No tool merges, marks ready or
-  approves.
+- **pull requests (7):** `pulls_list`, `pr_get`, `pr_checks`, `pr_comments`,
+  `pr_create`, `pr_comment`, `pr_edit`. They use the machine's `gh` login;
+  `pulls_list` is the cross-project open/closed list backed by `GET /pulls`, and
+  the six single-PR tools are also registered as `monkey.pr_*` omp host tools.
+  No tool merges, marks ready or approves.
 - **asks (3):** `asks_list`, `asks_answer`, `asks_decline`.
 - **routines (3):** `routines_list`, `routines_create`, `routines_get`.
 - **plans, read-only (2):** `plans_list`, `plans_get`.

@@ -1176,6 +1176,45 @@ fn plans_get(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
 
 // --- pull requests ----------------------------------------------------------
 
+fn pulls_list_schema() -> Value {
+    object(
+        json!({
+            "project": string("Project id to scope the list to one project."),
+            "state": choice(
+                "open (default) lists open pull requests; closed also includes recently closed or merged ones.",
+                &["open", "closed"],
+            ),
+        }),
+        &[],
+    )
+}
+
+fn pulls_list(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
+    args.check(&["project", "state"])?;
+    let mut query = Vec::new();
+    if let Some(project) = args.maybe("project")? {
+        let project = project.trim();
+        monkey_domain::Id::parse(project)
+            .map_err(|error| ToolFailure::Invalid(error.to_string()))?;
+        query.push(format!("project={project}"));
+    }
+    if let Some(state) = args.maybe("state")? {
+        let state = state.trim();
+        if !matches!(state, "open" | "closed") {
+            return Err(ToolFailure::Invalid(
+                "\"state\" must be \"open\" or \"closed\"".to_string(),
+            ));
+        }
+        query.push(format!("state={state}"));
+    }
+    let path = if query.is_empty() {
+        "/pulls".to_string()
+    } else {
+        format!("/pulls?{}", query.join("&"))
+    };
+    get(client, &path)
+}
+
 fn pull_ref_properties() -> Value {
     json!({
         "repo": string("Repository as owner/name, with \"number\"."),
@@ -1583,6 +1622,12 @@ pub static TOOLS: &[Tool] = &[
         description: "Read one plan with its versions, gate and annotations (read-only).",
         schema: plans_get_schema,
         call: plans_get,
+    },
+    Tool {
+        name: "pulls_list",
+        description: "List open pull requests across every project's GitHub repositories (or one project with \"project\"), with state and draft, author, base/head, additions/deletions, timestamps and the checks verdict rollup. \"state\": \"closed\" also includes up to 25 recently closed or merged pull requests per repository. Cached in memory for 30 seconds; a repository that cannot be read is reported with readable:false and a scrubbed error. Read-only; never merges, marks ready or approves.",
+        schema: pulls_list_schema,
+        call: pulls_list,
     },
     Tool {
         name: "pr_get",

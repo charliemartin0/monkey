@@ -10,7 +10,8 @@ use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
 use monkey_app::{
-    CheckItem, GitHub, GitHubError, PullChecks, PullCommentItem, PullComments, PullOverview,
+    CheckItem, GitHub, GitHubError, PULL_LIST_CLOSED_LIMIT, PULL_LIST_OPEN_LIMIT, PullChecks,
+    PullCommentItem, PullComments, PullListItem, PullOverview,
 };
 use monkey_domain::pull_url;
 use serde_json::Value;
@@ -19,6 +20,7 @@ use crate::landing::redact;
 
 const PULL_FIELDS: &str = "title,state,isDraft,url,baseRefName,headRefName,mergeable,reviewDecision,latestReviews,additions,deletions,body";
 const CHECKS_FIELDS: &str = "statusCheckRollup";
+const LIST_FIELDS: &str = "number,title,state,isDraft,url,author,baseRefName,headRefName,additions,deletions,createdAt,updatedAt,statusCheckRollup";
 const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved comments(first:100){nodes{id author{login} body path line originalLine createdAt}}}}}}}";
 
 pub struct GhCli;
@@ -167,6 +169,12 @@ fn approvals(value: &Value) -> usize {
 
 fn parse_checks(text: &str, repo: &str, number: u64) -> Option<PullChecks> {
     let value: Value = serde_json::from_str(text).ok()?;
+    Some(rollup_checks(&value, repo, number))
+}
+
+/// The one check-rollup computation: the checks route and the pull list both
+/// use it on a `statusCheckRollup` array.
+fn rollup_checks(value: &Value, repo: &str, number: u64) -> PullChecks {
     let raw = value
         .get("statusCheckRollup")
         .and_then(Value::as_array)
@@ -195,14 +203,113 @@ fn parse_checks(text: &str, repo: &str, number: u64) -> Option<PullChecks> {
     } else {
         "none"
     };
-    Some(PullChecks {
+    PullChecks {
         repo: repo.to_string(),
         number,
         verdict: verdict.to_string(),
         total,
         failing,
         pending,
-    })
+    }
+}
+
+fn list_args(repo: &str, state: &str, limit: usize) -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "list".to_string(),
+        "--repo".to_string(),
+        repo.to_string(),
+        "--state".to_string(),
+        state.to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+        "--json".to_string(),
+        LIST_FIELDS.to_string(),
+    ]
+}
+
+fn parse_list(text: &str, repo: &str) -> Option<Vec<PullListItem>> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(number) = entry.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let checks = rollup_checks(entry, repo, number);
+        let url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{number}"));
+        out.push(PullListItem {
+            repo: repo.to_string(),
+            number,
+            title: entry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            state: entry
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            draft: entry
+                .get("isDraft")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            url,
+            author: login(entry.get("author")),
+            base: entry
+                .get("baseRefName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            head: entry
+                .get("headRefName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            additions: entry.get("additions").and_then(Value::as_u64).unwrap_or(0),
+            deletions: entry.get("deletions").and_then(Value::as_u64).unwrap_or(0),
+            created_at: entry
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            updated_at: entry
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            verdict: checks.verdict,
+            total_checks: checks.total,
+        });
+    }
+    Some(out)
+}
+
+fn merge_closed(closed: Vec<PullListItem>, merged: Vec<PullListItem>) -> Vec<PullListItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<PullListItem> = closed
+        .into_iter()
+        .chain(merged)
+        .filter(|row| seen.insert(row.number))
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.number.cmp(&left.number))
+    });
+    rows.truncate(PULL_LIST_CLOSED_LIMIT);
+    rows
+}
+
+fn list_state(repo: &str, state: &str, limit: usize) -> Result<Vec<PullListItem>, GitHubError> {
+    let text = run(&list_args(repo, state, limit))?;
+    parse_list(&text, repo)
+        .ok_or_else(|| GitHubError::Refused("gh did not return pull requests".to_string()))
 }
 
 fn parse_check(entry: &Value) -> Option<CheckItem> {
@@ -417,6 +524,21 @@ impl GitHub for GhCli {
         })
     }
 
+    fn list_pulls(
+        &self,
+        repo: &str,
+        include_closed: bool,
+    ) -> Result<Vec<PullListItem>, GitHubError> {
+        let mut open = list_state(repo, "open", PULL_LIST_OPEN_LIMIT)?;
+        open.truncate(PULL_LIST_OPEN_LIMIT);
+        if include_closed {
+            let closed = list_state(repo, "closed", PULL_LIST_CLOSED_LIMIT)?;
+            let merged = list_state(repo, "merged", PULL_LIST_CLOSED_LIMIT)?;
+            open.extend(merge_closed(closed, merged));
+        }
+        Ok(open)
+    }
+
     fn open_draft(
         &self,
         repo: &str,
@@ -612,6 +734,157 @@ mod tests {
         assert_eq!(issue_comment.resolved, None);
         assert_eq!(comments.comments[3].line, Some(7));
         assert_eq!(comments.comments[3].resolved, Some(true));
+    }
+
+    #[test]
+    fn a_pull_list_parses_drafts_merges_and_verdicts() {
+        let text = r#"[
+            {
+                "number": 21,
+                "title": "Add global pulls wire",
+                "state": "OPEN",
+                "isDraft": false,
+                "url": "https://github.com/acme/demo/pull/21",
+                "author": {"login": "ada"},
+                "baseRefName": "main",
+                "headRefName": "feat/pulls-wire",
+                "additions": 120,
+                "deletions": 14,
+                "createdAt": "2026-12-18T10:00:00Z",
+                "updatedAt": "2026-12-19T00:30:00Z",
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                ]
+            },
+            {
+                "number": 20,
+                "title": "Draft list",
+                "state": "OPEN",
+                "isDraft": true,
+                "author": {"login": "grace"},
+                "baseRefName": "main",
+                "headRefName": "feat/draft",
+                "additions": 2,
+                "deletions": 1,
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": ""}
+                ]
+            },
+            {
+                "number": 19,
+                "title": "Merged work",
+                "state": "MERGED",
+                "isDraft": false,
+                "author": {"login": "linus"},
+                "baseRefName": "main",
+                "headRefName": "feat/merged",
+                "statusCheckRollup": [
+                    {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"}
+                ]
+            },
+            {
+                "number": 18,
+                "title": "No checks",
+                "state": "CLOSED",
+                "isDraft": false,
+                "author": null
+            }
+        ]"#;
+        let rows = parse_list(text, "acme/demo").unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].repo, "acme/demo");
+        assert_eq!(rows[0].number, 21);
+        assert_eq!(rows[0].title, "Add global pulls wire");
+        assert_eq!(rows[0].state, "open");
+        assert!(!rows[0].draft);
+        assert_eq!(rows[0].author, "ada");
+        assert_eq!(rows[0].base, "main");
+        assert_eq!(rows[0].head, "feat/pulls-wire");
+        assert_eq!(rows[0].additions, 120);
+        assert_eq!(rows[0].deletions, 14);
+        assert_eq!(rows[0].created_at.as_deref(), Some("2026-12-18T10:00:00Z"));
+        assert_eq!(rows[0].updated_at.as_deref(), Some("2026-12-19T00:30:00Z"));
+        assert_eq!(rows[0].verdict, "passing");
+        assert_eq!(rows[0].total_checks, 2);
+
+        assert!(rows[1].draft);
+        assert_eq!(rows[1].state, "open");
+        assert_eq!(rows[1].verdict, "pending");
+        assert_eq!(
+            rows[1].url, "https://github.com/acme/demo/pull/20",
+            "a missing url falls back to the canonical pull url"
+        );
+
+        assert_eq!(rows[2].state, "merged");
+        assert_eq!(rows[2].verdict, "failing");
+        assert_eq!(rows[3].state, "closed");
+        assert_eq!(rows[3].author, "unknown");
+        assert_eq!(rows[3].verdict, "none");
+        assert_eq!(rows[3].total_checks, 0);
+    }
+
+    #[test]
+    fn closed_and_merged_lists_merge_newest_first_and_cap() {
+        let row = |number: u64, updated: &str| PullListItem {
+            repo: "acme/demo".to_string(),
+            number,
+            title: format!("PR {number}"),
+            state: "closed".to_string(),
+            draft: false,
+            url: format!("https://github.com/acme/demo/pull/{number}"),
+            author: "ada".to_string(),
+            base: "main".to_string(),
+            head: format!("feat/{number}"),
+            additions: 0,
+            deletions: 0,
+            created_at: None,
+            updated_at: Some(updated.to_string()),
+            verdict: "none".to_string(),
+            total_checks: 0,
+        };
+        let closed: Vec<_> = (0..30)
+            .map(|index| row(100 + index, &format!("2026-12-10T01:{:02}:00Z", index)))
+            .collect();
+        let merged = vec![
+            row(50, "2026-12-19T00:50:00Z"),
+            row(129, "2026-12-10T01:29:00Z"),
+        ];
+        let rows = merge_closed(closed, merged);
+        assert_eq!(rows.len(), PULL_LIST_CLOSED_LIMIT);
+        assert_eq!(rows[0].number, 50, "the newest row is kept first");
+        assert_eq!(rows[1].number, 129);
+        assert!(rows.iter().any(|row| row.number == 50));
+        assert!(!rows.iter().any(|row| row.number == 100), "oldest dropped");
+        assert!(
+            rows.iter().filter(|row| row.number == 129).count() == 1,
+            "a row present in both lists appears once"
+        );
+    }
+
+    #[test]
+    fn list_args_carry_no_token_and_no_forbidden_flags() {
+        let args = list_args("acme/demo", "open", PULL_LIST_OPEN_LIMIT);
+        assert_eq!(
+            args,
+            vec![
+                "pr",
+                "list",
+                "--repo",
+                "acme/demo",
+                "--state",
+                "open",
+                "--limit",
+                "100",
+                "--json",
+                LIST_FIELDS,
+            ]
+        );
+        let joined = args.join(" ").to_ascii_lowercase();
+        assert!(!joined.contains("token"));
+        assert!(!joined.contains("merge"));
+        assert!(!joined.contains("ready"));
+        assert!(!joined.contains("approve"));
     }
 
     #[test]
