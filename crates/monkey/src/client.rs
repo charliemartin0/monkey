@@ -1076,6 +1076,7 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                 started_at: view["started_at"].as_str().and_then(crate::state::parse_epoch_ms),
                 text: view["text"].as_str().unwrap_or_default().to_string(),
                 thinking: view["thinking"].as_str().unwrap_or_default().to_string(),
+                thinking_blocks: thinking_blocks_of(&view["thinking_blocks"]),
                 tools: tools_of(&view["tools"]),
                 context_percent: view["context_percent"].as_u64().map(|p| p as u8),
                 queued: view["queued"].as_u64().unwrap_or(0) as usize,
@@ -1160,6 +1161,7 @@ fn work_view(value: &Value) -> crate::state::WorkLive {
         entry: value["message_id"].as_str().unwrap_or_default().to_string(),
         text: value["text"].as_str().unwrap_or_default().to_string(),
         thinking: value["thinking"].as_str().unwrap_or_default().to_string(),
+        thinking_blocks: thinking_blocks_of(&value["thinking_blocks"]),
         tools: tools_of(&value["tools"]),
         streaming: value["streaming"].as_bool().unwrap_or(false),
         settled: value["settled"].as_bool().unwrap_or(false),
@@ -1189,6 +1191,39 @@ fn tools_of(value: &Value) -> Vec<crate::state::LiveToolView> {
                     lines: tool["lines"].as_u64().unwrap_or(0) as usize,
                     done: tool["done"].as_bool().unwrap_or(false),
                     duration_ms: tool["duration_ms"].as_u64(),
+                    exit_code: tool["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok()),
+                    status: tool_status(&tool["status"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The engine's completion state for one tool call: `ok` or `failed`, else absent. Any other
+/// value is left out rather than guessed at.
+fn tool_status(value: &Value) -> Option<String> {
+    match value.as_str() {
+        Some("ok") => Some("ok".to_string()),
+        Some("failed") => Some("failed".to_string()),
+        _ => None,
+    }
+}
+
+/// The live payload's `thinking_blocks[]`, in stream order. A missing or malformed entry reads
+/// as an empty list; each block keeps only the fields the wire actually carried.
+fn thinking_blocks_of(value: &Value) -> Vec<crate::state::ThinkingBlockView> {
+    value
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .map(|block| crate::state::ThinkingBlockView {
+                    id: block["id"].as_str().unwrap_or_default().to_string(),
+                    text: block["text"].as_str().unwrap_or_default().to_string(),
+                    started_at: block["started_at"]
+                        .as_str()
+                        .and_then(crate::state::parse_epoch_ms),
+                    duration_ms: block["duration_ms"].as_u64(),
                 })
                 .collect()
         })
@@ -1325,6 +1360,7 @@ fn issue_dispatch_chip(value: &Value) -> crate::state::IssueDispatchChip {
         summary: optional_text(&value["summary"]),
         pull,
         at: value["at"].as_str().map(clock_of).unwrap_or_default(),
+        duration_ms: value["duration_ms"].as_u64(),
     }
 }
 
@@ -1381,6 +1417,7 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
                             .as_str()
                             .filter(|id| !id.is_empty())
                             .map(str::to_string),
+                        duration_ms: entry["duration_ms"].as_u64(),
                     }
                 })
                 .collect()
@@ -1440,6 +1477,7 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
                 .unwrap_or_default(),
         }),
         route: crate::route::WorkRoute::from_json(&value["route"]),
+        duration_ms: value["duration_ms"].as_u64(),
     }
 }
 
@@ -1702,8 +1740,9 @@ fn part_view(part: &Value) -> crate::state::PartView {
             command: part["command"].as_str().unwrap_or_default().to_string(),
             output: strings(&part["output"]),
             done: part["done"].as_bool().unwrap_or(false),
-            exit_code: part["exit_code"].as_i64().map(|code| code as i32),
+            exit_code: part["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok()),
             duration_ms: part["duration_ms"].as_u64(),
+            status: tool_status(&part["status"]),
         },
         "crew" => crate::state::PartView::Crew {
             name: part["name"].as_str().unwrap_or_default().to_string(),
@@ -2165,6 +2204,92 @@ mod avatar_tests {
         assert!(settled.progress.is_none(), "a settled record holds no progress");
         let absent = live_reply(&json!({"threads":[{"id":"t1","live":{}}]}));
         assert!(absent.threads[0].works.is_empty(), "a daemon without works reads as none");
+    }
+
+    /// MONK-104's trace duration fields, read from the published shapes with null honesty:
+    /// live thinking blocks and tool metrics, entry and tool-part durations, dispatch and
+    /// chip durations, and the per-engine nulls (Claude/Grok status-only, Codex exit too,
+    /// omp all). Absent fields stay absent.
+    #[test]
+    fn trace_duration_wire_fields_are_read_with_per_engine_nulls() {
+        let live = live_reply(&json!({"threads":[{
+            "id":"t1",
+            "live":{
+                "thinking":"weighing the retry path",
+                "thinking_blocks":[
+                    {"id":"msg-3","text":"weighing the retry path","started_at":"2026-12-14T09:59:59.600Z","duration_ms":860},
+                    {"id":"msg-3","text":"second block","started_at":null,"duration_ms":null}
+                ],
+                "tools":[
+                    {"call":"toolu_1","call_id":"toolu_1","name":"bash","summary":"false","tail":"boom","lines":1,"done":true,"at":"2026-12-14T10:00:00.000Z","duration_ms":700,"exit_code":3,"status":"failed"},
+                    {"call":"toolu_2","name":"read","summary":"retry.rs","tail":"","lines":0,"done":true,"duration_ms":null,"exit_code":null,"status":"ok"},
+                    {"call":"toolu_3","name":"bash","summary":"true","tail":"","lines":0,"done":false,"duration_ms":null,"exit_code":null,"status":null}
+                ]
+            },
+            "works":[{
+                "work":null,"message_id":"m1","thinking":"weighing the retry path",
+                "thinking_blocks":[{"id":"msg-3","text":"weighing the retry path","started_at":null,"duration_ms":null}],
+                "streaming":true,"settled":false,
+                "tools":[{"call_id":"c1","name":"bash","summary":"false","tail":"boom","lines":1,"done":true,"duration_ms":700,"exit_code":3,"status":"failed"}]
+            }]
+        }]}));
+        let thread = &live.threads[0];
+        assert_eq!(thread.thinking_blocks.len(), 2);
+        assert_eq!(thread.thinking_blocks[0].id, "msg-3");
+        assert_eq!(thread.thinking_blocks[0].duration_ms, Some(860));
+        assert!(thread.thinking_blocks[0].started_at.is_some());
+        assert_eq!(thread.thinking_blocks[1].started_at, None);
+        assert_eq!(thread.thinking_blocks[1].duration_ms, None, "no measured duration stays null");
+        assert_eq!(thread.tools[0].duration_ms, Some(700));
+        assert_eq!(thread.tools[0].exit_code, Some(3));
+        assert_eq!(thread.tools[0].status.as_deref(), Some("failed"));
+        assert_eq!(thread.tools[1].duration_ms, None);
+        assert_eq!(thread.tools[1].exit_code, None);
+        assert_eq!(thread.tools[1].status.as_deref(), Some("ok"));
+        assert_eq!(thread.tools[2].status, None, "still running: no status yet");
+        assert_eq!(thread.works[0].thinking_blocks[0].duration_ms, None);
+        assert_eq!(thread.works[0].tools[0].exit_code, Some(3));
+        assert_eq!(thread.works[0].tools[0].status.as_deref(), Some("failed"));
+
+        let parsed = thread_view(&json!({"id":"t1","entries":[
+            {"id":"e1","role":"captain","duration_ms":134000,"parts":[
+                {"kind":"tool","call":"c1","name":"bash","command":"seq 1 40","output":["1"],"done":true,"duration_ms":700,"exit_code":3,"status":"failed"},
+                {"kind":"tool","call":"c2","name":"read","command":"retry.rs","output":[],"done":true,"duration_ms":null,"exit_code":null,"status":"ok"}
+            ]},
+            {"id":"e2","role":"captain","duration_ms":null,"parts":[{"kind":"text","text":"plain"}]},
+            {"id":"e3","role":"system","parts":[{"kind":"text","text":"legacy row"}]}
+        ]}));
+        assert_eq!(parsed.entries[0].duration_ms, Some(134_000));
+        assert_eq!(parsed.entries[1].duration_ms, None);
+        assert_eq!(parsed.entries[2].duration_ms, None, "legacy row without the field reads as none");
+        match &parsed.entries[0].parts[0] {
+            crate::state::PartView::Tool { duration_ms, exit_code, status, .. } => {
+                assert_eq!(*duration_ms, Some(700));
+                assert_eq!(*exit_code, Some(3));
+                assert_eq!(status.as_deref(), Some("failed"));
+            }
+            other => panic!("expected a tool part, got {other:?}"),
+        }
+        match &parsed.entries[0].parts[1] {
+            crate::state::PartView::Tool { duration_ms, exit_code, status, .. } => {
+                assert_eq!(*duration_ms, None);
+                assert_eq!(*exit_code, None);
+                assert_eq!(status.as_deref(), Some("ok"));
+            }
+            other => panic!("expected a tool part, got {other:?}"),
+        }
+
+        let settled = conversation_dispatch(&json!({"id":"d1","state":"settled","duration_ms":8400}));
+        assert_eq!(settled.duration_ms, Some(8400));
+        let running = conversation_dispatch(&json!({"id":"d2","state":"running","duration_ms":null}));
+        assert_eq!(running.duration_ms, None);
+        let legacy = conversation_dispatch(&json!({"id":"d3","state":"failed"}));
+        assert_eq!(legacy.duration_ms, None, "legacy and reconciled records carry no duration");
+
+        let chip = issue_dispatch_chip(&json!({"id":"d1","bot":"b1","state":"settled","duration_ms":123000}));
+        assert_eq!(chip.duration_ms, Some(123_000));
+        let chip_old = issue_dispatch_chip(&json!({"id":"d1","bot":"b1","state":"settled","duration_ms":null}));
+        assert_eq!(chip_old.duration_ms, None);
     }
 
     #[test]

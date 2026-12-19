@@ -61,6 +61,7 @@ fn entry(id: &str, role: &str, text: &str) -> EntryView {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }
 }
 

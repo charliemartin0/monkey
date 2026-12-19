@@ -90,9 +90,11 @@ fn fake_snapshot() -> Snapshot {
                         output: vec![r#"{"id":"d1","state":"running"}"#.into()],
                         done: true,
                         exit_code: None, duration_ms: None,
+                        status: None,
                     }],
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 }],
                 live: LiveView {
                     dispatches: BTreeMap::from([("d1".into(), fixture_dispatch())]),

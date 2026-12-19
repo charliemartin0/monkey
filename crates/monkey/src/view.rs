@@ -4100,6 +4100,12 @@ fn issue_dispatch_chip_row(s: &State, key: &str, chip: &IssueDispatchChip) -> El
         main = main.child(text(state.to_string()).key(format!("{key}-state"))
             .font(theme::SMALL).color(if danger { theme::danger() } else { theme::muted() }).shrink());
     }
+    if matches!(chip.state.as_str(), "settled" | "failed" | "cancelled")
+        && let Some(ms) = chip.duration_ms
+    {
+        main = main.child(text(crate::state::duration_label(ms)).key(format!("{key}-duration"))
+            .font(theme::SMALL).color(theme::muted()).shrink());
+    }
     if let Some(summary) = chip.summary.as_deref().map(str::trim).filter(|summary| !summary.is_empty()) {
         main = main.child(text(summary.to_string()).key(format!("{key}-summary"))
             .font(theme::SMALL).color(theme::text()).grow(1.0).min_w(0.0).truncate());
@@ -4741,9 +4747,13 @@ fn transcript_row_el(s: &State, rows: &[TranscriptRowSpec], index: usize) -> El 
                 result: result.clone(),
                 ..Default::default()
             };
+            dispatch.duration_ms = entry.duration_ms;
             if let Some(record) = s.snapshot.home.changed_dispatches.iter().find(|known| &known.id == work) {
                 dispatch.at = record.at.clone();
                 dispatch.cost = record.cost.clone();
+                if dispatch.duration_ms.is_none() {
+                    dispatch.duration_ms = record.duration_ms;
+                }
             }
             dispatch_block(s, &format!("journal-work-{work}"), &dispatch)
         }
@@ -5048,12 +5058,30 @@ fn entry_block(
         };
         block = block.child(if upper > 0.0 { drawn.mt(upper) } else { drawn });
     }
-    if let Some(route) = &entry.route
-        && !entry_streaming(shown, entry)
-    {
-        block = block.child(
-            crate::route::line(&format!("entry-{}-route", entry.id), route).mt(theme::ATTR_GAP),
-        );
+    if !entry_streaming(shown, entry) {
+        if let Some(ms) = entry.duration_ms {
+            let mut settled_line = col()
+                .key(format!("entry-{}-settled", entry.id))
+                .w_full()
+                .gap(2.0)
+                .mt(theme::ATTR_GAP)
+                .child(
+                    text(format!("Worked for {}", crate::state::duration_label(ms)))
+                        .key(format!("entry-{}-duration", entry.id))
+                        .font(theme::SMALL)
+                        .color(theme::muted()),
+                );
+            if let Some(route) = &entry.route {
+                settled_line = settled_line.child(
+                    crate::route::line(&format!("entry-{}-route", entry.id), route),
+                );
+            }
+            block = block.child(settled_line);
+        } else if let Some(route) = &entry.route {
+            block = block.child(
+                crate::route::line(&format!("entry-{}-route", entry.id), route).mt(theme::ATTR_GAP),
+            );
+        }
     }
     block
 }
@@ -5933,6 +5961,9 @@ fn dispatch_meta(dispatch: &crate::state::ConversationDispatch, key: &str) -> Op
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
+    if settled && let Some(ms) = dispatch.duration_ms {
+        values.push(crate::state::duration_label(ms));
+    }
     if settled && let Some(route) = &dispatch.route {
         values.push(route.line());
     }
@@ -5995,7 +6026,7 @@ fn disclosure_header(
     caption_key: &str,
     caption: String,
 ) -> El {
-    trace_row(header_key, toggle_key, open, label, caption_key, caption, None, true)
+    trace_row(header_key, toggle_key, open, label, caption_key, caption, None, false, true)
 }
 
 /// One trace row, about thirty points tall: a leading caret, a muted label that brightens on
@@ -6011,6 +6042,7 @@ fn trace_row(
     caption_key: &str,
     caption: String,
     meta: Option<(String, String)>,
+    failed: bool,
     interactive: bool,
 ) -> El {
     let press_toggle = toggle_key.to_string();
@@ -6057,7 +6089,7 @@ fn trace_row(
         text(caption)
             .key(caption_key.to_string())
             .font(theme::TRACE)
-            .color(theme::muted())
+            .color(if failed { theme::danger() } else { theme::muted() })
             .group_color(theme::text())
             .grow(1.0)
             .min_w(0.0)
@@ -6160,9 +6192,11 @@ fn tool_activity_stack(
     growth_stack(&format!("{key}-stack")).child(tool_activity_row(s, key, counts, detail))
 }
 
-/// What the model is thinking: collapsed by default to a quiet muted hint that carries only
-/// the word count. Expanding reveals muted lead prose whose new words fade in as they stream.
-fn thinking_row(s: &State, key: &str, thinking: &str) -> El {
+/// What the model is thinking: collapsed by default to a quiet muted hint. A finished block
+/// whose engine reported a measured duration reads `Thought for 19s`; without one (or while
+/// still streaming) the hint keeps the live word count. Expanding reveals muted lead prose
+/// whose new words fade in as they stream.
+fn thinking_row(s: &State, key: &str, thinking: &str, duration_ms: Option<u64>) -> El {
     let open = s.tool_expanded(key);
     let words = thinking.split_whitespace().count();
     let words_label = if words == 1 {
@@ -6170,11 +6204,14 @@ fn thinking_row(s: &State, key: &str, thinking: &str) -> El {
     } else {
         format!("{words} words")
     };
-    let caption = format!("Thinking · {words_label}");
+    let caption = match duration_ms {
+        Some(ms) => format!("Thought for {}", crate::state::duration_label(ms)),
+        None => format!("Thinking · {words_label}"),
+    };
     let label = if open {
         "Hide thinking".to_string()
     } else {
-        format!("Show thinking, {words_label}")
+        format!("Show thinking, {caption}")
     };
     let mut fold = fold_row(key).child(disclosure_header(
         &format!("{key}-header"),
@@ -6200,6 +6237,37 @@ fn thinking_row(s: &State, key: &str, thinking: &str) -> El {
     fold
 }
 
+/// The thinking rows for one live work item: one row per non-empty thinking block, each with
+/// its own measured duration when the engine reported one, else a single row over the joined
+/// thinking string in the live word-count wording.
+fn thinking_rows(
+    s: &State,
+    base: &str,
+    thinking: &str,
+    blocks: &[crate::state::ThinkingBlockView],
+) -> Vec<El> {
+    let mut rows = Vec::new();
+    let blocks: Vec<&crate::state::ThinkingBlockView> = blocks
+        .iter()
+        .filter(|block| !block.text.trim().is_empty())
+        .collect();
+    if blocks.is_empty() {
+        if !thinking.trim().is_empty() {
+            rows.push(thinking_row(s, base, thinking, None));
+        }
+        return rows;
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        let key = if index == 0 {
+            base.to_string()
+        } else {
+            format!("{base}-{index}")
+        };
+        rows.push(thinking_row(s, &key, &block.text, block.duration_ms));
+    }
+    rows
+}
+
 /// One stored tool run's detail: each real call as its own trace row, opening to the catalog
 /// terminal block with the command, its stdout, and the exit code and duration when the wire
 /// carries them. The original part keys stay.
@@ -6207,7 +6275,7 @@ fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El 
     let mut detail = col().key(rows_key.to_string()).w_full().gap(2.0);
     for entry in entries {
         for (index, part) in entry.parts.iter().enumerate() {
-            if let PartView::Tool { name, command, output, exit_code, duration_ms, .. } = part {
+            if let PartView::Tool { name, command, output, exit_code, duration_ms, status, .. } = part {
                 if dispatch_id(part).is_some() {
                     continue;
                 }
@@ -6216,7 +6284,8 @@ fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El 
                 let open = s.tool_expanded(&open_key);
                 let row_label = tool_row_label(name, command);
                 let accessible = format!("Tool call: {row_label}");
-                let meta = duration_ms.map(|ms| (format!("{key}-duration"), crate::state::tool_duration_label(ms)));
+                let meta = duration_ms.map(|ms| (format!("{key}-duration"), crate::state::duration_label(ms)));
+                let failed = status.as_deref() == Some("failed");
                 let mut fold = fold_row(&open_key).child(trace_row(
                     &format!("{key}-header"),
                     &open_key,
@@ -6225,6 +6294,7 @@ fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El 
                     &format!("{key}-command"),
                     row_label,
                     meta,
+                    failed,
                     true,
                 ));
                 if open {
@@ -6243,6 +6313,7 @@ fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El 
                                 true,
                                 *exit_code,
                                 *duration_ms,
+                                status.as_deref(),
                             )),
                     );
                 }
@@ -6312,9 +6383,7 @@ fn turn_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str) -> El
     let author = captain.map(|captain| captain.name.clone());
     let bot_id = captain.map(|captain| captain.id.clone());
     let mut rows: Vec<El> = Vec::new();
-    if !row.thinking.trim().is_empty() {
-        rows.push(thinking_row(s, &format!("{base}-thinking"), &row.thinking));
-    }
+    rows.extend(thinking_rows(s, &format!("{base}-thinking"), &row.thinking, &row.thinking_blocks));
     if !row.text.trim().is_empty() {
         // The words sit where the stored entry's first part sits, under the same key. Only
         // the paced prefix is in the element; growing it a character at a time extends the
@@ -6413,9 +6482,7 @@ fn dispatch_work_block(s: &State, row: &crate::state::LiveWorkRow, base: &str, i
         head = head.child(link);
     }
     let mut rows: Vec<El> = Vec::new();
-    if !row.thinking.trim().is_empty() {
-        rows.push(thinking_row(s, &format!("{base}-thinking"), &row.thinking));
-    }
+    rows.extend(thinking_rows(s, &format!("{base}-thinking"), &row.thinking, &row.thinking_blocks));
     let progress = row.dispatch.as_ref().and_then(|dispatch| dispatch.progress.as_ref());
     let streamed_text = progress.map_or(row.text.as_str(), |progress| progress.text.as_str());
     if !streamed_text.trim().is_empty() {
@@ -6545,8 +6612,9 @@ fn live_tool_el(
     let open = interactive && s.tool_expanded(&open_key);
     let meta = tool
         .duration_ms
-        .map(|ms| (format!("{key}-duration"), crate::state::tool_duration_label(ms)));
+        .map(|ms| (format!("{key}-duration"), crate::state::duration_label(ms)));
     let accessible = format!("Tool call: {line}");
+    let failed = tool.status.as_deref() == Some("failed");
     let mut fold = fold_row(&open_key).child(trace_row(
         &format!("{key}-header"),
         &open_key,
@@ -6555,6 +6623,7 @@ fn live_tool_el(
         &format!("{key}-command"),
         line,
         meta,
+        failed,
         interactive,
     ));
     if open {
@@ -6580,7 +6649,9 @@ fn live_tool_el(
                     output,
                     total,
                     open_full,
+                    tool.exit_code,
                     tool.duration_ms,
+                    tool.status.as_deref(),
                 )),
         );
     }

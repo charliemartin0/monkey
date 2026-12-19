@@ -137,8 +137,13 @@ pub fn elapsed_label(ms: u64) -> String {
     }
 }
 
-/// A tool's duration as the terminal footer writes it: `0.7s`, `1s`, `6s`, `1m 8s`.
-pub fn tool_duration_label(ms: u64) -> String {
+/// A measured duration as the window writes it: `0.7s`, `1.2s`, `19s`, `1m 3s`, `2m 14s`.
+/// Used for the terminal footer, tool rows, thought rows, the settled turn line and the
+/// dispatch metadata; a running timer keeps the whole-second `elapsed_label`.
+pub fn duration_label(ms: u64) -> String {
+    if ms == 0 {
+        return "0s".to_string();
+    }
     if ms < 1000 {
         return format!("{:.1}s", ms as f64 / 1000.0);
     }
@@ -381,6 +386,8 @@ pub struct IssueDispatchChip {
     pub summary: Option<String>,
     pub pull: Option<ConversationPull>,
     pub at: String,
+    /// The terminal dispatch's elapsed time when the payload carries it.
+    pub duration_ms: Option<u64>,
 }
 
 /// One linked thread chip on an issue payload (`threads[]`).
@@ -578,9 +585,9 @@ pub enum PartView {
     Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },
     /// One tool call: the command on one line, and what it printed, kept whole. While the call
-    /// is in flight `done` is false and `output` is what has arrived so far. Exit code and
-    /// duration are read when the wire carries them; today's daemon does not, so they stay
-    /// absent and the terminal footer is not drawn.
+    /// is in flight `done` is false and `output` is what has arrived so far. Exit code,
+    /// duration and completion status are read when the wire carries them; absent fields
+    /// stay absent and the terminal footer is drawn only for a real exit code or duration.
     Tool {
         call: String,
         name: String,
@@ -589,6 +596,7 @@ pub enum PartView {
         done: bool,
         exit_code: Option<i32>,
         duration_ms: Option<u64>,
+        status: Option<String>,
     },
     /// One crew member on the roster, one line: its name and where its life stands.
     Crew { name: String, line: String },
@@ -602,7 +610,7 @@ pub enum PartView {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct EntryView {
     pub id: String,
     pub role: String,
@@ -611,6 +619,9 @@ pub struct EntryView {
     pub route: Option<crate::route::WorkRoute>,
     /// The entry in this thread this one replies to, when it replies.
     pub reply_to: Option<String>,
+    /// The settled turn's elapsed time when the wire carries it: set only on the entry that
+    /// completes a turn or terminal dispatch work, null on ordinary and legacy rows.
+    pub duration_ms: Option<u64>,
 }
 
 /// One file waiting in the composer, before the daemon stores its own copy.
@@ -737,6 +748,8 @@ pub struct LiveView {
     /// daemon has nothing in flight or nothing yet said.
     pub text: String,
     pub thinking: String,
+    /// The thinking blocks in stream order, each with its measured duration when reported.
+    pub thinking_blocks: Vec<ThinkingBlockView>,
     /// The tool calls in flight, in the order they opened.
     pub tools: Vec<LiveToolView>,
     /// The daemon's own words for the turn: it is writing, and it has come to rest.
@@ -765,6 +778,8 @@ pub struct WorkLive {
     pub text: String,
     /// What the model is thinking, bounded by the daemon and cleared when it settles.
     pub thinking: String,
+    /// The thinking blocks in stream order, each with its measured duration when reported.
+    pub thinking_blocks: Vec<ThinkingBlockView>,
     pub tools: Vec<LiveToolView>,
     pub streaming: bool,
     pub settled: bool,
@@ -807,6 +822,9 @@ pub struct ConversationDispatch {
     pub progress: Option<DispatchProgress>,
     /// The route decision the daemon recorded for this dispatch, when routing ran.
     pub route: Option<crate::route::WorkRoute>,
+    /// The terminal dispatch's elapsed time when the wire carries it, null while queued or
+    /// running and on legacy or reconciled records.
+    pub duration_ms: Option<u64>,
 }
 
 /// A running dispatch's progress, as a dispatch record carries it: the child's text and
@@ -1440,8 +1458,22 @@ pub struct LiveToolView {
     pub tail: Vec<String>,
     pub lines: usize,
     pub done: bool,
-    /// The call's duration when the wire carries one; today's live tool row does not, so
-    /// the right-aligned duration and terminal footer stay absent.
+    /// The call's measured duration when the engine reported one; absent otherwise.
+    pub duration_ms: Option<u64>,
+    /// The call's exit code when the engine reported one; absent otherwise.
+    pub exit_code: Option<i32>,
+    /// The engine's completion state (`ok` or `failed`) once finished; null while running
+    /// and on engines that do not report one.
+    pub status: Option<String>,
+}
+
+/// One thinking block as the live wire carries it: the block's text, when its first delta
+/// arrived, and the engine's own measured duration when it reported one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThinkingBlockView {
+    pub id: String,
+    pub text: String,
+    pub started_at: Option<u64>,
     pub duration_ms: Option<u64>,
 }
 
@@ -1479,6 +1511,7 @@ pub struct ThreadLive {
     pub started_at: Option<u64>,
     pub text: String,
     pub thinking: String,
+    pub thinking_blocks: Vec<ThinkingBlockView>,
     pub tools: Vec<LiveToolView>,
     pub context_percent: Option<u8>,
     pub queued: usize,
@@ -1958,6 +1991,7 @@ pub struct HomeWork {
     pub entry: String,
     pub work: Option<String>,
     pub thinking: String,
+    pub thinking_blocks: Vec<ThinkingBlockView>,
     pub text: String,
     pub tools: Vec<LiveToolView>,
     pub streaming: bool,
@@ -1983,6 +2017,7 @@ impl HomeWork {
             entry: self.entry.clone(),
             work: self.work.clone(),
             thinking: self.thinking.clone(),
+            thinking_blocks: self.thinking_blocks.clone(),
             text: self.text.clone(),
             tools: self.tools.clone(),
             running: self.running(),
@@ -2788,6 +2823,7 @@ impl Snapshot {
                 thread.live.started_at = reading.started_at;
                 thread.live.text = reading.text.clone();
                 thread.live.thinking = reading.thinking.clone();
+                thread.live.thinking_blocks = reading.thinking_blocks.clone();
                 thread.live.tools = reading.tools.clone();
                 thread.live.context_percent = reading.context_percent;
                 thread.live.queued = reading.queued;
@@ -2886,6 +2922,7 @@ impl Snapshot {
                     entry: work.entry.clone(),
                     work: work.work.clone(),
                     thinking: work.thinking.clone(),
+                    thinking_blocks: work.thinking_blocks.clone(),
                     text: work.text.clone(),
                     tools: work.tools.clone(),
                     streaming: work.streaming,
@@ -2908,6 +2945,7 @@ impl Snapshot {
                 project,
                 entry: reading.entry.clone(),
                 thinking: reading.thinking.clone(),
+                thinking_blocks: reading.thinking_blocks.clone(),
                 text: reading.text.clone(),
                 tools: reading.tools.clone(),
                 streaming: reading.streaming,
@@ -4570,11 +4608,12 @@ fn advance_pace(pace: &mut StreamPace, target: &str, now: f64) -> bool {
 /// One live row as the column draws it: the conversation turn, or one dispatch. A dispatch
 /// carries its record so the row can name the bot and project it belongs to and say what
 /// state it is in; the window derives none of that.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LiveWorkRow {
     pub entry: String,
     pub work: Option<String>,
     pub thinking: String,
+    pub thinking_blocks: Vec<ThinkingBlockView>,
     pub text: String,
     pub tools: Vec<LiveToolView>,
     pub running: bool,
@@ -5454,6 +5493,9 @@ impl State {
             if landed.cost.is_empty() {
                 landed.cost.clone_from(&held.cost);
             }
+            if landed.duration_ms.is_none() {
+                landed.duration_ms = held.duration_ms;
+            }
             if landed.thread.is_none() {
                 landed.thread.clone_from(&held.thread);
             }
@@ -6044,6 +6086,7 @@ impl State {
                     parts: vec![PartView::Text(words.to_string())],
                     route: None,
                     reply_to: None,
+                    duration_ms: None,
                 });
                 self.snapshot.captains[captain_at].turn = TurnState::Working;
             }
@@ -6081,6 +6124,7 @@ impl State {
                         output: Vec::new(),
                         done: false,
                         exit_code: None, duration_ms: None,
+                        status: None,
                     });
             }
             Act::Out(lines) => {
@@ -8021,6 +8065,7 @@ impl State {
                 entry: work.entry.clone(),
                 work: work.work.clone(),
                 thinking: work.thinking.clone(),
+                thinking_blocks: work.thinking_blocks.clone(),
                 text: work.text.clone(),
                 tools: work.tools.clone(),
                 running: work.streaming && !work.settled,
@@ -8035,10 +8080,13 @@ impl State {
             return rows;
         }
         if let Some(row) = self.live_row() {
+            let thinking = if row.running { thread.live.thinking.clone() } else { String::new() };
+            let thinking_blocks = if row.running { thread.live.thinking_blocks.clone() } else { Vec::new() };
             rows.push(LiveWorkRow {
                 entry: row.entry,
                 work: None,
-                thinking: if row.running { thread.live.thinking.clone() } else { String::new() },
+                thinking,
+                thinking_blocks,
                 text: row.text,
                 tools: row.tools,
                 running: row.running,
@@ -8831,6 +8879,7 @@ impl State {
             parts,
             route: None,
             reply_to,
+            duration_ms: None,
         });
     }
 
@@ -8908,6 +8957,7 @@ impl State {
                 parts,
                 route: None,
                 reply_to,
+                duration_ms: None,
             });
         }
     }
@@ -10248,6 +10298,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_label_formats_milliseconds_seconds_and_minutes_compactly() {
+        assert_eq!(duration_label(0), "0s");
+        assert_eq!(duration_label(700), "0.7s");
+        assert_eq!(duration_label(999), "1.0s");
+        assert_eq!(duration_label(1_000), "1s");
+        assert_eq!(duration_label(1_200), "1.2s");
+        assert_eq!(duration_label(19_000), "19s");
+        assert_eq!(duration_label(59_900), "59.9s");
+        assert_eq!(duration_label(60_000), "1m");
+        assert_eq!(duration_label(63_000), "1m 3s");
+        assert_eq!(duration_label(134_000), "2m 14s");
+        assert_eq!(duration_label(3_600_000), "1h");
+        assert_eq!(duration_label(4_260_000), "1h 11m");
+    }
 
     #[test]
     fn the_palette_offers_the_navigation_and_the_two_prefilled_actions() {

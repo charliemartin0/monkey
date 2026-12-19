@@ -99,6 +99,7 @@ fn long_entries(count: usize) -> Vec<EntryView> {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             }
         })
         .collect()
@@ -175,6 +176,7 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
         }
     });
@@ -199,6 +201,7 @@ fn row_keys_stay_stable_at_the_top_and_bottom_edges_when_rows_arrive() {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     });
     settle(&mut runtime);
@@ -243,10 +246,12 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
                 output: vec![format!("output {index}")],
                 done: true,
                 exit_code: None, duration_ms: None,
+                status: None,
             }],
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         entries.push(EntryView {
             id: format!("note-{index}"),
@@ -255,6 +260,7 @@ fn keyboard_focus_reaches_controls_in_a_long_thread() {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     }
     let mut runtime = scene(entries, "focus-thread", (1080.0, 720.0));
@@ -313,6 +319,7 @@ fn stream_state(size: (f32, f32)) -> Runtime<State> {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     }];
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
     state.snapshot = demo::snapshot();
@@ -431,6 +438,7 @@ fn reply_text_reveals_character_by_character_without_reflow_and_settles_identica
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;
@@ -528,6 +536,7 @@ fn a_turn_has_no_duplicate_or_missing_entry_from_stream_to_settle() {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live.works.clear();
         thread.live.streaming = false;

@@ -81,6 +81,7 @@ impl Fake {
                 parts,
                 route: None,
                 reply_to: message.reply_to.clone(),
+                duration_ms: None,
             });
         }
         Ok(())
@@ -115,6 +116,7 @@ impl Fake {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     },
                     EntryView {
                         id: "e2".into(),
@@ -143,6 +145,7 @@ impl Fake {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     },
                     EntryView {
                         id: "e3".into(),
@@ -151,6 +154,7 @@ impl Fake {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     },
                 ],
                         }],
@@ -430,6 +434,7 @@ impl Backend for Fake {
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                     started_at: thread.live.started_at,
                     unread: None,
+                    thinking_blocks: Vec::new(),
                 });
             }
         }
@@ -801,10 +806,12 @@ fn dispatch_live_poll_updates_after_the_parent_turn_is_idle() {
                 call: "call".into(), name: "monkey.dispatch".into(), command: String::new(),
                 output: vec![r#"{"id":"d1","state":"queued"}"#.into()], done: true,
                 exit_code: None, duration_ms: None,
+                status: None,
             }],
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(), bot: "c2".into(), project: "p1".into(), state: "running".into(),
@@ -1144,6 +1151,7 @@ fn the_catch_up_cuts_where_a_sentence_does_never_inside_a_number() {
 
         route: None,
         reply_to: None,
+        duration_ms: None,
     };
 
     set_thread_entries(&mut state, vec![report("The p99 is 1.802 s. The cap is three.")]);
@@ -1684,6 +1692,8 @@ fn stream(fake: &Fake, text: &str) {
         lines: 1000,
         done: false,
         duration_ms: None,
+        exit_code: None,
+        status: None,
     }];
     thread.live.context_percent = Some(94);
     thread.live.queued = 3;
@@ -1869,6 +1879,7 @@ fn a_settle_holds_the_streamed_block_until_the_store_carries_it() {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
     }
     runtime.state.link.refresh();
@@ -2072,6 +2083,7 @@ fn the_live_block_carries_the_entry_the_store_will_write_it_under() {
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
     }
     runtime.state.link.refresh();
@@ -2174,10 +2186,12 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
                     output: (1..=40).map(|n| format!("stored {n}")).collect(),
                     done: true,
                     exit_code: None, duration_ms: None,
+                    status: None,
                 }],
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
     }
     {
@@ -2197,6 +2211,8 @@ fn a_live_tool_says_what_it_never_received_and_opens_on_ask() {
             lines: 40,
             done: true,
             duration_ms: None,
+            exit_code: None,
+            status: None,
         }];
     }
     runtime.state.link.refresh();
@@ -2729,10 +2745,12 @@ fn a_landing_refusal_stays_under_the_action_and_does_not_poll_the_column_away() 
                 output: vec![r#"{"id":"d1","state":"settled"}"#.into()],
                 done: true,
                 exit_code: None, duration_ms: None,
+                status: None,
             }],
 
             route: None,
             reply_to: None,
+            duration_ms: None,
         });
         thread.live.dispatches.insert("d1".into(), ConversationDispatch {
             id: "d1".into(),
@@ -3746,6 +3764,7 @@ fn file_parts_and_reply_context_render_and_an_absent_target_invents_nothing() {
             ],
             route: None,
             reply_to: Some("e2".into()),
+            duration_ms: None,
         });
         thread.entries.push(EntryView {
             id: "orphan".into(),
@@ -3753,6 +3772,7 @@ fn file_parts_and_reply_context_render_and_an_absent_target_invents_nothing() {
             parts: vec![PartView::Text("an absent target".into())],
             route: None,
             reply_to: Some("ghost".into()),
+            duration_ms: None,
         });
     }
     let mut runtime = runtime_with(Arc::clone(&fake));
@@ -3800,6 +3820,7 @@ fn clicking_reply_context_jumps_to_the_original_entry_in_a_long_thread() {
                 parts: vec![PartView::Text(format!("message number {index}"))],
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             };
             if index == 39 {
                 entry.reply_to = Some("entry-0".into());

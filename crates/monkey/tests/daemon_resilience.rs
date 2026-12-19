@@ -75,6 +75,7 @@ impl Backend for Fake {
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                     unread: None,
                     started_at: None,
+                    thinking_blocks: Vec::new(),
                 });
             }
         }
@@ -107,6 +108,7 @@ impl Backend for Fake {
 
                 route: None,
                 reply_to: None,
+                duration_ms: None,
             });
         }
         Ok(())
@@ -176,6 +178,7 @@ fn healthy() -> Snapshot {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     },
                     EntryView {
                         id: "e2".into(),
@@ -184,6 +187,7 @@ fn healthy() -> Snapshot {
 
                         route: None,
                         reply_to: None,
+                        duration_ms: None,
                     },
                 ],
                 live: LiveView::default(),

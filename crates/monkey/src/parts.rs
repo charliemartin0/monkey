@@ -31,8 +31,18 @@ pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
             output,
             exit_code,
             duration_ms,
+            status,
             ..
-        } => tool(key, command, output, false, false, *exit_code, *duration_ms),
+        } => tool(
+            key,
+            command,
+            output,
+            false,
+            false,
+            *exit_code,
+            *duration_ms,
+            status.as_deref(),
+        ),
         PartView::Crew { name, line } => crew_line(key, name, line),
         PartView::File { name, size, path } => file_chip(key, name, *size, path),
         PartView::WorkJournal { .. } => col().key(key).w_full(),
@@ -103,6 +113,7 @@ fn crew_line(key: &str, name: &str, line: &str) -> El {
 /// duration when the wire carries them. The shape stays the same in flight as settled: the
 /// command line never moves and stdout settles in beneath it. Past the tail the window keeps,
 /// the newest lines stay and the rest is one count with a way to see it all.
+#[allow(clippy::too_many_arguments)]
 pub fn tool(
     key: &str,
     command: &str,
@@ -111,6 +122,7 @@ pub fn tool(
     interactive: bool,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
+    status: Option<&str>,
 ) -> El {
     tool_block(
         key,
@@ -119,13 +131,14 @@ pub fn tool(
         output.len(),
         expanded,
         interactive.then(|| Press::Part(key.to_string())),
-        ToolFooter { exit_code, duration_ms },
+        ToolFooter { exit_code, duration_ms, failed: status == Some("failed") },
     )
 }
 
 /// One tool call as the wire streams it: the block a stored call draws, over the tail a poll
 /// carries. `total` is the daemon's count of every line the call printed, so the clamp says
 /// what it is not showing; opening it asks the daemon for the rest.
+#[allow(clippy::too_many_arguments)]
 pub fn live_tool(
     key: &str,
     call: Option<&str>,
@@ -133,7 +146,9 @@ pub fn live_tool(
     output: &[String],
     total: usize,
     expanded: bool,
+    exit_code: Option<i32>,
     duration_ms: Option<u64>,
+    status: Option<&str>,
 ) -> El {
     tool_block(
         key,
@@ -142,7 +157,7 @@ pub fn live_tool(
         total.max(output.len()),
         expanded,
         call.map(|call| Press::Live(call.to_string())),
-        ToolFooter { exit_code: None, duration_ms },
+        ToolFooter { exit_code, duration_ms, failed: status == Some("failed") },
     )
 }
 
@@ -157,6 +172,8 @@ enum Press {
 struct ToolFooter {
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
+    /// The engine marked the call failed; a zero exit code still wears the danger tone.
+    failed: bool,
 }
 
 /// The block itself, over however much of the output is in hand and the count of all of it.
@@ -169,7 +186,7 @@ fn tool_block(
     press: Option<Press>,
     footer: ToolFooter,
 ) -> El {
-    let ToolFooter { exit_code, duration_ms } = footer;
+    let ToolFooter { exit_code, duration_ms, failed } = footer;
     let (hidden, shown) = tail_of(output, total, expanded);
     let has_footer = exit_code.is_some() || duration_ms.is_some();
     if command.is_empty() && output.is_empty() && !has_footer && hidden == 0 {
@@ -255,7 +272,7 @@ fn tool_block(
                 text(format!("exit {code}"))
                     .key(format!("{key}-exit"))
                     .font(theme::CODE)
-                    .color(if code == 0 { theme::success() } else { theme::danger() })
+                    .color(if code == 0 && !failed { theme::success() } else { theme::danger() })
                     .shrink(),
             );
         }
@@ -264,7 +281,7 @@ fn tool_block(
         }
         if let Some(ms) = duration_ms {
             footer = footer.child(
-                text(crate::state::tool_duration_label(ms))
+                text(crate::state::duration_label(ms))
                     .key(format!("{key}-duration"))
                     .font(theme::CODE)
                     .color(theme::muted())
