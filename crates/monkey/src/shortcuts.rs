@@ -280,6 +280,9 @@ pub fn handle(state: &mut State, event: &KeyEvent) -> bool {
         state.cancel_setup_rerun();
         return true;
     }
+    if matches!(event.key, Key::Escape) && state.dismiss_toast() {
+        return true;
+    }
     if !event.mods.primary() && !event.mods.alt && !event.mods.ctrl && !event.mods.logo {
         let kind = match &event.key {
             Key::Text(value) if value.len() == 1 => match value.to_ascii_lowercase().as_str() {

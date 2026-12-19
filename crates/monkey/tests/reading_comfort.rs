@@ -172,6 +172,7 @@ fn a_settled_entry_reveals_copy_on_hover_and_focus_and_copies_with_a_brief_copie
     // briefly, in the same fixed slot, without moving the row or reflowing the text.
     runtime.click("entry-p0-copy");
     runtime.frame(0.0);
+    runtime.frame(0.0);
     assert_eq!(
         board.text().as_deref().map(String::as_str),
         Some("What gives way first?"),
@@ -208,6 +209,7 @@ fn a_settled_entry_reveals_copy_on_hover_and_focus_and_copies_with_a_brief_copie
     assert!(focused.focused, "the Copy control takes keyboard focus");
     assert!(focused.opacity > 0.99, "keyboard focus shows it without a pointer: {}", focused.opacity);
     runtime.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    runtime.frame(0.0);
     runtime.frame(0.0);
     assert_eq!(
         board.text().as_deref().map(String::as_str),

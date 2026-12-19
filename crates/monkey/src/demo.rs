@@ -3073,6 +3073,54 @@ pub fn composer_refusal_fixture(state: &mut State) {
     state.error_of_command = true;
 }
 
+/// FIXTURE DATA: a quiet success toast on Home, the shape a copy leaves when the person is
+/// back on the dashboard. The toast state is the window's own `show_toast`.
+pub fn toast_home_fixture(state: &mut State) {
+    home_dashboard_fixture_scene(state);
+    state.show_toast(crate::state::ToastKind::Success, "Copied");
+}
+
+/// FIXTURE DATA: a quiet success toast on a conversation above the composer.
+pub fn toast_thread_fixture(state: &mut State) {
+    thread_scene(state);
+    state.show_toast(crate::state::ToastKind::Success, "Copied");
+}
+
+/// FIXTURE DATA: an idle conversation with no live work and nothing queued, for the chip's
+/// absent state.
+pub fn live_chip_idle_fixture(state: &mut State) {
+    composer_empty_fixture(state);
+}
+
+/// FIXTURE DATA: the live state route's working boolean and queued count with no `works[]`
+/// rows, so the chip says `Working · 3 queued` and its detail invents no queue list.
+pub fn live_chip_working_fixture(state: &mut State) {
+    composer_running_fixture(state);
+}
+
+/// FIXTURE DATA: a conversation turn and a running dispatch as two real `works[]` rows, with
+/// two queued messages: the chip reads `2 running · 2 queued` and its detail lists those rows.
+pub fn live_chip_running_fixture(state: &mut State) {
+    dispatch_progress_fixture_scene(state);
+    composer_engine_fixture(state, true);
+    if let Some(thread) = state
+        .snapshot
+        .captains
+        .iter_mut()
+        .flat_map(|captain| captain.threads.iter_mut())
+        .find(|thread| thread.id == "dispatch-progress-thread")
+    {
+        thread.live.queued = 2;
+        thread.live.context_percent = Some(41);
+    }
+}
+
+/// FIXTURE DATA: the running/queued chip with its real detail open above the composer.
+pub fn live_chip_expanded_fixture(state: &mut State) {
+    live_chip_running_fixture(state);
+    state.live_chip_open = true;
+}
+
 /// FIXTURE DATA: a configured engine and model for the composer's metadata row, the same
 /// shape `GET /config` answers with on a ready install.
 fn composer_engine_fixture(state: &mut State, mid_turn_steering: bool) {

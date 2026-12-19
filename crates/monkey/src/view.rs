@@ -23,7 +23,7 @@ use crate::state::{
     IssueView, Page, PartView, PrIssueRef, PropertyKind,
     PropertyTarget, PullCheckView, PullCommentKind, PullCommentView, PullGroup, PullListView,
     PullListRow, PullOverviewView, PullPane, PullRepoRow, PullState, PullVerdict, State,
-    StateGlyph, Status, ThreadView, TurnState, UpdateNotice,
+    StateGlyph, Status, ThreadView, ToastKind, TurnState, UpdateNotice,
 };
 use crate::theme;
 
@@ -135,6 +135,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(daemon_banner(s))
             .child(page_with_sidebar(s)),
     );
+    if let Some(chip) = live_chip_layer(s) {
+        screen = screen.child(chip);
+    }
+    if let Some(toast) = toast_layer(s) {
+        screen = screen.child(toast);
+    }
     if s.add_project_open {
         screen = screen.child(project_modal(s));
     } else if s.palette.is_some() {
@@ -145,6 +151,291 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         screen = screen.child(popover);
     }
     screen
+}
+
+/// The one quiet toast: bottom-right of the active pane above the composer, or at the
+/// bottom-right of the main pane on a page with no composer, on the popover surface with the
+/// card radius, .14 outline and overlay shadow. The glyph names the kind (a success check, a
+/// neutral mark or an error mark); the × control and Escape dismiss it, hover or focus pauses
+/// its timer, and a newer confirmation replaces it. Under reduced motion the fade and slide
+/// land at once.
+fn toast_layer(s: &State) -> Option<El> {
+    let toast = s.toast()?;
+    let [ring, drop] = theme::overlay_shadow();
+    let (enter, exit): (rune::Anim, rune::Anim) = if s.view_reduced_motion() {
+        (rune::Anim::INSTANT, rune::Anim::INSTANT)
+    } else {
+        (theme::MOTION_BASE.into(), theme::MOTION_FAST.into())
+    };
+    let full_issues = matches!(s.page, Page::Home | Page::Thread)
+        && s.issues_full
+        && s.has_issue_surface();
+    let on_composer = !full_issues
+        && matches!(s.page, Page::Home | Page::Thread | Page::Triage | Page::Bot(_));
+    let dismiss = row()
+        .key("toast-dismiss")
+        .size(22.0, 22.0)
+        .shrink()
+        .justify_center()
+        .center_y()
+        .radius(theme::RADIUS_SM)
+        .role("button")
+        .label("Dismiss")
+        .focusable(true)
+        .tab_always(true)
+        .hover_fill(theme::hover())
+        .focus_fill(theme::hover())
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(|s: &mut State| {
+            s.dismiss_toast();
+        })
+        .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.dismiss_toast();
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            text("×")
+                .key("toast-dismiss-label")
+                .font(theme::LABEL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    let toast_el = row()
+            .key("toast")
+            .min_h(40.0)
+            .shrink()
+            .pl(12.0)
+            .pr(8.0)
+            .py(8.0)
+            .gap(9.0)
+            .center_y()
+            .radius(theme::RADIUS_CARD)
+            .fill(theme::popover())
+            .border(1.0, theme::border())
+            .box_shadow(ring)
+            .box_shadow(drop)
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
+            .label(format!("{}: {}", toast.kind.label(), toast.message))
+            .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+            .transition_motion(enter, exit)
+            .on_hover_change(|s: &mut State, inside, tx| {
+                if s.toast_hover(inside)
+                    && let Some(remaining) = s.toast_remaining()
+                {
+                    tx.wake_after(remaining);
+                }
+            })
+            .on_focus_within_change(|s: &mut State, within, tx| {
+                if s.toast_focus(within)
+                    && let Some(remaining) = s.toast_remaining()
+                {
+                    tx.wake_after(remaining);
+                }
+            })
+            .child(toast_glyph(toast.kind))
+            .child(
+                text(toast.message.clone())
+                    .key("toast-message")
+                    .font(theme::LABEL)
+                    .color(theme::text())
+                    .shrink()
+                    .max_w(340.0)
+                    .wrap(),
+            )
+            .child(dismiss);
+    Some(if on_composer {
+        toast_el.anchored("composer-column", Side::Top, Align::End, 10.0)
+    } else {
+        toast_el.pin(None, None, Some(16.0), Some(16.0))
+    })
+}
+
+/// The small kind mark beside a toast's words: success check, neutral dot, or error mark.
+fn toast_glyph(kind: ToastKind) -> El {
+    let (glyph, ink) = match kind {
+        ToastKind::Success => ("✓", theme::success()),
+        ToastKind::Neutral => ("•", theme::muted()),
+        ToastKind::Danger => ("!", theme::danger()),
+    };
+    row()
+        .key("toast-glyph-box")
+        .w(14.0)
+        .shrink()
+        .justify_center()
+        .center_y()
+        .child(
+            text(glyph)
+                .key("toast-glyph")
+                .label(kind.label().to_string())
+                .font(theme::LABEL)
+                .color(ink)
+                .shrink(),
+        )
+}
+
+/// The running/queued chip above the open conversation's composer: anchored out of flow so
+/// it shifts neither the transcript nor the composer box. Its expanded detail sits above the
+/// chip and names only the live state's real work rows and queued count. Under reduced motion
+/// the grid mark is still.
+fn live_chip_layer(s: &State) -> Option<El> {
+    let chip = s.live_chip()?;
+    let open = s.live_chip_open;
+    let mut stack = col()
+        .key("live-chip-stack")
+        .shrink()
+        .items_start()
+        .gap(8.0);
+    if open {
+        let [ring, drop] = theme::overlay_shadow();
+        let mut detail = col()
+            .key("live-chip-detail")
+            .w(380.0)
+            .shrink()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(theme::RADIUS_CARD)
+            .fill(theme::popover())
+            .border(1.0, theme::border())
+            .box_shadow(ring)
+            .box_shadow(drop);
+        for (index, item) in chip.details.iter().enumerate() {
+            let mut line = col()
+                .key(format!("live-chip-detail-{index}"))
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(item.label.clone())
+                        .key(format!("live-chip-detail-{index}-label"))
+                        .font(theme::SMALL)
+                        .color(if item.meta.is_empty() { theme::muted() } else { theme::text() })
+                        .w_full()
+                        .wrap(),
+                );
+            if !item.meta.is_empty() {
+                line = line.child(
+                    text(item.meta.clone())
+                        .key(format!("live-chip-detail-{index}-meta"))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            detail = detail.child(line);
+        }
+        stack = stack.child(detail);
+    }
+    let active = chip.working || chip.running > 0;
+    let label = if open {
+        format!("Hide work detail — {}", chip.label)
+    } else {
+        format!("Show work detail — {}", chip.label)
+    };
+    stack = stack.child(
+        row()
+            .key("live-chip")
+            .h(28.0)
+            .shrink()
+            .px(10.0)
+            .gap(7.0)
+            .center_y()
+            .radius(theme::RADIUS_CONTROL)
+            .fill(theme::raised())
+            .border(1.0, theme::line())
+            .role("button")
+            .label(label)
+            .expanded(open)
+            .focusable(true)
+            .tab_always(true)
+            .hover_fill(theme::popover())
+            .hover_border(theme::border())
+            .focus_ring(1.0, 2.0, theme::accent())
+            .on_press(|s: &mut State| s.toggle_live_chip())
+            .on_key(|s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.toggle_live_chip();
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(live_grid_spinner(s, active))
+            .child(
+                text(chip.label.clone())
+                    .key("live-chip-label")
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .shrink(),
+            )
+            .child(live_chip_chevron(open)),
+    );
+    Some(stack.anchored("composer-column", Side::Top, Align::Start, 10.0))
+}
+
+/// The chip's small 3×3 grid mark: its active cell cycles through the nine cells when work is
+/// running and motion is allowed; reduced motion holds one still brighter cell; a queued-only
+/// state keeps the whole grid quiet.
+fn live_grid_spinner(s: &State, active: bool) -> El {
+    let reduced = s.view_reduced_motion();
+    let mut grid = col()
+        .key("live-chip-grid")
+        .w(10.5)
+        .h(10.5)
+        .shrink()
+        .gap(1.5);
+    for row_index in 0..3usize {
+        let mut line = row()
+            .key(format!("live-chip-grid-row-{row_index}"))
+            .w(10.5)
+            .h(2.5)
+            .shrink()
+            .gap(1.5);
+        for column_index in 0..3usize {
+            let index = row_index * 3 + column_index;
+            let cell = el()
+                .key(format!("live-chip-grid-cell-{index}"))
+                .size(2.5, 2.5)
+                .shrink()
+                .radius(0.6);
+            let cell = if active && !reduced {
+                cell.fill(theme::text())
+                    .looping(LoopSpec::opacity(1.2, index as f64 * 0.12, 0.25, 1.0))
+            } else if active && reduced {
+                cell.fill(if index == 0 { theme::text() } else { theme::muted_3() })
+            } else {
+                cell.fill(theme::muted_3())
+            };
+            line = line.child(cell);
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+fn live_chip_chevron(open: bool) -> El {
+    canvas_with(move |size, _scale| {
+        let [width, height] = size;
+        let (x, y) = (width * 0.5, height * 0.5);
+        let points = if open {
+            vec![[x - 3.0, y + 1.8], [x, y - 2.2], [x + 3.0, y + 1.8]]
+        } else {
+            vec![[x - 3.0, y - 2.2], [x, y + 1.8], [x + 3.0, y - 2.2]]
+        };
+        Shape::new().stroke(points, 1.4, theme::muted())
+    })
+    .key("live-chip-chevron")
+    .w(12.0)
+    .h(12.0)
+    .shrink()
 }
 
 /// The rail: the mark and the wordmark, then the conversations — a whisper of names on the
@@ -1410,6 +1701,7 @@ fn issue_modal(s: &State) -> El {
         .role("button")
         .label("Close new issue")
         .help("Close new issue")
+        .help_keys(["Esc"])
         .focusable(true)
         .tab_always(true)
         .hover_fill(theme::hover())
@@ -6949,14 +7241,14 @@ fn entry_copy(s: &State, key: &str, entry_id: &str, words: &str) -> El {
         .group_opacity(0.0, 1.0)
         .hover_fill(theme::hover())
         .focus_ring(1.0, 2.0, theme::accent())
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            copy_entry(s, tx, &press_id, &press_text)
+        .on_press_tx(move |_s: &mut State, tx: &mut rune::Tx| {
+            copy_entry(tx, &press_id, &press_text)
         })
-        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+        .on_key(move |_s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
             if matches!(event.key, rune::Key::Enter)
                 || matches!(&event.key, rune::Key::Text(value) if value == " ")
             {
-                copy_entry(s, tx, &key_id, &key_text);
+                copy_entry(tx, &key_id, &key_text);
                 true
             } else {
                 false
@@ -6970,15 +7262,30 @@ fn entry_copy(s: &State, key: &str, entry_id: &str, words: &str) -> El {
         )
 }
 
-/// Copies one settled entry's text with Rune's own clipboard action and holds the button's
-/// "Copied" label for a brief moment. The wake schedules the poll that returns it to "Copy".
-fn copy_entry(s: &mut State, tx: &mut rune::Tx, entry_id: &str, text: &str) {
+/// Copies one settled entry's text with Rune's own clipboard action. The "Copied" label and
+/// the confirmation toast appear only once the clipboard accepts the write; a rejected write
+/// shows its own error instead of claiming success. The wake schedules the poll that returns
+/// the button to "Copy" and dismisses the toast.
+fn copy_entry(tx: &mut rune::Tx, entry_id: &str, text: &str) {
     if text.is_empty() {
         return;
     }
-    tx.copy(text.to_string());
-    s.mark_copied(entry_id);
-    tx.wake_after(crate::state::COPIED_FEEDBACK);
+    let entry = entry_id.to_string();
+    tx.copy_then(text.to_string(), move |s: &mut State, result, tx| {
+        match result {
+            Ok(()) => {
+                s.mark_copied(&entry);
+                s.show_toast(ToastKind::Success, "Copied");
+                tx.wake_after(crate::state::COPIED_FEEDBACK);
+            }
+            Err(error) => {
+                s.show_toast(ToastKind::Danger, format!("Could not copy: {error}"));
+            }
+        }
+        if let Some(remaining) = s.toast_remaining() {
+            tx.wake_after(remaining);
+        }
+    });
 }
 
 /// An attribution line under a stable key: the bot's sigil, who is speaking, and — when
