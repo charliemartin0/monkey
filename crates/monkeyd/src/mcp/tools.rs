@@ -349,7 +349,7 @@ fn issues_file_schema() -> Value {
         json!({
             "project": string(PROJECT),
             "title": string("One-line title of the issue."),
-            "description": string("What the issue is about. May be empty."),
+            "description": string("What the issue is about. Write a brief another bot can work from: context and why it matters, expected behavior, acceptance criteria, affected surfaces when known, and evidence or reproduction steps — guidance, not a fixed form. May be empty."),
             "status": choice("Starting status; defaults to todo.", &["todo", "in_progress", "in_review", "done", "canceled"]),
             "bot": string("Bot that files the issue. Defaults to the project's own bot; the bot must be allowed to act in the project."),
             "external_ticket": string("An external ticket key to record on the issue, such as a Jira key."),
@@ -423,7 +423,7 @@ fn issues_update_schema() -> Value {
             "project": string(PROJECT),
             "issue": string(ISSUE),
             "title": string("New title; must not be empty."),
-            "description": string("New description."),
+            "description": string("New description: context, expected behavior, acceptance criteria, affected surfaces when known, evidence or reproduction steps — guidance, not a fixed form."),
             "status": choice("New status.", &["todo", "in_progress", "in_review", "done", "canceled"]),
             "assignee": string("Bot id to assign; empty string or null clears it."),
             "priority": choice("New priority; empty string or null clears it.", &["urgent", "high", "medium", "low", "none"]),

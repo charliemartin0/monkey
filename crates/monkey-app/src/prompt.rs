@@ -317,6 +317,11 @@ mod tests {
         );
 
         assert!(root.contains("One issue per ask"), "{root}");
+        assert!(root.contains("acceptance criteria"), "{root}");
+        assert!(root.contains("expected behavior"), "{root}");
+        assert!(root.contains("affected surfaces"), "{root}");
+        assert!(root.contains("reproduction"), "{root}");
+        assert!(root.contains("guidance, not a fixed form"), "{root}");
         assert!(root.contains("One dispatch per issue"), "{root}");
         assert!(root.contains("do not poll"), "{root}");
         assert!(root.contains("monkey.dispatch"), "{root}");
