@@ -909,8 +909,8 @@ alongside it.
 6. **The typed result.** The child yields `summary` (required), `changed`,
    `findings`, `questions`, `report` and optional `evidence`. An evidence item has
    `kind` (`image_before`, `image_after`, `diagram_before`, `diagram_after`,
-   `proof_before`, `proof_after`), `label`, and either a worktree-relative `path`
-   under `monkey-evidence/` (images) or inline `content` (mermaid diagrams and
+   `proof_before`, `proof_after`), `label`, and either a `path` relative to the
+   private evidence staging directory (images) or inline `content` (mermaid diagrams and
    proof excerpts). All four adapters carry the same evidence contract (strict
    schema for omp/Claude/Codex, prompt plus parser for Grok) and refuse unknown
    kinds or traversal paths. Every dispatch prompt asks for before/after evidence
@@ -923,14 +923,17 @@ alongside it.
 7. **Settling.** Before `drive_dispatch` writes the terminal state (`settled`,
    `failed` or `cancelled`) through the store's compare-and-set
    (`save_live_dispatch`) so a late frame cannot walk back a cancellation, the
-   daemon's `ObservedRun` intercepts the settled event and `monkeyd::evidence`
-   copies each named file artifact from the branch (`git cat-file`) or, when the
-   branch is gone, from the worktree into `dispatches/<id>/evidence/` and rewrites
-   its path to that state-relative location. Files over 10 MiB, a total over
-   50 MiB, and artifacts absent from both branch and worktree are not dropped
+   daemon's staged run intercepts the settled event. Each dispatch receives a
+   freshly created private temporary directory and guidance to copy images there
+   before yielding; the daemon copies only the declared relative names from that
+   directory into `dispatches/<id>/evidence/` and rewrites their paths. A file
+   left only in a worktree or branch is not recovered. Files over 10 MiB, a total over
+   50 MiB, and artifacts absent from staging are not dropped
    silently: each becomes a typed `note` item with the same label and a
-   `truncated:` or `missing:` reason. Symlinks in a worktree are not followed and
-   paths never escape the evidence directory. A cancel writes `cancelled` before
+   `truncated:` or `missing:` reason. Descriptor-relative access refuses symlinks
+   in source and destination components. The run owns its staging directory and
+   attempts to clean it when it ends; an abrupt daemon exit can leave temporary directories
+   behind. A cancel writes `cancelled` before
    stopping the engine. A daemon that stops while a dispatch is running fails it
    at next boot (`reconcile_dispatches`) and reconciles journal rows; it is never
    left looking alive.

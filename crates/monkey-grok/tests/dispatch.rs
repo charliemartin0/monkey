@@ -78,6 +78,7 @@ fn start(
         bot: &bot,
         project: &project,
         rules: &rules,
+        evidence_dir: Some("/tmp/monkey-test-evidence"),
     };
     let run = dispatcher.start(&request).unwrap();
     (run, bot, project, dispatch)

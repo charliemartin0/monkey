@@ -33,7 +33,7 @@ const EVIDENCE_GUIDE: &str = "\
 # Evidence (when it applies)\n\
 Add evidence to the result's `evidence` list when the work calls for it; omit it otherwise. \
 Absent evidence is not an error.\n\
-- Visual/frontend change: write before and after PNGs under `monkey-evidence/` in your worktree \
+- Visual/frontend change: write before and after PNGs into the supplied evidence staging directory \
 and list `image_before` and `image_after` items with their relative `path` and a short `label`.\n\
 - Backend/architecture change: list `diagram_before` and `diagram_after` items with inline \
 mermaid `content` and a short `label`.\n\
@@ -156,9 +156,10 @@ fn dispatch_prompt(request: &DispatchRequest<'_>, issue: Option<&Issue>) -> Stri
          (what the person needs to know), `questions` (what only a person can decide; empty \
          when there is none), `report` (the path of a report you wrote, if any), and optional \
          `evidence` (see below). \
-         Monkey also derives changed files from git and saves your final message as a report.\n\n{}",
+         Monkey also derives changed files from git and saves your final message as a report.\n\n{}\n\n{}",
         request.dispatch.assignment(),
-        EVIDENCE_GUIDE
+        EVIDENCE_GUIDE,
+        request.evidence_instruction()
     ));
     prompt
 }

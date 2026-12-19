@@ -370,6 +370,22 @@ pub struct DispatchRequest<'a> {
     pub bot: &'a Bot,
     pub project: &'a Project,
     pub rules: &'a BotRules,
+    /// A private directory for declared evidence files, when supplied by the host.
+    pub evidence_dir: Option<&'a str>,
+}
+
+impl DispatchRequest<'_> {
+    pub fn evidence_instruction(&self) -> String {
+        match self.evidence_dir {
+            Some(dir) => format!(
+                "For image evidence, copy the files into the private evidence directory {dir:?} before yielding. \
+                 Set each image `path` to its relative name inside that directory (for example \
+                 `monkey-evidence/before.png`), not an absolute path. Files left only in the worktree \
+                 cannot be captured. Do not put evidence into the branch."
+            ),
+            None => "No evidence staging directory is available; omit image evidence.".to_string(),
+        }
+    }
 }
 
 /// The engine's background work: one dispatch, run headless in an isolated

@@ -37,6 +37,7 @@ struct Script {
     steered: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
     parked: Mutex<usize>,
+    evidence_dir: Mutex<Option<String>>,
 }
 
 struct FakeDispatcher {
@@ -61,7 +62,8 @@ impl FakeDispatcher {
 }
 
 impl Dispatcher for FakeDispatcher {
-    fn start(&self, _request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+    fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        *self.script.evidence_dir.lock().unwrap() = request.evidence_dir.map(str::to_string);
         Ok(Arc::new(FakeRun {
             receiver: Arc::clone(&self.receiver),
             script: Arc::clone(&self.script),
@@ -821,6 +823,9 @@ fn dispatch_evidence_is_captured_served_and_readable() {
 
     let dispatch = filed(&fixture.api, &fixture, "make the change");
     let id = dispatch["id"].as_str().unwrap().to_string();
+    let staging = fixture.script.evidence_dir.lock().unwrap().clone().unwrap();
+    fs::create_dir_all(Path::new(&staging).join("monkey-evidence")).unwrap();
+    fs::write(Path::new(&staging).join("monkey-evidence/before.png"), &bytes).unwrap();
     let result = DispatchResult::new("Updated the view", vec![], vec![], vec![], None)
         .unwrap()
         .with_evidence(vec![
@@ -888,6 +893,16 @@ fn dispatch_evidence_is_captured_served_and_readable() {
     assert_eq!(raw.content_type, "image/png");
     assert_eq!(raw.body, bytes);
 
+    let stored = tmp.path().join(format!("state/dispatches/{id}/evidence/monkey-evidence/before.png"));
+    let outside = tmp.path().join("outside.png");
+    fs::write(&outside, b"outside").unwrap();
+    fs::remove_file(&stored).unwrap();
+    std::os::unix::fs::symlink(&outside, &stored).unwrap();
+    let (status, _) = get(&fixture.api, &format!("/dispatches/{id}/evidence/0"));
+    assert_eq!(status, 404, "serving must not follow a replacement symlink");
+    let (_, reread) = get(&fixture.api, &format!("/dispatches/{id}"));
+    assert!(reread["result"]["evidence"][0]["size"].is_null());
+
     let (status, _) = get(&fixture.api, &format!("/dispatches/{id}/evidence/nope"));
     assert_eq!(status, 400);
     let traversal = fixture.api.handle(&Request {
@@ -901,6 +916,52 @@ fn dispatch_evidence_is_captured_served_and_readable() {
         "traversal refused: {}",
         traversal.status
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Path::new(&staging).exists() {
+        assert!(Instant::now() < deadline, "staging was not cleaned");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn cancelling_a_dispatch_cleans_its_evidence_staging() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let dispatch = filed(&fixture.api, &fixture, "inspect");
+    let staging = fixture.script.evidence_dir.lock().unwrap().clone().unwrap();
+    fs::write(Path::new(&staging).join("partial.png"), b"partial").unwrap();
+    let id = dispatch["id"].as_str().unwrap();
+    post(&fixture.api, &format!("/dispatches/{id}/cancel"), json!({"reason": "stop"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Path::new(&staging).exists() {
+        assert!(Instant::now() < deadline, "staging was not cleaned");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_failed_engine_start_cleans_its_evidence_staging() {
+    struct Failing(Arc<Mutex<Option<String>>>);
+    impl Dispatcher for Failing {
+        fn start(&self, request: &DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+            *self.0.lock().unwrap() = request.evidence_dir.map(str::to_string);
+            Err(EngineError::Spawn("fixture failure".into()))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(FsStore::open(tmp.path().join("state")).unwrap());
+    let project = use_cases::create_project(&*store, &SystemClock, tmp.path().to_str().unwrap()).unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let dispatches = Arc::new(Dispatches::new(
+        store, Arc::new(SystemClock), Some(Arc::new(Failing(Arc::clone(&seen))))
+    ));
+    let dispatch = dispatches.start(
+        project.default_bot().as_str(), project.id().as_str(), "inspect", None, None
+    ).unwrap();
+    assert!(dispatch.state().is_terminal());
+    let staging = seen.lock().unwrap().clone().unwrap();
+    assert!(!Path::new(&staging).exists());
 }
 
 #[test]

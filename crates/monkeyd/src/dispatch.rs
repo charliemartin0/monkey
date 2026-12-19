@@ -6,7 +6,6 @@
 //! losing a handle (a restart, a finished run) never loses the dispatch.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -46,38 +45,84 @@ struct ObservedRun<'a> {
     bot: &'a Id,
     thread: &'a Id,
     work: &'a Id,
-    root: PathBuf,
-    project_roots: Vec<String>,
 }
 
 impl DispatchRun for ObservedRun<'_> {
     fn session(&self) -> String { self.run.session() }
     fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
         let event = self.run.next(wait)?;
-        let event = match event {
-            Some(DispatchEvent::Settled {
-                result,
-                branch,
-                artifact,
-                cost,
-            }) => Some(DispatchEvent::Settled {
-                result: crate::evidence::capture(
-                    &self.root,
-                    self.work.as_str(),
-                    &self.project_roots,
-                    branch.as_deref(),
-                    result,
-                ),
-                branch,
-                artifact,
-                cost,
-            }),
-            other => other,
-        };
         if let (Some(live), Some(DispatchEvent::Progress(progress))) = (&self.live, &event) {
             live.observe_work(self.bot, self.thread, self.work, progress, self.clock.now());
         }
         Ok(event)
+    }
+    fn progress(&self) -> monkey_app::DispatchProgress { self.run.progress() }
+    fn steer(&self, text: &str) -> Result<(), EngineError> { self.run.steer(text) }
+    fn cancel(&self, reason: &str) -> Result<(), EngineError> { self.run.cancel(reason) }
+    fn park(&self) { self.run.park() }
+}
+
+struct StagedDispatcher {
+    inner: Arc<dyn Dispatcher>,
+    store: Arc<FsStore>,
+}
+
+impl Dispatcher for StagedDispatcher {
+    fn start(&self, request: &monkey_app::DispatchRequest<'_>) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        self.start_with_issue(request, None)
+    }
+
+    fn start_with_issue(
+        &self,
+        request: &monkey_app::DispatchRequest<'_>,
+        issue: Option<&monkey_domain::Issue>,
+    ) -> Result<Arc<dyn DispatchRun>, EngineError> {
+        let staging = crate::evidence::Staging::new()
+            .map_err(|error| EngineError::Spawn(format!("cannot create evidence staging: {error}")))?;
+        let path = staging.path().to_str()
+            .ok_or_else(|| EngineError::Spawn("evidence staging path is not UTF-8".into()))?;
+        let scoped = monkey_app::DispatchRequest { evidence_dir: Some(path), ..*request };
+        let run = self.inner.start_with_issue(&scoped, issue)?;
+        Ok(Arc::new(StagedRun {
+            run,
+            staging,
+            store: Arc::clone(&self.store),
+            id: request.dispatch.id().clone(),
+        }))
+    }
+}
+
+struct StagedRun {
+    run: Arc<dyn DispatchRun>,
+    staging: crate::evidence::Staging,
+    store: Arc<FsStore>,
+    id: Id,
+}
+
+impl DispatchRun for StagedRun {
+    fn session(&self) -> String { self.run.session() }
+    fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
+        match self.run.next(wait)? {
+            Some(DispatchEvent::Settled { result, branch, artifact, cost }) => {
+                let current = self.store.dispatch(&self.id)
+                    .map_err(|error| EngineError::Failed(format!("cannot read dispatch before capturing evidence: {error}")))?;
+                if current.state().is_terminal() {
+                    return Ok(Some(DispatchEvent::Cancelled));
+                }
+                Ok(Some(DispatchEvent::Settled {
+                    result: crate::evidence::capture(
+                        self.store.root(),
+                        self.id.as_str(),
+                        &self.staging,
+                        result,
+                    ),
+                    branch,
+                    artifact,
+                    cost,
+                }))
+            }
+            other => Ok(other),
+        }
     }
     fn progress(&self) -> monkey_app::DispatchProgress { self.run.progress() }
     fn steer(&self, text: &str) -> Result<(), EngineError> { self.run.steer(text) }
@@ -335,11 +380,6 @@ impl Dispatches {
                 locations.insert(dispatch.id().to_string(), (dispatch.bot().clone(), thread.clone()));
             }
         }
-        let project_roots = dispatch
-            .project()
-            .and_then(|project| self.store.project(project).ok())
-            .map(|project| project.roots().to_vec())
-            .unwrap_or_default();
         let observed = ObservedRun {
             run,
             live: live.clone(),
@@ -347,8 +387,6 @@ impl Dispatches {
             bot: dispatch.bot(),
             thread: &thread,
             work: dispatch.id(),
-            root: self.store.root().to_path_buf(),
-            project_roots,
         };
         let result = use_cases::drive_dispatch(&*self.store, &*self.clock, &current, &observed, use_cases::DISPATCH_TIMEOUT);
         if let Some(live) = &live {
@@ -374,6 +412,7 @@ impl Dispatches {
                 "no engine configured for dispatch".to_string(),
             ))
         })?;
+        let dispatcher = StagedDispatcher { inner: dispatcher, store: Arc::clone(&self.store) };
         let mut dispatch = use_cases::file_dispatch_linked(
             &*self.store,
             &*self.clock,
@@ -391,7 +430,7 @@ impl Dispatches {
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
                 let created =
-                    use_cases::launch_dispatch(&*this.store, dispatcher.as_ref(), filed.clone());
+                    use_cases::launch_dispatch(&*this.store, &dispatcher, filed.clone());
                 match created {
                     Ok(created) => {
                         if let Some(run) = created.run {
@@ -469,7 +508,8 @@ impl Dispatches {
             issue,
         )?;
         self.route(&mut filed)?;
-        let created = use_cases::launch_dispatch(&*self.store, dispatcher.as_ref(), filed)?;
+        let dispatcher = StagedDispatcher { inner: Arc::clone(dispatcher), store: Arc::clone(&self.store) };
+        let created = use_cases::launch_dispatch(&*self.store, &dispatcher, filed)?;
         let Some(run) = created.run else {
             if let Err(error) = self.begin_journal(&created.dispatch) {
                 eprintln!("monkeyd: cannot journal dispatch {}: {error}", created.dispatch.id());
@@ -483,7 +523,7 @@ impl Dispatches {
             .insert(dispatch.id().to_string(), Arc::clone(&run));
         let this = Arc::clone(self);
         let driving = dispatch.clone();
-        thread::Builder::new()
+        let spawn = thread::Builder::new()
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
                 let ended = this.drive(&driving, run.as_ref());
@@ -494,12 +534,19 @@ impl Dispatches {
                     .lock()
                     .expect("dispatch lock poisoned")
                     .remove(driving.id().as_str());
-            })
-            .map_err(|error| {
-                UseCaseError::from(StoreError::Failed(format!(
-                    "cannot start the dispatch thread: {error}"
-                )))
-            })?;
+            });
+        if let Err(error) = spawn {
+            if let Some(run) = self.runs.lock().expect("dispatch lock poisoned").remove(dispatch.id().as_str()) {
+                run.park();
+            }
+            let mut failed = dispatch.clone();
+            if failed.fail(format!("cannot start the dispatch thread: {error}"), None).is_ok() {
+                let _ = self.store.save_live_dispatch(&failed);
+            }
+            return Err(UseCaseError::from(StoreError::Failed(format!(
+                "cannot start the dispatch thread: {error}"
+            ))));
+        }
         Ok(dispatch)
     }
 

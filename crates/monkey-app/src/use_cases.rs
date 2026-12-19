@@ -2550,6 +2550,7 @@ pub fn launch_dispatch(
             bot: &bot,
             project: &project,
             rules: &rules,
+            evidence_dir: None,
         },
         issue.as_ref(),
     ) {
