@@ -85,8 +85,8 @@ fn thinking_reads_as_thinking_and_never_as_the_answer() {
     assert_eq!(thinking.text_color, Some(theme::muted()), "palette-muted, not answer ink");
     assert_eq!(
         thinking.text_style.as_ref().expect("type").size,
-        15.0,
-        "lead-sized, set apart"
+        13.0,
+        "thought-sized, set apart"
     );
     assert!(
         thinking.text.as_deref().is_some_and(|line| line.contains("eviction pool saturates")),

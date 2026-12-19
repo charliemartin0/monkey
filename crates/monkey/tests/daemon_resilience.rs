@@ -74,6 +74,7 @@ impl Backend for Fake {
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
                     unread: None,
+                    started_at: None,
                 });
             }
         }

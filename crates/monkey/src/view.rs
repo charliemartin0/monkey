@@ -331,7 +331,9 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
     let open = s.expanded.iter().any(|known| known == &captain.id);
     let has_work = s.issues_of(&captain.id).next().is_some();
     let id = captain.id.clone();
+    let key_id = id.clone();
     let caret_id = captain.id.clone();
+    let name = crate::state::short_title(&captain.name);
     let mut item = row()
         .key(format!("captain-{}", captain.id))
         .w_full()
@@ -341,9 +343,26 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
+        .radius(theme::RADIUS_CONTROL)
         .fill(if active { theme::panel() } else { theme::clear() })
-        .hover_fill(theme::panel())
-        .on_press(move |s: &mut State| s.open_captain(&id));
+        .hover_fill(theme::hover())
+        .hover_group()
+        .role("button")
+        .label(format!("Open conversation with {name}"))
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.open_captain(&id))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_captain(&key_id);
+                true
+            } else {
+                false
+            }
+        });
     item = item.child(turn_glyph(&format!("captain-{}-turn", captain.id), captain.turn));
     if has_work {
         item = item.child(
@@ -354,13 +373,28 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
         );
     }
     item = item.child(
-        text(crate::state::short_title(&captain.name))
-            .key(format!("captain-{}-name", captain.id))
-            .font(theme::LABEL)
-            .color(if active { theme::text() } else { theme::muted() })
+        col()
+            .key(format!("captain-{}-label", captain.id))
             .grow(1.0)
             .min_w(0.0)
-            .truncate(),
+            .gap(0.0)
+            .child(
+                text(name)
+                    .key(format!("captain-{}-name", captain.id))
+                    .font(theme::LABEL)
+                    .color(if active { theme::text() } else { theme::muted() })
+                    .group_color(theme::text())
+                    .w_full()
+                    .truncate(),
+            )
+            .child(
+                el()
+                    .key(format!("captain-{}-underline", captain.id))
+                    .w_full()
+                    .h(1.0)
+                    .fill(theme::muted())
+                    .group_opacity(0.0, 1.0),
+            ),
     );
     if let Some(slot) = unread_slot(
         &format!("captain-{}-unread", captain.id),
@@ -395,7 +429,9 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
     let open = s.expanded.iter().any(|known| known == &bot.id);
     let has_work = s.issues_of(&bot.id).next().is_some();
     let id = bot.id.clone();
+    let key_id = id.clone();
     let caret_id = bot.id.clone();
+    let name = crate::state::short_title(&bot.name);
     let mut item = row()
         .key(format!("bot-{}", bot.id))
         .w_full()
@@ -405,9 +441,26 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         .px(8.0)
         .gap(6.0)
         .center_y()
+        .radius(theme::RADIUS_CONTROL)
         .fill(if active { theme::panel() } else { theme::clear() })
-        .hover_fill(theme::panel())
-        .on_press(move |s: &mut State| s.open_bot(&id));
+        .hover_fill(theme::hover())
+        .hover_group()
+        .role("button")
+        .label(format!("Open conversation with {name}"))
+        .focusable(true)
+        .tab_always(true)
+        .focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.open_bot(&id))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.open_bot(&key_id);
+                true
+            } else {
+                false
+            }
+        });
     let avatar = bot_avatar(s, &bot.id, 28.0);
     item = item.child(avatar.key(format!("bot-{}-avatar", bot.id)));
     item = item.child(turn_glyph(&format!("bot-{}-turn", bot.id), turn));
@@ -419,13 +472,28 @@ fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
         );
     }
     item = item.child(
-        text(crate::state::short_title(&bot.name))
-            .key(format!("bot-{}-name", bot.id))
-            .font(theme::LABEL)
-            .color(if active { theme::text() } else { theme::muted() })
+        col()
+            .key(format!("bot-{}-label", bot.id))
             .grow(1.0)
             .min_w(0.0)
-            .truncate(),
+            .gap(0.0)
+            .child(
+                text(name)
+                    .key(format!("bot-{}-name", bot.id))
+                    .font(theme::LABEL)
+                    .color(if active { theme::text() } else { theme::muted() })
+                    .group_color(theme::text())
+                    .w_full()
+                    .truncate(),
+            )
+            .child(
+                el()
+                    .key(format!("bot-{}-underline", bot.id))
+                    .w_full()
+                    .h(1.0)
+                    .fill(theme::muted())
+                    .group_opacity(0.0, 1.0),
+            ),
     );
     if let Some(slot) = unread_slot(
         &format!("bot-{}-unread", bot.id),
@@ -1003,7 +1071,7 @@ fn title_bar(s: &State) -> El {
         let close = id.clone();
         let close_key = close.clone();
         let mut tab = issue_tab(&format!("conversation-tab-{id}"), &name,
-            label, selected,
+            label, selected, unread.is_unread(),
             move |s: &mut State| s.open_thread(&open));
         if let Some(slot) = unread_slot(&format!("conversation-tab-{id}-unread"), unread) {
             tab = tab.child(slot);
@@ -1088,6 +1156,7 @@ fn issues_surface(s: &State, full: bool) -> El {
             "Issues",
             "Issues".to_string(),
             active_pull.is_none() && selected.is_none(),
+            false,
             |s: &mut State| s.show_issue_list(),
         ));
     if let Some(issue) = open {
@@ -1098,6 +1167,7 @@ fn issues_surface(s: &State, full: bool) -> El {
             format!("{} · {}", issue.short_id(), issue.title),
             active_pull.is_none()
                 && selected.is_some_and(|shown| shown.matches_key(&issue.qualified())),
+            false,
             move |s: &mut State| s.show_issue(&id),
         ));
     }
@@ -1111,6 +1181,7 @@ fn issues_surface(s: &State, full: bool) -> El {
             &shown,
             name,
             active_pull == Some(url.as_str()),
+            false,
             move |s: &mut State| s.show_pull(&press_url),
         ));
     }
@@ -1762,14 +1833,24 @@ fn compose_text_field(
 /// One tab in the pane's strip: the list, or the issue that was opened from it. The selected
 /// tab sits on the raised step; the issue's tab stays after a return to the list, so a second
 /// look at it is one press away.
-fn issue_tab<A>(key: &str, shown: &str, name: String, selected: bool, action: A) -> El
+fn issue_tab<A>(
+    key: &str,
+    shown: &str,
+    name: String,
+    selected: bool,
+    unread: bool,
+    action: A,
+) -> El
 where
     A: Fn(&mut State) + Clone + 'static,
 {
     let press = action.clone();
     let keys = action;
+    let font = if unread { theme::LABEL_STRONG } else { theme::LABEL };
+    let color = if selected || unread { theme::text() } else { theme::muted() };
     row().key(key.to_string()).shrink().max_w(180.0)
         .px(10.0).py(6.0).radius(theme::RADIUS_CONTROL)
+        .hover_group()
         .role("tab").label(name).checked(selected)
         .fill(if selected { theme::raised() } else { theme::clear() })
         .focusable(true).tab_always(true)
@@ -1783,9 +1864,14 @@ where
                 true
             } else { false }
         })
-        .child(text(shown.to_string()).font(theme::LABEL)
-            .color(if selected { theme::text() } else { theme::muted() })
-            .shrink().min_w(0.0).truncate())
+        .child(
+            col().key(format!("{key}-label-col")).shrink().min_w(0.0).gap(0.0)
+                .child(text(shown.to_string()).key(format!("{key}-title")).font(font)
+                    .color(color).group_color(theme::text())
+                    .shrink().min_w(0.0).truncate())
+                .child(el().key(format!("{key}-underline")).w_full().h(1.0)
+                    .fill(theme::muted()).group_opacity(0.0, 1.0)),
+        )
 }
 
 /// A quiet text action: muted words, no fill, accent only as the focus ring. Fixed
@@ -5680,10 +5766,38 @@ fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str
             .key(format!("{key}-author"))
             .font(theme::SMALL)
             .color(theme::muted())
-            .grow(1.0)
+            .max_w(260.0)
+            .shrink()
             .min_w(0.0)
-            .wrap(),
+            .truncate(),
     );
+    if live && running {
+        let started = s.running_turn_started_at();
+        let label = match started {
+            Some(start) => format!(
+                "Working for {}",
+                crate::state::elapsed_label(crate::state::now_ms().saturating_sub(start))
+            ),
+            None => "Working".to_string(),
+        };
+        line = line.child(
+            text(label)
+                .key(format!("{key}-working"))
+                .font(theme::SMALL)
+                .color(theme::text())
+                .shrink(),
+        );
+        let mut dots = text("⋯")
+            .key(format!("{key}-working-dots"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .shrink();
+        if !s.view_reduced_motion() {
+            dots = dots.looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0));
+        }
+        line = line.child(dots);
+    }
+    line = line.child(el().grow(1.0).min_w(0.0));
     if live {
         if stale {
             line = line.child(
@@ -5881,47 +5995,120 @@ fn disclosure_header(
     caption_key: &str,
     caption: String,
 ) -> El {
+    trace_row(header_key, toggle_key, open, label, caption_key, caption, None, true)
+}
+
+/// One trace row, about thirty points tall: a leading caret, a muted label that brightens on
+/// hover or keyboard focus, optional right-aligned metadata (a tool's duration when the wire
+/// carries it), and a quiet chevron that fades in on hover/focus without moving the layout.
+/// It is a real button with its expanded state exposed; Enter and Space toggle it.
+#[allow(clippy::too_many_arguments)]
+fn trace_row(
+    header_key: &str,
+    toggle_key: &str,
+    open: bool,
+    label: String,
+    caption_key: &str,
+    caption: String,
+    meta: Option<(String, String)>,
+    interactive: bool,
+) -> El {
     let press_toggle = toggle_key.to_string();
     let press_hold = header_key.to_string();
     let key_toggle = toggle_key.to_string();
     let key_hold = header_key.to_string();
-    row()
+    let mut head = row()
         .key(header_key.to_string())
         .w_full()
-        .min_h(20.0)
-        .gap(4.0)
+        .min_h(30.0)
+        .px(6.0)
+        .py(3.0)
+        .gap(6.0)
         .center_y()
-        .role("button")
-        .label(label)
-        .expanded(open)
-        .focusable(true)
-        .tab_always(true)
-        .focus_ring(1.0, 2.0, theme::accent())
-        .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            s.toggle_tool(&press_toggle);
-            tx.keep_on_screen(press_hold.clone());
-        })
-        .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
-            if matches!(event.key, rune::Key::Enter)
-                || matches!(&event.key, rune::Key::Text(value) if value == " ")
-            {
-                s.toggle_tool(&key_toggle);
-                tx.keep_on_screen(key_hold.clone());
-                true
-            } else {
-                false
-            }
-        })
-        .child(caret(open).key(format!("{header_key}-caret")))
-        .child(
-            text(caption)
-                .key(caption_key.to_string())
+        .radius(theme::RADIUS_CONTROL)
+        .hover_group();
+    if interactive {
+        head = head
+            .role("button")
+            .label(label)
+            .expanded(open)
+            .focusable(true)
+            .tab_always(true)
+            .focus_ring(1.0, 2.0, theme::accent())
+            .hover_fill(theme::hover())
+            .on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                s.toggle_tool(&press_toggle);
+                tx.keep_on_screen(press_hold.clone());
+            })
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    s.toggle_tool(&key_toggle);
+                    tx.keep_on_screen(key_hold.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(caret(open).key(format!("{header_key}-caret")));
+    }
+    head = head.child(
+        text(caption)
+            .key(caption_key.to_string())
+            .font(theme::TRACE)
+            .color(theme::muted())
+            .group_color(theme::text())
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
+    if let Some((meta_key, meta_text)) = meta {
+        head = head.child(
+            text(meta_text)
+                .key(meta_key)
                 .font(theme::SMALL)
                 .color(theme::muted())
+                .shrink(),
+        );
+    }
+    if interactive {
+        head = head.child(
+            text("›")
+                .key(format!("{header_key}-chevron"))
+                .font(theme::LABEL)
+                .color(theme::muted())
+                .w(10.0)
                 .shrink()
-                .min_w(0.0)
-                .wrap(),
-        )
+                .group_opacity(0.0, 1.0),
+        );
+    }
+    head
+}
+
+/// The line a tool trace row reads: its tool name followed by its command or summary, never
+/// doubled when the stored command already carries the name as its prefix.
+fn tool_row_label(name: &str, command: &str) -> String {
+    if name.is_empty() {
+        command.to_string()
+    } else if command.starts_with(&format!("{name} · ")) || command == name {
+        command.to_string()
+    } else if command.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} · {command}")
+    }
+}
+
+/// The command a terminal block's prompt line shows: the stored command without the row
+/// label's tool-name prefix, so a real command lands after `$` once and never twice.
+fn tool_terminal_command(name: &str, command: &str) -> String {
+    let prefix = format!("{name} · ");
+    if !name.is_empty() && command.starts_with(&prefix) {
+        command[prefix.len()..].to_string()
+    } else {
+        command.to_string()
+    }
 }
 
 /// The summary line for a tool run: one count per real tool name, in first-seen order.
@@ -6003,35 +6190,65 @@ fn thinking_row(s: &State, key: &str, thinking: &str) -> El {
         fold = fold.child(
             text(thinking.to_string())
                 .key(format!("{key}-text"))
-                .font(theme::LEAD)
+                .font(theme::THOUGHT)
                 .color(theme::muted())
                 .w_full()
                 .wrap()
                 .reveal(WORD_FADE)
-                .pt(2.0),
+                .pl(26.0)
+                .pt(4.0),
         );
     }
     fold
 }
 
-/// One stored tool run's detail: each real call as it was stored, with its tail clamp still
-/// openable. The original part keys are kept.
+/// One stored tool run's detail: each real call as its own trace row, opening to the catalog
+/// terminal block with the command, its stdout, and the exit code and duration when the wire
+/// carries them. The original part keys stay.
 fn stored_group_detail(s: &State, entries: &[&EntryView], rows_key: &str) -> El {
-    let mut detail = col().key(rows_key.to_string()).w_full().gap(10.0);
+    let mut detail = col().key(rows_key.to_string()).w_full().gap(2.0);
     for entry in entries {
         for (index, part) in entry.parts.iter().enumerate() {
-            if let PartView::Tool { command, output, .. } = part {
+            if let PartView::Tool { name, command, output, exit_code, duration_ms, .. } = part {
                 if dispatch_id(part).is_some() {
                     continue;
                 }
                 let key = format!("part-{}-{}", entry.id, index);
-                detail = detail.child(crate::parts::tool(
-                    &key,
-                    command,
-                    output,
-                    s.tool_expanded(&key),
+                let open_key = format!("{key}-row");
+                let open = s.tool_expanded(&open_key);
+                let row_label = tool_row_label(name, command);
+                let accessible = format!("Tool call: {row_label}");
+                let meta = duration_ms.map(|ms| (format!("{key}-duration"), crate::state::tool_duration_label(ms)));
+                let mut fold = fold_row(&open_key).child(trace_row(
+                    &format!("{key}-header"),
+                    &open_key,
+                    open,
+                    accessible,
+                    &format!("{key}-command"),
+                    row_label,
+                    meta,
                     true,
                 ));
+                if open {
+                    let output_key = format!("{key}-output");
+                    fold = fold.child(
+                        col()
+                            .key(format!("{key}-detail"))
+                            .w_full()
+                            .pl(26.0)
+                            .pt(4.0)
+                            .child(crate::parts::tool(
+                                &output_key,
+                                &tool_terminal_command(name, command),
+                                output,
+                                s.tool_expanded(&output_key),
+                                true,
+                                *exit_code,
+                                *duration_ms,
+                            )),
+                    );
+                }
+                detail = detail.child(fold);
             }
         }
     }
@@ -6307,19 +6524,16 @@ fn row_snapshot(row: &crate::state::LiveWorkRow) -> Option<String> {
     (!details.is_empty()).then(|| details.join(" · "))
 }
 
-/// One tool call in a live row's expanded detail: its identity and the tail it has printed.
+/// One tool call in a live row's expanded detail: its trace row, opening to the same
+/// terminal block a stored call draws over the tail the poll carries. Opening the block
+/// shows the tail with its clamp; asking for the rest fetches the whole output once.
 fn live_tool_el(
     s: &State,
     row: &crate::state::LiveWorkRow,
     tool: &crate::state::LiveToolView,
     index: usize,
 ) -> El {
-    let line = if tool.name.is_empty() {
-        tool.summary.clone()
-    } else {
-        format!("{} · {}", tool.name, tool.summary)
-    };
-    let head = tool.name.len();
+    let line = tool_row_label(&tool.name, &tool.summary);
     let prefix = if row.work.is_some() { "live-dispatch-tool" } else { "live-tool" };
     let key = if tool.call.is_empty() {
         format!("{prefix}-{index}")
@@ -6329,39 +6543,60 @@ fn live_tool_el(
     // A dispatch's child tools carry identity and tail, not the conversation's own live
     // calls, so only the bot's own turn opens a call's full output.
     let interactive = row.work.is_none() && !tool.call.is_empty();
-    let opened = interactive && s.live_expanded(&tool.call);
-    let press = interactive.then_some(tool.call.as_str());
-    match (opened, interactive.then(|| s.live_output(&tool.call)).flatten()) {
-        // Opened and answered: the whole output, grown in place beside the tail's top.
-        (true, Some(output)) => crate::parts::live_tool(
-            &key,
-            press,
-            &line,
-            head,
-            output,
-            tool.lines.max(output.len()),
-            true,
-        ),
-        _ => crate::parts::live_tool(
-            &key,
-            press,
-            &line,
-            head,
-            &tool.tail,
-            tool.lines,
-            opened,
-        ),
+    let open_key = format!("{key}-row");
+    let open = interactive && s.tool_expanded(&open_key);
+    let meta = tool
+        .duration_ms
+        .map(|ms| (format!("{key}-duration"), crate::state::tool_duration_label(ms)));
+    let accessible = format!("Tool call: {line}");
+    let mut fold = fold_row(&open_key).child(trace_row(
+        &format!("{key}-header"),
+        &open_key,
+        open,
+        accessible,
+        &format!("{key}-command"),
+        line,
+        meta,
+        interactive,
+    ));
+    if open {
+        let output_key = format!("{key}-output");
+        let command = tool_terminal_command(&tool.name, &tool.summary);
+        let full = s.live_output(&tool.call);
+        let expanded = s.live_expanded(&tool.call);
+        let (output, total, open_full) = match full {
+            Some(output) if expanded => (output, tool.lines.max(output.len()), true),
+            Some(output) => (output, tool.lines.max(output.len()), false),
+            None => (tool.tail.as_slice(), tool.lines, false),
+        };
+        fold = fold.child(
+            col()
+                .key(format!("{key}-detail"))
+                .w_full()
+                .pl(26.0)
+                .pt(4.0)
+                .child(crate::parts::live_tool(
+                    &output_key,
+                    Some(&tool.call),
+                    &command,
+                    output,
+                    total,
+                    open_full,
+                    tool.duration_ms,
+                )),
+        );
     }
+    fold
 }
 
-/// The expanded detail of a live row's tools: each call's identity and tail, in order.
+/// The expanded detail of a live row's tools: each call's row, in order.
 fn live_tools_detail(
     s: &State,
     row: &crate::state::LiveWorkRow,
     tools: &[crate::state::LiveToolView],
     rows_key: &str,
 ) -> El {
-    let mut detail = col().key(rows_key.to_string()).w_full().gap(10.0);
+    let mut detail = col().key(rows_key.to_string()).w_full().gap(2.0);
     for (index, tool) in tools.iter().enumerate() {
         detail = detail.child(live_tool_el(s, row, tool, index));
     }
@@ -8230,6 +8465,31 @@ fn project_modal(s: &State) -> El {
         .child(card)
 }
 
+/// The project's display name as the snapshot carries it; an id is shown only when no name
+/// was read, never invented.
+fn project_display(s: &State, id: &str) -> Option<String> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    s.snapshot.project_names.iter().find(|(known, _)| known == id).map(|(_, name)| name.clone())
+        .or_else(|| s.snapshot.home.projects.iter().find(|project| project.id == id).map(|project| project.name.clone()))
+        .or_else(|| s.snapshot.project.as_ref().filter(|project| project.id == id).map(|project| project.name.clone()))
+        .or_else(|| Some(id.to_string()))
+}
+
+/// A session row's second muted line, only from fields the real thread brief carries: the
+/// project it belongs to and the last message stamp. No model, lock or age is invented.
+fn session_meta_line(s: &State, brief: &crate::state::ThreadBrief) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(project) = brief.project.as_deref().and_then(|id| project_display(s, id)) {
+        parts.push(project);
+    }
+    if !brief.last_at.trim().is_empty() {
+        parts.push(brief.last_at.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn work_contents(s: &State) -> El {
     let mut body = col().key("work-column").w_full().pb(24.0);
     if s.snapshot.home.projects.is_empty() {
@@ -8334,7 +8594,42 @@ fn work_contents(s: &State) -> El {
             let unread = s.thread_unread(&brief.id);
             let label = crate::attention::with_unread(&name, unread);
             let avatar = bot_avatar(s, &brief.bot, 20.0);
+            let font = if unread.is_unread() { theme::BODY_STRONG } else { theme::BODY };
+            let color = if unread.is_unread() { theme::text() } else { theme::muted() };
+            let mut text_col = col()
+                .key(format!("work-thread-{}-text", brief.id))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(0.0)
+                .child(
+                    text(name)
+                        .key(format!("work-thread-{}-name", brief.id))
+                        .font(font)
+                        .color(color)
+                        .group_color(theme::text())
+                        .w_full()
+                        .truncate(),
+                )
+                .child(
+                    el()
+                        .key(format!("work-thread-{}-underline", brief.id))
+                        .w_full()
+                        .h(1.0)
+                        .fill(theme::muted())
+                        .group_opacity(0.0, 1.0),
+                );
+            if let Some(meta) = session_meta_line(s, brief) {
+                text_col = text_col.child(
+                    text(meta)
+                        .key(format!("work-thread-{}-meta", brief.id))
+                        .font(theme::SMALL)
+                        .color(theme::muted_2())
+                        .w_full()
+                        .truncate(),
+                );
+            }
             let mut item = row().key(format!("work-thread-{}", brief.id)).w_full().px(12.0).py(8.0).gap(10.0).center_y()
+                .hover_group()
                 .role("button").label(label).focusable(true).tab_always(true)
                 .hover_fill(theme::raised()).focus_fill(theme::raised())
                 .focus_ring(1.0, 2.0, theme::accent()).radius(theme::RADIUS_CONTROL)
@@ -8344,8 +8639,8 @@ fn work_contents(s: &State) -> El {
                         s.open_thread(&keyboard_id); true
                     } else { false }
                 })
-                .child(avatar)
-                .child(text(name).font(theme::BODY).color(theme::text()).grow(1.0).min_w(0.0).truncate());
+                .child(avatar);
+            item = item.child(text_col);
             if let Some(slot) = unread_slot(&format!("work-thread-{}-unread", brief.id), unread) {
                 item = item.child(slot);
             }

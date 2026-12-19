@@ -221,6 +221,7 @@ fn push_counting_tools(runtime: &mut Runtime<State>, names: &[&str]) {
                 tail: Vec::new(),
                 lines: 0,
                 done: true,
+                duration_ms: None,
             });
         });
         runtime.frame(1.0 / 60.0);
@@ -263,7 +264,7 @@ fn tool_counts_increment_from_real_tool_events() {
         let counts = element(&runtime, "entry-live-count-tools-counts");
         assert_eq!(counts.text.as_deref(), Some(*expected), "after {step} events");
         assert_eq!(counts.text_color, Some(theme::muted()));
-        assert_eq!(counts.text_style.as_ref().expect("type").size, 12.0, "quiet small ink");
+        assert_eq!(counts.text_style.as_ref().expect("type").size, 13.0, "trace-row ink");
         let header = element(&runtime, "entry-live-count-tools-header");
         assert_eq!(header.expanded, Some(false), "detail remains collapsed");
         assert_eq!(header.role, "button");
@@ -360,6 +361,7 @@ fn settled_tool_counts_freeze_and_detail_opens() {
                     command: (*command).into(),
                     output: vec![format!("{name} line {index}")],
                     done: true,
+                    exit_code: None, duration_ms: None,
                 }],
 
                 route: None,
@@ -429,6 +431,7 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     command: "bash · cargo test".into(),
                     output: vec!["ok".into()],
                     done: true,
+                    exit_code: None, duration_ms: None,
                 }],
 
                 route: None,
@@ -443,6 +446,7 @@ fn two_tool_thread(id: &str) -> ThreadView {
                     command: "read · crates/monkey/src/view.rs".into(),
                     output: vec!["fn view".into()],
                     done: true,
+                    exit_code: None, duration_ms: None,
                 }],
 
                 route: None,
@@ -488,7 +492,7 @@ fn root_bot_and_dispatch_share_the_activity_summary() {
     let root_counts = element(&runtime, "tool-group-root-tools-tool-1-tools-counts");
     assert_eq!(root_counts.text.as_deref(), Some("bash × 1 · read × 1"), "root conversation");
     assert_eq!(root_counts.text_color, Some(theme::muted()));
-    assert_eq!(root_counts.text_style.as_ref().expect("type").size, 12.0);
+    assert_eq!(root_counts.text_style.as_ref().expect("type").size, 13.0);
     assert_eq!(element(&runtime, "tool-group-root-tools-tool-1-tools-header").role, "button");
 
     runtime.update(|state, tx| {
@@ -500,7 +504,7 @@ fn root_bot_and_dispatch_share_the_activity_summary() {
     let bot_counts = element(&runtime, "tool-group-bot-tools-tool-1-tools-counts");
     assert_eq!(bot_counts.text.as_deref(), root_counts.text.as_deref(), "bot conversation");
     assert_eq!(bot_counts.text_color, root_counts.text_color);
-    assert_eq!(bot_counts.text_style.as_ref().expect("type").size, 12.0);
+    assert_eq!(bot_counts.text_style.as_ref().expect("type").size, 13.0);
 
     let mut dispatch = scene(|state| {
         state.page = Page::Thread;
@@ -549,7 +553,7 @@ fn root_bot_and_dispatch_share_the_activity_summary() {
     let live_counts = element(&dispatch, "entry-live-tools-tools-counts");
     assert_eq!(live_counts.text.as_deref(), Some("bash × 2 · read × 1"), "live work row");
     assert_eq!(live_counts.text_color, Some(theme::muted()));
-    assert_eq!(live_counts.text_style.as_ref().expect("type").size, 12.0);
+    assert_eq!(live_counts.text_style.as_ref().expect("type").size, 13.0);
 
     dispatch.update(|state, tx| {
         let thread = state
@@ -566,5 +570,5 @@ fn root_bot_and_dispatch_share_the_activity_summary() {
     let record_counts = element(&dispatch, "dispatch-dispatch-1-progress-tools-counts");
     assert_eq!(record_counts.text.as_deref(), Some("bash × 2 · read × 1"), "dispatch record progress");
     assert_eq!(record_counts.text_color, Some(theme::muted()));
-    assert_eq!(record_counts.text_style.as_ref().expect("type").size, 12.0);
+    assert_eq!(record_counts.text_style.as_ref().expect("type").size, 13.0);
 }

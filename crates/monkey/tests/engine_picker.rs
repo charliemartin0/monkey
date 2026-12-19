@@ -92,6 +92,7 @@ impl Backend for Fake {
                 queued: thread.live.queued,
                 works: thread.live.works.clone(),
                 dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                started_at: thread.live.started_at,
                 unread: None,
             })
             .collect();
@@ -544,6 +545,7 @@ fn gating_snapshot() -> Snapshot {
                             command: "monkey.dispatch {\"bot\":\"c2\"}".into(),
                             output: vec![r#"{"id":"d1","state":"queued"}"#.into()],
                             done: true,
+                            exit_code: None, duration_ms: None,
                         },
                     ],
 

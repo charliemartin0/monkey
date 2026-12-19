@@ -297,6 +297,14 @@ pub const YOU: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(17.0);
 pub const CODE: TextStyle = TextStyle::new(12.0, 400.0).family(MONO).lh(18.0);
 /// A section word: 12/500 with a small tracking step, so a caption reads apart from a body line.
 pub const CAPTION: TextStyle = TextStyle::new(12.0, 500.0).family(SANS).lh(17.0).tracking(0.4);
+/// A trace row's label: 13/500 on 20, the catalogue's trace-row step.
+pub const TRACE: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(20.0);
+/// Expanded thought prose: 13/400 on 21, muted and comfortable under its row.
+pub const THOUGHT: TextStyle = TextStyle::new(13.0, 400.0).family(SANS).lh(21.0);
+/// A body line with unread emphasis: 14/600 on 22, so an unread title reads louder.
+pub const BODY_STRONG: TextStyle = TextStyle::new(14.0, 600.0).family(SANS).lh(22.0);
+/// A control label with unread emphasis: 13/600 on 18, used where a listed thread is unread.
+pub const LABEL_STRONG: TextStyle = TextStyle::new(13.0, 600.0).family(SANS).lh(18.0);
 /// The unread count in a badge: 12/600 on an 18-point pill, set to fit a fixed slot.
 pub const BADGE: TextStyle = TextStyle::new(12.0, 600.0).family(SANS).lh(16.0);
 /// Home's lead line: the catch-up is 15/400 on 23 — a paragraph with presence, not a heading.

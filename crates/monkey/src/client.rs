@@ -1073,6 +1073,7 @@ fn live_reply(live: &Value) -> crate::state::LiveReply {
                 entry: view["message_id"].as_str().unwrap_or_default().to_string(),
                 streaming: view["streaming"].as_bool().unwrap_or(false),
                 settled: view["settled"].as_bool().unwrap_or(false),
+                started_at: view["started_at"].as_str().and_then(crate::state::parse_epoch_ms),
                 text: view["text"].as_str().unwrap_or_default().to_string(),
                 thinking: view["thinking"].as_str().unwrap_or_default().to_string(),
                 tools: tools_of(&view["tools"]),
@@ -1165,6 +1166,7 @@ fn work_view(value: &Value) -> crate::state::WorkLive {
         steps: value["progress"]["steps"].as_u64(),
         last_tool: value["progress"]["last_tool"].as_str().map(str::to_string),
         last_activity: value["progress"]["last_activity"].as_str().map(str::to_string),
+        started_at: value["started_at"].as_str().and_then(crate::state::parse_epoch_ms),
     }
 }
 
@@ -1186,6 +1188,7 @@ fn tools_of(value: &Value) -> Vec<crate::state::LiveToolView> {
                     tail: lines_of(tool["tail"].as_str().unwrap_or_default()),
                     lines: tool["lines"].as_u64().unwrap_or(0) as usize,
                     done: tool["done"].as_bool().unwrap_or(false),
+                    duration_ms: tool["duration_ms"].as_u64(),
                 })
                 .collect()
         })
@@ -1699,6 +1702,8 @@ fn part_view(part: &Value) -> crate::state::PartView {
             command: part["command"].as_str().unwrap_or_default().to_string(),
             output: strings(&part["output"]),
             done: part["done"].as_bool().unwrap_or(false),
+            exit_code: part["exit_code"].as_i64().map(|code| code as i32),
+            duration_ms: part["duration_ms"].as_u64(),
         },
         "crew" => crate::state::PartView::Crew {
             name: part["name"].as_str().unwrap_or_default().to_string(),

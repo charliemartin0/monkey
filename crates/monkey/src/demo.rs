@@ -1299,6 +1299,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             tail: vec!["test result: ok. 24 passed".into()],
             lines: 12,
             done: true,
+            duration_ms: None,
         },
         LiveToolView {
             call: "mission-turn-read-1".into(),
@@ -1307,6 +1308,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             tail: vec!["let limit = backoff_limit();".into()],
             lines: 40,
             done: false,
+            duration_ms: None,
         },
     ];
     state.snapshot.home_works = vec![
@@ -1325,6 +1327,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             last_tool: Some("read".into()),
             last_activity: Some("14:31".into()),
             dispatch: None,
+            started_at: start_seconds_ago(71 * 60 + 8),
         },
         HomeWork {
             thread: "monkey-thread".into(),
@@ -1342,6 +1345,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
                     tail: vec!["pub fn retry_limit() -> u8 { 3 }".into()],
                     lines: 21,
                     done: false,
+                    duration_ms: None,
                 },
             ],
             streaming: true,
@@ -1350,6 +1354,7 @@ pub fn home_mission_fixture_scene(state: &mut State) {
             last_tool: Some("read".into()),
             last_activity: Some("14:31".into()),
             dispatch: Some(active_dispatch),
+            started_at: None,
         },
     ];
 }
@@ -1685,6 +1690,7 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
                 parts: vec![PartView::Text("I’ve asked for a review.".into()), PartView::Tool {
                     call: "call-1".into(), name: "monkey.dispatch".into(), command: String::new(),
                     output: vec![r#"{"id":"dispatch-1","state":"queued"}"#.into()], done: true,
+                    exit_code: None, duration_ms: None,
                 }] ,
                     route: None,
                     reply_to: None,
@@ -1707,6 +1713,12 @@ pub fn dispatch_long_open_scene(s: &mut State) {
 pub fn dispatch_failed_scene(s: &mut State) { dispatch_scene(s, "failed", false); }
 pub fn dispatch_cancelled_scene(s: &mut State) { dispatch_scene(s, "cancelled", false); }
 
+/// A fixture working start: the duration reads 19s on the first frame and ticks with the
+/// wall clock, the same way the wire's real started_at does.
+fn start_seconds_ago(seconds: u64) -> Option<u64> {
+    Some(crate::state::now_ms().saturating_sub(seconds * 1000))
+}
+
 /// One stored tool entry as the engine writes it: its name, its one-line summary and the
 /// output lines it kept.
 fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView {
@@ -1719,6 +1731,7 @@ fn tool_entry(id: &str, name: &str, summary: &str, output: &[&str]) -> EntryView
             command: format!("{name} · {summary}"),
             output: output.iter().map(|line| line.to_string()).collect(),
             done: true,
+            exit_code: Some(0), duration_ms: Some(700),
         }],
 
         route: None,
@@ -1786,6 +1799,7 @@ pub fn busy_tools_fixture_scene(state: &mut State) {
 pub fn busy_tools_open_fixture_scene(state: &mut State) {
     busy_tools_fixture_scene(state);
     state.expanded_tools.push("tool-group-tool-1-tools".into());
+    state.expanded_tools.push("part-tool-1-0-row".into());
 }
 
 /// FIXTURE DATA, not the daemon: a turn mid-stream whose tool counts are climbing — three
@@ -1801,6 +1815,7 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
         tail: Vec::new(),
         lines: 0,
         done: true,
+        duration_ms: None,
     };
     let tools = vec![
         tool("count-1", "bash", "rg -n 'eviction|keepalive' /var/log/queue/soak.err"),
@@ -1832,6 +1847,7 @@ pub fn tool_counting_fixture_scene(state: &mut State) {
                 tools,
                 streaming: true,
                 settled: false,
+                started_at: start_seconds_ago(19),
                 ..WorkLive::default()
             }],
             ..LiveView::default()
@@ -1909,9 +1925,11 @@ pub fn thinking_fixture_scene(state: &mut State) {
                     ],
                     lines: 40,
                     done: false,
+                    duration_ms: None,
                 }],
                 streaming: true,
                 settled: false,
+                started_at: start_seconds_ago(19),
                 ..WorkLive::default()
             }],
             ..LiveView::default()
@@ -1974,6 +1992,7 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
                     tools: Vec::new(),
                     streaming: true,
                     settled: false,
+                    started_at: start_seconds_ago(19),
                     ..WorkLive::default()
                 },
                 WorkLive {
@@ -1988,12 +2007,14 @@ pub fn dispatch_progress_fixture_scene(state: &mut State) {
                         tail: Vec::new(),
                         lines: 0,
                         done: false,
+                        duration_ms: None,
                     }],
                     streaming: true,
                     settled: false,
                     steps: Some(3),
                     last_tool: Some("read".into()),
                     last_activity: None,
+                    started_at: None,
                 },
             ],
             ..LiveView::default()
@@ -2540,6 +2561,7 @@ pub fn turns_scene(state: &mut State) {
                         command: String::new(),
                         output: vec![r#"{"id":"dispatch-turns","state":"settled"}"#.into()],
                         done: true,
+                        exit_code: None, duration_ms: None,
                     },
                 ],
 
@@ -3195,6 +3217,7 @@ fn timeline_long_thread() -> ThreadView {
                     command: format!("{name} · {summary}"),
                     output: vec![format!("output line for round {round} step {step}")],
                     done: true,
+                    exit_code: None, duration_ms: None,
                 }],
 
                 route: None,
@@ -4476,6 +4499,7 @@ impl Backend for DemoBackend {
                     context_percent: thread.live.context_percent,
                     queued: thread.live.queued,
                     dispatches: Some(thread.live.dispatches.values().cloned().collect()),
+                    started_at: thread.live.started_at,
                 });
             }
         }

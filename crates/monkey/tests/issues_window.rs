@@ -89,6 +89,7 @@ fn fake_snapshot() -> Snapshot {
                         command: String::new(),
                         output: vec![r#"{"id":"d1","state":"running"}"#.into()],
                         done: true,
+                        exit_code: None, duration_ms: None,
                     }],
                     route: None,
                     reply_to: None,
@@ -539,7 +540,14 @@ fn compose_disclosure_sends_only_set_fields_and_keeps_every_value_on_refusal() {
     assert!(has(&runtime, "issue-compose-dispatch-toggle"));
     assert!(has(&runtime, "issue-compose-thread-toggle"));
     assert!(!has(&runtime, "issue-compose-priority"), "priority lives in its popover now");
-    let toggles = shown(&runtime);
+    let toggles: String = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter(|element| element.key.as_deref().is_some_and(|key| key.starts_with("issue-compose-")))
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!toggles.contains("Other"), "a specialist outside the project is not offered");
 
     click(&mut runtime, "issue-compose-chip-priority");
@@ -567,7 +575,15 @@ fn compose_disclosure_sends_only_set_fields_and_keeps_every_value_on_refusal() {
     click(&mut runtime, "issue-compose-pr-url");
     type_text(&mut runtime, FIXTURE_PULL_URL);
     click(&mut runtime, "issue-compose-chip-assignee");
-    let assignee_text = shown(&runtime);
+    let assignee_text: String = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter(|element| element.key.as_deref().is_some_and(|key| key.starts_with("issue-compose-assignee-")))
+        .filter_map(|element| element.text.or(element.label))
+        .collect::<Vec<_>>()
+        .join("
+");
     assert!(!assignee_text.contains("Other"), "a specialist outside the project is not offered");
     click(&mut runtime, "issue-compose-assignee-q");
     assert_eq!(

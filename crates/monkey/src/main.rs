@@ -320,6 +320,11 @@ fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
     let arrived = state.advance(t);
     let mut changed = arrived || state.apply();
+    // The working header's second ticks from the wire's real start while a turn runs; the
+    // poll commits only when the displayed second changes, never on every frame.
+    if state.tick_working_duration() {
+        changed = true;
+    }
     // A step that just opened puts the keyboard in its first empty field, so the focus mark
     // says where typing goes; the request waits for the field to be drawn.
     if let Some(key) = state.take_setup_focus() {
@@ -330,6 +335,10 @@ fn poll(state: &mut State, t: f64, tx: &mut Tx) -> bool {
         // Paced reply text advances a character at a time on the frame clock; keep frames
         // coming while there are characters left to reveal.
         tx.wake_after(std::time::Duration::from_millis(16));
+    }
+    if state.has_running_work() {
+        // Keep a quiet wake armed so the duration ticks even when no wire frame arrives.
+        tx.wake_after(std::time::Duration::from_millis(200));
     }
     if changed {
         // A streaming change keeps motion: appended thoughts and growing rows ease in
