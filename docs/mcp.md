@@ -71,9 +71,10 @@ pass it explicitly whenever the daemon runs on a non-default root.
 ## Tools
 
 Grouped by noun. Every tool's `inputSchema` is on the wire from `tools/list`;
-this is the same table. There are 43 typed tools: the composer slice widened
-`bots_say` (optional `attachments` and `reply_to`) and `bots_thread_get`
-(entries carry `reply_to` and file parts) without adding a tool. Arguments
+this is the same table. There are 44 typed tools: the global pull list added
+`pulls_list`, and the composer slice widened `bots_say` (optional `attachments`
+and `reply_to`) and `bots_thread_get` (entries carry `reply_to` and file parts)
+without adding a tool. Arguments
 marked `*` are required. No tool deletes state, changes credentials or
 endpoints, exposes key bytes or paths, or touches daemon lifecycle. Plans are
 read-only: no tool writes, approves or gates a plan.
@@ -130,6 +131,7 @@ read-only: no tool writes, approves or gates a plan.
 
 | tool | arguments | what it does |
 |---|---|---|
+| `pulls_list` | `project`, `state` (`open`\|`closed`) | List open pull requests across every project's GitHub repositories (the GitHub `origin` remote of each project root), optionally scoped to one project. Each row carries `repo`, `number`, `title`, `state` (`open`\|`closed`\|`merged`), `draft`, `url`, `author`, `base`, `head`, `additions`, `deletions`, `created_at`, `updated_at`, the checks verdict rollup (`verdict`, `checks_total`), `readable` and `error`. `state=closed` also includes the 25 most recently updated closed or merged pull requests per repository; open per repository is capped at 100. A repository whose `gh` read fails stays in `repos[]` with `readable: false` and a scrubbed `error`. Results are cached in process for 30 seconds with immediate serve (no background refresh), and the payload carries `fetched_at`, `cached`, `ttl_secs` and `bounds`. Read-only; never merges, marks ready or approves. Mirrors `GET /pulls`. |
 | `pr_get` | `repo` (owner/name) + `number`, **or** `url` | Read a pull request overview through the machine's `gh` login: title, state, draft, base/head, mergeable, review decision, approvals, additions/deletions, body, url, and `issues[]` (linked issues with `id`, `project`, `qualified_id`, `title`, `status`). Read-only. |
 | `pr_checks` | `repo` + `number`, **or** `url` | Read the check rollup: verdict (`passing`\|`failing`\|`pending`\|`none`), `total`, failing/pending checks (name, status, conclusion, url), and `issues[]`. Read-only. |
 | `pr_comments` | `repo` + `number`, **or** `url` | List issue and inline review comments, newest first, with `kind`, author, body, created-at, path/line and resolved state for inline review threads, and `issues[]`. Read-only. |
@@ -137,7 +139,8 @@ read-only: no tool writes, approves or gates a plan.
 | `pr_comment` | `repo` + `number` **or** `url`, `body*` | Post a comment on a pull request; returns its URL. Never merges, marks ready or approves. |
 | `pr_edit` | `repo` + `number` **or** `url`, `title` and/or `body` | Edit a pull request's title and/or body. Never merges, marks ready or approves. |
 
-No tool merges, marks a pull request ready, approves, or force-pushes: those stay the person's call. There is no `pr_merge`, `pr_ready` or `pr_approve`.
+The global pull list route is `GET /pulls` (optional query `?project=<id>` and
+`?state=open|closed`). No tool merges, marks a pull request ready, approves, or force-pushes: those stay the person's call. There is no `pr_merge`, `pr_ready` or `pr_approve`.
 
 ### asks
 
