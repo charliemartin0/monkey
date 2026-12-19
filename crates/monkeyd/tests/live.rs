@@ -98,6 +98,7 @@ fn call(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         method: method.to_string(),
         path: path.to_string(),
         body: body.to_string(),
+        authorization: None,
     });
     let value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
     (response.status, value)
@@ -662,6 +663,7 @@ fn a_tool_call_is_clamped_on_the_poll_read_in_full_while_live_and_pointed_at_onc
             method: "GET".to_string(),
             path: format!("/projects/{project}/threads/{thread}/tools/call_1"),
             body: String::new(),
+            authorization: None,
         });
         assert_eq!(fetch.status, 200);
         assert_eq!(fetch.content_type, "text/plain; charset=utf-8");

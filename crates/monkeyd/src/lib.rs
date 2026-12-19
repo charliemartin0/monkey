@@ -22,6 +22,7 @@ pub mod onboarding;
 pub mod pull_list;
 pub mod pulls;
 pub mod quota;
+pub mod remote;
 pub mod scheduler;
 pub mod server;
 

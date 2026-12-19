@@ -444,7 +444,8 @@ workflow.
 JSON in and JSON out, `Connection: close`. A turn runs on its own connection's
 thread, so every other route keeps answering while the bot works. Errors are
 `{"error": "..."}` with an HTTP status. The socket is mode 0600 under a state root
-the daemon creates 0700; there is no network listener and no authentication layer.
+the daemon creates 0700; there is no network listener and no authentication
+layer on it — reaching the state root is being the machine.
 
 | Route | What it answers |
 | --- | --- |
@@ -559,6 +560,43 @@ Once the turn settles that fetch answers `410` with `{ "settled": true, "entry":
 "<row>", "transcript": "/projects/:id/threads/:thread" }`: the store is the truth,
 and the row it names carries the call as a `tool` part. An unknown call is `404`
 either way. The `/bots/:bot/threads/:thread/...` routes have the same shapes.
+
+### The remote listener (opt-in)
+
+The same table — the same routes, JSON bodies and statuses — can be served over
+TCP for a window driving this daemon from another machine (everything runs
+server; the client is just the driving surface). Off unless `config.toml` opts
+in:
+
+```toml
+[server]
+enabled = true
+bind = "100.72.14.9"   # this machine's tailnet address; required when enabled
+port = 7636            # the default
+# token_file = "server.token"   # relative to the state root; the default
+```
+
+Every TCP request must carry `Authorization: Bearer <token>`; anything else is a
+bare `401` before any route runs. The token lives in a 0600 file — generated at
+first enable, never printed; copy it to the client machine for the window's
+connect flow. A wildcard bind is refused, and the listener never starts when the
+token cannot be enforced. `monkeyd doctor` (and `GET /doctor`) reports the
+listener: disabled, listening on `<addr>`, or failed — never the token.
+
+The wire is plain HTTP with a token, so it is safe **only on a private network**
+— the tailnet or a LAN; on an Otter server the tailnet ACL, the token and the
+named bind are three independent gates, and TLS is deliberately future work.
+The no-code stopgap for driving a server daemon from another machine today is
+an SSH socket forward:
+
+```sh
+ssh -L /tmp/monkey-remote/monkey.sock:<state>/monkey.sock otter-server
+monkeyd --state /tmp/monkey-remote home
+```
+
+The full contract — config fields, token lifecycle, the security boundary and
+the doctor checks — is in
+[docs/architecture.md](docs/architecture.md#the-remote-listener).
 
 The full architecture — crates, wire, engine port, state layout, dispatch worktree
 lifecycle — is in [docs/architecture.md](docs/architecture.md).

@@ -36,6 +36,34 @@ not on the client's `PATH`. `--state` defaults to `$MONKEY_STATE`, else
 `$XDG_DATA_HOME/monkey`, else `~/.local/share/monkey`, exactly like the CLI;
 pass it explicitly whenever the daemon runs on a non-default root.
 
+## Remote daemons
+
+The MCP server is unchanged by the daemon's opt-in remote listener
+([docs/architecture.md](architecture.md#the-remote-listener)): it always
+speaks to the **local** unix socket of its `--state` root, and it never
+carries or learns the TCP listener's token. The split is deliberately:
+
+- **An MCP client on the same machine** as the daemon needs nothing new:
+  register the server with that machine's state root, exactly as above,
+  whether or not the remote listener is enabled. A TCP-enabled daemon serves
+  `monkeyd mcp` over its socket unchanged — that parity is part of the
+  listener's tests.
+- **An MCP client on another machine** does not talk to the TCP listener in
+  this slice. The supported path today is the SSH socket forward, with no
+  Monkey code on the client:
+
+  ```sh
+  ssh -L /tmp/monkey-remote/monkey.sock:/var/lib/otter/monkey/monkey.sock otter-server
+  monkeyd --state /tmp/monkey-remote mcp
+  ```
+
+  The forwarded folder only needs to exist; the MCP server never opens a
+  store. It is the same stopgap the CLI uses, and it inherits SSH's own
+  authentication and encryption.
+- A token-authed remote MCP endpoint (stdio bridged straight to the listener)
+  is later work with the window's remote-connect slice; nothing here implies
+  it is built.
+
 ## Protocol
 
 - Transport: one JSON-RPC 2.0 message per line on stdin, one response line per

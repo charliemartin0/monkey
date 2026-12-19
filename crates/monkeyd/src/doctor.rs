@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use monkey_app::{EngineKind, EngineStatus};
 
-use crate::config::{ConfigError, EngineConfig, ModelConfig};
+use crate::config::{ConfigError, EngineConfig, ModelConfig, ServerConfig};
 use crate::engine;
 use crate::github;
 
@@ -205,7 +205,124 @@ impl Doctor {
         checks.push(self.dir_check("bots dir", "bots"));
         checks.push(self.dir_check("projects dir", "projects"));
         checks.push(self.daemon_check());
+        checks.push(self.remote_listener_check());
+        checks.push(self.server_token_check());
         Report { checks }
+    }
+
+    /// The opt-in remote listener: off by default, or up and demanding a
+    /// token. Probed without the token — a bare 401 is the healthy answer —
+    /// so the doctor never holds the secret it checks on.
+    fn remote_listener_check(&self) -> Check {
+        let name = "remote listener";
+        let config = match ServerConfig::load(&self.state_root) {
+            Ok(config) => config,
+            Err(error) => {
+                return Check::new(name, Status::Fail, Band::Daemon, error.to_string())
+            }
+        };
+        if !config.enabled {
+            return Check::new(
+                name,
+                Status::Skip,
+                Band::Daemon,
+                "disabled (the default): no remote connection is accepted; enable [server] \
+                 in config.toml to drive this daemon from another machine"
+                    .to_string(),
+            );
+        }
+        let addr = config.addr();
+        // Port 0 asks the OS for a free port at start, so the configured
+        // address is not the one listening: nothing can be probed here.
+        if config.port == 0 {
+            return Check::new(
+                name,
+                Status::Warn,
+                Band::Daemon,
+                "enabled with port = 0: the daemon logs the address it took; fix a port in \
+                 [server] so the doctor can probe it and the tailnet ACL grant stays stable"
+                    .to_string(),
+            );
+        }
+        match crate::http::request_remote(&addr, "GET", "/health", None, None) {
+            Ok((401, _)) => Check::new(
+                name,
+                Status::Ok,
+                Band::Daemon,
+                format!("listening on {addr}; a bearer token is required"),
+            ),
+            Ok((status, _)) => Check::new(
+                name,
+                Status::Fail,
+                Band::Daemon,
+                format!(
+                    "answered {status} on {addr} without a token; restart the daemon so \
+                     the listener demands one"
+                ),
+            ),
+            Err(error) => Check::new(
+                name,
+                Status::Fail,
+                Band::Daemon,
+                format!(
+                    "nothing answers on {addr} ({error}); the daemon log names why \
+                     (`monkeyd --state {} serve`)",
+                    self.state_root.display()
+                ),
+            ),
+        }
+    }
+
+    /// The `[server]` token file when the listener is enabled: present, and
+    /// readable by its owner only. Metadata only — the doctor never reads the
+    /// bytes, so they cannot leak into a report.
+    fn server_token_check(&self) -> Check {
+        let name = "server token";
+        let config = match ServerConfig::load(&self.state_root) {
+            Ok(config) => config,
+            Err(error) => {
+                return Check::new(name, Status::Fail, Band::Daemon, error.to_string())
+            }
+        };
+        if !config.enabled {
+            return Check::new(
+                name,
+                Status::Skip,
+                Band::Daemon,
+                "the remote listener is disabled".to_string(),
+            );
+        }
+        let path = config.token_file;
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return Check::new(
+                name,
+                Status::Fail,
+                Band::Daemon,
+                format!(
+                    "{} is missing; the daemon generates it on first start — check the \
+                     daemon log for the listener's line",
+                    path.display()
+                ),
+            );
+        }
+        let mode = mode_of(&path).unwrap_or(0);
+        if mode & 0o077 == 0 {
+            return Check::new(
+                name,
+                Status::Ok,
+                Band::Daemon,
+                format!("{} is present with mode {mode:04o}", path.display()),
+            );
+        }
+        Check::new(
+            name,
+            Status::Fail,
+            Band::Daemon,
+            format!(
+                "{} is readable by other users ({mode:04o}); chmod 600 it",
+                path.display()
+            ),
+        )
     }
 
     /// `config.toml` parses and says something the daemon can boot from: the
