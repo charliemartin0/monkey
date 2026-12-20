@@ -52,6 +52,9 @@ pub struct EngineConfig {
     pub approval_mode: String,
     pub request_timeout: Duration,
     pub ready_timeout: Duration,
+    /// Wall-clock budget for one dispatch's subagent, passed to omp as
+    /// `task.maxRuntimeMs`.
+    pub dispatch_budget: Duration,
 }
 
 impl EngineConfig {
@@ -71,6 +74,7 @@ impl Default for EngineConfig {
             approval_mode: "yolo".to_string(),
             request_timeout: Duration::from_secs(120),
             ready_timeout: Duration::from_secs(60),
+            dispatch_budget: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -306,7 +310,10 @@ fn prepare(config: &EngineConfig) -> Result<Prepared, EngineError> {
     let key_envs = key_envs(&config.agent_dir)?;
 
     let overlay = config.agent_dir.join("monkey-law.yml");
-    fs::write(&overlay, LAW_OVERLAY).map_err(|error| {
+    let budget_ms = u64::try_from(config.dispatch_budget.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    fs::write(&overlay, LAW_OVERLAY.replace("{timeout_ms}", &budget_ms.to_string())).map_err(|error| {
         EngineError::Unconfigured(format!("cannot write {}: {error}", overlay.display()))
     })?;
 
@@ -378,7 +385,7 @@ task:
   batch: true
   maxConcurrency: 8
   maxRecursionDepth: 1
-  maxRuntimeMs: 1800000
+  maxRuntimeMs: {timeout_ms}
 disabledProviders:
   - anthropic
   - openai
@@ -430,6 +437,11 @@ mod tests {
             !LAW_OVERLAY.contains("approval:"),
             "no pattern or tool policy may decide a tool call needs approval"
         );
+        assert_eq!(
+            LAW_OVERLAY.replace("{timeout_ms}", "12345"),
+            LAW_OVERLAY.replacen("{timeout_ms}", "12345", 1)
+        );
+        assert!(LAW_OVERLAY.replace("{timeout_ms}", "12345").contains("maxRuntimeMs: 12345"));
     }
 
     #[test]

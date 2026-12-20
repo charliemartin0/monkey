@@ -2631,6 +2631,8 @@ struct FakeDispatcher {
     cancelled: Arc<Mutex<Vec<String>>>,
     parked: Arc<AtomicBool>,
     goals: Mutex<Vec<CapturedGoal>>,
+    timeout_branch: Arc<Mutex<Option<String>>>,
+    timeout_fails: Arc<AtomicBool>,
 }
 
 impl FakeDispatcher {
@@ -2644,11 +2646,21 @@ impl FakeDispatcher {
             cancelled: Arc::new(Mutex::new(Vec::new())),
             parked: Arc::new(AtomicBool::new(false)),
             goals: Mutex::new(Vec::new()),
+            timeout_branch: Arc::new(Mutex::new(None)),
+            timeout_fails: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn event(&self, event: DispatchEvent) {
         self.sender.send(event).expect("the run is alive");
+    }
+
+    fn set_timeout_branch(&self, branch: Option<&str>) {
+        *self.timeout_branch.lock().unwrap() = branch.map(str::to_string);
+    }
+
+    fn fail_timeout(&self) {
+        self.timeout_fails.store(true, Ordering::SeqCst);
     }
 }
 
@@ -2670,6 +2682,8 @@ impl Dispatcher for FakeDispatcher {
             steered: Arc::clone(&self.steered),
             cancelled: Arc::clone(&self.cancelled),
             parked: Arc::clone(&self.parked),
+            timeout_branch: Arc::clone(&self.timeout_branch),
+            timeout_fails: Arc::clone(&self.timeout_fails),
         }))
     }
 }
@@ -2679,6 +2693,8 @@ struct FakeRun {
     steered: Arc<Mutex<Vec<String>>>,
     cancelled: Arc<Mutex<Vec<String>>>,
     parked: Arc<AtomicBool>,
+    timeout_branch: Arc<Mutex<Option<String>>>,
+    timeout_fails: Arc<AtomicBool>,
 }
 
 impl DispatchRun for FakeRun {
@@ -2703,6 +2719,14 @@ impl DispatchRun for FakeRun {
     fn cancel(&self, reason: &str) -> Result<(), EngineError> {
         self.cancelled.lock().unwrap().push(reason.to_string());
         Ok(())
+    }
+
+    fn timeout(&self, reason: &str) -> Result<Option<String>, EngineError> {
+        self.cancel(reason)?;
+        if self.timeout_fails.load(Ordering::SeqCst) {
+            return Err(EngineError::Failed("no branch could be verified".to_string()));
+        }
+        Ok(self.timeout_branch.lock().unwrap().clone())
     }
 
     fn park(&self) {
@@ -2919,6 +2943,7 @@ fn a_dispatch_that_fails_says_why_and_a_cancel_is_its_own_state() {
     .unwrap();
     dispatcher.event(DispatchEvent::Failed {
         reason: "the agent exited with code 1".to_string(),
+        branch: None,
     });
     let failed = use_cases::drive_dispatch(
         &*store,
@@ -2999,7 +3024,12 @@ fn a_dispatch_that_runs_past_its_deadline_is_failed_where_it_landed() {
     .unwrap();
 
     assert_eq!(ended.state(), monkey_domain::DispatchState::Failed);
-    assert_eq!(ended.reason(), Some("it ran past its deadline"));
+    assert!(ended.timed_out(), "{:?}", ended.reason());
+    assert_eq!(
+        ended.reason(),
+        Some("dispatch timed out after 20ms: it ran past its deadline")
+    );
+    assert_eq!(ended.branch(), None);
     assert_eq!(
         store.dispatch(ended.id()).unwrap().state(),
         monkey_domain::DispatchState::Failed,
@@ -3008,7 +3038,80 @@ fn a_dispatch_that_runs_past_its_deadline_is_failed_where_it_landed() {
     assert!(dispatcher.parked.load(Ordering::SeqCst));
     assert_eq!(
         dispatcher.cancelled.lock().unwrap().as_slice(),
-        ["it ran past its deadline"]
+        ["dispatch timed out after 20ms: it ran past its deadline"]
+    );
+}
+
+#[test]
+fn a_timeout_keeps_only_the_branch_the_run_actually_retained() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    dispatcher.set_timeout_branch(Some("omp/task/retained-work"));
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot_of(&project).as_str(),
+        project.id().as_str(),
+        "write a file before the budget ends",
+        None,
+    )
+    .unwrap();
+
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+
+    assert!(ended.timed_out(), "{:?}", ended.reason());
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Failed);
+    assert_eq!(ended.branch(), Some("omp/task/retained-work"));
+    assert_eq!(
+        ended.reason(),
+        Some("dispatch timed out after 2s: it ran past its deadline")
+    );
+    assert_eq!(ended.result(), None);
+    assert_eq!(store.dispatch(ended.id()).unwrap().branch(), Some("omp/task/retained-work"));
+}
+
+#[test]
+fn a_timeout_report_failure_is_not_invented_as_recovered_work() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    dispatcher.fail_timeout();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        bot_of(&project).as_str(),
+        project.id().as_str(),
+        "stall on the provider until the budget ends",
+        None,
+    )
+    .unwrap();
+
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+
+    assert!(ended.timed_out(), "{:?}", ended.reason());
+    assert_eq!(ended.state(), monkey_domain::DispatchState::Failed);
+    assert_eq!(ended.branch(), None);
+    assert_eq!(ended.result(), None);
+    assert_eq!(
+        ended.reason(),
+        Some("dispatch timed out after 2s: it ran past its deadline")
     );
 }
 
@@ -4255,6 +4358,7 @@ fn failed_cancelled_and_start_failed_dispatches_report_to_parent_once() {
     .unwrap();
     dispatcher.event(DispatchEvent::Failed {
         reason: "the agent exited with code 1".to_string(),
+        branch: None,
     });
     let failed = use_cases::drive_dispatch(
         &store,

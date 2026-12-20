@@ -436,6 +436,8 @@ pub struct Dispatch {
 }
 
 impl Dispatch {
+    pub const TIMEOUT_REASON_PREFIX: &'static str = "dispatch timed out";
+
     /// Files a dispatch. It starts queued and has nothing to show yet.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -566,6 +568,15 @@ impl Dispatch {
     /// Why it failed or was cancelled.
     pub fn reason(&self) -> Option<&str> {
         self.reason.as_deref()
+    }
+
+    /// Whether this dispatch ended because its configured time budget ran out.
+    pub fn timed_out(&self) -> bool {
+        self.state == DispatchState::Failed
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(Self::TIMEOUT_REASON_PREFIX))
     }
 
     /// The issue this work belongs to, when one has been tied. Absent until a
@@ -781,6 +792,18 @@ impl Dispatch {
         if cost.is_some() {
             self.cost = cost;
         }
+        Ok(())
+    }
+
+    /// Ends a dispatch with a verified branch holding retained partial work.
+    pub fn fail_with_branch(
+        &mut self,
+        reason: impl Into<String>,
+        cost: Option<f64>,
+        branch: Option<String>,
+    ) -> Result<(), DomainError> {
+        self.fail(reason, cost)?;
+        self.branch = branch.filter(|branch| !branch.trim().is_empty());
         Ok(())
     }
 

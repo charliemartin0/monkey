@@ -861,7 +861,11 @@ pub fn start_kind(
 }
 
 fn start_omp(state: &Path, section: EngineConfig) -> Result<Started, String> {
+    let dispatch_budget = crate::config::DispatchConfig::load(state)
+        .map_err(|error| error.to_string())?
+        .budget();
     let config = monkey_omp::EngineConfig {
+        dispatch_budget,
         bin: omp_bin(),
         model: section.model,
         agent_dir: section.agent_dir,
@@ -888,7 +892,11 @@ pub fn start_managed(
     agent_dir: &Path,
     overlay: Option<PathBuf>,
 ) -> Result<Started, String> {
+    let dispatch_budget = crate::config::DispatchConfig::load(state)
+        .map_err(|error| error.to_string())?
+        .budget();
     let config = monkey_omp::EngineConfig {
+        dispatch_budget,
         bin: omp_bin(),
         model: selector.to_string(),
         agent_dir: agent_dir.to_path_buf(),
