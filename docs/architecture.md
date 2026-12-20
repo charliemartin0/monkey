@@ -357,6 +357,12 @@ Reads and polling:
   project's issues and asks, `/live`, and the bots and thread reads (`GET /bots`,
   `GET /bots/:id`, `GET /bots/:id/threads/:thread`); the legacy plans route is
   still read into the snapshot for compatibility but no window surface renders it.
+- `GET /bots/:id/inbox` is a read-only per-bot projection of persisted open asks
+  on that bot's actual threads across projects. Rows carry ownership
+  (`bot`/`thread`/`project`), the existing ask JSON with any linked proposal
+  metadata, and explicit `audience`/`actionable`: root-owned asks are `person`/`true`; child-owned asks
+  are `parent`/`false` and stay out of `GET /asks` until escalation. Contract:
+  `docs/inbox.md`.
 - `GET /activity` is a separate read-only snapshot for polling status TUIs
   (Otter's server-role TUI): health with cached engine states, roster, works in
   flight, active/recent dispatches per bot, pending questions/escalations, open

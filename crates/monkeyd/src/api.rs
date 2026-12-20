@@ -394,6 +394,11 @@ impl Api {
                 let bot = use_cases::bot(self.store(), bot)?;
                 Ok(Response::ok(&self.bot_json(&bot)?))
             }
+            ("GET", ["bots", bot, "inbox"]) => {
+                let inbox = use_cases::bot_inbox(self.store(), bot)?;
+                let proposals = self.store().proposals(inbox.bot.id())?;
+                Ok(Response::ok(&bot_inbox_json(&inbox, &proposals)))
+            }
             ("GET", ["bots", bot, "avatar"]) => {
                 let current = avatar::avatar_bytes(self.store(), bot)?;
                 Ok(Response::bytes(
@@ -1747,6 +1752,29 @@ fn ask_json(ask: &Ask) -> Value {
         "answer": ask.resolution().answer(),
         "answered_at": ask.answered_at().map(stamp_to_string),
         "declined_at": ask.declined_at().map(stamp_to_string),
+    })
+}
+
+fn inbox_ask_json(item: &use_cases::InboxAsk, proposals: &[monkey_domain::Proposal]) -> Value {
+    json!({
+        "bot": item.bot.as_str(),
+        "thread": item.thread.as_str(),
+        "project": item.project.as_ref().map(|project| project.as_str()),
+        "ask": ask_with_proposal(&item.ask, proposals),
+        "audience": item.audience.as_str(),
+        "actionable": item.actionable,
+    })
+}
+
+fn bot_inbox_json(inbox: &use_cases::BotInbox, proposals: &[monkey_domain::Proposal]) -> Value {
+    json!({
+        "bot": inbox.bot.id().as_str(),
+        "kind": inbox.bot.kind().as_str(),
+        "asks": inbox
+            .asks
+            .iter()
+            .map(|item| inbox_ask_json(item, proposals))
+            .collect::<Vec<_>>(),
     })
 }
 
