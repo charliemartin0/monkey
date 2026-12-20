@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "monkey"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "monkey-app",
  "rune",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "monkey-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "monkey-domain",
  "serde",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "monkey-claude"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "monkey-app",
@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "monkey-codex"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "monkey-app",
@@ -1814,14 +1814,14 @@ dependencies = [
 
 [[package]]
 name = "monkey-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "monkey-fs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "monkey-app",
@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "monkey-grok"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "monkey-app",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "monkey-omp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "libc",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "monkeyd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "chrono",
