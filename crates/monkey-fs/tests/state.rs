@@ -23,6 +23,37 @@ use tempfile::TempDir;
 
 struct FixedClock;
 
+#[test]
+fn concurrent_issue_dispatches_reuse_one_persisted_execution_thread() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let folder = tmp.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    let project = use_cases::create_project(&store, &FixedClock, folder.to_str().unwrap()).unwrap();
+    let bot = project.default_bot();
+    let issue = use_cases::create_issue(&store, &FixedClock, project.id().as_str(), bot.as_str(), "Issue", "Goal").unwrap();
+    let first = use_cases::file_dispatch_linked(&store, &FixedClock, bot.as_str(), project.id().as_str(), "First", None, Some(issue.id().as_str())).unwrap();
+    let second = use_cases::file_dispatch_linked(&store, &FixedClock, bot.as_str(), project.id().as_str(), "Second", None, Some(issue.id().as_str())).unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| use_cases::dispatch_execution_start(&store, &FixedClock, &first).unwrap());
+        let b = scope.spawn(|| use_cases::dispatch_execution_start(&store, &FixedClock, &second).unwrap());
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(a, b);
+    let before = store.thread(bot, &a).unwrap();
+    assert_eq!(before.entries().len(), 4);
+    let session = before.session_id().clone();
+    store.save_thread_seen(bot, &a, 4).unwrap();
+    let retry = use_cases::file_dispatch_linked(&store, &FixedClock, bot.as_str(), project.id().as_str(), "Retry", None, Some(issue.id().as_str())).unwrap();
+    assert_eq!(use_cases::dispatch_execution_start(&store, &FixedClock, &retry).unwrap(), a);
+    let reopened = FsStore::open(&root).unwrap();
+    let after = reopened.thread(bot, &a).unwrap();
+    assert_eq!(after.session_id(), &session);
+    assert_eq!(after.seen(), Some(4));
+    assert_eq!(after.entries().len(), 6);
+}
+
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
         Timestamp::from_millis(1_700_000_000_000)

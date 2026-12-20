@@ -462,7 +462,7 @@ impl Api {
                         .map(cost_json),
                     "asks": asks.iter().map(|ask| ask_with_proposal(ask, &proposals)).collect::<Vec<_>>(),
                     "dispatches": use_cases::dispatches(self.store())?.iter()
-                        .filter(|dispatch| dispatch.thread() == Some(found.id()))
+                        .filter(|dispatch| use_cases::dispatch_belongs_to_thread(self.store(), dispatch, found.id()))
                         .map(|d| self.dispatch_json(d)).collect::<Vec<_>>(),
                 })))
             }
@@ -473,7 +473,7 @@ impl Api {
                 value["dispatches"] = json!(
                     use_cases::dispatches(self.store())?
                         .iter()
-                        .filter(|dispatch| dispatch.thread() == Some(&thread))
+                        .filter(|dispatch| use_cases::dispatch_belongs_to_thread(self.store(), dispatch, &thread))
                         .map(|d| self.dispatch_json(d))
                         .collect::<Vec<_>>()
                 );
@@ -2512,6 +2512,12 @@ impl<'a> IssueView<'a> {
                 && !ids.contains(thread)
             {
                 ids.push(thread.clone());
+            }
+            if let Ok(Some(thread)) = use_cases::issue_execution_thread_id(dispatch)
+                && use_cases::dispatch_belongs_to_thread(self.store, dispatch, &thread)
+                && !ids.contains(&thread)
+            {
+                ids.push(thread);
             }
         }
         for comment in issue.comments() {

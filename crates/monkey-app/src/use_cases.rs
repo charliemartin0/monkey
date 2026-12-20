@@ -3513,14 +3513,48 @@ fn handing_thread(
         .map(|named| (named.bot, named.thread)))
 }
 
-/// Where the executing bot journals its own work: the thread in its project
-/// when it has one, else its first, else a new conversation for it.
+/// The issue-specific execution thread ID, separate from the handing thread.
+pub fn issue_execution_thread_id(dispatch: &Dispatch) -> Result<Option<Id>, DomainError> {
+    match (dispatch.project(), dispatch.issue()) {
+        (Some(project), Some(issue)) => derived_id(
+            "issue-thread",
+            &[project.as_str(), issue.as_str(), dispatch.bot().as_str()],
+        ).map(Some),
+        _ => Ok(None),
+    }
+}
+
+pub fn dispatch_belongs_to_thread(store: &dyn ProjectStore, dispatch: &Dispatch, thread: &Id) -> bool {
+    dispatch.thread() == Some(thread)
+        || issue_execution_thread_id(dispatch).is_ok_and(|id| id.as_ref() == Some(thread))
+            && store.thread(dispatch.bot(), thread).is_ok_and(|found| {
+                found.entries().iter().any(|entry| entry.work() == Some(dispatch.id()) && entry.role() == Role::Person)
+            })
+}
+
+/// Where the executing bot journals its own work.
 fn executing_thread(
     store: &dyn ProjectStore,
     clock: &dyn Clock,
     dispatch: &Dispatch,
 ) -> Result<Id, UseCaseError> {
     let bot = store.bot(dispatch.bot())?;
+    if let (Some(project), Some(id)) = (dispatch.project(), issue_execution_thread_id(dispatch)?) {
+        for named in store.threads()?.into_iter().filter(|named| named.bot == *dispatch.bot()) {
+            let known = store.thread(dispatch.bot(), &named.thread)?;
+            if known.entries().iter().any(|entry| entry.work() == Some(dispatch.id()) && entry.role() == Role::Person) {
+                return Ok(named.thread);
+            }
+        }
+        let thread = Thread::start(
+            id.clone(),
+            bot.id().clone(),
+            Some(project.clone()),
+            new_session()?,
+        );
+        store.create_thread_if_missing(&thread)?;
+        return Ok(id);
+    }
     let named = store.threads()?;
     let owned: Vec<ThreadRef> = named
         .into_iter()

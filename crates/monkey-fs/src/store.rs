@@ -744,6 +744,51 @@ impl ProjectStore for FsStore {
         Ok(())
     }
 
+    fn create_thread_if_missing(&self, thread: &Thread) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let dir = match thread.project() {
+            Some(project) => {
+                let holder = self.project_dir(project);
+                if !holder.join("project.toml").exists() {
+                    return Err(StoreError::NotFound {
+                        kind: "project",
+                        id: project.to_string(),
+                    });
+                }
+                holder.join("threads").join(thread.id().as_str())
+            }
+            None => self.bot_dir(thread.bot()).join("threads").join(thread.id().as_str()),
+        };
+        let manifest = dir.join("thread.toml");
+        if manifest.exists() {
+            let file: ThreadFile = read_toml(&manifest)?;
+            if file.bot != thread.bot().as_str() {
+                return Err(StoreError::Invalid {
+                    what: "thread",
+                    why: "thread id belongs to a different bot".to_string(),
+                });
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &manifest,
+            &ThreadFile {
+                id: thread.id().to_string(),
+                session: thread.session_id().to_string(),
+                bot: thread.bot().to_string(),
+                seen: thread.seen(),
+            },
+        )?;
+        let transcript = dir.join("transcript.jsonl");
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+            .map_err(|error| failed(&transcript, error))?;
+        Ok(())
+    }
+
     fn roster(&self, id: &Id) -> Result<Vec<RosterThread>, StoreError> {
         if !self.project_dir(id).join("project.toml").exists() {
             return Err(StoreError::NotFound {
