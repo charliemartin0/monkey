@@ -9021,7 +9021,7 @@ fn composer(s: &State) -> El {
         )
         .grid_place(1, 1, 1, 1);
 
-    let wide = matches!(s.page, Page::Home | Page::Triage);
+    let wide = matches!(s.page, Page::Triage);
     let field_row = row()
         .key("composer-field")
         .w_full()
@@ -9283,7 +9283,13 @@ fn home_root_name(s: &State) -> String {
 fn home_lead(s: &State) -> El {
     let name = home_root_name(s);
     let mut words = col().key("home-lead-words").grow(1.0).min_w(0.0).gap(2.0)
-        .child(text(name).key("home-title").font(theme::TITLE).color(theme::text()).w_full().wrap());
+        .child(text(name).key("home-title").font(theme::TITLE).color(theme::text()).w_full().wrap())
+        .child(text("Your space to review what needs you.")
+            .key("home-welcome")
+            .font(theme::LEAD)
+            .color(theme::muted())
+            .w_full()
+            .wrap());
     if !s.snapshot.home.root_catch_up.trim().is_empty() {
         words = words.child(
             text(s.snapshot.home.root_catch_up.clone())
@@ -9307,7 +9313,13 @@ fn home_lead(s: &State) -> El {
                 .w_full(),
         );
     }
-    row().key("home-lead").w_full().gap(24.0).items_start().child(words)
+    row()
+        .key("home-lead")
+        .w_full()
+        .gap(16.0)
+        .items_start()
+        .child(crate::mark::compact(44.0, crate::mark::Surface::Ground).key("home-welcome-mark"))
+        .child(words)
 }
 
 fn home_inbox(s: &State) -> El {
