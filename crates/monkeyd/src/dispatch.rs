@@ -36,6 +36,8 @@ pub struct Dispatches {
     jev: Arc<dyn SystemOne>,
     router: Arc<dyn Router>,
     engines: RwLock<Option<Arc<crate::engine::EngineRegistry>>>,
+    timeout: Duration,
+    timeout_error: Option<String>,
 }
 
 struct ObservedRun<'a> {
@@ -59,6 +61,7 @@ impl DispatchRun for ObservedRun<'_> {
     fn progress(&self) -> monkey_app::DispatchProgress { self.run.progress() }
     fn steer(&self, text: &str) -> Result<(), EngineError> { self.run.steer(text) }
     fn cancel(&self, reason: &str) -> Result<(), EngineError> { self.run.cancel(reason) }
+    fn timeout(&self, reason: &str) -> Result<Option<String>, EngineError> { self.run.timeout(reason) }
     fn park(&self) { self.run.park() }
 }
 
@@ -220,7 +223,12 @@ impl Dispatches {
     ) -> Dispatches {
         let root = store.root().to_path_buf();
         let quota = Arc::new(SyntheticQuota::new(root.clone(), Arc::clone(&clock)));
+        let config = crate::config::DispatchConfig::load(&root);
+        let timeout = config.as_ref().copied().unwrap_or_default().hard_deadline();
+        let timeout_error = config.err().map(|error| error.to_string());
         Dispatches {
+            timeout,
+            timeout_error,
             store,
             clock,
             dispatcher,
@@ -367,7 +375,7 @@ impl Dispatches {
             Ok(thread) => thread,
             Err(error) => {
                 eprintln!("monkeyd: cannot journal dispatch {}: {error}", dispatch.id());
-                let ended = use_cases::drive_dispatch(&*self.store, &*self.clock, dispatch, run, use_cases::DISPATCH_TIMEOUT)?;
+                let ended = use_cases::drive_dispatch(&*self.store, &*self.clock, dispatch, run, self.timeout)?;
                 if let Err(error) = use_cases::settle_dispatch_changes(
                     &*self.store, &*self.clock, &crate::landing::GitLanding, &ended,
                 ) {
@@ -394,7 +402,7 @@ impl Dispatches {
             thread: &thread,
             work: dispatch.id(),
         };
-        let result = use_cases::drive_dispatch(&*self.store, &*self.clock, &current, &observed, use_cases::DISPATCH_TIMEOUT);
+        let result = use_cases::drive_dispatch(&*self.store, &*self.clock, &current, &observed, self.timeout);
         if let Some(live) = &live {
             live.end_work(dispatch.bot(), &thread, dispatch.id());
         }
@@ -428,6 +436,9 @@ impl Dispatches {
         thread: &str,
         issue: Option<&str>,
     ) -> Result<Dispatch, UseCaseError> {
+        if let Some(error) = &self.timeout_error {
+            return Err(EngineError::Unconfigured(error.clone()).into());
+        }
         let dispatcher = self.dispatcher.clone().ok_or_else(|| {
             UseCaseError::from(monkey_app::EngineError::Unconfigured(
                 "no engine configured for dispatch".to_string(),
@@ -514,6 +525,9 @@ impl Dispatches {
         thread: Option<&str>,
         issue: Option<&str>,
     ) -> Result<Dispatch, UseCaseError> {
+        if let Some(error) = &self.timeout_error {
+            return Err(EngineError::Unconfigured(error.clone()).into());
+        }
         let dispatcher = self.dispatcher.as_ref().ok_or_else(|| {
             UseCaseError::from(monkey_app::EngineError::Unconfigured(
                 "no engine: write [engine] model in config.toml to dispatch work".to_string(),

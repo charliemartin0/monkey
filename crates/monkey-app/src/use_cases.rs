@@ -2060,10 +2060,12 @@ pub fn assign_issue(
     Ok(issue)
 }
 
-/// How long a dispatch may run before the daemon stops it. The engine's own wall
-/// clock cap (`task.maxRuntimeMs`) is thirty minutes; the daemon gives it a
-/// minute more so the engine's own stop is the one that reports.
-pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(31 * 60);
+/// Default dispatch wall-clock budget passed to omp as `task.maxRuntimeMs`.
+pub const DISPATCH_BUDGET: Duration = Duration::from_secs(30 * 60);
+
+/// How long a dispatch may run before the daemon stops it. The daemon gives the
+/// engine budget a short grace so the engine's own stop and retained work report first.
+pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30 * 60 + 30);
 
 /// How long one dispatch event wait lasts: short enough to notice a cancellation
 /// written to the store, long enough to cost nothing.
@@ -2613,8 +2615,13 @@ pub fn drive_dispatch(
     while !live.state().is_terminal() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let _ = run.cancel("it ran past its deadline");
-            live.fail("it ran past its deadline", None)?;
+            let reason = format!(
+                "{} after {}: it ran past its deadline",
+                Dispatch::TIMEOUT_REASON_PREFIX,
+                budget_label(timeout)
+            );
+            let branch = run.timeout(&reason).ok().flatten();
+            live.fail_with_branch(reason, None, branch)?;
             let elapsed = clock.now().millis().saturating_sub(live.at().millis());
             live = live.with_duration_ms(Some(elapsed));
             live = store.save_live_dispatch(&live)?;
@@ -2666,8 +2673,8 @@ pub fn drive_dispatch(
                 live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
             }
-            DispatchEvent::Failed { reason } => {
-                live.fail(reason, None)?;
+            DispatchEvent::Failed { reason, branch } => {
+                live.fail_with_branch(reason, None, branch)?;
                 let elapsed = clock.now().millis().saturating_sub(live.at().millis());
                 live = live.with_duration_ms(Some(elapsed));
                 live = store.save_live_dispatch(&live)?;
@@ -2683,6 +2690,17 @@ pub fn drive_dispatch(
     run.park();
     finish_terminal_dispatch(store, clock, &live)?;
     Ok(live)
+}
+
+fn budget_label(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis >= 60_000 && millis.is_multiple_of(60_000) {
+        format!("{}m", millis / 60_000)
+    } else if millis >= 1_000 && millis.is_multiple_of(1_000) {
+        format!("{}s", millis / 1_000)
+    } else {
+        format!("{millis}ms")
+    }
 }
 
 /// What every terminal dispatch owes its conversation: a durable parent

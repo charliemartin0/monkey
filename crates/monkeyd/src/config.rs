@@ -47,6 +47,7 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use monkey_app::{
     DEFAULT_JEV_BASE_URL, DEFAULT_JEV_MAX_INSTRUCTION_CHARS, DEFAULT_JEV_MIN_MARGIN,
@@ -98,6 +99,8 @@ pub enum ConfigError {
     ImageKeyEmpty(PathBuf),
     #[error("[server] in {path}: {message}")]
     Server { path: PathBuf, message: String },
+    #[error("[dispatch] in {path}: {message}")]
+    Dispatch { path: PathBuf, message: String },
 }
 
 /// What reading a key file can go wrong with, before it is told in the words of
@@ -242,6 +245,73 @@ impl ImageConfig {
     /// `POST <base_url>/images/generations`.
     pub fn images_url(&self) -> String {
         format!("{}/images/generations", self.base_url)
+    }
+}
+
+/// The bounded wall-clock budget a dispatch may run before omp stops it.
+pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub const MIN_DISPATCH_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+pub const DISPATCH_TIMEOUT_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchConfig {
+    pub timeout_ms: u64,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        DispatchConfig {
+            timeout_ms: DEFAULT_DISPATCH_TIMEOUT_MS,
+        }
+    }
+}
+
+impl DispatchConfig {
+    pub fn load(state_root: &Path) -> Result<DispatchConfig, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DispatchConfig::default());
+            }
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let file: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        let Some(section) = file.dispatch else {
+            return Ok(DispatchConfig::default());
+        };
+        let table = section.as_table().ok_or_else(|| ConfigError::Dispatch {
+            path: path.clone(),
+            message: "must be a table".to_string(),
+        })?;
+        let timeout_ms = match table.get("timeout_ms") {
+            None => DEFAULT_DISPATCH_TIMEOUT_MS,
+            Some(value) => value
+                .as_integer()
+                .and_then(|value| u64::try_from(value).ok())
+                .filter(|value| {
+                    (MIN_DISPATCH_TIMEOUT_MS..=MAX_DISPATCH_TIMEOUT_MS).contains(value)
+                })
+                .ok_or_else(|| ConfigError::Dispatch {
+                    path: path.clone(),
+                    message: format!(
+                        "timeout_ms must be between {MIN_DISPATCH_TIMEOUT_MS} and {MAX_DISPATCH_TIMEOUT_MS}"
+                    ),
+                })?,
+        };
+        Ok(DispatchConfig { timeout_ms })
+    }
+
+    pub fn budget(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
+    }
+
+    pub fn hard_deadline(&self) -> Duration {
+        self.budget() + DISPATCH_TIMEOUT_GRACE
     }
 }
 
@@ -1233,6 +1303,9 @@ struct ConfigFile {
     /// Kept verbatim so writing another section never drops `[server]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<toml::Value>,
+    /// Kept verbatim so writing another section never drops `[dispatch]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1297,6 +1370,7 @@ pub fn save_config(
     let image = existing.as_ref().and_then(|file| file.image.clone());
     let route = existing.as_ref().and_then(|file| file.route.clone());
     let server = existing.as_ref().and_then(|file| file.server.clone());
+    let dispatch = existing.as_ref().and_then(|file| file.dispatch.clone());
     let engine = existing.and_then(|file| file.engine);
     let file = ConfigFile {
         model: ModelSection {
@@ -1308,6 +1382,7 @@ pub fn save_config(
         engine,
         route,
         server,
+        dispatch,
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -1859,6 +1934,57 @@ refresh_secs = 0
         assert_eq!(route.default_model.as_deref(), Some("synthetic/next"));
     }
 
+
+    #[test]
+    fn dispatch_timeout_is_bounded_and_survives_other_config_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            DispatchConfig::load(root).unwrap(),
+            DispatchConfig::default()
+        );
+        fs::write(
+            root.join("config.toml"),
+            "[model]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"mock-model\"\n\n[dispatch]\ntimeout_ms = 45000\n",
+        )
+        .unwrap();
+        let dispatch = DispatchConfig::load(root).unwrap();
+        assert_eq!(dispatch.timeout_ms, 45_000);
+        assert_eq!(dispatch.budget(), Duration::from_secs(45));
+        assert_eq!(dispatch.hard_deadline(), Duration::from_secs(75));
+
+        save_engine(root, "synthetic/next", None, None, None).unwrap();
+        save_config(root, "http://127.0.0.1:9/v1", "next-model", None).unwrap();
+        let kept = DispatchConfig::load(root).unwrap();
+        assert_eq!(kept.timeout_ms, 45_000, "[dispatch] survived other writes");
+
+        for bad in [
+            "[dispatch]\ntimeout_ms = 0\n",
+            "[dispatch]\ntimeout_ms = 999\n",
+            "[dispatch]\ntimeout_ms = 86400001\n",
+            "[dispatch]\ntimeout_ms = \"30m\"\n",
+            "[dispatch]\ntimeout_ms = -5\n",
+            "dispatch = \"fast\"\n",
+        ] {
+            fs::write(root.join("config.toml"), bad).unwrap();
+            assert!(
+                matches!(DispatchConfig::load(root), Err(ConfigError::Dispatch { .. })),
+                "accepted {bad}"
+            );
+        }
+        fs::write(
+            root.join("config.toml"),
+            "[dispatch]\ntimeout_ms = 1000\n",
+        )
+        .unwrap();
+        assert_eq!(DispatchConfig::load(root).unwrap().timeout_ms, 1_000);
+        fs::write(
+            root.join("config.toml"),
+            "[dispatch]\ntimeout_ms = 86400000\n",
+        )
+        .unwrap();
+        assert_eq!(DispatchConfig::load(root).unwrap().timeout_ms, 86_400_000);
+    }
 
     #[test]
     fn route_models_carry_an_optional_engine_kind_and_settings_keep_it() {

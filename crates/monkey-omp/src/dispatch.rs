@@ -12,13 +12,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use monkey_app::{
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
@@ -28,7 +28,7 @@ use monkey_domain::{DispatchEvidence, DispatchResult, EvidenceKind};
 use serde_json::{Value, json};
 
 use crate::codec::{self, Frame};
-use crate::{OmpEngine, Prepared, approval_reply, drain, grouped, kill_tree, write_line};
+use crate::{OmpEngine, Prepared, approval_reply, drain, grouped, kill_tree};
 
 /// The one shape a dispatched agent must yield. It is the projection's contract
 /// as much as the agent's: what is not here is not read.
@@ -207,6 +207,7 @@ const DISPATCH_OVERLAY: &str = "\
 # Written by monkeyd for dispatch runs. A dispatch's changes stay on its branch:
 # applying them to the project is its owner's decision, not background work's.
 task:
+  maxRuntimeMs: {timeout_ms}
   isolation:
     merge: branch
     apply: false
@@ -224,7 +225,10 @@ impl OmpDispatcher {
     /// under: a dispatch's changes are captured on a branch, never applied.
     pub fn new(engine: &OmpEngine) -> Result<OmpDispatcher, EngineError> {
         let overlay = engine.config.agent_dir.join("monkey-dispatch.yml");
-        fs::write(&overlay, DISPATCH_OVERLAY).map_err(|error| {
+        let budget_ms = u64::try_from(engine.config.dispatch_budget.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        fs::write(&overlay, DISPATCH_OVERLAY.replace("{timeout_ms}", &budget_ms.to_string())).map_err(|error| {
             EngineError::Unconfigured(format!("cannot write {}: {error}", overlay.display()))
         })?;
         Ok(OmpDispatcher {
@@ -350,11 +354,13 @@ struct Run {
     wire: Arc<Wire>,
     running: Mutex<Option<Running>>,
     requests: AtomicU64,
+    repo_root: PathBuf,
+    base_sha: Option<String>,
 }
 
 struct Running {
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     stderr: Arc<Mutex<String>>,
 }
 
@@ -371,6 +377,7 @@ impl Run {
         issue: Option<&monkey_domain::Issue>,
     ) -> Result<Run, EngineError> {
         let root = worktree_root(request)?;
+        let base_sha = git_head(&root);
         let session = uuid::Uuid::new_v4().to_string();
         let (outbox, inbox) = mpsc::channel();
         let run = Run {
@@ -387,6 +394,8 @@ impl Run {
             wire: Arc::new(Wire::default()),
             running: Mutex::new(None),
             requests: AtomicU64::new(0),
+            repo_root: root.clone(),
+            base_sha,
         };
         let mut command = run.command(&root, request.model_override());
         command
@@ -409,7 +418,7 @@ impl Run {
             .stderr
             .take()
             .ok_or_else(|| EngineError::Spawn("the engine gave no stderr".to_string()))?;
-        let stdin = Arc::new(Mutex::new(stdin));
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
         let tail = Arc::new(Mutex::new(String::new()));
         drain(stderr, Arc::clone(&tail));
         *run.running.lock().expect("run lock poisoned") = Some(Running {
@@ -491,6 +500,15 @@ impl Run {
     }
 
     fn request(&self, kind: &str, fields: Value) -> Result<Value, EngineError> {
+        self.request_with_timeout(kind, fields, self.config.request_timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        kind: &str,
+        fields: Value,
+        timeout: Duration,
+    ) -> Result<Value, EngineError> {
         let running = self.running.lock().expect("run lock poisoned");
         let running = running.as_ref().ok_or(EngineError::Closed)?;
         let id = format!("d{}", self.requests.fetch_add(1, Ordering::Relaxed));
@@ -500,8 +518,8 @@ impl Run {
             .lock()
             .expect("pending lock poisoned")
             .insert(id.clone(), sender);
-        write_line(&running.stdin, &codec::command(&id, kind, fields))?;
-        match receiver.recv_timeout(self.config.request_timeout) {
+        write_stdin(&running.stdin, &codec::command(&id, kind, fields))?;
+        match receiver.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(message)) => Err(EngineError::Failed(format!("{kind}: {message}"))),
             Err(_) => {
@@ -565,6 +583,20 @@ impl DispatchRun for Run {
     fn next(&self, wait: Duration) -> Result<Option<DispatchEvent>, EngineError> {
         let inbox = self.inbox.lock().expect("inbox lock poisoned");
         match inbox.recv_timeout(wait) {
+            Ok(DispatchEvent::Failed { reason, branch: _ }) => {
+                let budget_exceeded = reason.to_ascii_lowercase().contains("runtime limit exceeded");
+                let reason = if budget_exceeded && !reason.starts_with("dispatch timed out") {
+                    format!("dispatch timed out: {reason}")
+                } else {
+                    reason
+                };
+                let branch = if budget_exceeded {
+                    self.retain_partial()
+                } else {
+                    None
+                };
+                Ok(Some(DispatchEvent::Failed { reason, branch }))
+            }
             Ok(event) => Ok(Some(event)),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -600,10 +632,37 @@ impl DispatchRun for Run {
         Ok(())
     }
 
+    fn timeout(&self, _reason: &str) -> Result<Option<String>, EngineError> {
+        let target = self.target();
+        let wait = Duration::from_secs(2);
+        let _ = self.request_with_timeout("cancel_subagent", json!({ "subagentId": target }), wait);
+        let _ = self.request_with_timeout("abort", json!({}), wait);
+        {
+            let inbox = self.inbox.lock().expect("inbox lock poisoned");
+            let until = Instant::now() + Duration::from_millis(1500);
+            loop {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match inbox.recv_timeout(remaining) {
+                    Ok(DispatchEvent::Failed { .. } | DispatchEvent::Cancelled) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        Ok(self.retain_partial())
+    }
+
     fn park(&self) {
         let mut running = self.running.lock().expect("run lock poisoned");
         if let Some(mut gone) = running.take() {
-            kill_tree(&mut gone.child);
+            if let Some(stdin) = gone.stdin.lock().expect("stdin lock poisoned").take() {
+                drop(stdin);
+            }
+            if !wait_exit(&mut gone.child, Duration::from_secs(2)) {
+                kill_tree(&mut gone.child);
+            }
         }
         self.wire
             .pending
@@ -611,6 +670,92 @@ impl DispatchRun for Run {
             .expect("pending lock poisoned")
             .clear();
     }
+}
+
+impl Run {
+    fn retain_partial(&self) -> Option<String> {
+        let running = self.running.lock().expect("run lock poisoned").take()?;
+        let Running {
+            mut child,
+            stdin,
+            stderr: _,
+        } = running;
+        if let Some(stdin) = stdin.lock().expect("stdin lock poisoned").take() {
+            drop(stdin);
+        }
+        if !wait_exit(&mut child, Duration::from_secs(5)) {
+            kill_tree(&mut child);
+            return None;
+        }
+        let id = self.spawned.lock().ok()?.clone()?;
+        verify_retained_branch(&self.repo_root, self.base_sha.as_deref(), &id)
+    }
+}
+
+fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => return false,
+        }
+    }
+}
+
+fn git_head(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// A branch is recoverable only when the retained ref exists and its tree has
+/// changes against the dispatch's base. The adapter observes this from git; it
+/// never invents a branch name when omp left none.
+fn verify_retained_branch(root: &Path, base_sha: Option<&str>, task_id: &str) -> Option<String> {
+    let base = base_sha?;
+    let branch = format!("omp/task/{task_id}");
+    let reference = format!("refs/heads/{branch}");
+    let exists = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", &reference])
+        .output()
+        .ok()?;
+    if !exists.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&exists.stdout).trim().to_string();
+    if sha.is_empty() || sha == base {
+        return None;
+    }
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--quiet", base, &branch])
+        .status()
+        .ok()?;
+    if diff.code() != Some(1) {
+        return None;
+    }
+    Some(branch)
+}
+
+fn write_stdin(stdin: &Arc<Mutex<Option<ChildStdin>>>, line: &str) -> Result<(), EngineError> {
+    let mut guard = stdin.lock().map_err(|_| EngineError::Closed)?;
+    let stdin = guard.as_mut().ok_or(EngineError::Closed)?;
+    stdin
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| stdin.flush())
+        .map_err(|error| EngineError::Failed(format!("the engine's stdin is closed: {error}")))
 }
 
 impl Drop for Run {
@@ -638,7 +783,7 @@ struct Told {
 /// the frames the dispatch needs; everything else is another session's business.
 struct Reader {
     wire: Arc<Wire>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     closed: Arc<AtomicBool>,
     frames: Frames,
 }
@@ -668,6 +813,7 @@ impl Reader {
                     self.frames.fail(
                         &mut told,
                         format!("the engine sent a frame we cannot read: {error}"),
+                        None,
                     );
                     break;
                 }
@@ -710,7 +856,7 @@ impl Reader {
                     } else {
                         codec::ui_response(&ui.id, json!({ "cancelled": true }))
                     };
-                    let _ = write_line(&self.stdin, &response);
+                    let _ = write_stdin(&self.stdin, &response);
                 }
                 Frame::Event(value) => self.frames.event(&value, &mut told),
             }
@@ -777,6 +923,7 @@ impl Frames {
                             "the harness spawned agent {spawned:?} instead of {}",
                             self.agent
                         ),
+                        None,
                     );
                 }
             }
@@ -898,7 +1045,7 @@ impl Frames {
                         .and_then(|error| error.get("message"))
                         .and_then(Value::as_str)
                         .unwrap_or("the harness failed without saying why");
-                    self.fail(told, message.to_string());
+                    self.fail(told, message.to_string(), None);
                 }
             }
             "session_settled" => {
@@ -920,7 +1067,7 @@ impl Frames {
                     let reason = told.typed_error.take().unwrap_or_else(|| {
                         "the harness finished without the agent yielding a typed result".to_string()
                     });
-                    self.fail(told, reason);
+                    self.fail(told, reason, None);
                 }
             }
             "notice" => {
@@ -929,7 +1076,7 @@ impl Frames {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("the engine reported an error");
-                    self.fail(told, message.to_string());
+                    self.fail(told, message.to_string(), None);
                 }
             }
             "rpc_frame_error" => {
@@ -937,7 +1084,7 @@ impl Frames {
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("a frame was too large to carry");
-                self.fail(told, message.to_string());
+                self.fail(told, message.to_string(), None);
             }
             _ => {}
         }
@@ -958,6 +1105,11 @@ impl Frames {
             // Background spawns deliver later; nothing to read yet.
             return;
         };
+        if let Some(id) = result.get("id").and_then(Value::as_str)
+            && let Ok(mut spawned) = self.spawned.lock()
+        {
+            *spawned = Some(id.to_string());
+        }
         let branch = result
             .get("branchName")
             .and_then(Value::as_str)
@@ -972,7 +1124,7 @@ impl Frames {
             Some(data) => match parse_result(data) {
                 Ok(result) => Some(result),
                 Err(error) => {
-                    self.fail(told, format!("the agent's result did not fit: {error}"));
+                    self.fail(told, format!("the agent's result did not fit: {error}"), None);
                     return;
                 }
             },
@@ -989,7 +1141,7 @@ impl Frames {
             return;
         }
         if let Some(error) = result.get("error").and_then(Value::as_str) {
-            self.fail(told, error.to_string());
+            self.fail(told, error.to_string(), branch);
             return;
         }
         if result.get("aborted").and_then(Value::as_bool) == Some(true) {
@@ -997,28 +1149,28 @@ impl Frames {
                 .get("abortReason")
                 .and_then(Value::as_str)
                 .unwrap_or("the agent was stopped");
-            self.fail(told, reason.to_string());
+            self.fail(told, reason.to_string(), branch);
             return;
         }
         if let Some(code) = result.get("exitCode").and_then(Value::as_i64)
             && code != 0
         {
-            self.fail(told, format!("the agent exited with code {code}"));
+            self.fail(told, format!("the agent exited with code {code}"), branch);
             return;
         }
         let reason = told
             .typed_error
             .take()
             .unwrap_or_else(|| "the agent finished without yielding a typed result".to_string());
-        self.fail(told, reason);
+        self.fail(told, reason, branch);
     }
 
-    fn fail(&self, told: &mut Told, reason: String) {
+    fn fail(&self, told: &mut Told, reason: String, branch: Option<String>) {
         if told.done {
             return;
         }
         told.done = true;
-        let _ = self.outbox.send(DispatchEvent::Failed { reason });
+        let _ = self.outbox.send(DispatchEvent::Failed { reason, branch });
     }
 }
 
@@ -1472,7 +1624,7 @@ mod tests {
             &mut told,
         );
         match next(&inbox) {
-            DispatchEvent::Failed { reason } => {
+            DispatchEvent::Failed { reason, .. } => {
                 assert!(reason.contains("scout"), "{reason}");
                 assert!(reason.contains("bot1"), "{reason}");
             }
@@ -1486,7 +1638,7 @@ mod tests {
         let mut told = Told::default();
         frames.event(&json!({ "type": "session_settled" }), &mut told);
         match next(&inbox) {
-            DispatchEvent::Failed { reason } => {
+            DispatchEvent::Failed { reason, .. } => {
                 assert!(reason.contains("without the agent yielding"), "{reason}")
             }
             other => panic!("expected a failure, got {other:?}"),
@@ -1517,7 +1669,7 @@ mod tests {
             &mut told,
         );
         match next(&inbox) {
-            DispatchEvent::Failed { reason } => {
+            DispatchEvent::Failed { reason, .. } => {
                 assert!(reason.contains("did not fit"), "{reason}")
             }
             other => panic!("expected a failure, got {other:?}"),
@@ -1537,7 +1689,7 @@ mod tests {
             &mut told,
         );
         match next(&inbox) {
-            DispatchEvent::Failed { reason } => assert_eq!(reason, "401 invalid x-api-key"),
+            DispatchEvent::Failed { reason, .. } => assert_eq!(reason, "401 invalid x-api-key"),
             other => panic!("expected a failure, got {other:?}"),
         }
     }
@@ -1557,4 +1709,104 @@ mod tests {
         assert_eq!(args.len(), 4, "a blank override is no override");
     }
 
+    #[test]
+    #[ignore = "requires omp 19.6.1, python3, git, and a loopback listener"]
+    fn real_omp_timeout_exposes_only_verified_partial_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in ["partial", "empty"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path();
+            let repo = root.join("repo");
+            let agent = root.join("agent");
+            let home = root.join("home");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(&agent).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            let owner_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let gitconfig = owner_home.join(".gitconfig");
+            if gitconfig.exists() {
+                std::os::unix::fs::symlink(gitconfig, home.join(".gitconfig")).unwrap();
+            }
+            let git = |args: &[&str]| {
+                let output = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+                assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            };
+            git(&["init", "-q"]);
+            fs::write(repo.join("base.txt"), "base\n").unwrap();
+            git(&["add", "base.txt"]);
+            git(&["commit", "-qm", "Fixture base"]);
+
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/timeout-provider.py");
+            let mut provider = Command::new("python3")
+                .arg(fixture)
+                .arg(mode)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut port = String::new();
+            BufReader::new(provider.stdout.take().unwrap()).read_line(&mut port).unwrap();
+            let port: u16 = port.trim().parse().unwrap();
+            fs::write(
+                agent.join("models.yml"),
+                format!("providers:\n  local:\n    baseUrl: http://127.0.0.1:{port}/v1\n    apiKey: TEST_KEY\n    models:\n      - id: test\n        name: test\n        api: openai-completions\n        reasoning: false\n        input: [text]\n        contextWindow: 32768\n        maxTokens: 4096\n        cost: {{input: 0, output: 0, cacheRead: 0, cacheWrite: 0}}\n"),
+            ).unwrap();
+            let key = root.join("key");
+            fs::write(&key, "fixture\n").unwrap();
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+            let bin = std::env::var_os("MONKEY_OMP").map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".bun/bin/omp"));
+            let mut engine = OmpEngine::start(crate::EngineConfig {
+                bin,
+                model: "local/test".into(),
+                agent_dir: agent,
+                key_file: key,
+                work_dir: repo.clone(),
+                dispatch_budget: Duration::from_secs(3),
+                ..Default::default()
+            }).unwrap();
+            engine.prepared.env.retain(|(name, _)| name != "HOME");
+            engine.prepared.env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+            engine.project_agent(&crate::AgentDefinition {
+                name: "bot1".into(),
+                description: "fixture worker".into(),
+                model: None,
+                tools: vec![],
+                mcp: None,
+                blocking: true,
+                body: "Write a file and finish.".into(),
+            }).unwrap();
+            let dispatcher = OmpDispatcher::new(&engine).unwrap();
+            let project = Project::start(
+                id("p1"), "fixture", vec![repo.to_string_lossy().into_owned()],
+                Timestamp::from_millis(1), vec![id("bot1")],
+            ).unwrap();
+            let dispatch = filed();
+            let bot = bot();
+            let rules = BotRules { rules: String::new(), ..Default::default() };
+            let run = dispatcher.start(&request(&dispatch, &bot, &project, &rules)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let (reason, branch) = loop {
+                assert!(Instant::now() < deadline, "fixture never produced a terminal event");
+                match run.next(Duration::from_millis(500)).unwrap() {
+                    Some(DispatchEvent::Failed { reason, branch }) => break (reason, branch),
+                    Some(DispatchEvent::Settled { .. } | DispatchEvent::Cancelled) => panic!("unexpected terminal event"),
+                    _ => {}
+                }
+            };
+            run.park();
+            let _ = provider.kill();
+            let _ = provider.wait();
+            assert!(reason.starts_with("dispatch timed out"), "{reason}");
+            if mode == "partial" {
+                let branch = branch.expect("omp retained a changed branch");
+                assert_eq!(git(&["show", &format!("{branch}:partial.txt")]), "partial-work");
+                assert!(!repo.join("partial.txt").exists(), "work was not applied");
+            } else {
+                assert_eq!(branch, None, "no work means no recoverable branch");
+            }
+        }
+    }
 }

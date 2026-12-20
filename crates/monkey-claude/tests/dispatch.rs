@@ -307,7 +307,7 @@ fn an_error_result_fails_the_dispatch() {
     let reason = events
         .iter()
         .find_map(|event| match event {
-            DispatchEvent::Failed { reason } => Some(reason.clone()),
+            DispatchEvent::Failed { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("expected Failed: {events:?}"));
@@ -563,7 +563,7 @@ fn evidence_is_carried_from_the_result_and_traversal_is_refused() {
     let (run, _bot, _project, _dispatch) = start(&bad, state2.path(), &project2);
     let events = collect(run.as_ref());
     match events.last() {
-        Some(DispatchEvent::Failed { reason }) => {
+        Some(DispatchEvent::Failed { reason, .. }) => {
             assert!(reason.contains("state root"), "{reason}");
         }
         other => panic!("expected Failed, got {other:?}"),

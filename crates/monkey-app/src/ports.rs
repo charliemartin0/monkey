@@ -421,6 +421,12 @@ pub trait DispatchRun: Send + Sync {
     fn steer(&self, text: &str) -> Result<(), EngineError>;
     /// Stops the work at the engine. The record's own state says cancelled.
     fn cancel(&self, reason: &str) -> Result<(), EngineError>;
+    /// Stops work at a dispatch deadline and returns a verified retained branch,
+    /// when the engine adapter can expose one.
+    fn timeout(&self, reason: &str) -> Result<Option<String>, EngineError> {
+        self.cancel(reason)?;
+        Ok(None)
+    }
     /// Lets the process go; the work is over either way.
     fn park(&self);
 }
@@ -456,8 +462,9 @@ pub enum DispatchEvent {
         /// What the engine said the agent's own work cost, in dollars.
         cost: Option<f64>,
     },
-    /// It did not finish, and this is what the engine said.
-    Failed { reason: String },
+    /// It did not finish, and this is what the engine said. `branch` is only a
+    /// branch the adapter verified exists with retained changes.
+    Failed { reason: String, branch: Option<String> },
     /// The engine stopped it because the person asked.
     Cancelled,
 }

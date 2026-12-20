@@ -293,7 +293,7 @@ fn a_failed_turn_fails_the_dispatch() {
     let reason = events
         .iter()
         .find_map(|event| match event {
-            DispatchEvent::Failed { reason } => Some(reason.clone()),
+            DispatchEvent::Failed { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("expected Failed: {events:?}"));
@@ -338,7 +338,7 @@ fn a_malformed_stream_and_a_non_zero_exit_fail_the_dispatch() {
     let (run, _bot, _project, _dispatch) = start(&fake, state2.path(), &project_dir2);
     let events = collect(run.as_ref());
     match events.last() {
-        Some(DispatchEvent::Failed { reason }) => {
+        Some(DispatchEvent::Failed { reason, .. }) => {
             assert!(reason.contains("codex exploded"), "{reason}");
         }
         other => panic!("expected Failed, got {other:?}"),
@@ -363,7 +363,7 @@ fn an_empty_final_message_fails_the_dispatch() {
     let (run, _bot, _project, _dispatch) = start(&fake, state.path(), &project_dir);
     let events = collect(run.as_ref());
     match events.last() {
-        Some(DispatchEvent::Failed { reason }) => {
+        Some(DispatchEvent::Failed { reason, .. }) => {
             assert!(reason.contains("without a final message"), "{reason}");
         }
         other => panic!("expected Failed, got {other:?}"),
@@ -488,7 +488,7 @@ fn evidence_is_carried_from_the_result_and_traversal_is_refused() {
     let (run, _bot, _project, _dispatch) = start(&bad, state2.path(), &project2);
     let events = collect(run.as_ref());
     match events.last() {
-        Some(DispatchEvent::Failed { reason }) => {
+        Some(DispatchEvent::Failed { reason, .. }) => {
             assert!(reason.contains("state root"), "{reason}");
         }
         other => panic!("expected Failed, got {other:?}"),

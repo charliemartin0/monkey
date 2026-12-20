@@ -629,6 +629,16 @@ compare-and-set, so the aborted result the stop causes can never turn a cancel i
 a failure. A daemon that stops mid-dispatch fails what it was running, with that
 reason, at its next boot.
 
+The dispatch time budget defaults to 30 minutes. To change it, set
+`[dispatch] timeout_ms` in the daemon's `config.toml` to an integer from 1000
+through 86400000 and restart the daemon. For omp this is the task's runtime
+limit; a daemon deadline 30 seconds later is the fallback for a silent engine.
+Timeout cleanup may take a few more seconds. A timed-out dispatch is failed,
+not settled. If omp leaves a branch with changes, Monkey verifies the branch
+against the dispatch's starting commit and records it for read-only inspection;
+otherwise the branch is absent. A failed dispatch cannot be applied or opened
+as a pull request.
+
 The root bot can also call the host tool `monkey.dispatch` with `bot`, `project`,
 `instruction` and an optional `issue` id. The daemon binds the handing thread
 itself, checks the target bot's project scope, assigns the issue to the executing

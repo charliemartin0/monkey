@@ -520,6 +520,7 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
     let failed_id = send("first work");
     fixture.dispatcher.event(DispatchEvent::Failed {
         reason: "local failure".into(),
+        branch: None,
     });
     until_dispatch(&api, &failed_id, |d| d["state"] == "failed");
     let failed = get(&api, &path).1;
@@ -1149,6 +1150,7 @@ fn a_cancel_is_not_overwritten_by_the_failure_it_causes() {
     });
     fixture.dispatcher.event(DispatchEvent::Failed {
         reason: "Cancelled by caller".to_string(),
+        branch: None,
     });
     std::thread::sleep(Duration::from_millis(1200));
     let kept = get(&fixture.api, &format!("/dispatches/{id}")).1;

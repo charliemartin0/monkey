@@ -474,7 +474,7 @@ struct Paths {
 
 fn fail(done: &AtomicBool, outbox: &mpsc::Sender<DispatchEvent>, reason: String) {
     if !done.swap(true, Ordering::SeqCst) {
-        let _ = outbox.send(DispatchEvent::Failed { reason });
+        let _ = outbox.send(DispatchEvent::Failed { reason, branch: None });
     }
 }
 
