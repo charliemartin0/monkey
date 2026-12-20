@@ -53,6 +53,10 @@ fn accept(listener: TcpListener, api: Arc<Api>, token: String) {
         let token = token.clone();
         let api = Arc::clone(&api);
         thread::spawn(move || {
+            let Some(_guard) = api.dispatches.drain().enter() else {
+                let _ = http::write_response(&mut stream, &Response::error(503, "daemon is restarting; retry shortly"));
+                return;
+            };
             // A token must be presented and must match, whatever the route:
             // the refusal happens before any use case is reached, and the
             // presented token is never echoed or logged.

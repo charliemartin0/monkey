@@ -188,16 +188,19 @@ impl Binding {
                 detail,
             }
         })?;
-        if let Some(omp) = started.omp.as_ref() {
-            if let Some(dispatches) = self
+        if let Some(omp) = started.omp.as_ref()
+            && let Some(dispatches) = self
                 .dispatches
                 .read()
                 .expect("dispatch binding lock poisoned")
                 .upgrade()
-            {
-                crate::bots::project(&**dispatches.store(), omp);
-            }
-            crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+        {
+            crate::bots::project(&**dispatches.store(), omp);
+            crate::scheduler::supervise(
+                omp.clone(),
+                monkey_omp::EngineConfig::IDLE,
+                Arc::clone(dispatches.drain()),
+            );
         }
         let started = Arc::new(started);
         routed.insert(kind, Arc::clone(&started));
@@ -220,6 +223,8 @@ impl Binding {
             let dispatches = dispatches
                 .upgrade()
                 .ok_or_else(|| "dispatch service unavailable".to_string())?;
+            let _guard = dispatches.drain().enter()
+                .ok_or_else(|| "daemon is restarting; retry shortly".to_string())?;
             if tool.starts_with("monkey.pr_") {
                 let github = github
                     .clone()

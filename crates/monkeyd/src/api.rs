@@ -116,6 +116,9 @@ impl Api {
     }
 
     pub fn handle(&self, request: &Request) -> Response {
+        let Some(_guard) = self.dispatches.drain().enter() else {
+            return Response::error(503, "daemon is restarting; retry shortly");
+        };
         let (path, query) = match request.path.split_once('?') {
             Some((path, query)) => (path, Some(query)),
             None => (request.path.as_str(), None),
@@ -159,6 +162,11 @@ impl Api {
             ("GET", ["health"]) => Ok(Response::ok(&json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
+                "update": {
+                    "pending": self.dispatches.drain().is_monitoring().then(|| self.dispatches.drain().is_pending()),
+                    "running_version": env!("CARGO_PKG_VERSION"),
+                    "on_disk_version": null,
+                },
             }))),
             // The same checks `monkeyd doctor` prints, typed for the window's
             // first-run wizard; the doctor writes nothing.
@@ -1327,10 +1335,15 @@ impl Api {
         {
             return;
         }
+        let Some(guard) = self.dispatches.drain().enter() else {
+            eprintln!("monkeyd: avatar generation deferred while daemon is restarting");
+            return;
+        };
         let store = Arc::clone(&self.store);
         let clock = Arc::clone(&self.clock);
         let image = Arc::clone(&self.image);
         thread::spawn(move || {
+            let _guard = guard;
             let store = &*store as &dyn ProjectStore;
             if let Err(error) = avatar::generate_avatar(store, &*clock, &*image, bot.as_str()) {
                 eprintln!("monkeyd: the avatar for {bot} was not drawn: {error}");

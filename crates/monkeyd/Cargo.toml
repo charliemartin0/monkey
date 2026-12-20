@@ -30,6 +30,7 @@ tempfile = "3"
 rpassword = "7"
 base64 = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

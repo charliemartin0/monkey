@@ -60,6 +60,13 @@ pub fn bind(socket: &Path) -> Result<UnixListener, ServerError> {
 
 /// Serves until the process is stopped.
 pub fn serve(state_root: &Path) -> Result<(), ServerError> {
+    let executable = crate::update::ExecutableIdentity::capture();
+    if let Ok(from) = std::env::var("MONKEY_UPDATE_FROM_VERSION") {
+        eprintln!(
+            "monkeyd: activated update {from} -> {}",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
     crate::activity::mark_started();
     let store = Arc::new(FsStore::open(state_root)?);
     let socket = store.socket_path();
@@ -140,18 +147,24 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         // from its record before anything can spawn it.
         let written = crate::bots::project(&*store_port, &omp);
         eprintln!("monkeyd: projected {written} bot definition(s)");
-        crate::scheduler::supervise(Arc::clone(&omp), monkey_omp::EngineConfig::IDLE);
+        crate::scheduler::supervise(
+            Arc::clone(&omp),
+            monkey_omp::EngineConfig::IDLE,
+            Arc::clone(dispatches.drain()),
+        );
     }
     crate::scheduler::spawn(
         Arc::clone(&store_port),
         Arc::clone(&clock),
         crate::scheduler::TICK,
+        Arc::clone(dispatches.drain()),
     );
     crate::scheduler::spawn_watch(
         Arc::clone(&store_port),
         Arc::clone(&clock),
         Arc::new(crate::pulls::GhPulls),
         crate::scheduler::PULL_TICK,
+        Arc::clone(dispatches.drain()),
     );
     let api = Arc::new(Api {
         engine: Arc::clone(&binding) as Arc<dyn monkey_app::Engine>,
@@ -180,6 +193,10 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         Ok(None) => {}
         Err(error) => eprintln!("monkeyd: remote listener not started: {error}"),
     }
+    match executable {
+        Ok(executable) => monitor_updates(executable, Arc::clone(api.dispatches.drain())),
+        Err(error) => eprintln!("monkeyd: cannot monitor executable updates: {error}"),
+    }
     eprintln!("monkeyd listening on {}", socket.display());
     for connection in listener.incoming() {
         let stream = match connection {
@@ -195,7 +212,64 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
     Ok(())
 }
 
+fn monitor_updates(
+    executable: crate::update::ExecutableIdentity,
+    drain: Arc<crate::update::Drain>,
+) {
+    use crate::update::UpdateDecision;
+    use std::time::Duration;
+
+    thread::spawn(move || {
+        let mut reported_unreadable = false;
+        let mut reported_exec_failure = false;
+        loop {
+            thread::sleep(Duration::from_secs(10));
+            match crate::update::check_executable(&executable) {
+                UpdateDecision::Unchanged => {
+                    drain.set_monitoring(true);
+                    drain.set_pending(false);
+                    reported_unreadable = false;
+                    reported_exec_failure = false;
+                }
+                UpdateDecision::Unreadable => {
+                    drain.set_monitoring(false);
+                    if !reported_unreadable {
+                        eprintln!(
+                            "monkeyd: installed executable is unreadable or not executable; update activation deferred"
+                        );
+                        reported_unreadable = true;
+                    }
+                }
+                UpdateDecision::Changed => {
+                    drain.set_monitoring(true);
+                    drain.set_pending(true);
+                    reported_unreadable = false;
+                    if !drain.try_begin_draining_if_idle() {
+                        continue;
+                    }
+                    let error = crate::update::exec_self(executable.path());
+                    drain.resume();
+                    if !reported_exec_failure {
+                        eprintln!(
+                            "monkeyd: update activation failed: {error}; continuing with the running daemon"
+                        );
+                        reported_exec_failure = true;
+                    }
+                    thread::sleep(Duration::from_secs(60));
+                }
+            }
+        }
+    });
+}
+
 fn handle(api: Arc<Api>, mut stream: UnixStream) {
+    let Some(_guard) = api.dispatches.drain().enter() else {
+        let _ = http::write_response(
+            &mut stream,
+            &http::Response::error(503, "daemon is restarting; retry shortly"),
+        );
+        return;
+    };
     let response = match http::read_request(&mut stream) {
         Ok(Some(request)) => api.handle(&request),
         Ok(None) => return,
