@@ -100,6 +100,53 @@ fn a_failed_dispatch_with_no_result_says_its_state_and_its_reason() {
 }
 
 #[test]
+fn a_timeout_offers_only_honest_recovery_choices() {
+    let mut runtime = scene(demo::dispatch_failed_scene);
+    runtime.update(|state, _| {
+        let dispatch = state.snapshot.captains.iter_mut()
+            .flat_map(|captain| &mut captain.threads)
+            .find_map(|thread| thread.live.dispatches.get_mut("dispatch-1"))
+            .unwrap();
+        dispatch.timeout_recovery = true;
+        dispatch.recovery_choices = vec!["review".into(), "retry_fresh".into()];
+        dispatch.reason = Some("dispatch timed out after 30m".into());
+        dispatch.branch = Some("omp/task/partial".into());
+    });
+    runtime.frame(0.0);
+    let text = shown(&runtime);
+    assert!(text.contains("dispatch timed out after 30m"), "{text}");
+    assert!(text.contains("Partial work was retained"), "{text}");
+    assert!(text.contains("retry does not include those changes"), "{text}");
+    assert!(text.contains("Retry fresh"), "{text}");
+    assert!(text.contains("View changes"), "{text}");
+    assert!(!text.contains("Open draft"), "{text}");
+    assert!(!text.contains("Apply"), "{text}");
+
+    runtime.update(|state, _| {
+        let dispatch = state.snapshot.captains.iter_mut()
+            .flat_map(|captain| &mut captain.threads)
+            .find_map(|thread| thread.live.dispatches.get_mut("dispatch-1"))
+            .unwrap();
+        dispatch.branch = None;
+        dispatch.recovery_choices = vec!["retry_fresh".into()];
+    });
+    runtime.frame(0.0);
+    let text = shown(&runtime);
+    assert!(text.contains("No verified partial branch is available"), "{text}");
+    assert!(text.contains("Retry fresh"), "{text}");
+    assert!(!text.contains("View changes"), "{text}");
+    runtime.click("part-turn-1-retry-fresh");
+    assert_eq!(runtime.state.dispatch_retries, ["dispatch-1"]);
+    runtime.state.retry_dispatch_fresh(&monkey::state::ConversationDispatch {
+        id: "dispatch-1".into(),
+        timeout_recovery: true,
+        recovery_choices: vec!["retry_fresh".into()],
+        ..Default::default()
+    });
+    assert_eq!(runtime.state.dispatch_retries, ["dispatch-1"], "a second press cannot file twice");
+}
+
+#[test]
 fn an_attached_dispatch_keeps_its_turn_and_is_not_repeated() {
     let runtime = scene(demo::dispatch_long_scene);
     let text = shown(&runtime);

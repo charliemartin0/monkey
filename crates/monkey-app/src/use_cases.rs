@@ -2453,6 +2453,20 @@ pub fn file_dispatch_linked(
     thread: Option<&str>,
     issue: Option<&str>,
 ) -> Result<Dispatch, UseCaseError> {
+    file_dispatch_linked_with_retry(store, clock, bot, project, instruction, thread, issue, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn file_dispatch_linked_with_retry(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot: &str,
+    project: &str,
+    instruction: &str,
+    thread: Option<&str>,
+    issue: Option<&str>,
+    retry_fresh: bool,
+) -> Result<Dispatch, UseCaseError> {
     let bot = store.bot(&Id::parse(bot)?)?;
     let project = store.project(&Id::parse(project)?)?;
     if !bot.may_act_in(&project) {
@@ -2485,6 +2499,29 @@ pub fn file_dispatch_linked(
         None => None,
     };
 
+    let issue_id = issue.map(str::trim).filter(|issue| !issue.is_empty())
+        .map(Id::parse).transpose()?;
+    if !retry_fresh {
+        let previous = store.dispatches()?.into_iter().filter(|dispatch| {
+            if dispatch.project() != Some(project.id()) {
+                return false;
+            }
+            match &issue_id {
+                Some(issue) => dispatch.issue() == Some(issue),
+                None => dispatch.issue().is_none()
+                    && dispatch.bot() == bot.id()
+                    && dispatch.thread() == handing.as_ref()
+                    && dispatch.assignment() == instruction.trim(),
+            }
+        }).max_by_key(|dispatch| (dispatch.at(), dispatch.id().to_string()));
+        if let Some(previous) = previous.filter(Dispatch::timed_out) {
+            return Err(DomainError::Invalid(format!(
+                "dispatch {} timed out; inspect its recovery options or explicitly retry fresh",
+                previous.id()
+            )).into());
+        }
+    }
+
     let mut dispatch = Dispatch::start(
         new_id(clock)?,
         bot.id().clone(),
@@ -2493,8 +2530,7 @@ pub fn file_dispatch_linked(
         instruction,
         clock.now(),
     )?;
-    if let Some(issue) = issue.map(str::trim).filter(|issue| !issue.is_empty()) {
-        let issue_id = Id::parse(issue)?;
+    if let Some(issue_id) = issue_id {
         let mut record = store.issue(project.id(), &issue_id)?;
         record.assign(bot.id().clone());
         record.set_status(IssueStatus::InProgress, clock.now());

@@ -831,13 +831,14 @@ fn dispatches_file_schema() -> Value {
             "instruction": string("What the bot is to do. It runs in the background, in an isolated worktree, and it cannot ask questions mid-work."),
             "thread": string("Optional thread the bot journals the dispatch into. Defaults to its thread in this project."),
             "issue": string("Optional issue id the dispatch works; the issue is assigned to the executing bot and moved to in_progress."),
+            "retry": choice("Use fresh only after explicitly choosing to start over after a timeout; it does not resume retained work.", &["fresh"]),
         }),
         &["bot", "project", "instruction"],
     )
 }
 
 fn dispatches_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailure> {
-    args.check(&["bot", "project", "instruction", "thread", "issue"])?;
+    args.check(&["bot", "project", "instruction", "thread", "issue", "retry"])?;
     let bot = args.id("bot")?;
     let project = args.id("project")?;
     let instruction = args.text("instruction")?;
@@ -847,6 +848,12 @@ fn dispatches_file(client: &mut Client, args: &Args) -> Result<Value, ToolFailur
     }
     if let Some(issue) = args.maybe("issue")? {
         body["issue"] = json!(issue);
+    }
+    if let Some(retry) = args.maybe("retry")? {
+        if retry != "fresh" {
+            return Err(ToolFailure::Invalid("\"retry\" must be \"fresh\"".into()));
+        }
+        body["retry"] = json!(retry);
     }
     post(client, "/dispatches", body)
 }

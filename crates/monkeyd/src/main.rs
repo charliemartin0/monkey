@@ -27,7 +27,7 @@ Usage:
   monkeyd [--state DIR] plan list [--project ID]
   monkeyd [--state DIR] routine new --name NAME --every SECONDS --prompt TEXT [--project ID]
   monkeyd [--state DIR] routine list [--project ID]
-  monkeyd [--state DIR] dispatch new --bot ID --project ID [--thread ID] <instruction...>
+  monkeyd [--state DIR] dispatch new --bot ID --project ID [--thread ID] [--issue ID] [--retry-fresh] <instruction...>
   monkeyd [--state DIR] dispatch list
   monkeyd [--state DIR] dispatch show <id>
   monkeyd [--state DIR] dispatch steer <id> <text...>
@@ -604,6 +604,8 @@ fn dispatch(client: &Client, words: &[String]) -> Result<(), String> {
             let mut bot = None;
             let mut project = None;
             let mut thread = None;
+            let mut issue = None;
+            let mut retry_fresh = false;
             let mut text: Vec<&str> = Vec::new();
             let mut args = words[1..].iter();
             while let Some(word) = args.next() {
@@ -611,6 +613,8 @@ fn dispatch(client: &Client, words: &[String]) -> Result<(), String> {
                     "--bot" => bot = Some(args.next().ok_or("--bot needs an id")?),
                     "--project" => project = Some(args.next().ok_or("--project needs an id")?),
                     "--thread" => thread = Some(args.next().ok_or("--thread needs an id")?),
+                    "--issue" => issue = Some(args.next().ok_or("--issue needs an id")?),
+                    "--retry-fresh" => retry_fresh = true,
                     _ => text.push(word),
                 }
             }
@@ -642,6 +646,12 @@ fn dispatch(client: &Client, words: &[String]) -> Result<(), String> {
             let mut body = json!({ "bot": bot, "project": project, "instruction": instruction });
             if let Some(thread) = thread {
                 body["thread"] = json!(thread);
+            }
+            if let Some(issue) = issue {
+                body["issue"] = json!(issue);
+            }
+            if retry_fresh {
+                body["retry"] = json!("fresh");
             }
             let dispatch: Value = client
                 .post("/dispatches", &body)

@@ -249,18 +249,27 @@ impl Api {
                 } else {
                     Some(issue)
                 };
+                let retry = field_or_empty(&request.body, "retry")?;
+                let retry_fresh = match retry.as_str() {
+                    "" => false,
+                    "fresh" => true,
+                    _ => return Err(monkey_domain::DomainError::Invalid(
+                        "retry must be \"fresh\" when supplied".to_string(),
+                    ).into()),
+                };
                 // A dispatch names the bot as an engine agent, so the
                 // definition is rewritten from the record first. Cheap, and it
                 // cannot go stale behind a bot created after boot.
                 if let Some(omp) = self.current_omp() {
                     crate::bots::project(self.store(), &omp);
                 }
-                let dispatch = self.dispatches.start(
+                let dispatch = self.dispatches.start_with_retry(
                     &bot,
                     &project,
                     &instruction,
                     thread.as_deref(),
                     issue.as_deref(),
+                    retry_fresh,
                 )?;
                 Ok(Response::json(201, &self.dispatch_json(&dispatch)))
             }
@@ -1968,6 +1977,11 @@ fn dispatch_json(dispatch: &monkey_domain::Dispatch, state_root: &std::path::Pat
         "branch": dispatch.branch(),
         "artifact": dispatch.artifact(),
         "reason": dispatch.reason(),
+        "recovery": dispatch.timed_out().then(|| json!({
+            "kind": "timeout",
+            "branch": dispatch.branch(),
+            "choices": dispatch.recovery_choices(),
+        })),
         "session": dispatch.engine().map(|engine| engine.session()),
         "agent": dispatch.engine().and_then(|engine| engine.agent()),
         "applied": dispatch.applied(),

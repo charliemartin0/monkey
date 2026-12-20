@@ -770,6 +770,23 @@ impl Backend for UnixBackend {
         Ok(())
     }
 
+    fn retry_dispatch_fresh(&self, dispatch: &crate::state::ConversationDispatch) -> Result<(), String> {
+        let mut body = json!({
+            "bot": dispatch.bot,
+            "project": dispatch.project,
+            "instruction": dispatch.assignment,
+            "retry": "fresh",
+        });
+        if let Some(thread) = &dispatch.thread {
+            body["thread"] = json!(thread);
+        }
+        if let Some(issue) = &dispatch.issue {
+            body["issue"] = json!(issue);
+        }
+        self.post("/dispatches", &body)?;
+        Ok(())
+    }
+
     fn file_issue(
         &self,
         project: &str,
@@ -1476,6 +1493,8 @@ fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {
         at: value["at"].as_str().map(clock_of).unwrap_or_default(),
         cost: dispatch_cost(&value["cost"]),
         reason: value["reason"].as_str().map(str::to_string),
+        timeout_recovery: value["recovery"]["kind"].as_str() == Some("timeout"),
+        recovery_choices: strings(&value["recovery"]["choices"]),
         result: result_view(&value["result"]),
         // An old record without these reads as not applied, with no issue and no draft.
         applied: value["applied"].as_bool().unwrap_or(false),
@@ -2002,6 +2021,37 @@ mod avatar_tests {
         assert_eq!(backend.create_project(None, Some("/tmp/project")).unwrap(), "/returned/path");
         assert!(backend.create_project(None, None).is_err());
         assert!(backend.create_project(Some("owner/repo"), Some("/tmp/project")).is_err());
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fresh_retry_posts_the_original_scope_and_explicit_choice() {
+        let path = std::env::temp_dir().join(format!(
+            "monkey-dispatch-retry-{}.sock", std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            socket.read_to_string(&mut request).unwrap();
+            assert!(request.starts_with("POST /dispatches "), "{request}");
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+                "bot":"b1", "project":"p1", "instruction":"fix it",
+                "thread":"t1", "issue":"i1", "retry":"fresh"
+            }));
+            let body = r#"{"id":"d2"}"#;
+            write!(socket, "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let backend = UnixBackend::new(&path, None);
+        let dispatch = conversation_dispatch(&json!({
+            "id":"d1", "bot":"b1", "project":"p1", "assignment":"fix it",
+            "thread":"t1", "issue":"i1", "state":"failed",
+            "recovery":{"kind":"timeout", "branch":null, "choices":["retry_fresh"]}
+        }));
+        assert!(dispatch.timeout_recovery);
+        backend.retry_dispatch_fresh(&dispatch).unwrap();
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

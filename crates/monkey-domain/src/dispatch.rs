@@ -579,6 +579,18 @@ impl Dispatch {
                 .is_some_and(|reason| reason.starts_with(Self::TIMEOUT_REASON_PREFIX))
     }
 
+    pub fn recovery_choices(&self) -> Vec<&'static str> {
+        if !self.timed_out() {
+            return Vec::new();
+        }
+        let mut choices = Vec::new();
+        if self.branch().is_some() {
+            choices.push("review");
+        }
+        choices.push("retry_fresh");
+        choices
+    }
+
     /// The issue this work belongs to, when one has been tied. Absent until a
     /// person lands a draft, or until a caller tied one first.
     pub fn issue(&self) -> Option<&Id> {

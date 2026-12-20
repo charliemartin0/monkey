@@ -1693,6 +1693,8 @@ fn dispatch_scene(state: &mut State, status: &str, long: bool) {
             "cancelled" => Some("The work was stopped before it finished.".into()),
             _ => None,
         },
+        timeout_recovery: false,
+        recovery_choices: Vec::new(),
 
         route: None,
         duration_ms: None,
@@ -2565,6 +2567,8 @@ pub fn turns_scene(state: &mut State) {
         state: "settled".into(),
         branch: None,
         reason: None,
+        timeout_recovery: false,
+        recovery_choices: Vec::new(),
         applied: false,
         issue: None,
         issue_qualified_id: None,

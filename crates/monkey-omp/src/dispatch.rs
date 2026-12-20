@@ -737,6 +737,15 @@ fn verify_retained_branch(root: &Path, base_sha: Option<&str>, task_id: &str) ->
     if sha.is_empty() || sha == base {
         return None;
     }
+    let parent = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", &format!("{reference}^")])
+        .output()
+        .ok()?;
+    if !parent.status.success() || String::from_utf8_lossy(&parent.stdout).trim() != base {
+        return None;
+    }
     let diff = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1709,6 +1718,7 @@ mod tests {
         assert_eq!(args.len(), 4, "a blank override is no override");
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires omp 19.6.1, python3, git, and a loopback listener"]
     fn real_omp_timeout_exposes_only_verified_partial_work() {
@@ -1723,17 +1733,16 @@ mod tests {
             fs::create_dir_all(&repo).unwrap();
             fs::create_dir_all(&agent).unwrap();
             fs::create_dir_all(&home).unwrap();
-            let owner_home = PathBuf::from(std::env::var_os("HOME").unwrap());
-            let gitconfig = owner_home.join(".gitconfig");
-            if gitconfig.exists() {
-                std::os::unix::fs::symlink(gitconfig, home.join(".gitconfig")).unwrap();
-            }
             let git = |args: &[&str]| {
                 let output = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
                 assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
                 String::from_utf8_lossy(&output.stdout).trim().to_string()
             };
             git(&["init", "-q"]);
+            for key in ["user.name", "user.email"] {
+                let value = git(&["config", "--get", key]);
+                git(&["config", "--local", key, &value]);
+            }
             fs::write(repo.join("base.txt"), "base\n").unwrap();
             git(&["add", "base.txt"]);
             git(&["commit", "-qm", "Fixture base"]);
@@ -1804,6 +1813,12 @@ mod tests {
                 let branch = branch.expect("omp retained a changed branch");
                 assert_eq!(git(&["show", &format!("{branch}:partial.txt")]), "partial-work");
                 assert!(!repo.join("partial.txt").exists(), "work was not applied");
+                fs::write(repo.join("unrelated.txt"), "unrelated\n").unwrap();
+                git(&["add", "unrelated.txt"]);
+                git(&["commit", "-qm", "Unrelated base change"]);
+                let newer_base = git(&["rev-parse", "HEAD"]);
+                let task = branch.strip_prefix("omp/task/").unwrap();
+                assert_eq!(verify_retained_branch(&repo, Some(&newer_base), task), None);
             } else {
                 assert_eq!(branch, None, "no work means no recoverable branch");
             }
