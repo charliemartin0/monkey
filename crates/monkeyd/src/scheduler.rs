@@ -14,8 +14,17 @@ pub const TICK: Duration = Duration::from_secs(1);
 
 /// Runs the scheduler forever. It is a thread, not a task queue: state is the
 /// schedule, so a restart loses nothing.
-pub fn run(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) {
+pub fn run(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    tick: Duration,
+    drain: Arc<crate::update::Drain>,
+) {
     loop {
+        let Some(_guard) = drain.enter() else {
+            thread::sleep(tick);
+            continue;
+        };
         match use_cases::fire_due_routines(&*store, &*clock) {
             Ok(fired) => {
                 for wake in fired {
@@ -28,13 +37,19 @@ pub fn run(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) 
             }
             Err(error) => eprintln!("monkeyd: scheduler: {error}"),
         }
+        drop(_guard);
         thread::sleep(tick);
     }
 }
 
 /// Starts the scheduler on its own thread.
-pub fn spawn(store: Arc<dyn ProjectStore>, clock: Arc<dyn Clock>, tick: Duration) {
-    thread::spawn(move || run(store, clock, tick));
+pub fn spawn(
+    store: Arc<dyn ProjectStore>,
+    clock: Arc<dyn Clock>,
+    tick: Duration,
+    drain: Arc<crate::update::Drain>,
+) {
+    thread::spawn(move || run(store, clock, tick, drain));
 }
 
 /// How often the daemon looks for child questions with no parent answer yet.
@@ -54,6 +69,10 @@ pub fn run_parents(
 ) {
     let slots = Arc::new(use_cases::ParentSlots::new());
     loop {
+        let Some(iteration_guard) = dispatches.drain().enter() else {
+            thread::sleep(tick);
+            continue;
+        };
         match use_cases::pending_child_questions(&*store) {
             Ok(pending) => {
                 for question in pending {
@@ -61,6 +80,10 @@ pub fn run_parents(
                     if !slots.try_enter(&parent) {
                         continue;
                     }
+                    let Some(guard) = dispatches.drain().enter() else {
+                        slots.leave(&parent);
+                        continue;
+                    };
                     let store = Arc::clone(&store);
                     let clock = Arc::clone(&clock);
                     let engine = Arc::clone(&engine);
@@ -71,6 +94,7 @@ pub fn run_parents(
                     let spawned = thread::Builder::new()
                         .name(format!("parent-{parent}"))
                         .spawn(move || {
+                            let _guard = guard;
                             match use_cases::answer_child_question(
                                 &*store,
                                 &*engine,
@@ -100,6 +124,7 @@ pub fn run_parents(
             }
             Err(error) => eprintln!("monkeyd: parent answers: {error}"),
         }
+        drop(iteration_guard);
         thread::sleep(tick);
     }
 }
@@ -126,8 +151,13 @@ pub fn watch(
     clock: Arc<dyn Clock>,
     reader: Arc<dyn monkey_app::PullReader>,
     tick: Duration,
+    drain: Arc<crate::update::Drain>,
 ) {
     loop {
+        let Some(_guard) = drain.enter() else {
+            thread::sleep(tick);
+            continue;
+        };
         match monkey_app::pulls::poll(&*store, &*clock, &*reader) {
             Ok(report) if report.asked > 0 => {
                 eprintln!("monkeyd: pull watch filed {} ask(s)", report.asked);
@@ -135,6 +165,7 @@ pub fn watch(
             Ok(_) => {}
             Err(error) => eprintln!("monkeyd: pull watch: {error}"),
         }
+        drop(_guard);
         thread::sleep(tick);
     }
 }
@@ -145,8 +176,9 @@ pub fn spawn_watch(
     clock: Arc<dyn Clock>,
     reader: Arc<dyn monkey_app::PullReader>,
     tick: Duration,
+    drain: Arc<crate::update::Drain>,
 ) {
-    thread::spawn(move || watch(store, clock, reader, tick));
+    thread::spawn(move || watch(store, clock, reader, tick, drain));
 }
 
 /// How often the supervisor looks for sessions to park.
@@ -155,10 +187,18 @@ pub const SUPERVISE_TICK: Duration = Duration::from_secs(60);
 /// Runs the supervisor forever: it parks every engine session that has been
 /// quiet for `idle`. Parking is a kill, not a loss: the conversation is on disk
 /// and the next prompt resumes it.
-pub fn supervise(engine: std::sync::Arc<monkey_omp::OmpEngine>, idle: Duration) {
+pub fn supervise(
+    engine: std::sync::Arc<monkey_omp::OmpEngine>,
+    idle: Duration,
+    drain: Arc<crate::update::Drain>,
+) {
     let engine = Arc::downgrade(&engine);
     thread::spawn(move || {
         loop {
+            let Some(_guard) = drain.enter() else {
+                thread::sleep(SUPERVISE_TICK);
+                continue;
+            };
             let Some(engine) = engine.upgrade() else {
                 break;
             };
@@ -167,6 +207,7 @@ pub fn supervise(engine: std::sync::Arc<monkey_omp::OmpEngine>, idle: Duration) 
                 eprintln!("monkeyd: parked {parked} engine session(s)");
             }
             drop(engine);
+            drop(_guard);
             thread::sleep(SUPERVISE_TICK);
         }
     });

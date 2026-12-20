@@ -24,6 +24,7 @@ use crate::jev::JevClient;
 use crate::quota::SyntheticQuota;
 
 pub struct Dispatches {
+    drain: Arc<crate::update::Drain>,
     store: Arc<FsStore>,
     clock: Arc<dyn Clock>,
     dispatcher: Option<Arc<dyn Dispatcher>>,
@@ -134,6 +135,9 @@ impl DispatchRun for StagedRun {
 }
 
 impl Dispatches {
+    pub fn drain(&self) -> &Arc<crate::update::Drain> {
+        &self.drain
+    }
     pub fn report_to_parent(
         &self,
         thread: &str,
@@ -227,6 +231,7 @@ impl Dispatches {
         let timeout = config.as_ref().copied().unwrap_or_default().hard_deadline();
         let timeout_error = config.err().map(|error| error.to_string());
         Dispatches {
+            drain: crate::update::Drain::new(),
             timeout,
             timeout_error,
             store,
@@ -436,6 +441,9 @@ impl Dispatches {
         thread: &str,
         issue: Option<&str>,
     ) -> Result<Dispatch, UseCaseError> {
+        let guard = self.drain.enter().ok_or_else(|| {
+            EngineError::Unconfigured("daemon is restarting; retry shortly".into())
+        })?;
         if let Some(error) = &self.timeout_error {
             return Err(EngineError::Unconfigured(error.clone()).into());
         }
@@ -461,6 +469,7 @@ impl Dispatches {
         let spawn = thread::Builder::new()
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
+                let _guard = guard;
                 let created =
                     use_cases::launch_dispatch(&*this.store, &dispatcher, filed.clone());
                 match created {
@@ -538,6 +547,9 @@ impl Dispatches {
         issue: Option<&str>,
         retry_fresh: bool,
     ) -> Result<Dispatch, UseCaseError> {
+        let guard = self.drain.enter().ok_or_else(|| {
+            EngineError::Unconfigured("daemon is restarting; retry shortly".into())
+        })?;
         if let Some(error) = &self.timeout_error {
             return Err(EngineError::Unconfigured(error.clone()).into());
         }
@@ -575,6 +587,7 @@ impl Dispatches {
         let spawn = thread::Builder::new()
             .name(format!("dispatch-{}", dispatch.id()))
             .spawn(move || {
+                let _guard = guard;
                 let ended = this.drive(&driving, run.as_ref());
                 if let Err(error) = ended {
                     eprintln!("monkeyd: dispatch {} stopped: {error}", driving.id());

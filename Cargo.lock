@@ -1866,6 +1866,7 @@ version = "0.4.0"
 dependencies = [
  "base64",
  "chrono",
+ "libc",
  "monkey-app",
  "monkey-claude",
  "monkey-codex",

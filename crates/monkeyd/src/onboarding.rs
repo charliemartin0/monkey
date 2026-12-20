@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monkey_app::{EngineKind, EngineStatus, ProjectStore};
@@ -782,7 +783,7 @@ pub fn save_endpoint(api: &Api, section: &str, body: &str) -> Response {
     }
     if let Some(started) = replacement {
         if let Some(omp) = &started.omp {
-            crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+            crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE, Arc::clone(api.dispatches.drain()));
         }
         binding.replace(started);
     }
@@ -857,7 +858,7 @@ pub fn save_engine_kind(api: &Api, body: &str) -> Response {
     };
     if let Some(omp) = started.omp.as_ref() {
         crate::bots::project(api.store.as_ref(), omp);
-        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE, Arc::clone(api.dispatches.drain()));
     }
     binding.replace(started);
     config_response(api)
@@ -1007,7 +1008,7 @@ pub fn save_engine_settings(api: &Api, body: &str) -> Response {
     };
     if let Some(omp) = started.omp.as_ref() {
         crate::bots::project(api.store.as_ref(), omp);
-        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE);
+        crate::scheduler::supervise(omp.clone(), monkey_omp::EngineConfig::IDLE, Arc::clone(api.dispatches.drain()));
     }
     binding.replace(started);
     config_response(api)
