@@ -263,7 +263,7 @@ impl Api {
                 if let Some(omp) = self.current_omp() {
                     crate::bots::project(self.store(), &omp);
                 }
-                let dispatch = self.dispatches.start(
+                let dispatch = self.dispatches.start_with_retry(
                     &bot,
                     &project,
                     &instruction,

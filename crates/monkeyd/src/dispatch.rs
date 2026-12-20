@@ -485,6 +485,18 @@ impl Dispatches {
         instruction: &str,
         thread: Option<&str>,
         issue: Option<&str>,
+    ) -> Result<Dispatch, UseCaseError> {
+        self.start_with_retry(bot, project, instruction, thread, issue, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_retry(
+        self: &Arc<Self>,
+        bot: &str,
+        project: &str,
+        instruction: &str,
+        thread: Option<&str>,
+        issue: Option<&str>,
         retry_fresh: bool,
     ) -> Result<Dispatch, UseCaseError> {
         if let Some(error) = &self.timeout_error {
