@@ -9331,8 +9331,12 @@ fn home_inbox(s: &State) -> El {
     let mut any = false;
     let mut seen = Vec::new();
     for ask in s.asks_in_order() {
-        any = true;
         seen.push(ask.id.clone());
+        if s.cleared_home_asks.contains(&ask.id) {
+            rows = rows.child(home_inbox_row(&ask.id, el().h(0.0)));
+            continue;
+        }
+        any = true;
         let card = match &ask.proposal {
             Some(proposal) => home_proposal_card(s, ask, proposal),
             None => home_ask_card(s, ask),
@@ -9340,7 +9344,7 @@ fn home_inbox(s: &State) -> El {
         rows = rows.child(home_inbox_row(&ask.id, card));
     }
     for proposal in &s.snapshot.home.proposals {
-        if proposal.ask.is_empty() || seen.contains(&proposal.ask) {
+        if proposal.ask.is_empty() || seen.contains(&proposal.ask) || s.cleared_home_asks.contains(&proposal.ask) {
             continue;
         }
         any = true;
@@ -9685,7 +9689,8 @@ fn home_proposal_details(
 /// option buttons or, for a free-text ask, an inline field and its Answer button. Decided asks
 /// collapse to their muted title and record, with no controls left to press.
 fn home_ask_card(s: &State, ask: &AskView) -> El {
-    let open = ask.resolution == crate::state::AskResolution::Open;
+    let open = ask.resolution == crate::state::AskResolution::Open
+        && !s.pending_ask_answers.contains(&ask.id);
     let base = format!("ask-{}", ask.id);
     let bot_id = home_ask_bot_id(s, ask);
     let mut card = home_card_shell(&base)
@@ -9731,7 +9736,14 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
             );
         }
     }
-    if let Some(line) = ask.resolution_line() {
+    if s.pending_ask_answers.contains(&ask.id) {
+        body = body.child(text("Sending decision…")
+            .key(format!("{base}-pending"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pt(4.0)
+            .w_full());
+    } else if let Some(line) = ask.resolution_line() {
         let mut record = text(line.clone())
             .key(format!("{base}-resolution"))
             .font(theme::SMALL)
@@ -9842,7 +9854,8 @@ fn home_proposal_card(
     ask: &AskView,
     proposal: &crate::state::ProposalView,
 ) -> El {
-    let open = ask.resolution == crate::state::AskResolution::Open;
+    let open = ask.resolution == crate::state::AskResolution::Open
+        && !s.pending_ask_answers.contains(&ask.id);
     let base = format!("proposal-{}", proposal.id);
     let bot_id = proposal
         .bot
@@ -9872,7 +9885,14 @@ fn home_proposal_card(
                 .wrap(),
         );
     let mut body = home_proposal_details(s, proposal, &base, open, body);
-    if let Some(line) = ask.resolution_line() {
+    if s.pending_ask_answers.contains(&ask.id) {
+        body = body.child(text("Sending decision…")
+            .key(format!("{base}-pending"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .pt(6.0)
+            .w_full());
+    } else if let Some(line) = ask.resolution_line() {
         let mut record = text(line.clone())
             .key(format!("{base}-record"))
             .font(theme::SMALL)

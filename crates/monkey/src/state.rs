@@ -3477,6 +3477,7 @@ enum Command {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Snapshot(Box<Snapshot>),
+    AskAnswered(String),
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
@@ -4517,9 +4518,9 @@ fn offload(
             Command::AnswerAsk(ask, answer, decline) => {
                 let result = backend.answer_ask(&ask, answer.as_deref(), decline);
                 if result.is_err() {
-                    failed_ask = Some(ask);
+                    failed_ask = Some(ask.clone());
                 }
-                result.map(|()| None)
+                result.map(|()| Some(Message::AskAnswered(ask)))
             }
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
@@ -5347,6 +5348,8 @@ pub struct State {
     pub landing_notices: std::collections::BTreeMap<String, LandingNotice>,
     /// An answer the daemon refused, by ask id, shown under that ask in Home's inbox.
     pub ask_failures: std::collections::BTreeMap<String, String>,
+    pub pending_ask_answers: std::collections::BTreeSet<String>,
+    pub cleared_home_asks: std::collections::BTreeSet<String>,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
@@ -5579,6 +5582,8 @@ impl State {
             releases: Arc::new(crate::github::GithubRelease::new()),
             landing_notices: std::collections::BTreeMap::new(),
             ask_failures: std::collections::BTreeMap::new(),
+            pending_ask_answers: std::collections::BTreeSet::new(),
+            cleared_home_asks: std::collections::BTreeSet::new(),
             seen_in_flight: std::collections::BTreeSet::new(),
             seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
@@ -6751,6 +6756,9 @@ impl State {
     /// person's answer, or a decline. Against the real daemon the record is written back
     /// through the answer route too; in a scene the fixture plays it.
     pub fn answer_ask(&mut self, id: &str, answer: &str) {
+        if self.pending_ask_answers.contains(id) {
+            return;
+        }
         self.dismiss_error();
         self.ask_failures.remove(id);
         let at = self.their_now();
@@ -6790,21 +6798,30 @@ impl State {
             }
         }
         if !self.scripted {
+            self.pending_ask_answers.insert(id.to_string());
             self.link.answer_ask(
                 id.to_string(),
                 (!decline).then(|| answer.to_string()),
                 decline,
             );
+        } else {
+            self.cleared_home_asks.insert(id.to_string());
         }
     }
 
     pub fn answer_suggestion(&mut self, id: &str, answer: &str) {
+        if self.pending_ask_answers.contains(id) {
+            return;
+        }
         self.dismiss_error();
         let Some(ask) = self.snapshot.asks.iter_mut()
             .find(|ask| ask.id == id && ask.resolution == AskResolution::Open) else { return };
         ask.resolution = AskResolution::Answered { answer: answer.to_string(), at: String::new() };
         if !self.scripted {
+            self.pending_ask_answers.insert(id.to_string());
             self.link.answer_ask(id.to_string(), Some(answer.to_string()), false);
+        } else {
+            self.cleared_home_asks.insert(id.to_string());
         }
     }
 
@@ -9293,6 +9310,11 @@ impl State {
                 };
                 changed || noted || had_error || was_offline || expired || diff_changed
             }
+            Some(Message::AskAnswered(ask)) => {
+                self.pending_ask_answers.remove(&ask);
+                self.cleared_home_asks.insert(ask);
+                true
+            }
             Some(Message::SendFailed { error, restore }) => {
                 self.send_in_flight.retain(|known| known != &restore.send_key());
                 self.awaiting_root_thread = false;
@@ -9317,6 +9339,7 @@ impl State {
                 };
                 let mut changed = offline_changed;
                 if let Some(ask) = ask {
+                    self.pending_ask_answers.remove(&ask);
                     // The optimistic decision was never recorded: put the card back to open so
                     // the controls stay as they were and the daemon's words can be retried.
                     if let Some(open) = self.snapshot.asks.iter_mut().find(|known| known.id == ask) {

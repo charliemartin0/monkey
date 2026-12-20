@@ -343,23 +343,10 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
 
     click(&mut runtime, "proposal-prop-1-accept");
     settle(&mut runtime);
-    let record = element(&runtime, "proposal-prop-1-record");
-    assert_eq!(record.text.as_deref(), Some("Accepted · 10:14"));
-    assert_eq!(record.text_color, Some(theme::muted()));
-    assert_eq!(
-        element(&runtime, "proposal-prop-1-name").text_color,
-        Some(theme::muted()),
-        "the settled card steps back"
-    );
+    assert!(!drawn(&runtime, "proposal-prop-1"), "the confirmed decision clears the card");
     assert!(!drawn(&runtime, "proposal-prop-1-accept"));
     assert!(!drawn(&runtime, "proposal-prop-1-decline"));
     assert!(!drawn(&runtime, "proposal-prop-1-charter"), "the settled card collapses its body");
-    assert!(
-        descendants(&runtime, "proposal-prop-1")
-            .iter()
-            .all(|element| !element.focusable && element.role != "button"),
-        "the settled proposal card is not clickable"
-    );
 }
 
 #[test]
@@ -420,17 +407,7 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
 
     click(&mut runtime, "ask-mission-check-opt-0");
     settle(&mut runtime);
-    let resolved = element(&runtime, "ask-mission-check-resolution");
-    assert!(
-        resolved.text.as_deref().is_some_and(|line| line.starts_with("“Investigate”")),
-        "{:?}",
-        resolved.text
-    );
-    assert_eq!(resolved.text_color, Some(theme::muted()));
-    assert_eq!(
-        element(&runtime, "ask-mission-check-question").text_color,
-        Some(theme::muted())
-    );
+    assert!(!drawn(&runtime, "ask-mission-check"), "the confirmed decision clears the card");
     assert!(!drawn(&runtime, "ask-mission-check-opt-0"));
     assert!(!drawn(&runtime, "ask-mission-check-decline"));
     assert!(!drawn(&runtime, "home-section-attention"), "Home has no attention section");
@@ -497,9 +474,7 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
     type_text(&mut runtime, "Hold it at three");
     press(&mut runtime, Key::Enter);
     settle(&mut runtime);
-    let resolved = element(&runtime, "ask-mission-free-resolution");
-    assert_eq!(resolved.text.as_deref(), Some("“Hold it at three” · 10:14"));
-    assert_eq!(resolved.text_color, Some(theme::muted()));
+    assert!(!drawn(&runtime, "ask-mission-free"), "the confirmed answer clears the card");
     assert!(!drawn(&runtime, "ask-mission-free-answer"));
     assert!(!drawn(&runtime, "ask-mission-free-submit"));
     assert!(matches!(
@@ -520,10 +495,7 @@ fn a_declined_ask_collapses_to_a_muted_settled_card_with_no_controls() {
     let mut runtime = cards_scene();
     click(&mut runtime, "ask-mission-free-decline");
     settle(&mut runtime);
-    let resolved = element(&runtime, "ask-mission-free-resolution");
-    assert_eq!(resolved.text.as_deref(), Some("Declined · 10:14"));
-    assert_eq!(resolved.text_color, Some(theme::muted()));
-    assert_ne!(resolved.text_color, Some(theme::danger()), "a decline is not a failure");
+    assert!(!drawn(&runtime, "ask-mission-free"), "the confirmed decline clears the card");
     assert!(matches!(
         runtime
             .state
@@ -538,12 +510,6 @@ fn a_declined_ask_collapses_to_a_muted_settled_card_with_no_controls() {
     assert!(!drawn(&runtime, "ask-mission-free-answer"));
     assert!(!drawn(&runtime, "ask-mission-free-submit"));
     assert!(!drawn(&runtime, "ask-mission-free-decline"));
-    assert!(
-        descendants(&runtime, "ask-mission-free")
-            .iter()
-            .all(|element| !element.focusable && element.role != "button"),
-        "a declined card has nothing left to press"
-    );
 }
 
 #[test]
@@ -664,10 +630,10 @@ fn every_card_action_is_keyboard_reachable_with_visible_focus_and_enter_or_space
     assert!(element(&runtime, "proposal-prop-1-accept").focus_visible);
     press(&mut runtime, Key::Enter);
     settle(&mut runtime);
-    assert_eq!(
-        element(&runtime, "proposal-prop-1-record").text.as_deref(),
-        Some("Accepted · 10:14")
-    );
+    assert!(!drawn(&runtime, "proposal-prop-1"));
+    assert_eq!(runtime.state.snapshot.asks.iter().find(|ask| ask.id == "ask-prop-1")
+        .and_then(|ask| ask.proposal.as_ref()).map(|proposal| proposal.state),
+        Some(ProposalState::Accepted));
 }
 
 #[test]
@@ -678,6 +644,9 @@ fn card_actions_wire_to_the_answer_route_and_preserve_the_daemons_refusal() {
     let mut runtime = wired_scene(&fake);
 
     click(&mut runtime, "ask-mission-check-opt-0");
+    assert_eq!(element(&runtime, "ask-mission-check-pending").text.as_deref(), Some("Sending decision…"));
+    assert!(!drawn(&runtime, "ask-mission-check-resolution"), "an unconfirmed answer is not shown as recorded");
+    runtime.update(|state, _| state.answer_ask("mission-check", "Investigate"));
     pump(&mut runtime, |state| {
         state.error.as_deref() == Some(refusal)
             && state.ask_failures.get("mission-check").map(String::as_str) == Some(refusal)
@@ -714,17 +683,9 @@ fn card_actions_wire_to_the_answer_route_and_preserve_the_daemons_refusal() {
 
     *fake.failure.lock().unwrap() = None;
     click(&mut runtime, "ask-mission-check-opt-0");
-    pump(&mut runtime, |state| {
-        state.snapshot.asks.iter().any(|ask| {
-            ask.id == "mission-check"
-                && matches!(&ask.resolution, AskResolution::Answered { answer, .. } if answer == "Investigate")
-        })
-    });
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-check"));
     assert_eq!(fake.answers.lock().unwrap().len(), 2, "a retry goes through the same route");
-    assert_eq!(
-        element(&runtime, "ask-mission-check-resolution").text.as_deref(),
-        Some("“Investigate” · 10:14")
-    );
+    assert!(!drawn(&runtime, "ask-mission-check"));
 }
 
 #[test]
@@ -732,34 +693,19 @@ fn proposal_decline_and_free_text_submit_wire_to_the_answer_route() {
     let fake = Arc::new(Fake::new());
     let mut runtime = wired_scene(&fake);
     click(&mut runtime, "proposal-prop-1-decline");
-    pump(&mut runtime, |state| {
-        state
-            .snapshot
-            .asks
-            .iter()
-            .any(|ask| ask.id == "ask-prop-1" && ask.resolution != AskResolution::Open)
-    });
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("ask-prop-1"));
     assert_eq!(
         fake.answers.lock().unwrap().as_slice(),
         [("ask-prop-1".to_string(), None, true)],
         "Decline is the route's decline, not a word the window invents"
     );
-    assert_eq!(
-        element(&runtime, "proposal-prop-1-record").text.as_deref(),
-        Some("Declined · 10:14")
-    );
+    assert!(!drawn(&runtime, "proposal-prop-1"));
 
     runtime.click("ask-mission-free-answer");
     runtime.frame(0.0);
     type_text(&mut runtime, "Hold it at three");
     press(&mut runtime, Key::Enter);
-    pump(&mut runtime, |state| {
-        state
-            .snapshot
-            .asks
-            .iter()
-            .any(|ask| ask.id == "mission-free" && ask.resolution != AskResolution::Open)
-    });
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-free"));
     assert_eq!(
         fake.answers.lock().unwrap().as_slice(),
         [
@@ -772,10 +718,7 @@ fn proposal_decline_and_free_text_submit_wire_to_the_answer_route() {
         ],
         "the inline field submits its typed words through the answer route"
     );
-    assert_eq!(
-        element(&runtime, "ask-mission-free-resolution").text.as_deref(),
-        Some("“Hold it at three” · 10:14")
-    );
+    assert!(!drawn(&runtime, "ask-mission-free"));
 }
 
 #[test]

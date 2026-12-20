@@ -267,10 +267,8 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
 fn home_asks_answer_inline_and_keep_their_decided_state_muted() {
     let mut runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
     click(&mut runtime, "ask-mission-check-opt-0");
-    let resolved = element(&runtime, "ask-mission-check-resolution");
-    assert!(resolved.text.as_deref().is_some_and(|line| line.starts_with("“Investigate”")), "{:?}", resolved.text);
-    assert_eq!(resolved.text_color, Some(theme::muted()));
-    assert!(!drawn(&runtime, "ask-mission-check-opt-0"), "the verbs gave way to the record");
+    settle(&mut runtime);
+    assert!(!drawn(&runtime, "ask-mission-check"), "the confirmed decision clears the card");
     assert!(matches!(
         &runtime.state.snapshot.asks.iter().find(|ask| ask.id == "mission-check").unwrap().resolution,
         AskResolution::Answered { answer, .. } if answer == "Investigate"
@@ -278,10 +276,7 @@ fn home_asks_answer_inline_and_keep_their_decided_state_muted() {
 
     click(&mut runtime, "proposal-prop-1-accept");
     settle(&mut runtime);
-    let record = element(&runtime, "proposal-prop-1-record");
-    assert_eq!(record.text.as_deref(), Some("Accepted · 10:14"));
-    assert_eq!(record.text_color, Some(theme::muted()));
-    assert_eq!(element(&runtime, "proposal-prop-1-name").text_color, Some(theme::muted()));
+    assert!(!drawn(&runtime, "proposal-prop-1"));
     assert!(!drawn(&runtime, "proposal-prop-1-accept"));
     assert_eq!(
         runtime
@@ -298,10 +293,7 @@ fn home_asks_answer_inline_and_keep_their_decided_state_muted() {
     let mut declined = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
     click(&mut declined, "proposal-prop-1-decline");
     settle(&mut declined);
-    let record = element(&declined, "proposal-prop-1-record");
-    assert_eq!(record.text.as_deref(), Some("Declined · 10:14"));
-    assert_eq!(record.text_color, Some(theme::muted()));
-    assert_ne!(record.text_color, Some(theme::danger()));
+    assert!(!drawn(&declined, "proposal-prop-1"));
     assert!(!drawn(&declined, "home-section-attention"), "Home has no attention section");
 }
 
