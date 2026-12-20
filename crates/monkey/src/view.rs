@@ -1355,6 +1355,14 @@ fn title_bar(s: &State) -> El {
     ));
     let mut tabs = row().key("conversation-tabs").h_full().gap(4.0).center_y()
         .role("tablist").label("Conversations");
+    tabs = tabs.child(issue_tab(
+        "home-tab",
+        "Home",
+        "Home".to_string(),
+        s.page == Page::Home,
+        false,
+        |s: &mut State| s.go_home(),
+    ));
     for id in &s.conversation_tabs {
         let name = s.captain_of(id)
             .and_then(|captain| captain.threads.iter().find(|thread| thread.id == *id)

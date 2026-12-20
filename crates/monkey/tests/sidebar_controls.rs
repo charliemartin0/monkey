@@ -21,6 +21,21 @@ fn info(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
 }
 
 #[test]
+fn home_is_reachable_with_both_sidebars_initially_closed() {
+    let state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
+    assert!(!state.rail_open);
+    assert!(!state.issues_open);
+
+    let mut runtime = scene();
+    runtime.update(|state, tx| { demo::thread_scene(state); tx.instant(); });
+    runtime.frame(0.0);
+    runtime.click("home-tab");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(!runtime.state.rail_open);
+}
+
+#[test]
 fn titlebar_controls_are_named_and_toggle_independently_on_home_and_thread() {
     let mut runtime = scene();
     assert_eq!(info(&runtime, "titlebar-bots").label.as_deref(), Some("Open bots sidebar"));
