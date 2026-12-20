@@ -116,7 +116,12 @@ The rule is layering, not preference:
   roots' GitHub `origin` remotes, reuses the checks rollup, reports a failed
   repository as a readable:false row with a scrubbed error, and serves each
   repository from a 30-second in-process TTL cache (immediate serve, no
-  background refresh). `dispatch.rs` owns the in-flight dispatch registry and its journaler.
+  background refresh). `briefing.rs` translates `monkey_app::briefing`'s
+  grounded root projection for `GET /briefing`: persisted home/issues/dispatch
+  results with evidence and recorded linked draft references, no GitHub/`gh`
+  call, explicit GitHub/external/communications coverage, child-owned asks kept
+  with their parent, no model work and no state mutation; contract
+  `docs/briefing.md`. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `activity.rs`
   builds `GET /activity` (and MCP `activity_get`), one cheap read-only snapshot
@@ -363,6 +368,16 @@ Reads and polling:
   metadata, and explicit `audience`/`actionable`: root-owned asks are `person`/`true`; child-owned asks
   are `parent`/`false` and stay out of `GET /asks` until escalation. Contract:
   `docs/inbox.md`.
+- `GET /briefing` is an additive read-only root projection for designed UI:
+  the root catch-up, person-addressed open asks (child-owned asks stay routed to
+  their parent and are only counted), bot/thread status, open and recently
+  completed project issues, active dispatches, settled dispatch results with
+  indexed evidence and recorded draft links, recorded linked pull references
+  with `status: "unknown"` and `fetched: false`, and explicit coverage. It makes
+  no GitHub or `gh` call, performs no model work, invents no suggestions or PR
+  states, and never writes state; current PR status and checks stay on
+  `GET /pulls`, `POST /pulls/get` and `POST /pulls/checks`. Store failures fail
+  the route rather than returning empty data. Contract: `docs/briefing.md`.
 - `GET /activity` is a separate read-only snapshot for polling status TUIs
   (Otter's server-role TUI): health with cached engine states, roster, works in
   flight, active/recent dispatches per bot, pending questions/escalations, open
