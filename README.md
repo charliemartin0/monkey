@@ -636,8 +636,16 @@ limit; a daemon deadline 30 seconds later is the fallback for a silent engine.
 Timeout cleanup may take a few more seconds. A timed-out dispatch is failed,
 not settled. If omp leaves a branch with changes, Monkey verifies the branch
 against the dispatch's starting commit and records it for read-only inspection;
-otherwise the branch is absent. A failed dispatch cannot be applied or opened
-as a pull request.
+verification currently requires the retained commit's first parent to be that
+starting commit, so some multi-commit work may not be exposed. Otherwise the
+branch is absent. A failed dispatch cannot be applied or opened
+as a pull request. The window offers a read-only changes view when a branch
+exists, and a **Retry fresh** action that starts a new dispatch without those
+partial changes. A repeat of the same issue, or the same unlinked assignment
+in the same bot/project/conversation, is refused after a timeout unless the
+caller explicitly selects a fresh retry. On `POST /dispatches` and MCP
+`dispatches_file` pass `"retry": "fresh"`; the CLI uses `--retry-fresh`
+(and `--issue <id>` for an issue). This does not resume the old run.
 
 The root bot can also call the host tool `monkey.dispatch` with `bot`, `project`,
 `instruction` and an optional `issue` id. The daemon binds the handing thread

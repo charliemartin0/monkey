@@ -283,6 +283,15 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
     // --- a dispatch, its progress, its steer and its typed result ------------
     let bot_threads = mcp.call("bots_threads", json!({ "bot": project_bot }));
     let bot_thread = bot_threads["threads"][0]["id"].as_str().unwrap().to_string();
+    let bad_retry = mcp.request("tools/call", json!({
+        "name": "dispatches_file",
+        "arguments": {
+            "bot": project_bot, "project": project_id,
+            "instruction": "Read notes.txt", "retry": "resume"
+        }
+    }));
+    assert_eq!(bad_retry["error"]["code"], -32602);
+    assert!(bad_retry["error"]["message"].as_str().unwrap().contains("fresh"), "{bad_retry}");
     let filed = mcp.call(
         "dispatches_file",
         json!({
@@ -291,6 +300,7 @@ fn an_external_agent_drives_a_whole_workflow_over_stdio() {
             "instruction": "Read notes.txt and report what the retry backoff does.",
             "thread": bot_thread,
             "issue": issue_id,
+            "retry": "fresh",
         }),
     );
     let dispatch_id = filed["id"].as_str().unwrap().to_string();

@@ -485,6 +485,7 @@ impl Dispatches {
         instruction: &str,
         thread: Option<&str>,
         issue: Option<&str>,
+        retry_fresh: bool,
     ) -> Result<Dispatch, UseCaseError> {
         if let Some(error) = &self.timeout_error {
             return Err(EngineError::Unconfigured(error.clone()).into());
@@ -494,7 +495,7 @@ impl Dispatches {
                 "no engine: write [engine] model in config.toml to dispatch work".to_string(),
             ))
         })?;
-        let mut filed = use_cases::file_dispatch_linked(
+        let mut filed = use_cases::file_dispatch_linked_with_retry(
             &*self.store,
             &*self.clock,
             bot,
@@ -502,6 +503,7 @@ impl Dispatches {
             instruction,
             thread,
             issue,
+            retry_fresh,
         )?;
         self.route(&mut filed)?;
         let created = use_cases::launch_dispatch(&*self.store, dispatcher.as_ref(), filed)?;

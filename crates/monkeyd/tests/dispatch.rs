@@ -426,6 +426,69 @@ fn until_dispatch(api: &Api, id: &str, done: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
+#[test]
+fn a_timeout_requires_an_explicit_fresh_retry_and_exposes_honest_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let issue = file_issue_on(&fixture, "Recover timeout");
+    let id = dispatch_on_issue(&fixture, &issue, None);
+    fixture.dispatcher.event(DispatchEvent::Failed {
+        reason: "dispatch timed out: runtime limit exceeded".into(),
+        branch: Some("omp/task/retained".into()),
+    });
+    let ended = until_dispatch(&fixture.api, &id, |row| row["state"] == "failed");
+    assert_eq!(ended["recovery"]["kind"], "timeout");
+    assert_eq!(ended["recovery"]["branch"], "omp/task/retained");
+    assert_eq!(ended["recovery"]["choices"], json!(["review", "retry_fresh"]));
+    let body = json!({
+        "bot": fixture.bot,
+        "project": fixture.project,
+        "instruction": "another instruction for the same issue",
+        "issue": issue,
+    });
+    let (status, refusal) = post(&fixture.api, "/dispatches", body.clone());
+    assert_eq!(status, 400, "{refusal}");
+    assert!(refusal.to_string().contains("explicitly retry fresh"), "{refusal}");
+    let (status, invalid) = post(&fixture.api, "/dispatches", json!({
+        "bot": fixture.bot, "project": fixture.project, "instruction": "retry",
+        "issue": issue, "retry": "resume"
+    }));
+    assert_eq!(status, 400, "{invalid}");
+    let mut fresh = body;
+    fresh["retry"] = json!("fresh");
+    let (status, retry) = post(&fixture.api, "/dispatches", fresh);
+    assert_eq!(status, 201, "{retry}");
+    assert_ne!(retry["id"], id);
+    assert!(retry["recovery"].is_null());
+    let retry_id = retry["id"].as_str().unwrap();
+    post(&fixture.api, &format!("/dispatches/{retry_id}/cancel"), json!({"reason":"fixture done"}));
+}
+
+#[test]
+fn a_timeout_without_a_branch_never_claims_reviewable_work() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = fixture(&tmp, true);
+    let dispatch = filed(&fixture.api, &fixture, "inspect");
+    let id = dispatch["id"].as_str().unwrap();
+    fixture.dispatcher.event(DispatchEvent::Failed {
+        reason: "dispatch timed out: runtime limit exceeded".into(),
+        branch: None,
+    });
+    let ended = until_dispatch(&fixture.api, id, |row| row["state"] == "failed");
+    assert!(ended["recovery"]["branch"].is_null());
+    assert_eq!(ended["recovery"]["choices"], json!(["retry_fresh"]));
+    let (status, refusal) = post(&fixture.api, "/dispatches", json!({
+        "bot": fixture.bot, "project": fixture.project, "instruction": "inspect"
+    }));
+    assert_eq!(status, 400, "{refusal}");
+    let (status, different) = post(&fixture.api, "/dispatches", json!({
+        "bot": fixture.bot, "project": fixture.project, "instruction": "different work"
+    }));
+    assert_eq!(status, 201, "{different}");
+    let other = different["id"].as_str().unwrap();
+    post(&fixture.api, &format!("/dispatches/{other}/cancel"), json!({"reason":"fixture done"}));
+}
+
 #[cfg(unix)]
 #[test]
 fn root_turn_host_call_files_and_projects_dispatch_results() {

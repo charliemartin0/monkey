@@ -816,6 +816,8 @@ pub struct ConversationDispatch {
     /// The dispatch's spend as the route sends it.
     pub cost: String,
     pub reason: Option<String>,
+    pub timeout_recovery: bool,
+    pub recovery_choices: Vec<String>,
     pub result: Option<ConversationResult>,
     /// Whether the branch's changes were copied into the project folder. An old
     /// record that never carried the field reads as not applied.
@@ -3030,6 +3032,9 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), String> {
         Err("Dispatching is unavailable".into())
     }
+    fn retry_dispatch_fresh(&self, _dispatch: &ConversationDispatch) -> Result<(), String> {
+        Err("Retrying is unavailable".into())
+    }
     /// `POST /projects/:id/issues`: file an issue through the project's route.
     fn file_issue(
         &self,
@@ -3403,6 +3408,7 @@ enum Command {
         thread: Option<String>,
         restore: (String, String),
     },
+    RetryDispatch(Box<ConversationDispatch>),
     FileIssue {
         project: String,
         bot: Option<String>,
@@ -3498,6 +3504,10 @@ pub enum Message {
     DispatchFiled {
         result: Result<(), String>,
         restore: (String, String),
+    },
+    DispatchRetried {
+        id: String,
+        result: Result<(), String>,
     },
     /// An issue filed from the compose or a slash command. The route's issue is the answer.
     IssueFiled {
@@ -3717,6 +3727,10 @@ impl Link {
             thread,
             restore,
         });
+    }
+
+    pub fn retry_dispatch_fresh(&self, dispatch: ConversationDispatch) {
+        let _ = self.commands.send(Command::RetryDispatch(Box::new(dispatch)));
     }
 
     /// Files one issue through the project's route. A slash command passes its draft to
@@ -3967,6 +3981,7 @@ impl Link {
                         | Command::CreateProject(..)
                         | Command::SendToBot { .. }
                         | Command::Dispatch { .. }
+                        | Command::RetryDispatch(..)
                         | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
                         | Command::ToolOutput(_)
@@ -4446,6 +4461,16 @@ fn offload(
             inbox.lock().expect("inbox lock").push_back(Message::DispatchFiled {
                 result,
                 restore: restore.clone(),
+            });
+            if let Some(waker) = wake.lock().expect("wake lock").as_ref() { waker(); }
+            let _ = commands.send(Command::Refresh);
+            return;
+        }
+        if let Command::RetryDispatch(dispatch) = &command {
+            let result = backend.retry_dispatch_fresh(dispatch);
+            inbox.lock().expect("inbox lock").push_back(Message::DispatchRetried {
+                id: dispatch.id.clone(),
+                result,
             });
             if let Some(waker) = wake.lock().expect("wake lock").as_ref() { waker(); }
             let _ = commands.send(Command::Refresh);
@@ -5184,6 +5209,7 @@ pub struct State {
     /// Composer sends that reached the worker and have not answered yet, as the draft they
     /// were sent from. A second press with the same words is the same send, not another.
     send_in_flight: Vec<SendKey>,
+    pub dispatch_retries: Vec<String>,
     pub page: Page,
     pub setup: Option<crate::onboarding::Flow>,
     pub setup_loading: bool,
@@ -5478,6 +5504,7 @@ impl State {
             error_of_command: false,
             daemon_offline: false,
             send_in_flight: Vec::new(),
+            dispatch_retries: Vec::new(),
             page: Page::default(),
             setup: None,
             setup_loading: false,
@@ -5574,6 +5601,16 @@ impl State {
             pulls_empty_open: false,
             pulls_from: None,
         }
+    }
+
+    pub fn retry_dispatch_fresh(&mut self, dispatch: &ConversationDispatch) {
+        if !dispatch.recovery_choices.iter().any(|choice| choice == "retry_fresh")
+            || self.dispatch_retries.contains(&dispatch.id)
+        {
+            return;
+        }
+        self.dispatch_retries.push(dispatch.id.clone());
+        self.link.retry_dispatch_fresh(dispatch.clone());
     }
 
     /// Opens a dispatch's changes beside the conversation. One read is requested when the
@@ -9306,6 +9343,14 @@ impl State {
                 self.send_in_flight.retain(|known| known != &key);
                 if let Err(error) = result {
                     self.restore_draft(&restore.0, restore.1);
+                    self.error = Some(error);
+                    self.error_of_command = true;
+                }
+                true
+            }
+            Some(Message::DispatchRetried { id, result }) => {
+                if let Err(error) = result {
+                    self.dispatch_retries.retain(|known| known != &id);
                     self.error = Some(error);
                     self.error_of_command = true;
                 }

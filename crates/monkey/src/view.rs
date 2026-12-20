@@ -6624,6 +6624,43 @@ fn dispatch_block(s: &State, key: &str, dispatch: &crate::state::ConversationDis
             lead = lead.child(text(reason.clone()).key(format!("{key}-reason"))
                 .font(theme::SMALL).color(theme::muted()).w_full().wrap());
         }
+        if dispatch.timeout_recovery {
+            let review = dispatch.recovery_choices.iter().any(|choice| choice == "review");
+            let retry = dispatch.recovery_choices.iter().any(|choice| choice == "retry_fresh");
+            let guidance = if review {
+                "Partial work was retained. Review it, or retry fresh from the project’s current base; the retry does not include those changes."
+            } else {
+                "No verified partial branch is available. A fresh retry starts over from the project’s current base."
+            };
+            lead = lead.child(text(guidance).key(format!("{key}-recovery"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            let mut actions = row().key(format!("{key}-recovery-actions")).shrink().gap(16.0);
+            if review {
+                actions = actions.child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
+            }
+            if s.dispatch_retries.contains(&dispatch.id) {
+                actions = actions.child(text("Fresh retry requested").key(format!("{key}-retry-requested"))
+                    .font(theme::SMALL).color(theme::muted()));
+            } else if retry {
+                let press = dispatch.clone();
+                let keyboard = dispatch.clone();
+                actions = actions.child(row().key(format!("{key}-retry-fresh")).shrink()
+                    .role("button").label("Retry fresh").focusable(true).tab_always(true)
+                    .focus_ring(1.0, 2.0, theme::accent())
+                    .on_press(move |s: &mut State| s.retry_dispatch_fresh(&press))
+                    .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                        if matches!(event.key, rune::Key::Enter)
+                            || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                        {
+                            s.retry_dispatch_fresh(&keyboard);
+                            true
+                        } else { false }
+                    })
+                    .child(text("Retry fresh").key(format!("{key}-retry-fresh-label"))
+                        .font(theme::SMALL).color(theme::muted())));
+            }
+            return block.child(lead).child(actions);
+        }
         return block
             .child(lead)
             .child(dispatch_changes_action(s, &format!("{key}-changes-action"), &dispatch.id));
