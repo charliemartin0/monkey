@@ -302,17 +302,18 @@ fn terminal_block_renders_exit_and_duration_only_when_the_payload_has_them() {
     assert!(!drawn(&runtime, "part-tool-2-0-output-duration"));
 }
 
-/// The rail defaults expanded, collapses to one small top-left toggle that is keyboard
+/// The rail defaults closed, collapses to one small top-left toggle that is keyboard
 /// reachable, reflows Home and the centred conversation to the remaining width, and remembers
 /// its open state while the window lives.
 #[test]
 fn rail_defaults_expanded_and_collapses_from_a_remembered_keyboard_control() {
     let fresh = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
-    assert!(fresh.rail_open, "the 208pt bot rail starts expanded");
+    assert!(!fresh.rail_open, "the bot rail starts closed");
 
     let mut runtime = scene((1440.0, 900.0), |state| {
         demo::attention_threads_fixture_scene(state);
         state.open_thread("worst-thread");
+        state.rail_open = true;
     });
     assert_eq!(element(&runtime, "rail").rect[2], theme::RAIL_W);
     let main_open = element(&runtime, "main").rect[2];
