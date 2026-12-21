@@ -154,6 +154,7 @@ fn fixture(tmp: &TempDir, with_engine: bool) -> Fixture {
     let live = Arc::new(Live::new());
     dispatches.bind_live(Arc::clone(&live));
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
@@ -545,6 +546,7 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
     ));
     binding.set_dispatches(&fixture.api.dispatches);
     let api = Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: binding.clone(),
         omp: None,
@@ -767,6 +769,7 @@ fn root_turn_proposals_are_decided_through_their_asks() {
     ));
     binding.set_dispatches(&fixture.api.dispatches);
     let api = Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store: Arc::clone(&store),
         engine: binding.clone(),
         omp: None,
@@ -1233,6 +1236,7 @@ fn files_and_diff_read_a_dispatched_branch_without_landing_it() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let dispatches = Arc::new(Dispatches::new(Arc::clone(&store), Arc::clone(&clock), None));
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
@@ -1910,6 +1914,7 @@ fn host_tools_read_and_open_a_draft_pull_through_the_github_port() {
     });
     binding.set_github(Arc::clone(&github) as Arc<dyn monkey_app::ports::GitHub>);
     let api = Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store: Arc::clone(&store),
         engine: binding.clone(),
         omp: None,

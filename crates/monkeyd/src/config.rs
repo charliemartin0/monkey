@@ -24,6 +24,10 @@
 //! # bind = "100.64.0.1"                  # required when enabled: one interface
 //! # port = 7636                          # address, the machine's tailnet 100.x
 //! # token_file = "server.token"          # 0600, generated at first enable
+//!
+//! [digest]                               # optional: grounded assistant digest
+//! # model = "a-digest-model"            # pins a model on the [model] endpoint
+//! # timeout_ms = 20000                  # clamped to 5000-60000
 //! ```
 //!
 //! `[image]` is optional and additive: absent, or with an empty `base_url` or
@@ -101,6 +105,8 @@ pub enum ConfigError {
     Server { path: PathBuf, message: String },
     #[error("[dispatch] in {path}: {message}")]
     Dispatch { path: PathBuf, message: String },
+    #[error("[digest] in {path}: {message}")]
+    Digest { path: PathBuf, message: String },
 }
 
 /// What reading a key file can go wrong with, before it is told in the words of
@@ -312,6 +318,83 @@ impl DispatchConfig {
 
     pub fn hard_deadline(&self) -> Duration {
         self.budget() + DISPATCH_TIMEOUT_GRACE
+    }
+}
+
+/// The optional `[digest]` section: a model pin for the digest call on the
+/// configured `[model]` endpoint and its bounded wall-clock box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestConfig {
+    /// A model id on the `[model]` endpoint; `None` uses `[model].model`.
+    pub model: Option<String>,
+    /// Call timeout in milliseconds, clamped to the supported range.
+    pub timeout_ms: u64,
+}
+
+impl Default for DigestConfig {
+    fn default() -> Self {
+        DigestConfig {
+            model: None,
+            timeout_ms: monkey_app::digest::DEFAULT_DIGEST_TIMEOUT_MS,
+        }
+    }
+}
+
+impl DigestConfig {
+    pub fn load(state_root: &Path) -> Result<DigestConfig, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DigestConfig::default());
+            }
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let file: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        let Some(section) = file.digest else {
+            return Ok(DigestConfig::default());
+        };
+        let table = section.as_table().ok_or_else(|| ConfigError::Digest {
+            path: path.clone(),
+            message: "must be a table".to_string(),
+        })?;
+        let model = match table.get("model") {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+                Some(_) => None,
+                None => {
+                    return Err(ConfigError::Digest {
+                        path,
+                        message: "model must be a string".to_string(),
+                    });
+                }
+            },
+        };
+        let timeout_ms = match table.get("timeout_ms") {
+            None => monkey_app::digest::DEFAULT_DIGEST_TIMEOUT_MS,
+            Some(value) => {
+                let raw = value
+                    .as_integer()
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or_else(|| ConfigError::Digest {
+                        path: path.clone(),
+                        message: "timeout_ms must be a non-negative integer".to_string(),
+                    })?;
+                raw.clamp(
+                    monkey_app::digest::MIN_DIGEST_TIMEOUT_MS,
+                    monkey_app::digest::MAX_DIGEST_TIMEOUT_MS,
+                )
+            }
+        };
+        Ok(DigestConfig { model, timeout_ms })
+    }
+
+    pub fn budget(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
     }
 }
 
@@ -1306,6 +1389,9 @@ struct ConfigFile {
     /// Kept verbatim so writing another section never drops `[dispatch]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<toml::Value>,
+    /// Kept verbatim so writing another section never drops `[digest]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1371,6 +1457,7 @@ pub fn save_config(
     let route = existing.as_ref().and_then(|file| file.route.clone());
     let server = existing.as_ref().and_then(|file| file.server.clone());
     let dispatch = existing.as_ref().and_then(|file| file.dispatch.clone());
+    let digest = existing.as_ref().and_then(|file| file.digest.clone());
     let engine = existing.and_then(|file| file.engine);
     let file = ConfigFile {
         model: ModelSection {
@@ -1383,6 +1470,7 @@ pub fn save_config(
         route,
         server,
         dispatch,
+        digest,
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -2054,5 +2142,63 @@ burn = 0.5
         assert_eq!(saved.models.len(), 1);
         assert_eq!(saved.models[0].engine_kind, Some(EngineKind::Codex));
         assert_eq!(saved.models[0].model, "codex/model");
+    }
+
+    #[test]
+    fn digest_config_defaults_pins_clamps_and_survives_other_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        assert_eq!(DigestConfig::load(root).unwrap(), DigestConfig::default());
+        assert_eq!(DigestConfig::load(root).unwrap().timeout_ms, 20_000);
+        assert_eq!(
+            DigestConfig::load(root).unwrap().budget(),
+            Duration::from_secs(20)
+        );
+
+        fs::write(
+            root.join("config.toml"),
+            "[model]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"mock-model\"\n\n[digest]\nmodel = \"digest-model\"\ntimeout_ms = 45000\n",
+        )
+        .unwrap();
+        let digest = DigestConfig::load(root).unwrap();
+        assert_eq!(digest.model.as_deref(), Some("digest-model"));
+        assert_eq!(digest.timeout_ms, 45_000);
+
+        save_engine(root, "synthetic/next", None, None, None).unwrap();
+        save_config(root, "http://127.0.0.1:9/v1", "next-model", None).unwrap();
+        save_image(root, "http://127.0.0.1:9/v1", "image", None).unwrap();
+        let kept = DigestConfig::load(root).unwrap();
+        assert_eq!(kept.model.as_deref(), Some("digest-model"));
+        assert_eq!(kept.timeout_ms, 45_000, "[digest] survived other writes");
+        assert_eq!(ModelConfig::load(root).unwrap().model, "next-model");
+
+        for (raw, clamped) in [(0, 5_000), (1, 5_000), (4_999, 5_000), (60_001, 60_000), (999_999, 60_000)] {
+            fs::write(
+                root.join("config.toml"),
+                format!("[digest]\ntimeout_ms = {raw}\n"),
+            )
+            .unwrap();
+            let loaded = DigestConfig::load(root).unwrap();
+            assert_eq!(loaded.timeout_ms, clamped, "timeout_ms = {raw}");
+            assert_eq!(loaded.model, None, "an empty pin falls back to [model]");
+        }
+        fs::write(
+            root.join("config.toml"),
+            "[digest]\nmodel = \"  \"\ntimeout_ms = 5000\n",
+        )
+        .unwrap();
+        assert_eq!(DigestConfig::load(root).unwrap().model, None);
+        for bad in [
+            "[digest]\ntimeout_ms = \"20s\"\n",
+            "[digest]\ntimeout_ms = -1\n",
+            "[digest]\nmodel = 3\n",
+            "digest = \"fast\"\n",
+        ] {
+            fs::write(root.join("config.toml"), bad).unwrap();
+            assert!(
+                matches!(DigestConfig::load(root), Err(ConfigError::Digest { .. })),
+                "accepted {bad}"
+            );
+        }
     }
 }
