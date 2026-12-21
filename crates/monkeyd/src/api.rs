@@ -234,6 +234,9 @@ impl Api {
             // --- activity: one cheap poll for the server TUI ----------------
             ("GET", ["activity"]) => crate::activity::snapshot(self),
 
+            // --- briefing: grounded root projection for the person ----------
+            ("GET", ["briefing"]) => crate::briefing::snapshot(self),
+
             // --- dispatches: background work, not a conversation -----------
             ("GET", ["dispatches"]) => {
                 let dispatches = use_cases::dispatches(self.store())?;
@@ -1809,7 +1812,7 @@ fn project_ask_json(open: &use_cases::OpenAsk) -> Value {
     ask
 }
 
-fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
+pub(crate) fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
     json!({
         "id": proposal.id().as_str(),
         "pattern": proposal.pattern(),
@@ -1848,7 +1851,7 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
 
 /// One piece of dispatch evidence on the wire: kind, label and size, with
 /// inline `content` or the state-relative `path` of the captured artifact.
-fn evidence_json(
+pub(crate) fn evidence_json(
     state_root: &std::path::Path,
     dispatch_id: &str,
     item: &monkey_domain::DispatchEvidence,
