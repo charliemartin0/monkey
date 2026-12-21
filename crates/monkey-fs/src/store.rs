@@ -13,6 +13,7 @@
 //!     threads/<id>/thread.toml, transcript.jsonl, cost.toml
 //!     asks/<id>.toml      a projectless thread's questions
 //!     proposals/<id>.toml the root bot's suggestions
+//!     dispatch-acks/<id>-<revision>.toml  each acknowledged completion revision
 //!   projects/<id>/
 //!     project.toml        version 2: id, name, roots, created, bots
 //!     project.toml.v1     the old file, kept beside itself by the upgrade
@@ -22,7 +23,7 @@
 //!     plans/<id>/plan.toml, v1.md, v2.md, ..., annotations.jsonl
 //!     routines/<name>.toml
 //!     issues/<id>.toml
-//!   dispatches/<id>.toml  background work, at the root
+//!   dispatches/<id>.toml  background work, at the root, with its content revision
 //! ```
 //!
 //! A project's threads live in its folder; a bot's own threads, the ones about no
@@ -41,18 +42,19 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use monkey_app::{
-    AttachmentError, AttachmentRequest, BotRules, CatchUp, Cost, MAX_ATTACHMENT_FILE_BYTES,
-    MAX_ATTACHMENT_TOTAL_BYTES, ProjectStore, Root, RosterThread, StoreError, StoredAttachment,
-    ThreadRef, ThreadUnread, Tunables,
+    AcknowledgeOutcome, AttachmentError, AttachmentRequest, BotRules, CatchUp, Cost,
+    MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, ProjectStore, Root, RosterThread,
+    StoreError, StoredAttachment, ThreadRef, ThreadUnread, Tunables,
 };
 use monkey_domain::{
-    Ask, Avatar, Bot, BotKind, Dispatch, Entry, Id, Issue, Plan, Project, Proposal, Routine,
-    SessionId, Thread, Timestamp,
+    Ask, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement, DispatchState, Entry, Id, Issue,
+    Plan, Project, Proposal, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::dto::{
-    self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DispatchDto, EntryDto, IssueDto,
-    PlanDto, ProjectDto, ProposalDto, RouteRecordDto, RoutineDto, ThreadFile,
+    self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DispatchAcknowledgementDto,
+    DispatchDto, EntryDto, IssueDto, PlanDto, ProjectDto, ProposalDto, RouteRecordDto, RoutineDto,
+    ThreadFile,
 };
 
 pub struct FsStore {
@@ -62,14 +64,29 @@ pub struct FsStore {
 }
 
 impl FsStore {
-    /// Writes one dispatch file. The caller holds the store's write lock.
-    fn write_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+    /// Writes one dispatch file, bumping its content revision when any content
+    /// field changed and keeping the stored revision when the content is the
+    /// same. The caller holds the store's write lock.
+    fn write_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
         let dir = self.root.join("dispatches");
+        let path = dir.join(format!("{}.toml", dispatch.id()));
+        let previous = if path.exists() {
+            Some(dispatch_from_dto(read_toml(&path)?)?)
+        } else {
+            None
+        };
+        let saved = dispatch
+            .clone()
+            .with_revision(next_dispatch_revision(previous.as_ref(), dispatch)?);
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
-        write_toml(
-            &dir.join(format!("{}.toml", dispatch.id())),
-            &dispatch_to_dto(dispatch),
-        )
+        write_toml(&path, &dispatch_to_dto(&saved))?;
+        Ok(saved)
+    }
+
+    fn ack_path(&self, bot: &Id, dispatch: &Id, revision: u64) -> PathBuf {
+        self.bot_dir(bot)
+            .join("dispatch-acks")
+            .join(format!("{dispatch}-{revision}.toml"))
     }
 
     /// Opens a state root: creates what is missing, upgrades a version 1 project
@@ -1301,7 +1318,7 @@ impl ProjectStore for FsStore {
         dispatch_from_dto(read_toml(&path)?)
     }
 
-    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
         let _guard = self.write_lock.lock().expect("store lock poisoned");
         self.write_dispatch(dispatch)
     }
@@ -1312,8 +1329,97 @@ impl ProjectStore for FsStore {
         if current.state().is_terminal() {
             return Ok(current);
         }
-        self.write_dispatch(dispatch)?;
-        Ok(dispatch.clone())
+        self.write_dispatch(dispatch)
+    }
+
+    fn dispatch_acknowledgements(
+        &self,
+        bot: &Id,
+    ) -> Result<Vec<DispatchAcknowledgement>, StoreError> {
+        let dir = self.bot_dir(bot).join("dispatch-acks");
+        let mut out = Vec::new();
+        for path in files(&dir)? {
+            if path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let acknowledgement = read_ack(&path)?;
+            if acknowledgement.bot() != bot {
+                return Err(StoreError::Invalid {
+                    what: "dispatch-ack",
+                    why: format!(
+                        "{} names bot {}, not the folder's bot {bot}",
+                        path.display(),
+                        acknowledgement.bot()
+                    ),
+                });
+            }
+            out.push(acknowledgement);
+        }
+        out.sort_by(|left, right| left.dispatch().cmp(right.dispatch()));
+        Ok(out)
+    }
+
+    fn acknowledge_dispatch(
+        &self,
+        acknowledgement: &DispatchAcknowledgement,
+    ) -> Result<AcknowledgeOutcome, StoreError> {
+        let _guard = self.write_lock.lock().expect("store lock poisoned");
+        let manifest = self.bot_dir(acknowledgement.bot()).join("bot.toml");
+        if !manifest.exists() {
+            return Err(StoreError::NotFound {
+                kind: "bot",
+                id: acknowledgement.bot().to_string(),
+            });
+        }
+        let dispatch = self.dispatch(acknowledgement.dispatch())?;
+        if dispatch.bot() != acknowledgement.bot() {
+            return Err(StoreError::NotFound {
+                kind: "dispatch",
+                id: acknowledgement.dispatch().to_string(),
+            });
+        }
+        if dispatch.state() != DispatchState::Settled {
+            return Ok(AcknowledgeOutcome::NotSettled {
+                state: dispatch.state(),
+            });
+        }
+        if dispatch.revision() != acknowledgement.revision() {
+            return Ok(AcknowledgeOutcome::Stale {
+                current_revision: dispatch.revision(),
+            });
+        }
+        let existing = self.dispatch_acknowledgements(acknowledgement.bot())?;
+        if let Some(record) = existing.iter().find(|record| {
+            record.dispatch() == acknowledgement.dispatch()
+                && record.revision() == acknowledgement.revision()
+        }) {
+            return Ok(AcknowledgeOutcome::AlreadyAcknowledged(record.clone()));
+        }
+        if let Some(newer) = existing
+            .iter()
+            .filter(|record| record.dispatch() == acknowledgement.dispatch())
+            .map(DispatchAcknowledgement::revision)
+            .filter(|revision| *revision > acknowledgement.revision())
+            .max()
+        {
+            return Ok(AcknowledgeOutcome::Stale {
+                current_revision: newer,
+            });
+        }
+        let path = self.ack_path(
+            acknowledgement.bot(),
+            acknowledgement.dispatch(),
+            acknowledgement.revision(),
+        );
+        let dir = path.parent().ok_or_else(|| {
+            StoreError::Failed("acknowledgement path has no folder".to_string())
+        })?;
+        fs::create_dir_all(dir).map_err(|error| failed(dir, error))?;
+        write_toml(
+            &path,
+            &DispatchAcknowledgementDto::from_domain(acknowledgement),
+        )?;
+        Ok(AcknowledgeOutcome::Recorded(acknowledgement.clone()))
     }
 
     fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError> {
@@ -1421,7 +1527,29 @@ fn dispatch_from_dto(dto: DispatchDto) -> Result<Dispatch, StoreError> {
     .with_route(route)
     .with_landing(dto.applied, pull)
     .map_err(invalid)?
-    .with_duration_ms(dto.duration_ms))
+    .with_duration_ms(dto.duration_ms)
+    .with_revision(dto.revision.unwrap_or(0)))
+}
+
+fn next_dispatch_revision(
+    previous: Option<&Dispatch>,
+    dispatch: &Dispatch,
+) -> Result<u64, StoreError> {
+    match previous {
+        None => Ok(1),
+        Some(previous) if previous.same_content(dispatch) => Ok(previous.revision()),
+        Some(previous) => previous.revision().checked_add(1).ok_or_else(|| {
+            StoreError::Failed(format!(
+                "dispatch {} content revision overflowed",
+                dispatch.id()
+            ))
+        }),
+    }
+}
+
+fn read_ack(path: &Path) -> Result<DispatchAcknowledgement, StoreError> {
+    let dto: DispatchAcknowledgementDto = read_toml(path)?;
+    dto.to_domain()
 }
 
 /// One dispatch as it is written to `dispatches/<id>.toml`.
@@ -1456,6 +1584,7 @@ fn dispatch_to_dto(dispatch: &Dispatch) -> DispatchDto {
         pull_number: dispatch.pull().map(|pull| pull.number()),
         route: dispatch.route().map(RouteRecordDto::from_domain),
         duration_ms: dispatch.duration_ms(),
+        revision: (dispatch.revision() > 0).then_some(dispatch.revision()),
     }
 }
 
