@@ -2,6 +2,7 @@
 //! `monkey-domain`; this crate only decides what happens, in what order.
 
 pub mod avatar;
+pub mod briefing;
 pub mod data;
 pub mod jev;
 pub mod live;
