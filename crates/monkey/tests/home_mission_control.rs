@@ -18,8 +18,24 @@ fn scene(size: (f32, f32), setup: fn(&mut State), rail_open: bool) -> Runtime<St
     state.fixture = true;
     state.scripted = true;
     setup(&mut state);
+    let asks = state.snapshot.asks.iter()
+        .filter(|ask| matches!(ask.resolution, AskResolution::Open))
+        .map(|ask| monkey::state::BotInboxRow {
+            bot: ask.captain.clone(),
+            thread: ask.thread.clone(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask: ask.clone(),
+        }).collect();
+    state.bot_inbox = Some(("monkey".into(), Some(Ok(monkey::state::BotInboxView {
+        bot: "monkey".into(), kind: "root".into(), asks, completions: Vec::new(),
+    }))));
+    state.home_decision_initialized = true;
+    state.home_decision = Some(("monkey".into(), "mission-check".into()));
     state.rail_open = rail_open;
     let mut runtime = Runtime::new(state, monkey::view::view, size, Env::new(true, 1.0));
+    runtime.frame(0.0);
     runtime.frame(0.0);
     runtime
 }
@@ -82,9 +98,9 @@ fn top(runtime: &Runtime<State>, key: &str) -> f32 {
 
 #[test]
 fn home_is_a_person_inbox_and_recently_completed_landing_list() {
-    let runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
+    let mut runtime = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
     let text = shown(&runtime);
-    for caption in ["Inbox", "Landing"] {
+    for caption in ["Needs you", "Landing"] {
         assert!(text.contains(caption), "caption {caption} is drawn: {text}");
     }
     for dropped in ["Attention", "Active work", "Recent dispatches", "Projects", "Conversations"] {
@@ -128,6 +144,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
     assert!(drawn(&runtime, "ask-mission-check"));
     assert!(drawn(&runtime, "ask-mission-check-opt-0"));
     assert!(drawn(&runtime, "ask-mission-check-opt-1"));
+    click(&mut runtime, "home-decision-monkey-ask-prop-1");
     assert!(drawn(&runtime, "proposal-prop-1"));
     assert_eq!(element(&runtime, "proposal-prop-1-name").text.as_deref(), Some("Release helper"));
     assert!(drawn(&runtime, "proposal-prop-1-accept"));
@@ -141,10 +158,12 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
         1,
         "a proposal in needs.asks and needs.proposals is drawn once"
     );
+    click(&mut runtime, "home-history-toggle");
     assert_eq!(element(&runtime, "ask-mission-decided-resolution").text.as_deref(), Some("“Leave it” · 14:14"));
     assert!(ink(&runtime, "ask-mission-decided-resolution").starts_with(&theme::muted().hex()[..7]));
     assert_eq!(element(&runtime, "ask-mission-decided-question").text_color, Some(theme::muted()));
     assert!(!drawn(&runtime, "ask-mission-decided-opt-0"), "decided asks have no verbs");
+    click(&mut runtime, "home-decision-monkey-mission-check");
     assert_eq!(element(&runtime, "ask-mission-check-question").text_color, Some(theme::text()));
     assert_eq!(element(&runtime, "ask-mission-check-detail").text.as_deref(), Some("checks / release · pnpm test"));
 
@@ -277,6 +296,7 @@ fn home_asks_answer_inline_and_keep_their_decided_state_muted() {
         AskResolution::Answered { answer, .. } if answer == "Investigate"
     ));
 
+    click(&mut runtime, "home-decision-monkey-ask-prop-1");
     click(&mut runtime, "proposal-prop-1-accept");
     settle(&mut runtime);
     assert!(!drawn(&runtime, "proposal-prop-1"));
@@ -294,6 +314,7 @@ fn home_asks_answer_inline_and_keep_their_decided_state_muted() {
     );
 
     let mut declined = scene((1440.0, 1000.0), demo::home_mission_fixture_scene, false);
+    click(&mut declined, "home-decision-monkey-ask-prop-1");
     click(&mut declined, "proposal-prop-1-decline");
     settle(&mut declined);
     assert!(!drawn(&declined, "proposal-prop-1"));
@@ -666,7 +687,7 @@ fn home_empty_states_are_honest_and_engine_ok_is_not_an_alarm() {
 }
 
 #[test]
-fn home_stays_full_width_and_inside_the_window_from_1280_to_1920() {
+fn home_is_centered_capped_and_inside_the_window_from_1280_to_1920() {
     for (width, height, rail_open) in [
         (1280.0, 900.0, false),
         (1280.0, 900.0, true),
@@ -678,19 +699,21 @@ fn home_stays_full_width_and_inside_the_window_from_1280_to_1920() {
         let runtime = scene((width, height), demo::home_mission_fixture_scene, rail_open);
         let left = if rail_open { theme::RAIL_W } else { 0.0 } + theme::MARGIN;
         let available = width - if rail_open { theme::RAIL_W } else { 0.0 } - 2.0 * theme::MARGIN;
-        for key in [
-            "home-section-inbox",
-            "home-section-landing",
-            "home-landing-list",
-        ] {
+        let dashboard = element(&runtime, "home-column").rect;
+        assert!((dashboard[2] - available.min(1120.0)).abs() < 1.0,
+            "the dashboard is capped at {width} (rail {rail_open}): {dashboard:?}");
+        assert!((dashboard[0] + dashboard[2] / 2.0 - (left + available / 2.0)).abs() < 2.0,
+            "the dashboard is centered at {width} (rail {rail_open}): {dashboard:?}");
+        let decisions = element(&runtime, "home-decisions").rect;
+        let results = element(&runtime, "home-results").rect;
+        assert!(decisions[0] + decisions[2] <= results[0] + 1.0,
+            "wide Home places decisions beside results: {decisions:?} {results:?}");
+        assert!(decisions[2] > results[2], "decisions get the wider column");
+        for key in ["home-section-inbox", "home-section-landing", "home-landing-list"] {
             let rect = element(&runtime, key).rect;
             assert!(
-                rect[2] > available - 60.0,
-                "{key} uses the dashboard width at {width} (rail {rail_open}): {rect:?} vs {available}"
-            );
-            assert!(
-                rect[0] >= left - 1.0 && rect[0] + rect[2] <= width + 1.0,
-                "{key} stays inside the window at {width} (rail {rail_open}): {rect:?}"
+                rect[0] >= dashboard[0] - 1.0 && rect[0] + rect[2] <= dashboard[0] + dashboard[2] + 1.0,
+                "{key} stays inside the dashboard at {width} (rail {rail_open}): {rect:?}"
             );
         }
         let composer = element(&runtime, "composer-field").rect;

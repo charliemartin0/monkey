@@ -61,6 +61,8 @@ fn inboxes_show_owned_asks_without_enabling_parent_addressed_answers() {
     runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
     pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((id, Some(Ok(_)))) if id == "quality-lead"));
     assert_eq!(runtime.state.page, Page::BotInbox("quality-lead".into()));
+    assert!(has(&runtime, "bot-inbox-with-bots"));
+    assert!(!has(&runtime, "bot-inbox-needs-you"));
     assert!(has(&runtime, "bot-inbox-ask-quality-lead-ask"));
     assert!(!has(&runtime, "ask-quality-lead-ask-opt-0"));
     assert!(fake.answers.lock().unwrap().is_empty());
@@ -73,6 +75,90 @@ fn inboxes_show_owned_asks_without_enabling_parent_addressed_answers() {
     pump(&mut runtime, |state| state.cleared_home_asks.contains("monkey-ask"));
     assert_eq!(fake.answers.lock().unwrap().as_slice(), ["monkey-ask"]);
     assert!(!has(&runtime, "ask-monkey-ask"));
+}
+
+#[test]
+fn inbox_decision_selection_survives_new_rows_and_refresh() {
+    let fake = Arc::new(Fake { answers: Mutex::new(Vec::new()) });
+    let mut state = State::new(Link::new(fake.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(_))))));
+    runtime.update(|state, _| {
+        let (_, Some(Ok(inbox))) = state.bot_inbox.as_mut().unwrap() else { panic!("missing inbox") };
+        let mut second = inbox.asks[0].clone();
+        second.ask.id = "second".into();
+        second.ask.question = "Another question?".into();
+        inbox.asks.insert(0, second);
+    });
+    runtime.frame(0.0);
+    assert!(has(&runtime, "ask-monkey-ask-opt-0"));
+    assert!(has(&runtime, "bot-inbox-expand-second"));
+    assert!(!has(&runtime, "ask-second-opt-0"));
+    runtime.click("bot-inbox-expand-second");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "ask-second-opt-0"));
+    assert!(has(&runtime, "bot-inbox-expand-monkey-ask"));
+    runtime.update(|state, _| {
+        state.home_ask_draft_mut("second").text = "Draft answer".into();
+        state.open_bot_inbox("monkey");
+        assert!(matches!(&state.bot_inbox, Some((_, Some(Ok(_))))));
+    });
+    assert_eq!(runtime.state.home_ask_drafts["second"].text, "Draft answer");
+    assert_eq!(runtime.state.bot_inbox_expanded["monkey"].as_deref(), Some("second"));
+}
+
+#[test]
+fn failed_refresh_keeps_the_focused_inbox_and_reports_the_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct RefreshBackend {
+        fake: Fake,
+        fail: AtomicBool,
+    }
+    impl Backend for RefreshBackend {
+        fn snapshot(&self) -> Result<Snapshot, String> { self.fake.snapshot() }
+        fn poll_live(&self, live: bool) -> Result<LiveReply, String> { self.fake.poll_live(live) }
+        fn send(&self, text: &str) -> Result<(), String> { self.fake.send(text) }
+        fn set_issue_status(&self, p: &str, i: &str, status: &str) -> Result<(), String> {
+            self.fake.set_issue_status(p, i, status)
+        }
+        fn answer_ask(&self, ask: &str, text: Option<&str>, decline: bool) -> Result<(), String> {
+            self.fake.answer_ask(ask, text, decline)
+        }
+        fn tool_output(&self, id: &str) -> Result<ToolOutput, String> { self.fake.tool_output(id) }
+        fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+            if self.fail.load(Ordering::SeqCst) {
+                Err("temporary inbox error".into())
+            } else {
+                self.fake.bot_inbox(bot)
+            }
+        }
+    }
+    let backend = Arc::new(RefreshBackend {
+        fake: Fake { answers: Mutex::new(Vec::new()) },
+        fail: AtomicBool::new(false),
+    });
+    let mut state = State::new(Link::new(backend.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(_))))));
+    runtime.update(|_, tx| tx.focus("ask-monkey-ask-opt-0", true));
+    runtime.frame(0.0);
+    backend.fail.store(true, Ordering::SeqCst);
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| state.bot_inbox_refresh_errors.contains_key("monkey"));
+    assert!(has(&runtime, "bot-inbox-refresh-error"));
+    assert!(runtime.elements().iter().any(|element|
+        element.key.as_deref() == Some("ask-monkey-ask-opt-0") && element.focused));
+    assert!(matches!(&runtime.state.bot_inbox, Some((_, Some(Ok(_))))));
+    backend.fail.store(false, Ordering::SeqCst);
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| !state.bot_inbox_refresh_errors.contains_key("monkey"));
+    assert!(!has(&runtime, "bot-inbox-refresh-error"));
 }
 
 #[test]

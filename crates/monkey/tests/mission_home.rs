@@ -71,17 +71,26 @@ fn fixture_suggestions_remain_under_the_issue_and_answer_in_place() {
 }
 
 #[test]
-fn dashboard_uses_available_width_while_conversation_stays_centered() {
+fn dashboard_is_centered_and_capped_while_conversation_stays_centered() {
     let mut state = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
     state.snapshot = demo::snapshot();
     state.fixture = true;
     demo::home_dashboard_fixture_scene(&mut state);
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
     runtime.frame(0.0);
+    runtime.frame(0.0);
     let rect = |runtime: &Runtime<State>, key: &str| runtime.elements().into_iter()
         .find(|element| !element.exiting && element.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("{key} is drawn")).rect;
-    assert!(rect(&runtime, "ask-fixture-idle")[2] > 1000.0, "the inbox card uses the dashboard width");
+    let home = rect(&runtime, "mission-home");
+    let dashboard = rect(&runtime, "home-column");
+    assert!((dashboard[2] - 1120.0).abs() < 1.0, "the dashboard is capped");
+    assert!((dashboard[0] + dashboard[2] / 2.0 - home[0] - home[2] / 2.0).abs() < 1.0,
+        "the dashboard is centered in the Home pane");
+    let decisions = rect(&runtime, "home-decisions");
+    let results = rect(&runtime, "home-results");
+    assert!(decisions[0] + decisions[2] <= results[0] + 1.0, "wide Home has two columns");
+    assert!(decisions[2] > results[2], "decisions get the wider column");
     assert!((rect(&runtime, "composer-field")[2] - theme::MEASURE).abs() < 1.0);
     assert!(shown(&runtime).contains("The linked check failed."), "open asks are Home's person items");
     assert!(!shown(&runtime).contains("Unassigned"), "project issue status is not mirrored on Home");

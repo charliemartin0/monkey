@@ -133,7 +133,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(title_bar(s))
             .children(update_strip(s))
             .children(daemon_banner(s))
-            .child(page_with_sidebar(s)),
+            .child(page_with_sidebar(s, cx)),
     );
     if let Some(chip) = live_chip_layer(s) {
         screen = screen.child(chip);
@@ -1311,7 +1311,7 @@ fn mark_page() -> El {
 
 /// The page: what needs the person, a captain's conversation, or one of the issues that
 /// captain filed.
-fn page(s: &State) -> El {
+fn page(s: &State, cx: &mut Cx<State>) -> El {
     if s.diff_fixture.is_some() {
         return crate::diff::view_for(s);
     }
@@ -1321,7 +1321,7 @@ fn page(s: &State) -> El {
         Page::Bot(id) => bot_page(s, id),
         Page::BotInbox(id) => bot_inbox_page(s, id),
         Page::Mark => mark_page(),
-        Page::Home => home(s),
+        Page::Home => home(s, cx),
         Page::Work => work(s),
         Page::Triage => triage(s),
         Page::Settings => settings(s),
@@ -1509,7 +1509,7 @@ fn search_glyph(key: &str) -> El {
     .shrink()
 }
 
-fn page_with_sidebar(s: &State) -> El {
+fn page_with_sidebar(s: &State, cx: &mut Cx<State>) -> El {
     if s.issues_full && s.has_issue_surface() && matches!(s.page, Page::Home | Page::Thread) {
         return row()
             .w_full()
@@ -1519,7 +1519,7 @@ fn page_with_sidebar(s: &State) -> El {
             .child(issues_surface(s, true));
     }
     let mut main = row().w_full().grow(1.0).min_h(0.0).min_w(0.0)
-        .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s)));
+        .child(col().grow(1.0).shrink().min_w(0.0).min_h(0.0).child(page(s, cx)));
     if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.has_issue_surface() {
         main = main.child(issues_pane(s));
     }
@@ -9210,29 +9210,47 @@ fn bot_inbox_page(s: &State, id: &str) -> El {
         }
         Some(Ok(inbox)) => {
             let mut count = 0;
-            for item in &inbox.asks {
-                if s.cleared_home_asks.contains(&item.ask.id) {
-                    continue;
-                }
+            let actionable: Vec<_> = inbox.asks.iter().filter(|item| item.actionable && !s.cleared_home_asks.contains(&item.ask.id)).collect();
+            if !actionable.is_empty() {
+                body = body.child(text(format!("Needs you · {}", actionable.len()))
+                    .key("bot-inbox-needs-you").font(theme::HEADING).color(theme::text()));
+            }
+            for item in actionable {
                 count += 1;
-                if item.actionable {
-                    let ask = s.snapshot.asks.iter().find(|ask| ask.id == item.ask.id).unwrap_or(&item.ask);
+                if s.bot_inbox_expanded.get(id).and_then(|ask| ask.as_deref()) == Some(item.ask.id.as_str()) {
+                    let ask = s.snapshot.asks.iter().find(|ask| ask.id == item.ask.id
+                        && home_ask_bot_id(s, ask) == item.bot).unwrap_or(&item.ask);
                     let card = match &ask.proposal {
                         Some(proposal) => home_proposal_card(s, ask, proposal),
                         None => home_ask_card(s, ask),
                     };
                     body = body.child(home_inbox_row(&ask.id, card));
                 } else {
-                    let title = item.ask.proposal.as_ref().map(|proposal| proposal.name.as_str()).unwrap_or(&item.ask.question);
-                    let mut card = home_card_shell(&format!("bot-inbox-ask-{}", item.ask.id))
-                        .child(col().w_full().px(16.0).py(14.0).gap(6.0)
-                            .child(text("For the parent bot").font(theme::SMALL).color(theme::muted()))
-                            .child(text(title.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap()));
-                    if let Some(detail) = item.ask.proposal.as_ref().map(|proposal| proposal.charter.as_str()).or(item.ask.detail.as_deref()) {
-                        card = card.child(text(detail.to_string()).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).pb(14.0).wrap());
-                    }
-                    body = body.child(card);
+                    let title = item.ask.proposal.as_ref().map(|proposal| proposal.name.as_str()).unwrap_or(&item.ask.question).to_string();
+                    let bot = id.to_string();
+                    let ask_id = item.ask.id.clone();
+                    body = body.child(home_inbox_row(&item.ask.id, home_card_quiet_button(&format!("bot-inbox-expand-{}", item.ask.id), &format!("{title}  ›"), move |s: &mut State| {
+                        s.bot_inbox_expanded.insert(bot.clone(), Some(ask_id.clone()));
+                    })));
                 }
+            }
+            let parent_asks: Vec<_> = inbox.asks.iter().filter(|item| !item.actionable && !s.cleared_home_asks.contains(&item.ask.id)).collect();
+            let mut parent_group = col().key("bot-inbox-parent-questions").w_full().gap(8.0);
+            if !parent_asks.is_empty() {
+                parent_group = parent_group.child(text(format!("With your bots · {}", parent_asks.len()))
+                    .key("bot-inbox-with-bots").font(theme::HEADING).color(theme::text()));
+            }
+            for item in parent_asks {
+                count += 1;
+                let title = item.ask.proposal.as_ref().map(|proposal| proposal.name.as_str()).unwrap_or(&item.ask.question);
+                let mut card = home_card_shell(&format!("bot-inbox-ask-{}", item.ask.id))
+                    .child(col().w_full().px(16.0).py(14.0).gap(6.0)
+                        .child(text("For the parent bot").font(theme::SMALL).color(theme::muted()))
+                        .child(text(title.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap()));
+                if let Some(detail) = item.ask.proposal.as_ref().map(|proposal| proposal.charter.as_str()).or(item.ask.detail.as_deref()) {
+                    card = card.child(text(detail.to_string()).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).pb(14.0).wrap());
+                }
+                parent_group = parent_group.child(card);
             }
             for item in &inbox.completions {
                 count += 1;
@@ -9278,13 +9296,19 @@ fn bot_inbox_page(s: &State, id: &str) -> El {
                 }
                 body = body.child(card);
             }
+            body = body.child(parent_group);
+            if let Some(error) = s.bot_inbox_refresh_errors.get(id) {
+                body = body.child(text(format!("Inbox refresh failed; showing the last reading: {error}"))
+                    .key("bot-inbox-refresh-error").font(theme::SMALL)
+                    .color(theme::danger()).w_full().wrap());
+            }
             if count == 0 {
                 body = body.child(text("No open asks or unacknowledged completions.").key("bot-inbox-empty").font(theme::SMALL).color(theme::muted()));
             }
         }
     }
     col().key("bot-inbox").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
-        .child(col().w_full().grow(1.0).shrink().min_h(0.0)
+        .child(col().key("bot-inbox-scroll").w_full().grow(1.0).shrink().min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false }).child(body))
         .child(composer(s))
 }
@@ -9384,15 +9408,17 @@ fn bot_page(s: &State, id: &str) -> El {
         .child(composer(s))
 }
 
-fn home(s: &State) -> El {
+fn home(s: &State, cx: &mut Cx<State>) -> El {
+    let wide = cx.layout_with("home-column", |rect| rect[2] >= 944.0).unwrap_or(false);
     let mut body = col()
         .key("home-column")
         .w_full()
-        .px(theme::MARGIN)
-        .pt(32.0)
+        .max_w(1120.0)
+        .shrink()
+        .pt(16.0)
         .pb(16.0);
     body = body.child(col().key("home-dashboard").w_full()
-        .child(home_dashboard(s)));
+        .child(home_dashboard(s, wide)));
     col()
         .key("mission-home")
         .w_full()
@@ -9400,29 +9426,49 @@ fn home(s: &State) -> El {
         .min_h(0.0)
         .fill(theme::panel())
         .child(col().key("mission-home-scroll").w_full().grow(1.0).shrink().min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false }).child(body))
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(row().w_full().px(theme::MARGIN).justify_center().child(body)))
         .child(composer(s))
 }
 
-fn home_dashboard(s: &State) -> El {
+fn home_dashboard(s: &State, wide: bool) -> El {
     let mut body = col().key("home-bands").w_full().gap(0.0);
     body = body.child(home_lead(s));
     if let Some(digest) = home_digest_section(s) {
         body = body.child(digest);
     }
-    body = body.child(home_section("inbox", "Inbox", None, home_inbox(s)));
-    body = body.child(home_section(
+    let root = home_root_bot_id(s);
+    let count = s.bot_inbox.as_ref().filter(|(bot, _)| bot == &root)
+        .and_then(|(_, result)| result.as_ref()).and_then(|result| result.as_ref().ok())
+        .map(|inbox| inbox.asks.iter().filter(|item| item.actionable
+            && matches!(item.ask.resolution, crate::state::AskResolution::Open)
+            && !s.cleared_home_asks.contains(&item.ask.id)).count());
+    let heading = count.map_or_else(|| "Needs you".to_string(), |count| format!("Needs you · {count}"));
+    let decisions = col().key("home-decisions").min_w(0.0).w_full()
+        .child(home_section("inbox", &heading, None, home_inbox(s)))
+        .children(home_other_questions(s));
+    let results = col().key("home-results").min_w(0.0).w_full().child(home_section(
         "briefing",
-        "Work update",
+        "Work & results",
         Some(home_card_quiet_button("briefing-refresh", "Refresh", |s: &mut State| s.refresh_briefing())),
         home_briefing(s),
-    ));
-    body = body.child(home_section(
+    )).child(home_section(
         "landing",
         "Landing",
         Some(home_pulls_expand()),
         home_landing_section(s),
     ));
+    let has_questions = count.is_none_or(|count| count > 0);
+    let columns = if !has_questions {
+        col().key("home-columns").w_full().child(results).child(decisions)
+    } else if wide {
+        row().key("home-columns").w_full().items_start().gap(24.0)
+            .child(decisions.grow(2.0).shrink())
+            .child(results.grow(1.0).shrink())
+    } else {
+        col().key("home-columns").w_full().child(decisions).child(results)
+    };
+    body = body.child(columns);
     body
 }
 
@@ -9432,13 +9478,52 @@ fn home_digest_section(s: &State) -> Option<El> {
     if matches!(slot.view.as_ref(), Some(Err(crate::state::BotDigestReadError::Unsupported))) {
         return None;
     }
-    let action = digest_generate_action(&bot, "home-digest", slot);
-    Some(home_section(
-        "digest",
-        "Digest",
-        action,
-        digest_card(s, &bot, "home-digest", slot),
-    ))
+    let mut summary = col().key("home-digest-section").w_full().max_w(theme::MEASURE).pt(8.0).gap(6.0);
+    if let Some(Ok(view)) = &slot.view {
+        if let Some(fact) = view.digest.as_ref().and_then(|record| record.lines.iter()
+            .find(|line| line.kind == crate::state::DigestLineKind::Fact
+                && !line.refs.iter().any(|reference| reference.starts_with("ask:"))))
+        {
+            summary = summary.child(text(fact.text.clone()).key("home-digest-brief")
+                .font(theme::SMALL).color(theme::text()).w_full().wrap());
+        } else {
+            summary = summary.child(el().key("home-digest-brief-empty").h(18.0));
+        }
+        let status = if !view.generated.available {
+            format!("Summary unavailable — {}", view.generated.note.as_deref().unwrap_or("generation is unavailable"))
+        } else if view.stale == Some(crate::state::DigestStaleness::Changed) {
+            "Summary out of date".to_string()
+        } else if view.digest.is_some() {
+            "Summary up to date".to_string()
+        } else {
+            "No summary yet".to_string()
+        };
+        summary = summary.child(text(status).key("home-digest-freshness")
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    } else if let Some(Err(error)) = &slot.view {
+        summary = summary.child(text(error.message()).key("home-digest-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    } else {
+        summary = summary.child(text("Loading summary…").key("home-digest-loading")
+            .font(theme::SMALL).color(theme::muted()));
+    }
+    if let Some(error) = &slot.generate_error {
+        summary = summary.child(text(error.clone()).key("home-summary-generate-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    }
+    let label = if s.home_briefing_open { "Hide briefing" } else { "Full briefing" };
+    let mut controls = row().key("home-digest-controls").w_full().gap(12.0).flex_wrap()
+        .child(home_card_quiet_button("home-digest-toggle", label, |s: &mut State| {
+            s.home_briefing_open = !s.home_briefing_open;
+        }));
+    if let Some(action) = digest_generate_action(&bot, "home-digest", slot) {
+        controls = controls.child(action);
+    }
+    summary = summary.child(controls);
+    if s.home_briefing_open {
+        summary = summary.child(digest_card(s, &bot, "home-digest", slot));
+    }
+    Some(summary)
 }
 
 fn bot_inbox_digest_section(s: &State, bot: &str) -> Option<El> {
@@ -9446,31 +9531,55 @@ fn bot_inbox_digest_section(s: &State, bot: &str) -> Option<El> {
     if matches!(slot.view.as_ref(), Some(Err(crate::state::BotDigestReadError::Unsupported))) {
         return None;
     }
-    let action = digest_generate_action(bot, "bot-inbox-digest", slot);
-    let mut head = row()
-        .key("bot-inbox-digest-head")
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("Digest")
-                .key("bot-inbox-digest-heading")
-                .font(theme::CAPTION)
-                .color(theme::muted())
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    if let Some(action) = action {
-        head = head.child(action);
+    let open = s.bot_briefings_open.contains(bot);
+    let mut section = col().key("bot-inbox-digest-section").w_full()
+        .max_w(theme::MEASURE).gap(6.0);
+    if let Some(Ok(view)) = &slot.view {
+        if let Some(fact) = view.digest.as_ref().and_then(|record| record.lines.iter()
+            .find(|line| line.kind == crate::state::DigestLineKind::Fact
+                && !line.refs.iter().any(|reference| reference.starts_with("ask:"))))
+        {
+            section = section.child(text(fact.text.clone()).key("bot-inbox-digest-brief")
+                .font(theme::SMALL).color(theme::text()).w_full().wrap());
+        }
+        let status = if !view.generated.available {
+            format!("Summary unavailable — {}", view.generated.note.as_deref().unwrap_or("generation is unavailable"))
+        } else if view.stale == Some(crate::state::DigestStaleness::Changed) {
+            "Summary out of date".to_string()
+        } else if view.digest.is_some() {
+            "Summary up to date".to_string()
+        } else {
+            "No summary yet".to_string()
+        };
+        section = section.child(text(status).key("bot-inbox-digest-freshness")
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    } else if let Some(Err(error)) = &slot.view {
+        section = section.child(text(error.message()).key("bot-inbox-summary-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    } else {
+        section = section.child(text("Loading summary…").key("bot-inbox-summary-loading")
+            .font(theme::SMALL).color(theme::muted()));
     }
-    Some(
-        col()
-            .key("bot-inbox-digest-section")
-            .w_full()
-            .gap(10.0)
-            .child(head)
-            .child(digest_card(s, bot, "bot-inbox-digest", slot)),
-    )
+    if let Some(error) = &slot.generate_error {
+        section = section.child(text(error.clone()).key("bot-inbox-summary-generate-error")
+            .font(theme::SMALL).color(theme::danger()).w_full().wrap());
+    }
+    let id = bot.to_string();
+    let label = if open { "Hide briefing" } else { "Full briefing" };
+    let mut controls = row().key("bot-inbox-digest-controls").w_full().gap(12.0).flex_wrap()
+        .child(home_card_quiet_button("bot-inbox-digest-toggle", label, move |s: &mut State| {
+            if !s.bot_briefings_open.remove(&id) {
+                s.bot_briefings_open.insert(id.clone());
+            }
+        }));
+    if let Some(action) = digest_generate_action(bot, "bot-inbox-digest", slot) {
+        controls = controls.child(action);
+    }
+    section = section.child(controls);
+    if open {
+        section = section.child(digest_card(s, bot, "bot-inbox-digest", slot));
+    }
+    Some(section)
 }
 
 fn digest_generate_action(
@@ -9750,7 +9859,9 @@ fn digest_view_body(
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| line.kind == DigestLineKind::Attention)
+            .filter(|(_, line)| line.kind == DigestLineKind::Attention
+                && !line.refs.iter().any(|reference| reference.strip_prefix("ask:")
+                    .is_some_and(|id| s.digest_ask(bot, id).is_some())))
             .collect();
         let facts: Vec<(usize, &crate::state::DigestLine)> = record
             .lines
@@ -10084,6 +10195,44 @@ fn digest_suggestion_row(
 ) -> El {
     use crate::state::DigestSuggestionKind;
     let key = format!("{prefix}-suggestion-{index}");
+    if let crate::state::DigestSuggestionTarget::Ask(id) = &suggestion.target
+        && s.digest_ask(bot, id).is_some()
+    {
+        let target = (bot.to_string(), id.clone());
+        let press_target = target.clone();
+        let key_target = target.clone();
+        let is_home = prefix == "home-digest";
+        let scope = if is_home { "mission-home-scroll" } else { "bot-inbox-scroll" };
+        let item_key = format!("home-inbox-item-{id}");
+        let key_item = item_key.clone();
+        return row().key(key).w_full().px(12.0).py(10.0).gap(8.0)
+            .role("button").label(format!("View decision: {}", suggestion.title))
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press_tx(move |s: &mut State, tx| {
+                if is_home {
+                    s.home_decision = Some(press_target.clone());
+                } else {
+                    s.bot_inbox_expanded.insert(press_target.0.clone(), Some(press_target.1.clone()));
+                }
+                tx.scroll_into_view_in(scope, item_key.clone());
+            })
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, tx| {
+                if matches!(event.key, rune::Key::Enter)
+                    || matches!(&event.key, rune::Key::Text(value) if value == " ")
+                {
+                    if is_home {
+                        s.home_decision = Some(key_target.clone());
+                    } else {
+                        s.bot_inbox_expanded.insert(key_target.0.clone(), Some(key_target.1.clone()));
+                    }
+                    tx.scroll_into_view_in(scope, key_item.clone());
+                    true
+                } else { false }
+            })
+            .child(text(suggestion.title.clone()).font(theme::SMALL).color(theme::text())
+                .grow(1.0).min_w(0.0).wrap())
+            .child(text("View decision").font(theme::SMALL).color(theme::link()).shrink());
+    }
     let dot_color = match suggestion.kind {
         DigestSuggestionKind::AnswerAsk
         | DigestSuggestionKind::DeclineAsk
@@ -10423,7 +10572,7 @@ fn home_section(key: &str, caption: &str, action: Option<El>, body: El) -> El {
     col()
         .key(format!("home-section-{key}"))
         .w_full()
-        .pt(32.0)
+        .pt(24.0)
         .gap(12.0)
         .child(head)
         .child(body)
@@ -10487,7 +10636,7 @@ fn home_lead(s: &State) -> El {
     } else {
         catch_up.to_string()
     };
-    let mut words = col().key("home-lead-words").grow(1.0).min_w(0.0).gap(2.0)
+    let words = col().key("home-lead-words").grow(1.0).min_w(0.0).max_w(theme::MEASURE).gap(2.0)
         .child(text(name).key("home-title").font(theme::TITLE).color(theme::text()).w_full().wrap())
         .child(text(subtitle)
             .key("home-welcome")
@@ -10495,20 +10644,6 @@ fn home_lead(s: &State) -> El {
             .color(theme::muted())
             .w_full()
             .wrap());
-    let updated = s.snapshot.home.root_updated.trim();
-    if !updated.is_empty() {
-        let short = crate::attention::short_time(updated);
-        let full = crate::attention::full_time(updated);
-        let mut line = text(format!("Updated {short}"))
-            .key("home-updated")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
-        if let Some(full) = full {
-            line = line.label(full.clone()).help(full);
-        }
-        words = words.child(line);
-    }
     row()
         .key("home-lead")
         .w_full()
@@ -10522,42 +10657,146 @@ fn home_inbox(s: &State) -> El {
     let mut rows = col()
         .key("home-inbox-list")
         .w_full()
-        .gap(16.0)
+        .gap(8.0)
         .growth(GrowthSpec::default());
-    let mut any = false;
-    let mut seen = Vec::new();
-    for ask in s.asks_in_order() {
-        seen.push(ask.id.clone());
-        if s.cleared_home_asks.contains(&ask.id) {
-            rows = rows.child(home_inbox_row(&ask.id, el().h(0.0)));
-            continue;
+    let root = home_root_bot_id(s);
+    let inbox = s.bot_inbox.as_ref().filter(|(bot, _)| bot == &root)
+        .and_then(|(_, result)| result.as_ref()).and_then(|result| result.as_ref().ok());
+    let mut count = 0;
+    if let Some(inbox) = inbox {
+        let actionable = inbox.asks.iter().filter(|item| item.actionable
+            && matches!(item.ask.resolution, crate::state::AskResolution::Open));
+        for item in actionable {
+            let identity = (item.bot.clone(), item.ask.id.clone());
+            if s.cleared_home_asks.contains(&item.ask.id) {
+                rows = rows.child(home_inbox_row(&item.ask.id, el().h(0.0)));
+                continue;
+            }
+            count += 1;
+            let ask = s.snapshot.asks.iter().find(|ask| ask.id == item.ask.id
+                && home_ask_bot_id(s, ask) == item.bot).unwrap_or(&item.ask);
+            if s.home_decision.as_ref() == Some(&identity) {
+                let card = match &ask.proposal {
+                    Some(proposal) => home_proposal_card(s, ask, proposal),
+                    None => match s.snapshot.home.proposals.iter().find(|proposal| proposal.ask == ask.id) {
+                        Some(proposal) => home_proposal_only_card(s, proposal),
+                        None => home_ask_card(s, ask),
+                    },
+                };
+                rows = rows.child(home_inbox_row(&ask.id, card));
+            } else {
+                rows = rows.child(home_inbox_row(&ask.id, home_decision_row(&identity, &ask.question)));
+            }
         }
-        any = true;
-        let card = match &ask.proposal {
-            Some(proposal) => home_proposal_card(s, ask, proposal),
-            None => home_ask_card(s, ask),
+        let parent: Vec<_> = inbox.asks.iter().filter(|item| !item.actionable
+            && matches!(item.ask.resolution, crate::state::AskResolution::Open)
+            && !s.cleared_home_asks.contains(&item.ask.id)).collect();
+        if !parent.is_empty() {
+            let mut group = col().key("home-with-bots").w_full().gap(8.0)
+                .child(text(format!("With your bots · {}", parent.len()))
+                    .font(theme::SMALL).color(theme::muted()));
+            for item in parent {
+                group = group.child(text(item.ask.question.clone())
+                    .key(format!("home-parent-{}-{}", item.bot, item.ask.id))
+                    .font(theme::SMALL).color(theme::text()).w_full().wrap());
+            }
+            rows = rows.child(group);
+        }
+    }
+    let history: Vec<_> = s.asks_in_order().into_iter().filter(|ask|
+        !matches!(ask.resolution, crate::state::AskResolution::Open)
+            && !s.pending_ask_answers.contains(&ask.id)).collect();
+    if !history.is_empty() {
+        let label = if s.home_history_open { "Hide history" } else { "History" };
+        rows = rows.child(home_card_quiet_button("home-history-toggle", label, |s: &mut State| {
+            s.home_history_open = !s.home_history_open;
+        }));
+        if s.home_history_open {
+            for ask in history {
+                let card = match &ask.proposal {
+                    Some(proposal) => home_proposal_card(s, ask, proposal),
+                    None => home_ask_card(s, ask),
+                };
+                rows = rows.child(home_inbox_row(&ask.id, card));
+            }
+        }
+    }
+    if count == 0 {
+        let label = if home_other_questions(s).is_some() {
+            "No confirmed asks waiting."
+        } else {
+            "No asks waiting."
         };
-        rows = rows.child(home_inbox_row(&ask.id, card));
+        rows = rows.child(text(label)
+            .key("home-inbox-empty").font(theme::SMALL).color(theme::muted()).w_full());
     }
-    for proposal in &s.snapshot.home.proposals {
-        if proposal.ask.is_empty() || seen.contains(&proposal.ask) || s.cleared_home_asks.contains(&proposal.ask) {
-            continue;
-        }
-        any = true;
-        seen.push(proposal.ask.clone());
-        rows = rows.child(home_inbox_row(
-            &proposal.ask,
-            home_proposal_only_card(s, proposal),
-        ));
-    }
-    if !any {
-        return text("No asks waiting.")
-            .key("home-inbox-empty")
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full();
+    if let Some(error) = s.bot_inbox_refresh_errors.get(&root) {
+        rows = rows.child(text(format!("Inbox refresh failed; showing the last reading: {error}"))
+            .key("home-inbox-refresh-error").font(theme::SMALL)
+            .color(theme::danger()).w_full().wrap());
     }
     rows
+}
+
+fn home_other_questions(s: &State) -> Option<El> {
+    let root = home_root_bot_id(s);
+    let inbox = s.bot_inbox.as_ref().filter(|(bot, _)| bot == &root)
+        .and_then(|(_, result)| result.as_ref()).and_then(|result| result.as_ref().ok());
+    let mut unknown = col().key("home-unknown-questions").w_full().gap(8.0);
+    let mut count = 0;
+    for ask in s.asks_in_order() {
+        let bot = home_ask_bot_id(s, ask);
+        if s.cleared_home_asks.contains(&ask.id)
+            || !matches!(ask.resolution, crate::state::AskResolution::Open)
+            || inbox.is_some_and(|inbox| inbox.asks.iter().any(|item|
+                item.bot == bot && item.ask.id == ask.id))
+        {
+            continue;
+        }
+        count += 1;
+        let thread = ask.thread.clone();
+        unknown = unknown.child(col().key(format!("home-unverified-{}", ask.id)).w_full()
+            .child(text(ask.question.clone()).font(theme::SMALL)
+                .color(theme::text()).w_full().wrap())
+            .children((!thread.is_empty()).then(|| home_card_quiet_button(
+                &format!("home-unverified-open-{}", ask.id), "Open conversation",
+                move |s: &mut State| s.open_thread(&thread),
+            ))));
+    }
+    for proposal in &s.snapshot.home.proposals {
+        if proposal.ask.is_empty() || s.cleared_home_asks.contains(&proposal.ask)
+            || s.snapshot.asks.iter().any(|ask| ask.id == proposal.ask)
+        {
+            continue;
+        }
+        count += 1;
+        unknown = unknown.child(text(proposal.name.clone())
+            .key(format!("home-unverified-proposal-{}", proposal.ask))
+            .font(theme::SMALL).color(theme::text()).w_full().wrap());
+    }
+    (count > 0).then(|| home_section("unknown", "Other questions · audience not available", None, unknown))
+}
+
+fn home_decision_row(identity: &(String, String), question: &str) -> El {
+    let press = identity.clone();
+    let key = identity.clone();
+    row().key(format!("home-decision-{}-{}", identity.0, identity.1))
+        .w_full().px(12.0).py(10.0).gap(8.0).center_y()
+        .fill(theme::raised()).radius(theme::RADIUS_CONTROL)
+        .role("button").label(format!("Expand decision: {question}"))
+        .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+        .on_press(move |s: &mut State| s.home_decision = Some(press.clone()))
+        .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+            if matches!(event.key, rune::Key::Enter)
+                || matches!(&event.key, rune::Key::Text(value) if value == " ")
+            {
+                s.home_decision = Some(key.clone());
+                true
+            } else { false }
+        })
+        .child(text(question.to_string()).font(theme::SMALL).color(theme::text())
+            .grow(1.0).min_w(0.0).wrap())
+        .child(text("Expand").font(theme::SMALL).color(theme::muted()).shrink())
 }
 
 /// One Home inbox row in the growth stack: a decided card folds on the snap spring while the
@@ -10853,6 +11092,7 @@ fn home_proposal_details(
                 .color(theme::muted())
                 .pt(2.0)
                 .w_full()
+                .max_w(theme::MEASURE)
                 .wrap(),
         );
     }
@@ -10903,6 +11143,7 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
                 .font(theme::HEADING)
                 .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
+                .max_w(theme::MEASURE)
                 .wrap(),
         );
     if open {
@@ -10913,6 +11154,7 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
                     .font(theme::CODE)
                     .color(theme::muted())
                     .w_full()
+                    .max_w(theme::MEASURE)
                     .wrap(),
             );
         }
@@ -11249,7 +11491,7 @@ fn home_completed_row(s: &State, issue: &CompletedIssue) -> El {
         })
         .unwrap_or_else(|| "Unassigned".to_string());
     let meta = format!("{} · {}", issue.project, bot);
-    let words = col()
+    let mut words = col()
         .key(format!("{key}-words"))
         .grow(1.0)
         .min_w(0.0)
@@ -11288,9 +11530,9 @@ fn home_completed_row(s: &State, issue: &CompletedIssue) -> El {
         );
     let mut right = col()
         .key(format!("{key}-status"))
-        .w(260.0)
+        .w_full()
         .shrink()
-        .items_end()
+        .items_start()
         .gap(2.0);
     match &issue.pull_request {
         Some(url) if !url.trim().is_empty() => {
@@ -11307,6 +11549,7 @@ fn home_completed_row(s: &State, issue: &CompletedIssue) -> El {
             );
         }
     }
+    words = words.child(right);
     row()
         .key(key)
         .w_full()
@@ -11315,7 +11558,6 @@ fn home_completed_row(s: &State, issue: &CompletedIssue) -> El {
         .items_start()
         .child(row().pt(4.0).shrink().child(home_done_glyph(&glyph_key)))
         .child(words)
-        .child(right)
 }
 
 fn home_pr_line(s: &State, key: &str, url: &str) -> El {

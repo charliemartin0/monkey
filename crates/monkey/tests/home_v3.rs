@@ -671,6 +671,22 @@ fn the_rail_draws_the_working_mark_for_live_work_and_keeps_inbox_cards_intact() 
     state.snapshot = demo::snapshot();
     state.fixture = true;
     demo::home_mission_fixture_scene(&mut state);
+    let asks = state.snapshot.asks.iter()
+        .filter(|ask| matches!(ask.resolution, monkey::state::AskResolution::Open))
+        .map(|ask| monkey::state::BotInboxRow {
+            bot: ask.captain.clone(),
+            thread: ask.thread.clone(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask: ask.clone(),
+        }).collect();
+    state.bot_inbox = Some(("monkey".into(), Some(Ok(monkey::state::BotInboxView {
+        bot: "monkey".into(), kind: "root".into(), asks, completions: Vec::new(),
+    }))));
+    state.home_decision_initialized = true;
+    state.home_decision = Some(("monkey".into(), "mission-check".into()));
+    state.home_history_open = true;
     state.page = monkey::state::Page::Home;
     state.rail_open = true;
     let mut runtime = Runtime::new(state, view, (1440.0, 1000.0), Env::new(true, 1.0));
@@ -685,6 +701,8 @@ fn the_rail_draws_the_working_mark_for_live_work_and_keeps_inbox_cards_intact() 
     assert!(!drawn(&runtime, "bot-py-lines-turn"));
     // Inbox cards are untouched by the rail mark and the Landing rewrite.
     assert!(drawn(&runtime, "ask-mission-check"));
+    runtime.click("home-decision-monkey-ask-prop-1");
+    runtime.frame(0.0);
     assert!(drawn(&runtime, "proposal-prop-1"));
     assert!(drawn(&runtime, "ask-mission-decided-resolution"));
 }

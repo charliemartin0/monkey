@@ -18,6 +18,7 @@ fn scene(size: (f32, f32), setup: fn(&mut State)) -> Runtime<State> {
     state.fixture = true;
     state.scripted = true;
     setup(&mut state);
+    seed_inbox(&mut state);
     let mut runtime = Runtime::new(state, monkey::view::view, size, Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime
@@ -25,6 +26,27 @@ fn scene(size: (f32, f32), setup: fn(&mut State)) -> Runtime<State> {
 
 fn cards_scene() -> Runtime<State> {
     scene((1440.0, 1400.0), demo::home_inbox_cards_fixture)
+}
+
+fn seed_inbox(state: &mut State) {
+    let asks = state.snapshot.asks.iter()
+        .filter(|ask| matches!(ask.resolution, AskResolution::Open))
+        .map(|ask| monkey::state::BotInboxRow {
+            bot: ask.captain.clone(),
+            thread: ask.thread.clone(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask: ask.clone(),
+        })
+        .collect();
+    state.bot_inbox = Some(("monkey".into(), Some(Ok(monkey::state::BotInboxView {
+        bot: "monkey".into(),
+        kind: "root".into(),
+        asks,
+        completions: Vec::new(),
+    }))));
+    state.home_decision_initialized = true;
 }
 
 fn element(runtime: &Runtime<State>, key: &str) -> ElementInfo {
@@ -55,6 +77,10 @@ fn shown(runtime: &Runtime<State>) -> String {
 fn click(runtime: &mut Runtime<State>, key: &str) {
     runtime.click(key);
     runtime.frame(1.0 / 60.0);
+}
+
+fn select(runtime: &mut Runtime<State>, bot: &str, ask: &str) {
+    click(runtime, &format!("home-decision-{bot}-{ask}"));
 }
 
 fn settle(runtime: &mut Runtime<State>) {
@@ -205,6 +231,7 @@ fn wired_scene(fake: &Arc<Fake>) -> Runtime<State> {
     state.snapshot = snapshot;
     state.scripted = false;
     state.fixture = false;
+    seed_inbox(&mut state);
     let mut runtime =
         Runtime::new(state, monkey::view::view, (1440.0, 1400.0), Env::new(true, 1.0));
     runtime.frame(0.0);
@@ -266,6 +293,7 @@ fn proposal_with_five_citations(state: &mut State) {
 #[test]
 fn a_home_proposal_card_folds_evidence_to_three_and_opens_from_one_count() {
     let mut runtime = scene((1440.0, 1400.0), proposal_with_five_citations);
+    select(&mut runtime, "monkey", "ask-prop-1");
     let text = card_text(&runtime, "proposal-prop-1");
     assert!(text.contains("Wrote Friday's release note by hand"));
     assert!(text.contains("+2 more"), "the rest, said once: {text}");
@@ -284,6 +312,7 @@ fn a_home_proposal_card_folds_evidence_to_three_and_opens_from_one_count() {
 #[test]
 fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "ask-prop-1");
     let card = element(&runtime, "proposal-prop-1");
     assert_eq!(card.fill, theme::ground(), "the card sits on the ground");
     assert_eq!(card.border_color, Some(theme::border()), "bounded by the card outline");
@@ -352,6 +381,7 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
 #[test]
 fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "mission-check");
     let card = element(&runtime, "ask-mission-check");
     assert_eq!(card.fill, theme::ground());
     assert_eq!(card.border_color, Some(theme::border()));
@@ -427,6 +457,7 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
 #[test]
 fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "quality-lead", "mission-free");
     let card = element(&runtime, "ask-mission-free");
     assert_eq!(card.fill, theme::ground());
     assert_eq!(card.border_color, Some(theme::border()));
@@ -493,6 +524,7 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
 #[test]
 fn a_declined_ask_collapses_to_a_muted_settled_card_with_no_controls() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "quality-lead", "mission-free");
     click(&mut runtime, "ask-mission-free-decline");
     settle(&mut runtime);
     assert!(!drawn(&runtime, "ask-mission-free"), "the confirmed decline clears the card");
@@ -515,6 +547,7 @@ fn a_declined_ask_collapses_to_a_muted_settled_card_with_no_controls() {
 #[test]
 fn a_decided_card_is_muted_compact_and_not_clickable() {
     let mut runtime = cards_scene();
+    click(&mut runtime, "home-history-toggle");
     let card = element(&runtime, "ask-mission-decided");
     assert_eq!(card.fill, theme::ground());
     assert_eq!(card.border_color, Some(theme::border()));
@@ -572,6 +605,7 @@ fn a_decided_card_is_muted_compact_and_not_clickable() {
 #[test]
 fn every_card_action_is_keyboard_reachable_with_visible_focus_and_enter_or_space() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "mission-check");
     assert!(tab_to(&mut runtime, "ask-mission-check-opt-0"), "Tab reaches the primary option");
     let focused = element(&runtime, "ask-mission-check-opt-0");
     assert!(focused.focused && focused.focus_visible, "visible focus mark");
@@ -591,6 +625,7 @@ fn every_card_action_is_keyboard_reachable_with_visible_focus_and_enter_or_space
 
     // Shift-Tab moves back through the card's controls, and Space activates the secondary.
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "mission-check");
     assert!(tab_to(&mut runtime, "ask-mission-check-opt-1"));
     assert!(tab_to(&mut runtime, "ask-mission-check-decline"));
     tab(
@@ -626,6 +661,7 @@ fn every_card_action_is_keyboard_reachable_with_visible_focus_and_enter_or_space
 
     // The proposal's Accept is reachable and answers from the keyboard too.
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "ask-prop-1");
     assert!(tab_to(&mut runtime, "proposal-prop-1-accept"));
     assert!(element(&runtime, "proposal-prop-1-accept").focus_visible);
     press(&mut runtime, Key::Enter);
@@ -642,6 +678,7 @@ fn card_actions_wire_to_the_answer_route_and_preserve_the_daemons_refusal() {
     let refusal = "the daemon did not record that answer: POST /asks/mission-check/answer: connection reset";
     *fake.failure.lock().unwrap() = Some(refusal.to_string());
     let mut runtime = wired_scene(&fake);
+    select(&mut runtime, "monkey", "mission-check");
 
     click(&mut runtime, "ask-mission-check-opt-0");
     assert_eq!(element(&runtime, "ask-mission-check-pending").text.as_deref(), Some("Sending decision…"));
@@ -692,6 +729,7 @@ fn card_actions_wire_to_the_answer_route_and_preserve_the_daemons_refusal() {
 fn proposal_decline_and_free_text_submit_wire_to_the_answer_route() {
     let fake = Arc::new(Fake::new());
     let mut runtime = wired_scene(&fake);
+    select(&mut runtime, "monkey", "ask-prop-1");
     click(&mut runtime, "proposal-prop-1-decline");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("ask-prop-1"));
     assert_eq!(
@@ -701,6 +739,7 @@ fn proposal_decline_and_free_text_submit_wire_to_the_answer_route() {
     );
     assert!(!drawn(&runtime, "proposal-prop-1"));
 
+    select(&mut runtime, "quality-lead", "mission-free");
     runtime.click("ask-mission-free-answer");
     runtime.frame(0.0);
     type_text(&mut runtime, "Hold it at three");
@@ -724,11 +763,13 @@ fn proposal_decline_and_free_text_submit_wire_to_the_answer_route() {
 #[test]
 fn a_decided_card_folds_instead_of_jumping_the_page() {
     let mut runtime = cards_scene();
+    select(&mut runtime, "monkey", "mission-check");
+    settle(&mut runtime);
     // First load: the cards land at their full height; no entry animation replays over the
     // first moments of the scene.
     let initial_card = element(&runtime, "home-inbox-item-mission-check").rect;
-    let initial_next = element(&runtime, "home-inbox-item-mission-free").rect[1];
-    let initial_active = element(&runtime, "home-section-landing").rect[1];
+    let initial_next = element(&runtime, "home-inbox-item-ask-prop-1").rect[1];
+    let initial_active = element(&runtime, "home-inbox-item-mission-free").rect[1];
     for _ in 0..6 {
         runtime.frame(1.0 / 60.0);
     }
@@ -751,11 +792,13 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
     let mut active_tops = Vec::new();
     for _ in 0..70 {
         runtime.frame(1.0 / 60.0);
-        let card = element(&runtime, "home-inbox-item-mission-check").rect;
-        card_tops.push(card[1]);
-        card_heights.push(card[3]);
-        next_tops.push(element(&runtime, "home-inbox-item-mission-free").rect[1]);
-        active_tops.push(element(&runtime, "home-section-landing").rect[1]);
+        let card = runtime.elements().into_iter()
+            .find(|element| element.key.as_deref() == Some("home-inbox-item-mission-check"))
+            .map(|element| element.rect);
+        card_tops.push(card.map_or(initial_card[1], |rect| rect[1]));
+        card_heights.push(card.map_or(0.0, |rect| rect[3]));
+        next_tops.push(element(&runtime, "home-inbox-item-ask-prop-1").rect[1]);
+        active_tops.push(element(&runtime, "home-inbox-item-mission-free").rect[1]);
     }
     let final_next = *next_tops.last().expect("frames");
     let final_active = *active_tops.last().expect("frames");
@@ -763,7 +806,7 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
     assert!(total_drop > 8.0, "the decided card did take less room: {total_drop}");
     assert!(
         (initial_active - final_active - total_drop).abs() < 1.0,
-        "the bands below move with the card: {} vs {total_drop}",
+        "the following inbox rows move with the card: {} vs {total_drop}",
         initial_active - final_active
     );
     let mut previous_next = initial_next;
@@ -785,11 +828,11 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
         let active_delta = previous_active - *active;
         assert!(
             active_delta <= total_drop * 0.25 + 1.0,
-            "frame {step} jumped the band below {active_delta} of {total_drop}"
+            "frame {step} jumped the following inbox row {active_delta} of {total_drop}"
         );
         assert!(
             active_delta >= -0.5,
-            "the band below never moves back down: frame {step} {active_delta}"
+            "the following inbox row never moves back down: frame {step} {active_delta}"
         );
         if *next < initial_next - 0.5 && *next > final_next + 0.5 {
             next_in_between = true;
@@ -801,7 +844,7 @@ fn a_decided_card_folds_instead_of_jumping_the_page() {
         previous_active = *active;
     }
     assert!(next_in_between, "the next card glided through intermediate heights");
-    assert!(active_in_between, "the band below glided through intermediate heights");
+    assert!(active_in_between, "the following inbox row glided through intermediate heights");
     let mut previous_top = initial_card[1];
     for (step, top) in card_tops.iter().enumerate() {
         let delta = previous_top - *top;
