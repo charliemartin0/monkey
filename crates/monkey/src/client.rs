@@ -13,6 +13,9 @@ use crate::state::{Backend, Snapshot};
 /// done, so the window keeps asking for a moment rather than waiting for the quiet full read.
 /// Six seconds covers the slowest filing a real run showed (4.8 s) and then closes.
 const DISPATCH_WATCH: Duration = Duration::from_secs(6);
+/// How much longer than the requested wait timeout the socket read stays open, so the
+/// daemon's bounded timeout response arrives normally instead of looking like a dead socket.
+const INBOX_WAIT_SOCKET_BUFFER: Duration = Duration::from_secs(5);
 
 /// Whether a dispatch is still moving: `queued` and `running` are, and a terminal state is
 /// the last word on it.
@@ -56,6 +59,17 @@ pub struct UnixBackend {
     rested_at: Mutex<Option<Instant>>,
     /// Whether the last reading had the conversation writing, so one settle is seen once.
     writing: Mutex<bool>,
+}
+
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// The `GET /pulls` path for one read: no query for the default all-projects open view,
@@ -455,6 +469,42 @@ impl Backend for UnixBackend {
     fn bot_inbox(&self, bot: &str) -> Result<crate::state::BotInboxView, String> {
         let value = self.get(&format!("/bots/{bot}/inbox"))?;
         bot_inbox_view(bot, &value)
+    }
+
+    fn wait_bot_inbox(
+        &self,
+        bot: &str,
+        since: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<crate::state::BotInboxWait, crate::state::BotInboxWaitError> {
+        let mut query = format!("timeout_ms={timeout_ms}");
+        if let Some(since) = since {
+            query.push_str("&since=");
+            query.push_str(&query_value(since));
+        }
+        let request = format!(
+            "GET /bots/{bot}/inbox/wait?{query} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+        );
+        let read_timeout =
+            Duration::from_millis(timeout_ms).saturating_add(INBOX_WAIT_SOCKET_BUFFER);
+        let raw = unix_request_with_timeout(&self.socket, &request, Some(read_timeout))
+            .map_err(crate::state::BotInboxWaitError::Failed)?;
+        let (status, text) = split_response(&raw).map_err(crate::state::BotInboxWaitError::Failed)?;
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            crate::state::BotInboxWaitError::Failed(format!("monkeyd answered with something odd: {error}"))
+        })?;
+        if status == 200 {
+            return bot_inbox_wait_view(bot, &value);
+        }
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given")
+            .to_string();
+        if status == 404 && message.contains("is not a route") {
+            return Err(crate::state::BotInboxWaitError::Unsupported);
+        }
+        Err(crate::state::BotInboxWaitError::Refused { status, message })
     }
 
     fn briefing(&self) -> Result<crate::state::GroundedBriefing, String> {
@@ -1939,6 +1989,14 @@ fn no_project() -> String {
 
 
 pub(crate) fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, String> {
+    unix_request_with_timeout(socket, request, None)
+}
+
+pub(crate) fn unix_request_with_timeout(
+    socket: &Path,
+    request: &str,
+    read_timeout: Option<Duration>,
+) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| {
         format!(
@@ -1946,6 +2004,11 @@ pub(crate) fn unix_request(socket: &Path, request: &str) -> Result<Vec<u8>, Stri
             socket.display()
         )
     })?;
+    if let Some(timeout) = read_timeout {
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|error| format!("could not set a read timeout on monkeyd: {error}"))?;
+    }
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("could not talk to monkeyd: {error}"))?;
@@ -1977,6 +2040,36 @@ pub(crate) fn split_bytes_response(raw: &[u8]) -> Result<(u16, &[u8]), String> {
         .and_then(|status| status.parse().ok())
         .ok_or_else(|| "monkeyd answered without a status".to_string())?;
     Ok((status, &raw[end + 4..]))
+}
+
+fn bot_inbox_wait_view(
+    bot: &str,
+    value: &Value,
+) -> Result<crate::state::BotInboxWait, crate::state::BotInboxWaitError> {
+    let invalid = || {
+        crate::state::BotInboxWaitError::Failed("The daemon returned an invalid inbox wait response.".into())
+    };
+    if value["bot"].as_str() != Some(bot) {
+        return Err(invalid());
+    }
+    let cursor = value["cursor"]
+        .as_str()
+        .filter(|cursor| !cursor.is_empty())
+        .ok_or_else(invalid)?;
+    let reason = match value["reason"].as_str() {
+        Some("handshake") => crate::state::BotInboxWaitReason::Handshake,
+        Some("changed") => crate::state::BotInboxWaitReason::Changed,
+        Some("timeout") => crate::state::BotInboxWaitReason::Timeout,
+        Some("reset") => crate::state::BotInboxWaitReason::Reset,
+        _ => return Err(invalid()),
+    };
+    let timeout_ms = value["timeout_ms"].as_u64().ok_or_else(invalid)?;
+    Ok(crate::state::BotInboxWait {
+        bot: bot.to_string(),
+        cursor: cursor.to_string(),
+        reason,
+        timeout_ms,
+    })
 }
 
 /// One ask from `GET /projects/:id/asks`: open first, then the settled record. Each carries
@@ -2064,8 +2157,8 @@ fn bot_inbox_view(bot: &str, value: &Value) -> Result<crate::state::BotInboxView
 
 #[cfg(test)]
 mod inbox_wire_tests {
-    use super::{UnixBackend, bot_inbox_view};
-    use crate::state::Backend;
+    use super::{UnixBackend, bot_inbox_view, bot_inbox_wait_view};
+    use crate::state::{Backend, BotInboxWaitError, BotInboxWaitReason};
     use serde_json::json;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -2148,6 +2241,72 @@ mod inbox_wire_tests {
         let backend = UnixBackend::new(&path, None);
         assert!(backend.acknowledge_completion("b", "d", 7).is_ok());
         assert!(backend.acknowledge_completion("b", "d", 7).unwrap_err().contains("stale revision"));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn inbox_wait_parses_cursor_reason_and_timeout_and_rejects_bad_rows() {
+        let value = json!({"bot":"b","cursor":"i1:epoch:b:2","reason":"changed","timeout_ms":8000});
+        let reply = bot_inbox_wait_view("b", &value).unwrap();
+        assert_eq!(reply.bot, "b");
+        assert_eq!(reply.cursor, "i1:epoch:b:2");
+        assert_eq!(reply.reason, BotInboxWaitReason::Changed);
+        assert_eq!(reply.timeout_ms, 8000);
+        for (field, wrong) in [
+            ("bot", json!("other")),
+            ("cursor", json!("")),
+            ("reason", json!("unknown")),
+            ("timeout_ms", json!("8000")),
+        ] {
+            let mut bad = value.clone();
+            bad[field] = wrong;
+            assert!(bot_inbox_wait_view("b", &bad).is_err(), "{field} must be validated");
+        }
+    }
+
+    #[test]
+    fn inbox_wait_encodes_the_cursor_and_keeps_the_socket_open_past_the_requested_timeout() {
+        use std::time::Duration;
+        let path = std::env::temp_dir().join(format!("monkey-wait-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let replies = [
+                (200, r#"{"bot":"b","cursor":"i1:epoch:b:3","reason":"changed","timeout_ms":50}"#),
+                (503, r#"{"error":"inbox wait capacity reached; retry shortly"}"#),
+                (404, r#"{"error":"GET /bots/b/inbox/wait is not a route"}"#),
+            ];
+            for (index, (status, body)) in replies.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                if index == 0 {
+                    assert!(
+                        request.starts_with("GET /bots/b/inbox/wait?timeout_ms=50&since=i1%3Aepoch%3Ab%3A2 HTTP/1.1"),
+                        "{request}"
+                    );
+                    std::thread::sleep(Duration::from_millis(120));
+                } else {
+                    assert!(request.starts_with("GET /bots/b/inbox/wait?timeout_ms=0 HTTP/1.1"), "{request}");
+                }
+                write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        let reply = backend.wait_bot_inbox("b", Some("i1:epoch:b:2"), 50).unwrap();
+        assert_eq!(reply.reason, BotInboxWaitReason::Changed);
+        assert_eq!(reply.cursor, "i1:epoch:b:3");
+        assert_eq!(
+            backend.wait_bot_inbox("b", None, 0).unwrap_err(),
+            BotInboxWaitError::Refused {
+                status: 503,
+                message: "inbox wait capacity reached; retry shortly".into()
+            }
+        );
+        assert_eq!(
+            backend.wait_bot_inbox("b", None, 0).unwrap_err(),
+            BotInboxWaitError::Unsupported
+        );
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

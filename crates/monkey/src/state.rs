@@ -8,6 +8,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{TextEdit, Waker};
 
+/// The bounded daemon wait for one bot's inbox changes. The daemon caps this at 30 s; the
+/// socket read timeout is set above it in the client, so a timeout response lands normally.
+const INBOX_WAIT_TIMEOUT_MS: u64 = 8_000;
+/// Backoff after a malformed, unknown-bot, capacity or transport wait failure.
+const INBOX_WAIT_RETRY_START: Duration = Duration::from_millis(250);
+const INBOX_WAIT_RETRY_MAX: Duration = Duration::from_secs(4);
 /// How often the window reads the live route while a turn streams: 400 ms is fast enough
 /// that text lands in the rhythm it is written, and slow enough that a laptop on battery
 /// never notices.
@@ -1979,6 +1985,29 @@ pub struct BotInboxCompletion {
     pub evidence: Vec<BriefingEvidence>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotInboxWaitReason {
+    Handshake,
+    Changed,
+    Timeout,
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotInboxWait {
+    pub bot: String,
+    pub cursor: String,
+    pub reason: BotInboxWaitReason,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotInboxWaitError {
+    Unsupported,
+    Refused { status: u16, message: String },
+    Failed(String),
+}
+
 impl AskView {
     /// The thing an approval is about — the word after the colon in "Allow tool: bash" —
     /// so the record can say "Approved · bash" rather than "Approved · Allow tool: bash".
@@ -3138,6 +3167,14 @@ pub trait Backend: Send + Sync {
     fn bot_inbox(&self, _bot: &str) -> Result<BotInboxView, String> {
         Err("Reading this bot's inbox is unavailable".into())
     }
+    fn wait_bot_inbox(
+        &self,
+        _bot: &str,
+        _since: Option<&str>,
+        _timeout_ms: u64,
+    ) -> Result<BotInboxWait, BotInboxWaitError> {
+        Err(BotInboxWaitError::Unsupported)
+    }
     fn briefing(&self) -> Result<GroundedBriefing, String> {
         Err("Reading the briefing is unavailable".into())
     }
@@ -3499,7 +3536,6 @@ enum Command {
         body: String,
     },
     AnswerAsk(String, Option<String>, bool),
-    LoadBotInbox(String, u64),
     LoadBriefing(u64),
     AcknowledgeCompletion { bot: String, dispatch: String, revision: u64 },
     /// Marks one thread seen through the entry the window displayed, for the revision named
@@ -3658,6 +3694,7 @@ pub struct Link {
     setup_results: Arc<Mutex<std::collections::VecDeque<SetupResult>>>,
     doctor_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
     route_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
+    inbox_watch: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 enum SetupResult {
@@ -3687,6 +3724,7 @@ impl Link {
             setup_results: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             doctor_result: Arc::new(Mutex::new(None)),
             route_result: Arc::new(Mutex::new(None)),
+            inbox_watch: Mutex::new(None),
         };
         link.start_worker(receiver);
         link
@@ -3868,8 +3906,27 @@ impl Link {
         let _ = self.commands.send(Command::AnswerAsk(ask, answer, decline));
     }
 
-    pub fn load_bot_inbox(&self, bot: String, generation: u64) {
-        let _ = self.commands.send(Command::LoadBotInbox(bot, generation));
+    /// Starts the per-bot inbox wait loop, replacing any previous one.
+    pub fn watch_bot_inbox(&self, bot: String, generation: u64) {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(previous) = self
+            .inbox_watch
+            .lock()
+            .expect("inbox watch lock")
+            .replace(Arc::clone(&cancel))
+        {
+            previous.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let backend = Arc::clone(&self.backend);
+        let inbox = Arc::clone(&self.inbox);
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || inbox_watch(backend, inbox, wake, bot, generation, cancel));
+    }
+
+    pub fn stop_bot_inbox_watch(&self) {
+        if let Some(cancel) = self.inbox_watch.lock().expect("inbox watch lock").take() {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub fn load_briefing(&self, generation: u64) {
@@ -4058,7 +4115,6 @@ impl Link {
                         | Command::RetryDispatch(..)
                         | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
-                        | Command::LoadBotInbox(..)
                         | Command::LoadBriefing(..)
                         | Command::AcknowledgeCompletion { .. }
                         | Command::ToolOutput(_)
@@ -4285,6 +4341,91 @@ struct SeenMark {
     thread: String,
     entry: Option<String>,
     signature: String,
+}
+
+/// Watches one bot's authoritative inbox through the bounded wait route. The wait only wakes
+/// this loop; the inbox read stays the sole truth for what the window shows.
+fn inbox_watch(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    bot: String,
+    generation: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut cursor: Option<String> = None;
+    let mut loaded = false;
+    let mut retry = INBOX_WAIT_RETRY_START;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        match backend.wait_bot_inbox(&bot, cursor.as_deref(), INBOX_WAIT_TIMEOUT_MS) {
+            Ok(reply) => {
+                cursor = Some(reply.cursor);
+                retry = INBOX_WAIT_RETRY_START;
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let result = backend.bot_inbox(&bot);
+                loaded = true;
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                inbox.lock().expect("inbox lock").push_back(Message::BotInboxLoaded {
+                    bot: bot.clone(),
+                    generation,
+                    result,
+                });
+                if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+                    wake();
+                }
+            }
+            Err(BotInboxWaitError::Unsupported) => {
+                if !loaded && !cancel.load(Ordering::SeqCst) {
+                    let result = backend.bot_inbox(&bot);
+                    if !cancel.load(Ordering::SeqCst) {
+                        inbox.lock().expect("inbox lock").push_back(Message::BotInboxLoaded {
+                            bot,
+                            generation,
+                            result,
+                        });
+                        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+                            wake();
+                        }
+                    }
+                }
+                return;
+            }
+            Err(_) => {
+                if !loaded && !cancel.load(Ordering::SeqCst) {
+                    let result = backend.bot_inbox(&bot);
+                    loaded = true;
+                    if !cancel.load(Ordering::SeqCst) {
+                        inbox.lock().expect("inbox lock").push_back(Message::BotInboxLoaded {
+                            bot: bot.clone(),
+                            generation,
+                            result,
+                        });
+                        if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
+                            wake();
+                        }
+                    }
+                }
+                cursor = None;
+                let deadline = Instant::now() + retry;
+                while Instant::now() < deadline {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(left.min(Duration::from_millis(25)));
+                }
+                retry = (retry * 2).min(INBOX_WAIT_RETRY_MAX);
+            }
+        }
+    }
 }
 
 fn seen_offload(
@@ -4597,10 +4738,6 @@ fn offload(
                     failed_ask = Some(ask.clone());
                 }
                 result.map(|()| Some(Message::AskAnswered(ask)))
-            }
-            Command::LoadBotInbox(bot, generation) => {
-                let result = backend.bot_inbox(&bot);
-                Ok(Some(Message::BotInboxLoaded { bot, generation, result }))
             }
             Command::LoadBriefing(generation) => {
                 let result = backend.briefing();
@@ -5441,6 +5578,7 @@ pub struct State {
     pub bot_inbox: Option<(String, Option<Result<BotInboxView, String>>)>,
     pub bot_inbox_tabs: Vec<String>,
     bot_inbox_generation: u64,
+    watched_bot_inbox: Option<(String, u64)>,
     pub briefing: Option<Result<GroundedBriefing, String>>,
     briefing_generation: u64,
     pub pending_completions: std::collections::BTreeSet<(String, String, u64)>,
@@ -5683,6 +5821,7 @@ impl State {
             bot_inbox: None,
             bot_inbox_tabs: Vec::new(),
             bot_inbox_generation: 0,
+            watched_bot_inbox: None,
             briefing: None,
             briefing_generation: 1,
             pending_completions: Default::default(),
@@ -7539,6 +7678,7 @@ impl State {
         self.issues_full = false;
         self.pulls_scope_menu_open = false;
         self.close_issue_popover();
+        self.sync_bot_inbox_watch();
     }
 
     pub fn conversation_key(&self) -> String {
@@ -7795,6 +7935,7 @@ impl State {
         self.page = Page::Thread;
         self.issues_full = false;
         self.close_issue_popover();
+        self.sync_bot_inbox_watch();
         self.seen_refused.retain(|(known, _)| known != id);
         let _ = self.note_thread_opened(id);
     }
@@ -8081,6 +8222,7 @@ impl State {
         self.pulls_scope_menu_open = false;
         self.pulls_list = None;
         self.pulls_error = None;
+        self.sync_bot_inbox_watch();
         self.request_pulls();
     }
 
@@ -8089,6 +8231,7 @@ impl State {
         self.pulls_scope_menu_open = false;
         if self.page == Page::Pulls {
             self.page = self.pulls_from.take().unwrap_or(Page::Home);
+            self.sync_bot_inbox_watch();
         }
     }
 
@@ -8789,7 +8932,27 @@ impl State {
         self.bot_inbox = Some((id.to_string(), None));
         self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
         self.goto(Page::BotInbox(id.to_string()));
-        self.link.load_bot_inbox(id.to_string(), self.bot_inbox_generation);
+        self.sync_bot_inbox_watch();
+    }
+
+    fn sync_bot_inbox_watch(&mut self) {
+        let current = match &self.page {
+            Page::BotInbox(id) => Some((id.clone(), self.bot_inbox_generation)),
+            _ => None,
+        };
+        match current {
+            Some(wanted) => {
+                if self.watched_bot_inbox.as_ref() != Some(&wanted) {
+                    self.watched_bot_inbox = Some(wanted.clone());
+                    self.link.watch_bot_inbox(wanted.0, wanted.1);
+                }
+            }
+            None => {
+                if self.watched_bot_inbox.take().is_some() {
+                    self.link.stop_bot_inbox_watch();
+                }
+            }
+        }
     }
 
     pub fn refresh_briefing(&mut self) {
@@ -9486,8 +9649,13 @@ impl State {
             }
             Some(Message::BotInboxLoaded { bot, generation, result }) => {
                 if generation == self.bot_inbox_generation && self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
-                    self.bot_inbox = Some((bot, Some(result)));
-                    true
+                    let next = (bot, Some(result));
+                    if self.bot_inbox.as_ref() == Some(&next) {
+                        false
+                    } else {
+                        self.bot_inbox = Some(next);
+                        true
+                    }
                 } else {
                     false
                 }
@@ -9511,7 +9679,7 @@ impl State {
                                 inbox.completions.retain(|item| item.dispatch.id != dispatch || item.revision != revision);
                             }
                             if matches!(&self.page, Page::BotInbox(current) if *current == bot) {
-                                self.link.load_bot_inbox(bot, self.bot_inbox_generation);
+                                self.sync_bot_inbox_watch();
                             }
                         }
                         self.completion_errors.remove(&key);
@@ -9778,6 +9946,7 @@ impl State {
             None => expired,
         };
         self.ensure_home_pulls();
+        self.sync_bot_inbox_watch();
         changed
     }
 
