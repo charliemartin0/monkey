@@ -263,7 +263,7 @@ fn monitor_updates(
 }
 
 fn handle(api: Arc<Api>, mut stream: UnixStream) {
-    let Some(_guard) = api.dispatches.drain().enter() else {
+    let Some(guard) = api.dispatches.drain().enter() else {
         let _ = http::write_response(
             &mut stream,
             &http::Response::error(503, "daemon is restarting; retry shortly"),
@@ -271,7 +271,12 @@ fn handle(api: Arc<Api>, mut stream: UnixStream) {
         return;
     };
     let response = match http::read_request(&mut stream) {
-        Ok(Some(request)) => api.handle(&request),
+        Ok(Some(request)) => {
+            if Api::is_inbox_wait(&request) {
+                drop(guard);
+            }
+            api.handle_while_connected(&request, &|| http::peer_disconnected(&stream))
+        }
         Ok(None) => return,
         Err(error) => http::Response::error(400, error.to_string()),
     };

@@ -372,7 +372,15 @@ Reads and polling:
   typed result, indexed evidence and recorded draft link with no fabricated PR
   state; `POST /bots/:id/inbox/completions/:dispatch/ack` records the person's
   acknowledgement of one exact observed revision without touching the dispatch,
-  issue, pull request, questions or landing state. Contract: `docs/inbox.md`.
+  issue, pull request, questions or landing state. `GET /bots/:id/inbox/wait`
+  is a bounded long-poll hint over the same transport: it returns only an
+  opaque cursor, `handshake`/`changed`/`timeout`/`reset` and the effective
+  timeout, never inbox rows; the client handshakes before its first inbox GET
+  and re-reads the authoritative inbox after every response. Store commits mark
+  per-bot in-memory generations after the write; the epoch resets across daemon
+  restarts, concurrent waiters are capped at 128 with fast `503`, and
+  out-of-band filesystem edits rely on timeout resync. Contract:
+  `docs/inbox.md`.
 - `GET /briefing` is an additive read-only root projection for designed UI:
   the root catch-up, person-addressed open asks (child-owned asks stay routed to
   their parent and are only counted), bot/thread status, open and recently
