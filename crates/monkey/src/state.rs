@@ -597,6 +597,7 @@ pub struct SeriesView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartView {
     Text(String),
+    RootAnswer(Box<crate::root_answer::RootAnswer>),
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
     Graph { title: String, series: Vec<SeriesView> },
     Report { title: String, body: String },

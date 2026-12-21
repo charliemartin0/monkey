@@ -6515,8 +6515,22 @@ fn entry_block(
         });
     }
     let first_gap = if has_context { 4.0 } else { theme::ATTR_GAP };
+    let answer = if captain && settled && bot_id.is_some_and(|id| s.is_root(id)) {
+        entry.parts.iter().find_map(|part| match part {
+            PartView::RootAnswer(answer) => Some(answer.as_ref()),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    if let Some(answer) = answer {
+        block = block.child(root_answer_card(s, &entry.id, answer).mt(first_gap));
+    }
     let mut tools_drawn = false;
     for (index, part) in entry.parts.iter().enumerate() {
+        if matches!(part, PartView::RootAnswer(_)) || (answer.is_some() && index == 0) {
+            continue;
+        }
         if matches!(part, PartView::WorkJournal { .. }) {
             continue;
         }
@@ -6617,6 +6631,63 @@ fn entry_block(
         }
     }
     block
+}
+
+fn root_answer_card(s: &State, entry: &str, answer: &crate::root_answer::RootAnswer) -> El {
+    use crate::root_answer::Target;
+    let key = format!("root-answer-{entry}");
+    let mut body = col().key(format!("{key}-body")).w_full().gap(12.0).px(16.0).py(16.0)
+        .child(text(format!("Snapshot · {}", answer.observed_at))
+            .key(format!("{key}-observed")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    if answer.status == "partial" {
+        body = body.child(text("Partial coverage").key(format!("{key}-partial"))
+            .font(theme::SMALL).color(theme::warning()).w_full().wrap());
+    }
+    for (index, line) in answer.coverage.iter().enumerate() {
+        body = body.child(text(line.clone()).key(format!("{key}-coverage-{index}"))
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    for (section_index, section) in answer.sections.iter().enumerate() {
+        let mut group = col().key(format!("{key}-section-{section_index}")).w_full().gap(6.0)
+            .child(text(section.title.clone()).font(theme::LABEL_STRONG).color(theme::text()).w_full().wrap());
+        for (item_index, item) in section.items.iter().enumerate() {
+            let sources = item.refs.iter().filter_map(|reference| answer.sources.iter()
+                .find(|source| &source.reference == reference))
+                .map(|source| format!("{} · {}", source.label, source.observed_at))
+                .collect::<Vec<_>>().join("  ·  ");
+            group = group.child(col().key(format!("{key}-item-{section_index}-{item_index}")).w_full().gap(3.0)
+                .child(text(item.text.clone()).font(theme::BODY).color(theme::text()).w_full().wrap())
+                .child(text(format!("Sources: {sources}")).font(theme::SMALL).color(theme::muted()).w_full().wrap()));
+        }
+        body = body.child(group);
+    }
+    for (index, action) in answer.actions.iter().enumerate() {
+        let target = action.target.clone();
+        let available = match &target {
+            Target::Issue { project, issue } => s.issue_by_key(&format!("{project}/{issue}")).is_some(),
+            Target::Thread { bot, thread } => s.digest_thread_belongs(bot, thread),
+            Target::Dispatch { dispatch, .. } => s.digest_dispatch(dispatch).is_some_and(|row| row.result.is_some()),
+            Target::Pull { repo, number, url } => {
+                *number > 0 && *url == format!("https://github.com/{repo}/pull/{number}")
+                    && s.digest_pull_recorded(url)
+            }
+            _ => false,
+        };
+        if available {
+            body = body.child(home_card_quiet_button(&format!("{key}-action-{index}"), &action.label,
+                move |s: &mut State| match &target {
+                    Target::Issue { project, issue } => s.open_issue(&format!("{project}/{issue}")),
+                    Target::Thread { thread, .. } => s.open_thread(thread),
+                    Target::Dispatch { dispatch, .. } => { s.open_dispatch_evidence(dispatch); },
+                    Target::Pull { url, .. } => s.open_pull(url),
+                    _ => {},
+                }));
+        } else {
+            body = body.child(text(format!("{} · unavailable in the current view", action.label))
+                .key(format!("{key}-unavailable-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+    }
+    home_card_shell(&key).child(body)
 }
 
 /// The dispatch a tool part filed: `monkey.dispatch` answers with `{"id":"…","state":"…"}`,

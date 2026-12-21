@@ -20,6 +20,7 @@ pub mod onboarding;
 pub mod parts;
 pub mod perf;
 pub mod route;
+pub mod root_answer;
 pub mod shortcuts;
 pub mod sigil;
 pub mod avatars;
