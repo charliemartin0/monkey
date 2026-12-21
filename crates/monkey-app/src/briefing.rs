@@ -2169,7 +2169,7 @@ mod root_answer_tests {
             assert!(!refs.contains(absent), "{absent} should be omitted");
             assert!(!render.prompt.contains(absent), "{absent} leaked into prompt");
         }
-        assert!(render.prompt.contains(&issue_template.title()));
+        assert!(render.prompt.contains(issue_template.title()));
 
         let mut brief_clipped = base_briefing();
         let long = "x".repeat(SNAPSHOT_FIELD_CHAR_LIMIT + 20);

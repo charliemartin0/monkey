@@ -328,15 +328,9 @@ impl DispatchConfig {
 
 /// The optional `[root_answer]` section: the default-off gate for the typed
 /// root answer annotation on settled root person turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RootAnswerConfig {
     pub enabled: bool,
-}
-
-impl Default for RootAnswerConfig {
-    fn default() -> Self {
-        RootAnswerConfig { enabled: false }
-    }
 }
 
 impl RootAnswerConfig {

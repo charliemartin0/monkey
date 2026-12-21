@@ -420,6 +420,12 @@ pub struct OmpEngine {
 pub type HostDispatch =
     dyn Fn(&str, Option<&str>, &str, &Value) -> Result<String, String> + Send + Sync;
 
+#[derive(Clone)]
+struct HostBridge {
+    dispatch: Option<(String, Arc<HostDispatch>)>,
+    context: Arc<Mutex<Option<String>>>,
+}
+
 impl OmpEngine {
     /// Reads the key, checks the agent directory, writes the law overlay, and
     /// resolves the process line. Nothing is spawned until a thread speaks.
@@ -1046,8 +1052,10 @@ impl OmpSession {
         let closed = Arc::clone(&self.closed);
         let writer = Arc::clone(&stdin);
         let reader_closed = Arc::clone(&closed);
-        let host_dispatch = self.host_dispatch.clone();
-        let host_context = Arc::clone(&self.host_context);
+        let host = HostBridge {
+            dispatch: self.host_dispatch.clone(),
+            context: Arc::clone(&self.host_context),
+        };
         thread::Builder::new()
             .name("omp-reader".to_string())
             .spawn(move || {
@@ -1058,8 +1066,7 @@ impl OmpSession {
                     ready_tx,
                     writer,
                     reader_closed,
-                    host_dispatch,
-                    host_context,
+                    host,
                 )
             })
             .map_err(|error| EngineError::Spawn(format!("cannot start the reader: {error}")))?;
@@ -1405,8 +1412,7 @@ fn read(
     ready: mpsc::Sender<Result<(), EngineError>>,
     stdin: Arc<Mutex<ChildStdin>>,
     closed: Arc<AtomicBool>,
-    host_dispatch: Option<(String, Arc<HostDispatch>)>,
-    host_context: Arc<Mutex<Option<String>>>,
+    host: HostBridge,
 ) {
     let mut decoder = codec::Decoder::new();
     let mut projection = Projection::new();
@@ -1464,17 +1470,12 @@ fn read(
             Frame::Event(value) => {
                 let kind = value.get("type").and_then(Value::as_str);
                 if matches!(kind, Some("session_settled" | "prompt_result"))
-                    && let Ok(mut context) = host_context.lock()
+                    && let Ok(mut context) = host.context.lock()
                 {
                     *context = None;
                 }
                 if kind == Some("host_tool_call") {
-                    handle_host_call(
-                        value,
-                        host_dispatch.clone(),
-                        Arc::clone(&host_context),
-                        Arc::clone(&stdin),
-                    );
+                    handle_host_call(value, host.clone(), Arc::clone(&stdin));
                     continue;
                 }
                 for event in projection.event(&value) {
@@ -1492,13 +1493,9 @@ fn read(
     }
 }
 
-fn handle_host_call(
-    value: Value,
-    host: Option<(String, Arc<HostDispatch>)>,
-    host_context: Arc<Mutex<Option<String>>>,
-    stdin: Arc<Mutex<ChildStdin>>,
-) {
-    let generation = host_context
+fn handle_host_call(value: Value, host: HostBridge, stdin: Arc<Mutex<ChildStdin>>) {
+    let generation = host
+        .context
         .lock()
         .ok()
         .and_then(|context| context.clone());
@@ -1511,7 +1508,10 @@ fn handle_host_call(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "tool name missing".to_string())?;
-            let (thread, handler) = host.ok_or_else(|| "host tool unavailable".to_string())?;
+            let (thread, handler) = host
+                .dispatch
+                .clone()
+                .ok_or_else(|| "host tool unavailable".to_string())?;
             let args = value
                 .get("arguments")
                 .filter(|v| v.is_object())
