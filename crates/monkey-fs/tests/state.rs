@@ -2414,3 +2414,170 @@ fn a_malformed_digest_file_is_a_store_error_not_an_empty_digest() {
         "scope/kind mismatch and bot mismatch are invalid records"
     );
 }
+
+#[test]
+fn root_answer_round_trips_restarts_and_legacy_or_unknown_rows_keep_text_fallback() {
+    use monkey_domain::{
+        RootAnswer, RootAnswerAction, RootAnswerActionKind, RootAnswerItem, RootAnswerSection,
+        RootAnswerSectionKind, RootAnswerSource, RootAnswerSourceKind, RootAnswerStatus,
+        RootAnswerTarget,
+    };
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct OldEntryDto {
+        id: String,
+        at: String,
+        role: String,
+        parts: Vec<monkey_fs::dto::PartDto>,
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let made = created(&store, &tmp, "typed-answer");
+    let transcript = root
+        .join("projects")
+        .join(made.project.as_str())
+        .join("threads")
+        .join(made.thread.as_str())
+        .join("transcript.jsonl");
+    let issue_ref = "issue:p1:i1";
+    let target = RootAnswerTarget::Issue {
+        project: id("p1"),
+        issue: id("i1"),
+    };
+    let answer = RootAnswer::new(
+        id("person-1"),
+        RootAnswerStatus::Partial,
+        FixedClock.now(),
+        vec!["Projects were omitted from this snapshot.".into()],
+        vec![RootAnswerSection::new(
+            RootAnswerSectionKind::Status,
+            "Needs attention",
+            vec![RootAnswerItem::new(
+                "A recorded issue is in review.",
+                vec![issue_ref.to_string()],
+            )
+            .unwrap()],
+        )
+        .unwrap()],
+        vec![RootAnswerSource::new(
+            issue_ref,
+            RootAnswerSourceKind::Issue,
+            RootAnswerSourceKind::Issue.default_label(),
+            FixedClock.now(),
+            target.clone(),
+        )
+        .unwrap()],
+        vec![RootAnswerAction::new(
+            RootAnswerActionKind::OpenIssue,
+            RootAnswerActionKind::OpenIssue.default_label(),
+            target,
+            vec![issue_ref.to_string()],
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let entry = Entry::new(
+        id("typed-entry"),
+        FixedClock.now(),
+        Role::Captain,
+        "Two issues need attention.",
+    )
+    .unwrap()
+    .with_root_answer(Some(answer.clone()));
+    store.append_entry(&made.bot, &made.thread, &entry).unwrap();
+
+    let line = fs::read_to_string(&transcript).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+    assert_eq!(parsed["root_answer"]["version"], 1);
+    assert_eq!(parsed["root_answer"]["person_entry_id"], "person-1");
+    assert_eq!(parsed["root_answer"]["status"], "partial");
+    assert_eq!(parsed["root_answer"]["observed_at"], "2023-11-14T22:13:20.000Z");
+    assert_eq!(parsed["root_answer"]["sections"][0]["kind"], "status");
+    assert_eq!(parsed["root_answer"]["sources"][0]["ref"], issue_ref);
+    assert_eq!(parsed["root_answer"]["sources"][0]["kind"], "issue");
+    assert_eq!(parsed["root_answer"]["sources"][0]["target"]["kind"], "issue");
+    assert_eq!(parsed["root_answer"]["actions"][0]["kind"], "open_issue");
+    assert_eq!(parsed["parts"][0]["kind"], "text");
+    assert_eq!(parsed["parts"][0]["text"], "Two issues need attention.");
+    assert!(
+        parsed["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|part| part["kind"] != "root_answer"),
+        "the annotation is a top-level field, not an unknown Part variant: {line}"
+    );
+    let old: OldEntryDto = serde_json::from_str(line.lines().next().unwrap())
+        .expect("an old top-level entry reader ignores unknown root_answer fields");
+    assert_eq!(old.id, "typed-entry");
+    assert_eq!(old.role, "captain");
+    assert_eq!(old.at, "2023-11-14T22:13:20.000Z");
+    assert_eq!(old.parts.len(), 1);
+    let rejected_part: Result<monkey_fs::dto::PartDto, _> = serde_json::from_value(serde_json::json!({
+        "kind": "root_answer",
+        "answer": parsed["root_answer"]
+    }));
+    assert!(
+        rejected_part.is_err(),
+        "an old tagged PartDto decoder would reject an unknown variant, so v1 keeps it top-level"
+    );
+
+    let reopened = FsStore::open(&root).unwrap();
+    let stored = reopened.thread(&made.bot, &made.thread).unwrap();
+    assert_eq!(stored.entries().len(), 1);
+    assert_eq!(stored.entries()[0].text(), "Two issues need attention.");
+    assert_eq!(stored.entries()[0].root_answer(), Some(&answer));
+    assert_eq!(stored.entries()[0].root_answer().unwrap().sources()[0].reference(), issue_ref);
+    assert_eq!(
+        stored.entries()[0].root_answer().unwrap().actions()[0].target(),
+        &RootAnswerTarget::Issue {
+            project: id("p1"),
+            issue: id("i1")
+        }
+    );
+    assert!(stored.entries()[0].root_answer().unwrap().sources()[0].fields().is_empty());
+
+    let retry = Entry::new(
+        id("typed-entry"),
+        FixedClock.now(),
+        Role::Captain,
+        "Two issues need attention.",
+    )
+    .unwrap()
+    .with_root_answer(Some(answer.clone()));
+    assert!(
+        !reopened
+            .append_entry_once(&made.bot, &made.thread, &retry)
+            .unwrap(),
+        "retry after reopen sees the committed entry id"
+    );
+    assert_eq!(
+        reopened.thread(&made.bot, &made.thread).unwrap().entries().len(),
+        1
+    );
+
+    let mut lines = fs::read_to_string(&transcript).unwrap();
+    lines.push_str("{\"id\":\"legacy-1\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\"parts\":[{\"kind\":\"text\",\"text\":\"legacy fallback\"}]}\n");
+    lines.push_str("{\"id\":\"future-1\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\"parts\":[{\"kind\":\"text\",\"text\":\"future fallback\"}],\"root_answer\":{\"version\":99,\"person_entry_id\":\"p\",\"status\":\"complete\",\"observed_at\":\"2023-11-14T22:13:20.000Z\",\"sections\":[]}}\n");
+    lines.push_str("{\"id\":\"missing-1\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\"parts\":[{\"kind\":\"text\",\"text\":\"missing fallback\"}],\"root_answer\":{\"version\":1}}\n");
+    lines.push_str("{\"id\":\"badkind-1\",\"at\":\"2023-11-14T22:13:20.000Z\",\"role\":\"captain\",\"parts\":[{\"kind\":\"text\",\"text\":\"bad kind fallback\"}],\"root_answer\":{\"version\":1,\"person_entry_id\":\"person-1\",\"status\":\"complete\",\"observed_at\":\"2023-11-14T22:13:20.000Z\",\"sections\":[{\"kind\":\"mystery\",\"title\":\"Mystery\",\"items\":[{\"text\":\"x\",\"refs\":[\"issue:p1:i1\"]}]}],\"sources\":[{\"ref\":\"issue:p1:i1\",\"kind\":\"issue\",\"label\":\"Recorded issue\",\"observed_at\":\"2023-11-14T22:13:20.000Z\",\"target\":{\"kind\":\"issue\",\"project\":\"p1\",\"issue\":\"i1\"}}],\"actions\":[]}}\n");
+    fs::write(&transcript, lines).unwrap();
+    let read = FsStore::open(&root)
+        .unwrap()
+        .thread(&made.bot, &made.thread)
+        .unwrap();
+    let entries = read.entries();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0].root_answer(), Some(&answer));
+    assert_eq!(entries[1].text(), "legacy fallback");
+    assert_eq!(entries[1].root_answer(), None);
+    assert_eq!(entries[2].text(), "future fallback");
+    assert_eq!(entries[2].root_answer(), None);
+    assert_eq!(entries[3].text(), "missing fallback");
+    assert_eq!(entries[3].root_answer(), None);
+    assert_eq!(entries[4].text(), "bad kind fallback");
+    assert_eq!(entries[4].root_answer(), None);
+}

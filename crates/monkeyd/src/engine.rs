@@ -117,6 +117,7 @@ pub struct Binding {
     github: RwLock<Option<Arc<dyn monkey_app::GitHub>>>,
     state: RwLock<Option<PathBuf>>,
     routed: Mutex<HashMap<EngineKind, Arc<Started>>>,
+    root_answer: Arc<monkey_app::root_answer::RootAnswerStaging>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +153,7 @@ impl Binding {
             github: RwLock::new(None),
             state: RwLock::new(None),
             routed: Mutex::new(HashMap::new()),
+            root_answer: Arc::new(monkey_app::root_answer::RootAnswerStaging::new()),
         }
     }
 
@@ -219,13 +221,20 @@ impl Binding {
             .read()
             .expect("github binding lock poisoned")
             .clone();
-        omp.set_host_dispatch(Arc::new(move |thread, tool, args| {
+        let root_answer = Arc::clone(&self.root_answer);
+        omp.set_host_dispatch(Arc::new(move |thread, context, tool, args| {
             let dispatches = dispatches
                 .upgrade()
                 .ok_or_else(|| "dispatch service unavailable".to_string())?;
             let _guard = dispatches.drain().enter()
                 .ok_or_else(|| "daemon is restarting; retry shortly".to_string())?;
             match tool {
+                "monkey.submit_root_answer" => {
+                    let context = context.ok_or_else(|| {
+                        "root answer turn context is missing or stale".to_string()
+                    })?;
+                    return root_answer.submit(thread, context, args);
+                }
                 "monkey.status_snapshot" => {
                     if !host_args(args, &[], &["project", "issue"]) {
                         return Err("unknown argument or invalid arguments".into());
@@ -459,6 +468,10 @@ impl Engine for Binding {
     fn capabilities(&self) -> EngineCapabilities {
         let current = self.current.read().expect("engine binding lock poisoned");
         current.engine.capabilities()
+    }
+
+    fn root_answer_staging(&self) -> Option<Arc<monkey_app::root_answer::RootAnswerStaging>> {
+        Some(Arc::clone(&self.root_answer))
     }
 
     fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {

@@ -13,6 +13,7 @@ pub mod prompt;
 pub mod prs;
 pub mod pulls;
 pub mod release;
+pub mod root_answer;
 pub mod route;
 pub mod status;
 pub mod tail;

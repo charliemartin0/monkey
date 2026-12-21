@@ -119,6 +119,14 @@ impl Api {
         &*self.store
     }
 
+    fn turn_options(&self) -> Result<use_cases::TurnOptions, UseCaseError> {
+        crate::config::RootAnswerConfig::load(self.store.root())
+            .map(|config| use_cases::TurnOptions {
+                root_answer: config.enabled,
+            })
+            .map_err(|error| UseCaseError::Store(StoreError::Failed(error.to_string())))
+    }
+
     pub fn is_inbox_wait(request: &Request) -> bool {
         if request.method != "GET" {
             return false;
@@ -604,7 +612,8 @@ impl Api {
             ("POST", ["bots", bot, "threads", thread, "messages"]) => {
                 let input = message_input(&request.body)?;
                 let routing = self.dispatches.session_routing();
-                let turn = use_cases::take_turn_live_routed(
+                let options = self.turn_options()?;
+                let turn = use_cases::take_turn_live_routed_with_options(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
@@ -613,6 +622,7 @@ impl Api {
                     bot,
                     thread,
                     &input,
+                    options,
                 )?;
                 Ok(Response::json(201, &turn_json(&turn)))
             }
@@ -709,7 +719,8 @@ impl Api {
                 let input = message_input(&request.body)?;
                 let bot = self.owner_in(id, thread)?;
                 let routing = self.dispatches.session_routing();
-                let turn = use_cases::take_turn_live_routed(
+                let options = self.turn_options()?;
+                let turn = use_cases::take_turn_live_routed_with_options(
                     self.store(),
                     &*self.engine,
                     &*self.clock,
@@ -718,6 +729,7 @@ impl Api {
                     bot.as_str(),
                     thread,
                     &input,
+                    options,
                 )?;
                 Ok(Response::json(201, &turn_json(&turn)))
             }
@@ -2448,7 +2460,7 @@ fn route_json(route: &monkey_domain::RouteRecord) -> Value {
 }
 
 fn entry_json(entry: &Entry) -> Value {
-    json!({
+    let mut value = json!({
         "reply_to": entry.reply_to().map(|id| id.as_str()),
         "work": entry.work().map(|id| id.as_str()),
         "work_state": entry.work_state(),
@@ -2467,7 +2479,16 @@ fn entry_json(entry: &Entry) -> Value {
             monkey_domain::Role::System => "system",
         },
         "parts": entry.parts().iter().map(part_json).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(answer) = entry.root_answer()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "root_answer".to_string(),
+            monkey_fs::dto::root_answer_to_value(answer),
+        );
+    }
+    value
 }
 
 fn part_json(part: &monkey_domain::Part) -> Value {

@@ -3,21 +3,25 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
     AcknowledgeOutcome, AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp,
-    Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError,
-    EngineEvent, GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore, Prompt, Root,
-    RosterThread, Session, SessionRequest, StoredAttachment, ThreadRef, Tunables,
+    Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineCapabilities,
+    EngineError, EngineEvent, GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore,
+    Prompt, Root, RosterThread, Session, SessionRequest, StoredAttachment, ThreadRef, Tunables,
 };
-use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
+use monkey_app::root_answer::RootAnswerStaging;
+use serde_json::{Value, json};
+use monkey_app::{Activity, Live, StoreError, UseCaseError, avatar, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
     AnnotationKind, Avatar, Bot, BotKind, Digest, Dispatch, DispatchAcknowledgement,
-    DispatchEngine, DispatchResult, DispatchState, DomainError, Gate, Id, Issue, IssuePriority,
-    IssueStatus, Plan, Project, Proposal, Routine, Thread, Timestamp,
+    DispatchEngine, DispatchResult, DispatchState, DomainError, Entry, Gate, Id, Issue, IssuePriority,
+    IssueStatus, Part, Plan, Project, Proposal, RootAnswer, RootAnswerAction, RootAnswerActionKind,
+    RootAnswerItem, RootAnswerSection, RootAnswerSectionKind, RootAnswerSource,
+    RootAnswerSourceKind, RootAnswerStatus, RootAnswerTarget, Routine, Thread, Timestamp,
 };
 
 struct FixedClock;
@@ -62,6 +66,7 @@ struct MemoryStore {
     rules: Mutex<BotRules>,
     fail_reads: AtomicBool,
     fail_dispatches: AtomicBool,
+    fail_root_answer_append: AtomicBool,
 }
 
 impl MemoryStore {
@@ -82,6 +87,13 @@ impl MemoryStore {
     }
 
     fn record_entry(&self, bot: &Id, thread: &Id, entry: &monkey_domain::Entry) -> Result<(), StoreError> {
+        if entry.root_answer().is_some()
+            && self.fail_root_answer_append.load(Ordering::SeqCst)
+        {
+            return Err(StoreError::Failed(
+                "injected root answer append failure".to_string(),
+            ));
+        }
         let mut threads = self.threads.lock().unwrap();
         let stored = threads
             .iter_mut()
@@ -7739,4 +7751,889 @@ fn status_snapshot_caps_overview_lists_and_keeps_partial_errors_visible() {
     assert_eq!(empty.issues_total, Some(0));
     assert!(empty.errors.is_empty());
     assert!(empty.notes.iter().any(|note| note.contains("does not prove that no work exists")));
+}
+
+// ---- optional typed root answer over a host-capable engine ----
+
+struct HostGate {
+    open: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl HostGate {
+    fn new() -> Arc<HostGate> {
+        Arc::new(HostGate {
+            open: Mutex::new(false),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.ready.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.ready.notify_all();
+    }
+}
+
+enum HostStep {
+    Submit(Value),
+    Text(&'static str, &'static str),
+    Tool(&'static str, &'static str),
+    Hold(Arc<HostGate>),
+    Settled,
+    Failed(&'static str),
+    Interrupted(&'static str),
+}
+
+#[derive(Default)]
+struct HostLog {
+    submissions: Mutex<Vec<Result<String, String>>>,
+    generations_started: Mutex<Vec<String>>,
+    generations_ended: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+    parks: Mutex<usize>,
+}
+
+struct HostEngine {
+    staging: Arc<RootAnswerStaging>,
+    host_tools: bool,
+    scripts: Mutex<VecDeque<Vec<HostStep>>>,
+    log: Arc<HostLog>,
+}
+
+impl HostEngine {
+    fn new(scripts: Vec<Vec<HostStep>>) -> HostEngine {
+        HostEngine {
+            staging: Arc::new(RootAnswerStaging::new()),
+            host_tools: true,
+            scripts: Mutex::new(scripts.into()),
+            log: Arc::new(HostLog::default()),
+        }
+    }
+
+    fn push_script(&self, steps: Vec<HostStep>) {
+        self.scripts.lock().unwrap().push_back(steps);
+    }
+
+    fn staging(&self) -> Arc<RootAnswerStaging> {
+        Arc::clone(&self.staging)
+    }
+
+    fn log(&self) -> &HostLog {
+        &self.log
+    }
+
+    fn submissions(&self) -> Vec<Result<String, String>> {
+        self.log.submissions.lock().unwrap().clone()
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.log.prompts.lock().unwrap().clone()
+    }
+}
+
+impl Engine for HostEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            host_tools: self.host_tools,
+            ..EngineCapabilities::default()
+        }
+    }
+
+    fn root_answer_staging(&self) -> Option<Arc<RootAnswerStaging>> {
+        self.host_tools.then(|| Arc::clone(&self.staging))
+    }
+
+    fn open(&self, request: &SessionRequest<'_>) -> Result<Arc<dyn Session>, EngineError> {
+        let steps = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default();
+        Ok(Arc::new(HostSession {
+            staging: Arc::clone(&self.staging),
+            log: Arc::clone(&self.log),
+            thread: request.thread.id().clone(),
+            generation: Mutex::new(None),
+            steps: Mutex::new(steps.into()),
+        }))
+    }
+}
+
+
+struct HostSession {
+    staging: Arc<RootAnswerStaging>,
+    log: Arc<HostLog>,
+    thread: Id,
+    generation: Mutex<Option<String>>,
+    steps: Mutex<VecDeque<HostStep>>,
+}
+
+impl Session for HostSession {
+    fn prompt(&self, text: &str) -> Result<(), EngineError> {
+        self.log.prompts.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+
+    fn next(&self, _wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
+        loop {
+            let step = self.steps.lock().unwrap().pop_front();
+            match step {
+                Some(HostStep::Submit(args)) => {
+                    let generation = self.generation.lock().unwrap().clone();
+                    let result = match generation {
+                        Some(generation) => {
+                            self.staging
+                                .submit(self.thread.as_str(), &generation, &args)
+                        }
+                        None => Err("no host turn generation".to_string()),
+                    };
+                    self.log.submissions.lock().unwrap().push(result);
+                }
+                Some(HostStep::Text(id, text)) => {
+                    return Ok(Some(EngineEvent::Text {
+                        id: id.to_string(),
+                        text: text.to_string(),
+                    }));
+                }
+                Some(HostStep::Tool(call, name)) => {
+                    return Ok(Some(EngineEvent::Tool {
+                        call: call.to_string(),
+                        name: name.to_string(),
+                        command: format!("run {name}"),
+                        output: "ok".to_string(),
+                        is_error: false,
+                        duration_ms: Some(1),
+                        exit_code: Some(0),
+                    }));
+                }
+                Some(HostStep::Hold(gate)) => {
+                    gate.wait();
+                }
+                Some(HostStep::Settled) => return Ok(Some(EngineEvent::Settled)),
+                Some(HostStep::Failed(message)) => {
+                    return Ok(Some(EngineEvent::Failed {
+                        message: message.to_string(),
+                    }));
+                }
+                Some(HostStep::Interrupted(reason)) => {
+                    return Ok(Some(EngineEvent::Interrupted {
+                        reason: reason.to_string(),
+                    }));
+                }
+                None => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn answer(&self, _ask: &Id, _value: &str) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn decline(&self, _ask: &Id) -> Result<(), EngineError> {
+        Err(EngineError::Unconfigured("no dialogs here".into()))
+    }
+
+    fn cost(&self) -> Result<Option<Cost>, EngineError> {
+        Ok(None)
+    }
+
+    fn state(&self) -> Result<monkey_app::EngineState, EngineError> {
+        Ok(monkey_app::EngineState {
+            streaming: false,
+            settled: true,
+            pending_async: false,
+            context_percent: None,
+            queued: 0,
+        })
+    }
+
+    fn begin_host_turn(&self, generation: &str) -> Result<(), EngineError> {
+        *self.generation.lock().unwrap() = Some(generation.to_string());
+        self.log
+            .generations_started
+            .lock()
+            .unwrap()
+            .push(generation.to_string());
+        Ok(())
+    }
+
+    fn end_host_turn(&self, generation: &str) -> Result<(), EngineError> {
+        self.log
+            .generations_ended
+            .lock()
+            .unwrap()
+            .push(generation.to_string());
+        let mut current = self.generation.lock().unwrap();
+        if current.as_deref() == Some(generation) {
+            *current = None;
+        }
+        Ok(())
+    }
+
+    fn park(&self) {
+        *self.log.parks.lock().unwrap() += 1;
+    }
+}
+
+fn host_args(issue_ref: &str, summary: &str) -> Value {
+    json!({
+        "summary": summary,
+        "sections": [{
+            "kind": "status",
+            "title": "Recorded status",
+            "items": [
+                {"text": "A recorded issue row is visible.", "refs": [issue_ref]}
+            ]
+        }],
+        "actions": [
+            {"kind": "open_issue", "refs": [issue_ref]}
+        ]
+    })
+}
+
+fn host_fixture() -> (MemoryStore, Id, Id, Id, String) {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let mut issue = Issue::new(
+        Id::parse("ra-issue").unwrap(),
+        root.clone(),
+        "Typed root answer issue",
+        "goal",
+    )
+    .unwrap();
+    issue.set_status(IssueStatus::InReview, FixedClock.now());
+    store.save_issue(project.id(), &issue).unwrap();
+    let issue_ref = format!("issue:{}:ra-issue", project.id());
+    (store, root, root_thread, project.id().clone(), issue_ref)
+}
+
+fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if check() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn root_authored_entry(issue_ref: &str, person: &Id) -> RootAnswer {
+    let target = RootAnswerTarget::Issue {
+        project: Id::parse("p1").unwrap(),
+        issue: Id::parse("i1").unwrap(),
+    };
+    let source = RootAnswerSource::new(
+        issue_ref,
+        RootAnswerSourceKind::Issue,
+        "Recorded issue",
+        FixedClock.now(),
+        target.clone(),
+    )
+    .unwrap();
+    let item = RootAnswerItem::new("Recorded issue row.", vec![issue_ref.to_string()]).unwrap();
+    let section =
+        RootAnswerSection::new(RootAnswerSectionKind::Status, "Now", vec![item]).unwrap();
+    let action = RootAnswerAction::new(
+        RootAnswerActionKind::OpenIssue,
+        "Open issue",
+        target,
+        vec![issue_ref.to_string()],
+    )
+    .unwrap();
+    RootAnswer::new(
+        person.clone(),
+        RootAnswerStatus::Complete,
+        FixedClock.now(),
+        Vec::new(),
+        vec![section],
+        vec![source],
+        vec![action],
+    )
+    .unwrap()
+}
+
+#[test]
+fn host_capable_root_turn_settles_one_final_typed_entry_and_preserves_streamed_prose() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Submit(host_args(&issue_ref, "Recorded status summary.")),
+        HostStep::Text("msg-a", "First streamed line."),
+        HostStep::Tool("call-1", "bash"),
+        HostStep::Text("msg-b", "Second streamed line."),
+        HostStep::Settled,
+    ]]);
+    let turn = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "what is the status?",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    let annotation = turn.answer.root_answer().expect("final typed annotation");
+    assert_eq!(annotation.version(), 1);
+    assert_eq!(annotation.person_entry_id(), turn.message.id());
+    assert_eq!(annotation.status(), RootAnswerStatus::Complete);
+    assert_eq!(annotation.sections().len(), 1);
+    assert_eq!(annotation.sections()[0].items()[0].refs(), [issue_ref.as_str()]);
+    assert_eq!(annotation.sources().len(), 1);
+    assert_eq!(annotation.sources()[0].reference(), issue_ref);
+    assert_eq!(annotation.sources()[0].label(), "Recorded issue");
+    assert_eq!(annotation.sources()[0].observed_at(), FixedClock.now());
+    assert_eq!(annotation.actions().len(), 1);
+    assert_eq!(annotation.actions()[0].kind(), RootAnswerActionKind::OpenIssue);
+    assert_eq!(
+        annotation.actions()[0].target(),
+        annotation.sources()[0].target()
+    );
+    assert_eq!(turn.answer.text(), "Recorded status summary.");
+    assert!(matches!(
+        turn.answer.parts(),
+        [Part::Text { text }] if text == "Recorded status summary."
+    ));
+
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let entries = thread.entries();
+    assert_eq!(entries.len(), 5, "person, two texts, one tool, one final typed entry");
+    assert_eq!(entries[0].text(), "what is the status?");
+    assert_eq!(entries[1].text(), "First streamed line.");
+    assert!(matches!(&entries[2].parts()[0], Part::Tool { name, .. } if name == "bash"));
+    assert_eq!(entries[3].text(), "Second streamed line.");
+    let typed: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.root_answer().is_some())
+        .collect();
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].id(), turn.answer.id());
+    assert_eq!(entries.last().unwrap().id(), turn.answer.id());
+    assert_eq!(typed[0].root_answer(), Some(annotation));
+    assert_eq!(typed[0].text(), "Recorded status summary.");
+    assert_eq!(
+        typed[0].root_answer().unwrap().person_entry_id(),
+        turn.message.id(),
+        "person_entry_id binds the accepted person entry"
+    );
+
+    let prompts = engine.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("monkey.submit_root_answer"), "{}", prompts[0]);
+    assert!(prompts[0].contains("Optional structured answer"), "{}", prompts[0]);
+    assert!(prompts[0].contains(&format!("refs=[{issue_ref}]")), "{}", prompts[0]);
+    assert_eq!(engine.submissions().len(), 1);
+    assert!(engine.submissions()[0].as_ref().unwrap().contains("\"accepted\":true"));
+    assert_eq!(engine.log().generations_started.lock().unwrap().len(), 1);
+    assert_eq!(engine.log().generations_ended.lock().unwrap().len(), 1);
+    assert_eq!(*engine.log().parks.lock().unwrap(), 0);
+}
+
+#[test]
+fn no_candidate_and_tool_events_leave_the_existing_prose_untouched() {
+    let (store, root, root_thread, _project, _issue_ref) = host_fixture();
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Text("msg-1", "First line."),
+        HostStep::Tool("call-1", "bash"),
+        HostStep::Text("msg-2", "Second line."),
+        HostStep::Settled,
+    ]]);
+    let turn = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "no structured answer",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert_eq!(turn.answer.text(), "Second line.");
+    assert!(turn.answer.root_answer().is_none());
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let entries = thread.entries();
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|entry| entry.root_answer().is_none()));
+    assert_eq!(entries[1].text(), "First line.");
+    assert_eq!(entries[3].text(), "Second line.");
+    assert!(engine.submissions().is_empty());
+    assert!(engine.prompts()[0].contains("monkey.submit_root_answer"));
+    let generation = engine.log().generations_started.lock().unwrap()[0].clone();
+    assert!(engine.staging().close(&root_thread, &generation).is_none());
+    assert!(engine.staging().submit(root_thread.as_str(), &generation, &host_args("issue:p1:i1", "x")).is_err());
+    assert_eq!(*engine.log().parks.lock().unwrap(), 0);
+}
+
+#[test]
+fn invalid_submission_can_be_corrected_once_and_a_second_valid_one_is_refused() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let valid = host_args(&issue_ref, "Corrected summary.");
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Submit(json!({"summary": "Bad", "sections": []})),
+        HostStep::Submit(valid.clone()),
+        HostStep::Submit(valid),
+        HostStep::Settled,
+    ]]);
+    let turn = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "correct it",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    let submissions = engine.submissions();
+    assert_eq!(submissions.len(), 3);
+    assert!(submissions[0].as_ref().unwrap_err().contains("at least one section"));
+    assert!(submissions[1].as_ref().unwrap().contains("\"accepted\":true"));
+    assert!(submissions[2].as_ref().unwrap_err().contains("already accepted"));
+    assert_eq!(
+        turn.answer.root_answer().unwrap().person_entry_id(),
+        turn.message.id()
+    );
+    assert_eq!(turn.answer.text(), "Corrected summary.");
+}
+
+#[test]
+fn a_candidate_without_assistant_prose_becomes_the_final_fallback_entry() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Submit(host_args(&issue_ref, "Fallback only.")),
+        HostStep::Settled,
+    ]]);
+    let turn = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "answer without prose",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert_eq!(turn.answer.role(), monkey_domain::Role::Captain);
+    assert_eq!(turn.answer.text(), "Fallback only.");
+    assert!(turn.answer.root_answer().is_some());
+    let thread = store.thread(&root, &root_thread).unwrap();
+    assert_eq!(thread.entries().len(), 2, "person entry plus the typed fallback entry");
+    assert_eq!(thread.entries()[1].id(), turn.answer.id());
+}
+
+#[test]
+fn failure_interruption_and_timeout_after_staging_discard_the_candidate() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let args = host_args(&issue_ref, "Must not persist.");
+    let engine = HostEngine::new(vec![
+        vec![
+            HostStep::Submit(args.clone()),
+            HostStep::Failed("the model went away"),
+        ],
+        vec![
+            HostStep::Submit(args.clone()),
+            HostStep::Interrupted("canceled by the person"),
+        ],
+    ]);
+    let failed = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "fail after staging",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert!(failed.answer.root_answer().is_none());
+    assert!(failed.answer.text().contains("model went away"), "{}", failed.answer.text());
+    assert!(engine.submissions()[0].as_ref().unwrap().contains("\"accepted\":true"));
+    let first_generation = engine.log().generations_started.lock().unwrap()[0].clone();
+    assert!(engine.staging().close(&root_thread, &first_generation).is_none());
+    assert!(engine.staging().submit(root_thread.as_str(), &first_generation, &args).is_err());
+    assert_eq!(*engine.log().parks.lock().unwrap(), 1);
+
+    let interrupted = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "cancel after staging",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert!(interrupted.answer.root_answer().is_none());
+    assert!(interrupted.answer.text().contains("canceled by the person"), "{}", interrupted.answer.text());
+    let thread = store.thread(&root, &root_thread).unwrap();
+    assert!(thread.entries().iter().all(|entry| entry.root_answer().is_none()));
+    assert_eq!(*engine.log().parks.lock().unwrap(), 2);
+    assert_eq!(engine.log().generations_ended.lock().unwrap().len(), 2);
+
+    let timeout_env = host_fixture();
+    let timeout_engine = HostEngine::new(vec![
+        vec![HostStep::Submit(host_args(&timeout_env.4, "Timed out."))],
+        vec![HostStep::Text("msg-2", "next answer"), HostStep::Settled],
+    ]);
+    let timed_out = use_cases::take_turn_within_with_options(
+        &timeout_env.0,
+        &timeout_engine,
+        &FixedClock,
+        timeout_env.1.as_str(),
+        timeout_env.2.as_str(),
+        "time out after staging",
+        Duration::from_millis(40),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert!(timed_out.answer.root_answer().is_none());
+    assert!(timed_out.answer.text().contains("deadline"), "{}", timed_out.answer.text());
+    assert!(timeout_engine.submissions()[0].as_ref().unwrap().contains("\"accepted\":true"));
+    let timed_out_generation = timeout_engine.log().generations_started.lock().unwrap()[0].clone();
+    assert!(timeout_engine.staging().close(&timeout_env.2, &timed_out_generation).is_none());
+    assert_eq!(*timeout_engine.log().parks.lock().unwrap(), 1);
+    let next = use_cases::take_turn_within_with_options(
+        &timeout_env.0,
+        &timeout_engine,
+        &FixedClock,
+        timeout_env.1.as_str(),
+        timeout_env.2.as_str(),
+        "next turn can stage again",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert!(next.answer.root_answer().is_none());
+    assert_eq!(next.answer.text(), "next answer");
+    assert_eq!(timeout_engine.log().generations_started.lock().unwrap().len(), 2);
+    assert_eq!(timeout_engine.prompts().len(), 2);
+    assert!(timeout_engine.prompts()[1].contains("monkey.submit_root_answer"));
+    assert!(timeout_env.0.thread(&timeout_env.1, &timeout_env.2).unwrap().entries().iter().all(|entry| entry.root_answer().is_none()));
+}
+
+#[test]
+fn late_callback_from_a_prior_generation_cannot_stage_into_the_next_turn() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let first = host_args(&issue_ref, "First summary.");
+    let second = host_args(&issue_ref, "Second summary.");
+    let engine = HostEngine::new(vec![vec![HostStep::Submit(first), HostStep::Settled]]);
+    let turn1 = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "first",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    let gen1 = engine.log().generations_started.lock().unwrap()[0].clone();
+    assert_eq!(turn1.answer.root_answer().unwrap().person_entry_id(), turn1.message.id());
+    assert!(engine.staging().submit(root_thread.as_str(), &gen1, &second).is_err());
+    assert!(engine.staging().close(&root_thread, &gen1).is_none());
+
+    let gate = HostGate::new();
+    engine.push_script(vec![
+        HostStep::Submit(second.clone()),
+        HostStep::Hold(Arc::clone(&gate)),
+        HostStep::Settled,
+    ]);
+    let turn2 = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            use_cases::take_turn_within_with_options(
+                &store,
+                &engine,
+                &FixedClock,
+                root.as_str(),
+                root_thread.as_str(),
+                "second",
+                Duration::from_secs(5),
+                use_cases::TurnOptions::root_answer_enabled(),
+            )
+            .unwrap()
+        });
+        wait_until("second turn to submit its candidate", || engine.submissions().len() == 2);
+        let late = engine.staging().submit(root_thread.as_str(), &gen1, &second);
+        assert!(late.unwrap_err().contains("stale"), "old generation must be stale during next turn");
+        gate.release();
+        handle.join().unwrap()
+    });
+    assert_ne!(turn2.message.id(), turn1.message.id());
+    assert_eq!(
+        turn2.answer.root_answer().unwrap().person_entry_id(),
+        turn2.message.id()
+    );
+    assert_eq!(turn2.answer.text(), "Second summary.");
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let typed: Vec<_> = thread
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.root_answer().map(|answer| (entry, answer)))
+        .collect();
+    assert_eq!(typed.len(), 2);
+    assert_eq!(typed[0].1.person_entry_id(), turn1.message.id());
+    assert_eq!(typed[1].1.person_entry_id(), turn2.message.id());
+    assert_eq!(engine.log().generations_started.lock().unwrap().len(), 2);
+    assert_eq!(engine.log().generations_ended.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_concurrent_turn_on_the_same_thread_does_not_steal_staging() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    let gate = HostGate::new();
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Submit(host_args(&issue_ref, "First turn summary.")),
+        HostStep::Text("msg-1", "First partial line."),
+        HostStep::Hold(Arc::clone(&gate)),
+        HostStep::Settled,
+    ]]);
+    engine.push_script(vec![
+        HostStep::Text("msg-2", "Second turn answer."),
+        HostStep::Settled,
+    ]);
+    let (turn1, turn2) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            use_cases::take_turn_within_with_options(
+                &store,
+                &engine,
+                &FixedClock,
+                root.as_str(),
+                root_thread.as_str(),
+                "first turn",
+                Duration::from_secs(5),
+                use_cases::TurnOptions::root_answer_enabled(),
+            )
+            .unwrap()
+        });
+        wait_until("first turn to stage and hold", || {
+            engine.log().generations_started.lock().unwrap().len() == 1
+                && engine.submissions().len() == 1
+        });
+        let staged_thread = store.thread(&root, &root_thread).unwrap();
+        assert!(
+            staged_thread
+                .entries()
+                .iter()
+                .all(|entry| entry.root_answer().is_none()),
+            "an accepted candidate stays in staging, not on disk, until settlement"
+        );
+        let second = use_cases::take_turn_within_with_options(
+            &store,
+            &engine,
+            &FixedClock,
+            root.as_str(),
+            root_thread.as_str(),
+            "second turn",
+            Duration::from_secs(5),
+            use_cases::TurnOptions::root_answer_enabled(),
+        )
+        .unwrap();
+        gate.release();
+        let first = first.join().unwrap();
+        (first, second)
+    });
+    assert!(turn2.answer.root_answer().is_none());
+    assert_eq!(turn2.answer.text(), "Second turn answer.");
+    assert_eq!(
+        turn1.answer.root_answer().unwrap().person_entry_id(),
+        turn1.message.id()
+    );
+    assert_ne!(turn1.message.id(), turn2.message.id());
+    let prompts = engine.prompts();
+    assert!(prompts[0].contains("monkey.submit_root_answer"));
+    assert!(
+        !prompts[1].contains("monkey.submit_root_answer"),
+        "the concurrent turn without staging gets no structured-answer guidance: {}",
+        prompts[1]
+    );
+    assert_eq!(engine.log().generations_started.lock().unwrap().len(), 1);
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let typed: Vec<_> = thread
+        .entries()
+        .iter()
+        .filter(|entry| entry.root_answer().is_some())
+        .collect();
+    assert_eq!(typed.len(), 1);
+    assert_eq!(
+        typed[0].root_answer().unwrap().person_entry_id(),
+        turn1.message.id(),
+        "the annotation attaches to the turn that staged it, not the newer person entry"
+    );
+    let texts: Vec<String> = thread
+        .entries()
+        .iter()
+        .filter(|entry| entry.role() == monkey_domain::Role::Captain)
+        .map(|entry| entry.text())
+        .collect();
+    assert!(texts.contains(&"First partial line.".to_string()));
+    assert!(texts.contains(&"Second turn answer.".to_string()));
+}
+
+#[test]
+fn store_failure_on_typed_append_surfaces_the_error_and_keeps_prior_prose() {
+    let (store, root, root_thread, _project, issue_ref) = host_fixture();
+    store.fail_root_answer_append.store(true, Ordering::SeqCst);
+    let engine = HostEngine::new(vec![vec![
+        HostStep::Submit(host_args(&issue_ref, "Will not be stored.")),
+        HostStep::Text("msg-1", "Earlier prose stays."),
+        HostStep::Settled,
+    ]]);
+    let error = use_cases::take_turn_within_with_options(
+        &store,
+        &engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "store failure",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, UseCaseError::Store(StoreError::Failed(message)) if message.contains("injected root answer append failure")),
+        "{error}"
+    );
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let entries = thread.entries();
+    assert_eq!(entries.len(), 2, "person entry and already-appended prose remain");
+    assert_eq!(entries[0].text(), "store failure");
+    assert_eq!(entries[1].text(), "Earlier prose stays.");
+    assert!(entries.iter().all(|entry| entry.root_answer().is_none()));
+    let generation = engine.log().generations_started.lock().unwrap()[0].clone();
+    assert!(engine.staging().close(&root_thread, &generation).is_none());
+    assert_eq!(engine.log().generations_ended.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn idempotent_append_writes_a_root_answer_entry_once() {
+    let store = MemoryStore::default();
+    let (root, root_thread) = root_conversation(&store);
+    let answer = root_authored_entry("issue:p1:i1", &Id::parse("person-1").unwrap());
+    let entry = Entry::new(
+        Id::parse("typed-entry-1").unwrap(),
+        FixedClock.now(),
+        monkey_domain::Role::Captain,
+        "Recorded issue row.",
+    )
+    .unwrap()
+    .with_root_answer(Some(answer.clone()));
+    assert!(store.append_entry_once(&root, &root_thread, &entry).unwrap());
+    assert!(!store.append_entry_once(&root, &root_thread, &entry).unwrap());
+    let thread = store.thread(&root, &root_thread).unwrap();
+    let matching: Vec<_> = thread
+        .entries()
+        .iter()
+        .filter(|stored| stored.id() == entry.id())
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].root_answer(), Some(&answer));
+    assert_eq!(matching[0].text(), "Recorded issue row.");
+}
+
+#[test]
+fn non_root_disabled_and_routine_turns_never_stage_or_inject_guidance() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let child_thread = thread_of(&store, &project);
+    let issue_ref = format!("issue:{}:ra-issue", project.id());
+    let issue = Issue::new(
+        Id::parse("ra-issue").unwrap(),
+        root.clone(),
+        "Typed root answer issue",
+        "goal",
+    )
+    .unwrap();
+    store.save_issue(project.id(), &issue).unwrap();
+
+    let child_engine = HostEngine::new(vec![vec![
+        HostStep::Text("msg-child", "Child answer."),
+        HostStep::Settled,
+    ]]);
+    let child_turn = use_cases::take_turn_within_with_options(
+        &store,
+        &child_engine,
+        &FixedClock,
+        worker.as_str(),
+        child_thread.as_str(),
+        "child hello",
+        Duration::from_secs(5),
+        use_cases::TurnOptions::root_answer_enabled(),
+    )
+    .unwrap();
+    assert!(child_turn.answer.root_answer().is_none());
+    assert!(child_engine.log().generations_started.lock().unwrap().is_empty());
+    assert!(!child_engine.prompts()[0].contains("monkey.submit_root_answer"));
+
+    let disabled_engine = HostEngine::new(vec![vec![
+        HostStep::Submit(host_args(&issue_ref, "Disabled summary.")),
+        HostStep::Text("msg-plain", "Plain answer."),
+        HostStep::Settled,
+    ]]);
+    let disabled = use_cases::take_turn_within(
+        &store,
+        &disabled_engine,
+        &FixedClock,
+        root.as_str(),
+        root_thread.as_str(),
+        "disabled gate",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(disabled.answer.root_answer().is_none());
+    assert_eq!(disabled.answer.text(), "Plain answer.");
+    assert!(disabled_engine.log().generations_started.lock().unwrap().is_empty());
+    assert!(!disabled_engine.prompts()[0].contains("monkey.submit_root_answer"));
+    assert!(disabled_engine.submissions()[0].as_ref().unwrap_err().contains("no host turn generation"));
+
+    let (_dispatch, question) = stuck_child_question(
+        &store,
+        &root_thread,
+        &project,
+        &worker,
+        &child_thread,
+        "need the deploy key",
+    );
+    let routine_engine = HostEngine::new(vec![vec![
+        HostStep::Text("msg-parent", "parent answer"),
+        HostStep::Settled,
+    ]]);
+    let slots = use_cases::ParentSlots::new();
+    let answered = use_cases::answer_child_question_once(
+        &store,
+        &routine_engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &question,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("the root parent answers");
+    assert!(matches!(answered, use_cases::ParentAnswer::Answered(_)));
+    assert!(routine_engine.log().generations_started.lock().unwrap().is_empty());
+    assert!(!routine_engine.prompts()[0].contains("monkey.submit_root_answer"));
+    let root_record = store.thread(&root, &root_thread).unwrap();
+    assert!(root_record.entries().iter().all(|entry| entry.root_answer().is_none()));
 }
