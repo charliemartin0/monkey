@@ -111,6 +111,7 @@ pub fn observe(state: &crate::state::State) {
         crate::state::Page::Mark => "Mark",
         crate::state::Page::Issue(_) => "Issue",
         crate::state::Page::Bot(_) => "Bot",
+        crate::state::Page::BotInbox(_) => "BotInbox",
     };
     trace.thread = state.thread.clone();
     trace.entries = state.shown_thread().map_or(0, |thread| thread.entries.len());

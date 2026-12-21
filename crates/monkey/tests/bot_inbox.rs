@@ -1,0 +1,144 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use monkey::state::{AskResolution, AskView, Backend, BotInboxRow, BotInboxView, Link, LiveReply, Page, Snapshot, State, ToolOutput};
+use monkey::{demo, view::view};
+use rune::{Env, Runtime};
+
+struct Fake {
+    answers: Mutex<Vec<String>>,
+}
+
+impl Backend for Fake {
+    fn snapshot(&self) -> Result<Snapshot, String> { Ok(demo::snapshot()) }
+    fn poll_live(&self, _: bool) -> Result<LiveReply, String> { Ok(LiveReply::default()) }
+    fn send(&self, _: &str) -> Result<(), String> { Ok(()) }
+    fn set_issue_status(&self, _: &str, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+    fn answer_ask(&self, ask: &str, _: Option<&str>, _: bool) -> Result<(), String> {
+        self.answers.lock().unwrap().push(ask.to_string());
+        Ok(())
+    }
+    fn tool_output(&self, _: &str) -> Result<ToolOutput, String> { Ok(ToolOutput::Settled) }
+    fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+        let root = bot == "monkey";
+        let ask = AskView {
+            id: format!("{bot}-ask"), captain: bot.into(), thread: "owned-thread".into(),
+            question: "Which option?".into(), detail: None, options: vec!["Yes".into()],
+            approval: false, opened_at: "12:00".into(), resolution: AskResolution::Open, proposal: None,
+        };
+        Ok(BotInboxView {
+            bot: bot.into(), kind: if root { "root" } else { "specialist" }.into(),
+            asks: vec![BotInboxRow {
+                bot: bot.into(), thread: "owned-thread".into(), project: None,
+                audience: if root { "person" } else { "parent" }.into(), actionable: root, ask,
+            }],
+        })
+    }
+}
+
+fn has(runtime: &Runtime<State>, key: &str) -> bool {
+    runtime.elements().iter().any(|element| !element.exiting && element.key.as_deref() == Some(key))
+}
+
+fn pump(runtime: &mut Runtime<State>, ready: impl Fn(&State) -> bool) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        runtime.update(|state, tx| { state.apply(); tx.instant(); });
+        runtime.frame(0.05);
+        if ready(&runtime.state) { return; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("inbox response did not arrive");
+}
+
+#[test]
+fn inboxes_show_owned_asks_without_enabling_parent_addressed_answers() {
+    let fake = Arc::new(Fake { answers: Mutex::new(Vec::new()) });
+    let mut state = State::new(Link::new(fake.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((id, Some(Ok(_)))) if id == "quality-lead"));
+    assert_eq!(runtime.state.page, Page::BotInbox("quality-lead".into()));
+    assert!(has(&runtime, "bot-inbox-ask-quality-lead-ask"));
+    assert!(!has(&runtime, "ask-quality-lead-ask-opt-0"));
+    assert!(fake.answers.lock().unwrap().is_empty());
+
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((id, Some(Ok(_)))) if id == "monkey"));
+    assert!(has(&runtime, "ask-monkey-ask-opt-0"));
+    runtime.click("ask-monkey-ask-opt-0");
+    runtime.frame(0.0);
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("monkey-ask"));
+    assert_eq!(fake.answers.lock().unwrap().as_slice(), ["monkey-ask"]);
+    assert!(!has(&runtime, "ask-monkey-ask"));
+}
+
+#[test]
+fn inbox_composer_drafts_stay_with_their_bot() {
+    let fake = Arc::new(Fake { answers: Mutex::new(Vec::new()) });
+    let mut state = State::new(Link::new(fake));
+    state.snapshot = demo::snapshot();
+    state.draft = rune::TextEdit::new("Home draft");
+    state.open_bot_inbox("quality-lead");
+    assert!(state.draft.text.is_empty());
+    state.draft = rune::TextEdit::new("Project draft");
+    state.open_bot_inbox("monkey");
+    assert_eq!(state.bot_inbox_tabs, ["quality-lead", "monkey"]);
+    assert!(state.draft.text.is_empty());
+    state.open_bot_inbox("quality-lead");
+    assert_eq!(state.draft.text, "Project draft");
+    state.go_home();
+    assert_eq!(state.draft.text, "Home draft");
+}
+
+#[test]
+fn late_refresh_does_not_replace_the_newer_inbox() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Racing {
+        fake: Fake,
+        calls: AtomicUsize,
+        release: Mutex<std::sync::mpsc::Sender<()>>,
+        wait: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Backend for Racing {
+        fn snapshot(&self) -> Result<Snapshot, String> { self.fake.snapshot() }
+        fn poll_live(&self, live: bool) -> Result<LiveReply, String> { self.fake.poll_live(live) }
+        fn send(&self, text: &str) -> Result<(), String> { self.fake.send(text) }
+        fn set_issue_status(&self, p: &str, i: &str, s: &str) -> Result<(), String> { self.fake.set_issue_status(p, i, s) }
+        fn answer_ask(&self, a: &str, t: Option<&str>, d: bool) -> Result<(), String> { self.fake.answer_ask(a, t, d) }
+        fn tool_output(&self, id: &str) -> Result<ToolOutput, String> { self.fake.tool_output(id) }
+        fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.wait.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            } else {
+                self.release.lock().unwrap().send(()).unwrap();
+            }
+            let mut inbox = self.fake.bot_inbox(bot)?;
+            inbox.asks[0].ask.question = format!("response {call}");
+            Ok(inbox)
+        }
+    }
+    let (release, wait) = std::sync::mpsc::channel();
+    let backend = Arc::new(Racing {
+        fake: Fake { answers: Mutex::new(Vec::new()) },
+        calls: AtomicUsize::new(0), release: Mutex::new(release), wait: Mutex::new(wait),
+    });
+    let mut state = State::new(Link::new(backend.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    runtime.update(|state, _| state.open_bot_inbox("monkey"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.asks[0].ask.question == "response 1"));
+    std::thread::sleep(Duration::from_millis(100));
+    runtime.update(|state, _| { state.apply(); });
+    assert!(matches!(&runtime.state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.asks[0].ask.question == "response 1"));
+}
