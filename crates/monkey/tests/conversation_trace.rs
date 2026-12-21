@@ -102,6 +102,28 @@ fn thinking_scene(state: &mut State) {
     }
 }
 
+fn root_thinking_scene(state: &mut State) {
+    thinking_scene(state);
+    let owner = state.snapshot.captains.iter()
+        .find(|captain| captain.threads.iter().any(|thread| thread.id == "thinking-thread"))
+        .unwrap();
+    state.snapshot.home.root_bot = owner.id.clone();
+}
+
+#[test]
+fn root_progress_is_only_shown_while_the_turn_is_confirmed_running() {
+    let mut runtime = scene((1440.0, 900.0), root_thinking_scene);
+    assert_eq!(element(&runtime, "entry-live-answer-working").text.as_deref(), Some("One sec, I’m on it…"));
+    assert!(!drawn(&runtime, "entry-live-answer-working-dots"));
+    runtime.update(|state, tx| {
+        state.daemon_offline = true;
+        tx.instant();
+    });
+    runtime.frame(0.0);
+    assert!(!drawn(&runtime, "entry-live-answer-working"));
+    assert!(drawn(&runtime, "entry-live-answer-unconfirmed"));
+}
+
 /// The working header reads its duration from the wire's real start, ticks with the wall
 /// clock, and disappears cleanly when the turn settles; reduced motion keeps a still ellipsis.
 #[test]
