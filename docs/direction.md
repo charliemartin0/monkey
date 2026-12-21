@@ -90,11 +90,14 @@ is dismissed).
 headless, isolated in a worktree of the project folder, ending in a typed result
 record (`summary`, `changed`, `findings`, `questions`, `report`). It is not a
 conversation thread: there is no transcript the person writes into, it cannot ask
-the person mid-work, and when it settles it never comes back to life. Questions
-only a person can decide go in `questions`; on settlement they go to the parent
-bot first (through the handing thread when one is given, else mirrored by the
-daemon into the parent thread), and only a question the parent cannot answer
-becomes an ask for the person.
+anyone mid-work or wait for a reply, and when it settles it never comes back to
+life. Any genuinely unresolved decision or question — for the parent bot or the
+person — goes in `questions`; the child continues independent work and yields its
+normal typed result without waiting. On settlement they go to the parent bot first
+(through the handing thread when one is given, else mirrored by the daemon into
+the parent thread), and only a question the parent cannot answer becomes an ask
+for the person. Answering a settled dispatch's question does not resume it;
+follow-up work takes a new dispatch.
 
 A dispatch's changes stay on their branch (`omp/task/<dispatch id>`), with
 `task.isolation.apply: false`. Nothing is applied to the project folder unless
@@ -137,7 +140,8 @@ gate, not a hidden prompt, not an automatic action.
 - A dispatch's questions reach its parent only after it settles — through the
   handing thread when one is given, else mirrored by the daemon into the parent
   thread — and only a question the parent cannot answer becomes an ask for the
-  person; the dispatch itself never blocks on the person.
+  person; the dispatch itself never blocks on the parent or the person — it
+  continues independent work and yields its normal typed result without waiting.
 - A bot proposal is an ask with a resolution; accepting it creates the bot,
   dismissing it closes the ask and dismisses the pattern.
 - A tool-approval dialog is **not** an ask. The adapter auto-approves it with the

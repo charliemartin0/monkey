@@ -198,10 +198,18 @@ fn a_dispatch_commits_its_worktree_and_settles_monkeys_typed_result() {
     let text = prompt["stdin"]["message"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(text.contains("write notes.txt and report"), "{text}");
-    assert!(text.contains("never ask"), "{text}");
-    assert!(text.contains("summary"), "{text}");
-    assert!(text.contains("Do not commit"), "{text}");
+    for expected in [
+        "write notes.txt and report",
+        "never ask a question mid-work and never wait for a reply",
+        "any genuinely unresolved decision or question — for your parent bot or the person",
+        "continue independent work",
+        "record it in the result's `questions`",
+        "yield the normal structured result without waiting",
+        "summary",
+        "Do not commit",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
 
     let invocation = fake
         .records()

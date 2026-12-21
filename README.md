@@ -44,10 +44,13 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   bots and shown in the window's right-hand Issues pane.
 - **Dispatches.** A dispatch is background work one bot hands to another: one `task`
   item run headless in an isolated git worktree of the project folder, with a typed
-  result. It is not a conversation thread and it can never ask the person anything
-  mid-work. Questions only a person can decide go in its typed result and become
-  asks in the owning bot's thread after it settles. Its changes stay on a branch
-  until the person chooses to apply them or open a draft pull request.
+  result. It is not a conversation thread and it can never ask anyone mid-work or
+  wait for a reply. Any genuinely unresolved decision or question — for the parent
+  bot or the person — goes in its typed result; the child continues independent
+  work and yields without waiting. On settlement the parent bot answers first, and
+  only a question the parent cannot answer escalates to the person as an ask. Its
+  changes stay on a branch until the person chooses to apply them or open a draft
+  pull request.
 - **Asks.** An ask is a question with a resolution — open, answered, or declined —
   answered in the window or with `monkeyd ask answer`. Bots ask instead of deciding
   for the person. A bot proposal is also an ask. Tool-approval prompts are not asks
@@ -682,7 +685,7 @@ dispatch stores exactly what it yields:
   "summary": "what it did and found",
   "changed": ["files it changed, relative to the project root"],
   "findings": ["what the person or the dispatching bot needs to know"],
-  "questions": ["what only a person can decide; empty when there is none"],
+  "questions": ["any genuinely unresolved decision or question for the parent bot or the person; empty when there is none"],
   "report": "the path of a report it wrote in its worktree, if any"
 }
 ```
@@ -694,12 +697,18 @@ worktree branch (only when something changed), the engine's artifact file for th
 agent's report, and the agent's per-spawn cost in dollars. A failed or cancelled
 dispatch stores why, and no result.
 
-**Where a dispatch's question goes.** `questions` is how a dispatch asks. When it
-settles, each question becomes an `Ask` in the owning bot's own thread — the thread
-in the project when it has one, else its first, else a new conversation — so it
-appears under "what needs you" and is answered like any other ask. The window shows
-the bot's journal, progress and typed result, not the child's whole session; an ask
-is conversational, work is not.
+**Where a dispatch's question goes.** `questions` is how a dispatch reports a
+genuinely unresolved decision or question — for its parent bot or the person —
+without stopping its work. It is a typed result field, not live Q&A: the child
+continues independent work and yields its normal result without waiting. When it
+settles, the question reaches the parent bot through the durable terminal report
+(the handing thread when one is given, else mirrored by the daemon into the
+parent's thread). The parent gets one automatic attempt to answer from its own
+context; only a question the parent cannot answer escalates to the person as an
+ask in the root conversation. The settled dispatch does not resume after the
+answer — follow-up work takes a new dispatch. The window shows the bot's journal,
+progress and typed result, not the child's whole session; an ask is conversational,
+work is not.
 
 **What happens to its worktree branch.** A dispatch's changes are committed to
 `omp/task/<dispatch id>` and left there: the dispatch overlay sets

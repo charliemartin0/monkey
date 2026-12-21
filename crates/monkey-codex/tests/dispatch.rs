@@ -212,6 +212,17 @@ fn a_dispatch_commits_its_worktree_and_settles_monkeys_typed_result() {
     let schema: Value = serde_json::from_str(invocation["schema"].as_str().unwrap()).unwrap();
     assert_eq!(schema["required"], json!(["summary"]));
     assert!(schema["properties"]["summary"].is_object());
+    let description = schema["properties"]["questions"]["description"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "Any genuinely unresolved decision or question",
+        "parent bot or the person",
+        "continue independent work",
+        "normal typed result without waiting",
+    ] {
+        assert!(description.contains(expected), "schema missing {expected}: {description}");
+    }
     assert_eq!(invocation["forbidden_env"], json!([]));
     let cwd = invocation["cwd"].as_str().unwrap();
     assert_ne!(
@@ -221,10 +232,18 @@ fn a_dispatch_commits_its_worktree_and_settles_monkeys_typed_result() {
     );
     assert!(cwd.contains("engine/codex/worktrees/d1"), "{cwd}");
     let text = invocation["stdin"].as_str().unwrap();
-    assert!(text.contains("write notes.txt and report"), "{text}");
-    assert!(text.contains("never ask"), "{text}");
-    assert!(text.contains("summary"), "{text}");
-    assert!(text.contains("Do not commit"), "{text}");
+    for expected in [
+        "write notes.txt and report",
+        "never ask a question mid-work and never wait for a reply",
+        "any genuinely unresolved decision or question — for your parent bot or the person",
+        "continue independent work",
+        "record it in the result's `questions`",
+        "yield the normal structured result without waiting",
+        "summary",
+        "Do not commit",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
 }
 
 #[test]
