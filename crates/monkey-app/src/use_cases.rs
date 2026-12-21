@@ -2100,6 +2100,20 @@ fn linked_thread(store: &dyn ProjectStore, thread: &str) -> Result<Id, UseCaseEr
     Ok(id)
 }
 
+/// The root bot's id when `thread` is a thread owned by the root bot. Root-only
+/// host tools call this with the thread bound from the session, never a
+/// model-supplied id.
+pub fn require_root_thread(store: &dyn ProjectStore, thread: &str) -> Result<Id, UseCaseError> {
+    let root = store
+        .bots()?
+        .into_iter()
+        .find(Bot::is_root)
+        .ok_or_else(|| StoreError::Failed("root bot missing".into()))?;
+    let thread_id = Id::parse(thread)?;
+    store.thread(root.id(), &thread_id)?;
+    Ok(root.id().clone())
+}
+
 /// Files an issue from the root bot's own thread. A project bot's turn cannot
 /// file through this path; it uses [`file_issue`] with its own id.
 pub fn file_issue_from_root(
@@ -2111,18 +2125,12 @@ pub fn file_issue_from_root(
     description: &str,
     status: &str,
 ) -> Result<Issue, UseCaseError> {
-    let root = store
-        .bots()?
-        .into_iter()
-        .find(Bot::is_root)
-        .ok_or_else(|| StoreError::Failed("root bot missing".into()))?;
-    let thread_id = Id::parse(thread)?;
-    store.thread(root.id(), &thread_id)?;
+    let root = require_root_thread(store, thread)?;
     file_issue(
         store,
         clock,
         project,
-        root.id().as_str(),
+        root.as_str(),
         title,
         description,
         IssueStatus::parse(status)?,

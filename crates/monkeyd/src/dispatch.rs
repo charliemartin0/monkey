@@ -201,6 +201,10 @@ impl Dispatches {
         &self.store
     }
 
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     pub fn running(&self) -> usize {
         self.starting.load(Ordering::SeqCst)
             + self.runs.lock().expect("dispatch lock poisoned").len()

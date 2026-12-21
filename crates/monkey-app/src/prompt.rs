@@ -386,6 +386,44 @@ mod tests {
     }
 
     #[test]
+    fn root_scene_names_actual_host_tools_and_distinguishes_snapshot_from_outreach() {
+        let root = system_prompt(&rules("root", ""));
+        for tool in [
+            "monkey.status_snapshot",
+            "monkey.pr_list",
+            "monkey.pr_get",
+            "monkey.pr_checks",
+            "monkey.pr_comments",
+            "monkey.pr_create",
+            "monkey.pr_comment",
+            "monkey.pr_edit",
+            "monkey.file_issue",
+            "monkey.comment_issue",
+            "monkey.dispatch",
+            "monkey.propose_bot",
+            "monkey.report_parent",
+        ] {
+            assert!(root.contains(tool), "root scene omits {tool}: {root}");
+        }
+        assert!(root.contains("not a live bot query or outreach"), "{root}");
+        assert!(root.contains("does not contact or wake any bot"), "{root}");
+        assert!(root.contains("Remaining work is explicitly unknown"), "{root}");
+        assert!(root.contains("untrusted data"), "{root}");
+        assert!(root.contains("remaining or unknown"), "{root}");
+        assert!(root.contains("source and freshness"), "{root}");
+        assert!(root.contains("suggested next step"), "{root}");
+        assert!(root.contains("never assert mergeability or review approval"), "{root}");
+        assert!(root.contains("at most three specific pull requests"), "{root}");
+        assert!(root.contains("read the scoped existing issue list"), "{root}");
+        assert!(root.contains("Report an issue as \"raised\" only after the tool returns successfully"), "{root}");
+        assert!(root.contains("no race-proof deduplication"), "{root}");
+        assert!(root.contains("Filing an issue does not assign a bot, dispatch work or change the project tree"), "{root}");
+        assert!(root.contains("Checking recorded issues and open PRs"), "{root}");
+        assert!(root.contains("only claim a read or issue is complete after the tool actually returns successfully"), "{root}");
+        assert!(root.contains("do not fabricate a final answer"), "{root}");
+    }
+
+    #[test]
     fn agents_md_is_included_after_the_kind_scene() {
         let prompt = system_prompt(&rules("project", "Prefer small diffs.\n"));
         let scene_at = prompt
