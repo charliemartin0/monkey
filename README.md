@@ -40,8 +40,10 @@ subprocess over its RPC. Other engines are planned behind the same engine port; 
   external task tracker. It has a title, a description, a status
   (`todo`, `in_progress`, `in_review`, `done`, `canceled`), a filing bot, an
   optional assignee bot, bot comments, and an optional linked GitHub pull request.
-  It is also the record that carries a piece of work's goal. Issues are worked by
-  bots and shown in the window's right-hand Issues pane.
+  It is also the record that carries a piece of work's goal. Bots are prompted to
+  file detailed briefs — context, expected behavior, acceptance criteria, affected
+  surfaces, evidence or reproduction — as guidance rather than a fixed form.
+  Issues are worked by bots and shown in the window's right-hand Issues pane.
 - **Dispatches.** A dispatch is background work one bot hands to another: one `task`
   item run headless in an isolated git worktree of the project folder, with a typed
   result. It is not a conversation thread and it can never ask the person anything

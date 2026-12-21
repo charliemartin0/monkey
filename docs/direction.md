@@ -222,7 +222,10 @@ bot, bot-authored comments (there is no person comment), an optional linked pull
 request URL and a reserved external-ticket field. **Because Plans are retired, an
 issue is also the record that carries a piece of work's goal.** When a dispatch is
 linked to an issue, the issue's persisted title and description travel to the agent
-as context — context, not permission to bypass rules.
+as context — context, not permission to bypass rules. Issue descriptions are
+prompted to be short briefs (context, expected behavior, acceptance criteria,
+affected surfaces when known, evidence or reproduction) — guidance rather than a
+fixed form, so an ask without some of those fields is still filed honestly.
 
 **What this means for contributors.**
 

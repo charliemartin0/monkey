@@ -847,14 +847,14 @@ impl OmpSession {
                 }
             }, {
                 "name": "monkey.file_issue",
-                "description": "File an issue for work the person asked for. Root turn only. Title, description, and state (todo, in_progress, in_review, done, canceled).",
+                "description": "File an issue for work the person asked for. Root turn only. Title, description, and state (todo, in_progress, in_review, done, canceled). Write description as a brief another bot can work from: context, expected behavior, acceptance criteria, affected surfaces when known, and evidence or reproduction steps — guidance, not a fixed form.",
                 "loadMode": "essential",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "project": { "type": "string", "description": "Project id" },
                         "title": { "type": "string" },
-                        "description": { "type": "string" },
+                        "description": { "type": "string", "description": "The issue brief: context and why it matters, expected behavior, acceptance criteria, affected surfaces when known, and evidence or reproduction steps. Guidance, not a fixed template; leave out what the person did not give." },
                         "state": { "type": "string", "description": "todo, in_progress, in_review, done, or canceled" }
                     },
                     "required": ["project", "title", "description", "state"],
