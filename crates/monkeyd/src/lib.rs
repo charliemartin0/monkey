@@ -32,7 +32,9 @@ pub mod update;
 
 pub use client::{Client, ClientError};
 pub use clock::SystemClock;
-pub use config::{ConfigError, DigestConfig, EngineConfig, ImageConfig, ModelConfig};
+pub use config::{
+    ConfigError, DigestConfig, EngineConfig, ImageConfig, ModelConfig, RootAnswerConfig,
+};
 pub use digest::DigestChat;
 pub use dispatch::Dispatches;
 pub use engine::Started;

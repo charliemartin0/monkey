@@ -18,6 +18,7 @@ for line in sys.stdin:
             "monkey.report_parent", "monkey.status_snapshot", "monkey.pr_list",
             "monkey.pr_get", "monkey.pr_checks", "monkey.pr_comments",
             "monkey.pr_create", "monkey.pr_comment", "monkey.pr_edit",
+            "monkey.submit_root_answer",
         }
         ok = {tool["name"] for tool in tools} == expected and all(tool["loadMode"] == "essential" for tool in tools)
         send({"type": "response", "id": command["id"], "command": kind, "success": ok, "data": {}})

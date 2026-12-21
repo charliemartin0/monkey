@@ -143,7 +143,7 @@ fn one_line(text: &str) -> String {
 
 /// The host tool definitions registered on every conversational omp session.
 pub fn host_tools() -> Value {
-    json!([{
+    let mut tools = json!([{
                 "name": "monkey.report_parent",
                 "description": "Report stuck or finished work to the bot that dispatched it. Use the dispatch ID and a concise report; this does not pause the work.",
                 "loadMode": "essential",
@@ -326,7 +326,77 @@ pub fn host_tools() -> Value {
                     },
                     "additionalProperties": false
                 }
-            }])
+            }]);
+    tools
+        .as_array_mut()
+        .expect("host tools are an array")
+        .push(json!({
+                "name": "monkey.submit_root_answer",
+                "description": "Submit at most one optional bounded, source-linked structured answer for this root person turn when the turn guidance enables it. Root person turns on host-tool-capable sessions only. The host owns ids, status, time, coverage, source labels and targets, and accepts only refs actually presented in this turn's snapshot. Read-only navigation suggestions only; never claims PR state and never mutates anything. Call at most once, then finish normally; omit for ordinary conversation.",
+                "loadMode": "essential",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "Short plain-text fallback summary" },
+                        "sections": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["summary", "status", "evidence", "next_steps"] },
+                                    "title": { "type": "string" },
+                                    "items": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 4,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "text": { "type": "string" },
+                                                "refs": {
+                                                    "type": "array",
+                                                    "minItems": 1,
+                                                    "maxItems": 4,
+                                                    "items": { "type": "string" }
+                                                }
+                                            },
+                                            "required": ["text", "refs"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["kind", "title", "items"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "actions": {
+                            "type": "array",
+                            "maxItems": 3,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["open_issue", "open_thread", "read_result", "check_pull"] },
+                                    "label": { "type": "string" },
+                                    "refs": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 4,
+                                        "items": { "type": "string" }
+                                    },
+                                    "target": { "type": "object" }
+                                },
+                                "required": ["kind", "refs"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["summary", "sections"],
+                    "additionalProperties": false
+                }
+            }));
+    tools
 }
 
 /// The registered host tool names, for prompt/registration alignment tests.
@@ -347,7 +417,14 @@ pub struct OmpEngine {
     host_dispatch: Mutex<Option<Arc<HostDispatch>>>,
 }
 
-pub type HostDispatch = dyn Fn(&str, &str, &Value) -> Result<String, String> + Send + Sync;
+pub type HostDispatch =
+    dyn Fn(&str, Option<&str>, &str, &Value) -> Result<String, String> + Send + Sync;
+
+#[derive(Clone)]
+struct HostBridge {
+    dispatch: Option<(String, Arc<HostDispatch>)>,
+    context: Arc<Mutex<Option<String>>>,
+}
 
 impl OmpEngine {
     /// Reads the key, checks the agent directory, writes the law overlay, and
@@ -791,6 +868,9 @@ pub struct OmpSession {
     /// Request ids, so two commands in one millisecond do not collide.
     requests: AtomicU64,
     host_dispatch: Option<(String, Arc<HostDispatch>)>,
+    /// Opaque per-turn host context the app binds before prompting; handed to
+    /// the host callback so a stale call cannot be mistaken for a current turn.
+    host_context: Arc<Mutex<Option<String>>>,
 }
 
 struct Running {
@@ -839,6 +919,7 @@ impl OmpSession {
             closed: Arc::new(AtomicBool::new(false)),
             requests: AtomicU64::new(0),
             host_dispatch,
+            host_context: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -971,7 +1052,10 @@ impl OmpSession {
         let closed = Arc::clone(&self.closed);
         let writer = Arc::clone(&stdin);
         let reader_closed = Arc::clone(&closed);
-        let host_dispatch = self.host_dispatch.clone();
+        let host = HostBridge {
+            dispatch: self.host_dispatch.clone(),
+            context: Arc::clone(&self.host_context),
+        };
         thread::Builder::new()
             .name("omp-reader".to_string())
             .spawn(move || {
@@ -982,7 +1066,7 @@ impl OmpSession {
                     ready_tx,
                     writer,
                     reader_closed,
-                    host_dispatch,
+                    host,
                 )
             })
             .map_err(|error| EngineError::Spawn(format!("cannot start the reader: {error}")))?;
@@ -1210,6 +1294,25 @@ impl Session for OmpSession {
         })
     }
 
+    fn begin_host_turn(&self, generation: &str) -> Result<(), EngineError> {
+        *self
+            .host_context
+            .lock()
+            .expect("host context lock poisoned") = Some(generation.to_string());
+        Ok(())
+    }
+
+    fn end_host_turn(&self, generation: &str) -> Result<(), EngineError> {
+        let mut context = self
+            .host_context
+            .lock()
+            .expect("host context lock poisoned");
+        if context.as_deref() == Some(generation) {
+            *context = None;
+        }
+        Ok(())
+    }
+
     fn park(&self) {
         self.touch();
         let mut running = self.running.lock().expect("session lock poisoned");
@@ -1309,7 +1412,7 @@ fn read(
     ready: mpsc::Sender<Result<(), EngineError>>,
     stdin: Arc<Mutex<ChildStdin>>,
     closed: Arc<AtomicBool>,
-    host_dispatch: Option<(String, Arc<HostDispatch>)>,
+    host: HostBridge,
 ) {
     let mut decoder = codec::Decoder::new();
     let mut projection = Projection::new();
@@ -1365,8 +1468,14 @@ fn read(
             }
             Frame::Ui(ui) => handle_dialog(&ui, &wire, &outbox, &stdin, &mut minted),
             Frame::Event(value) => {
-                if value.get("type").and_then(Value::as_str) == Some("host_tool_call") {
-                    handle_host_call(value, host_dispatch.clone(), Arc::clone(&stdin));
+                let kind = value.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("session_settled" | "prompt_result"))
+                    && let Ok(mut context) = host.context.lock()
+                {
+                    *context = None;
+                }
+                if kind == Some("host_tool_call") {
+                    handle_host_call(value, host.clone(), Arc::clone(&stdin));
                     continue;
                 }
                 for event in projection.event(&value) {
@@ -1384,11 +1493,12 @@ fn read(
     }
 }
 
-fn handle_host_call(
-    value: Value,
-    host: Option<(String, Arc<HostDispatch>)>,
-    stdin: Arc<Mutex<ChildStdin>>,
-) {
+fn handle_host_call(value: Value, host: HostBridge, stdin: Arc<Mutex<ChildStdin>>) {
+    let generation = host
+        .context
+        .lock()
+        .ok()
+        .and_then(|context| context.clone());
     std::thread::spawn(move || {
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
@@ -1398,12 +1508,15 @@ fn handle_host_call(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "tool name missing".to_string())?;
-            let (thread, handler) = host.ok_or_else(|| "host tool unavailable".to_string())?;
+            let (thread, handler) = host
+                .dispatch
+                .clone()
+                .ok_or_else(|| "host tool unavailable".to_string())?;
             let args = value
                 .get("arguments")
                 .filter(|v| v.is_object())
                 .ok_or_else(|| "arguments must be an object".to_string())?;
-            handler(&thread, name, args)
+            handler(&thread, generation.as_deref(), name, args)
         })();
         let (text, is_error) = match result {
             Ok(text) => (text, false),

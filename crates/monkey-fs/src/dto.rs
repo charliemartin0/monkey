@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use monkey_app::{Cost, StoreError};
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, AskResolution, Avatar, AvatarSource, Entry, Gate, Id, Issue,
-    IssuePriority, IssueStatus, Part, Point, Project, Role, Series, SessionId, Timestamp,
-    ToolStatus,
+    IssuePriority, IssueStatus, Part, Point, Project, Role, RootAnswer, RootAnswerAction,
+    RootAnswerActionKind, RootAnswerItem, RootAnswerSection, RootAnswerSectionKind,
+    RootAnswerSource, RootAnswerSourceKind, RootAnswerStatus, RootAnswerTarget, Series, SessionId,
+    Timestamp, ToolStatus, ROOT_ANSWER_VERSION,
 };
 
 /// A project on disk, version 2: the bots that may act in it, default first.
@@ -853,6 +855,11 @@ pub struct EntryDto {
     /// non-terminal rows and on rows written before durations were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Optional versioned typed root answer on a settled root person turn's
+    /// final assistant entry. Stored as a top-level field so old readers ignore
+    /// it and old tagged `PartDto` decoders never see an unknown variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_answer: Option<serde_json::Value>,
 }
 
 /// One part of an entry on disk. The tag is the part's kind.
@@ -895,6 +902,289 @@ pub enum PartDto {
         size: u64,
         path: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootAnswerDto {
+    pub version: u32,
+    pub person_entry_id: String,
+    pub status: String,
+    pub observed_at: String,
+    #[serde(default)]
+    pub coverage: Vec<String>,
+    pub sections: Vec<RootAnswerSectionDto>,
+    #[serde(default)]
+    pub sources: Vec<RootAnswerSourceDto>,
+    #[serde(default)]
+    pub actions: Vec<RootAnswerActionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootAnswerSectionDto {
+    pub kind: String,
+    pub title: String,
+    pub items: Vec<RootAnswerItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootAnswerItemDto {
+    pub text: String,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootAnswerSourceDto {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub kind: String,
+    pub label: String,
+    pub observed_at: String,
+    pub target: RootAnswerTargetDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootAnswerActionDto {
+    pub kind: String,
+    pub label: String,
+    pub target: RootAnswerTargetDto,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RootAnswerTargetDto {
+    Bot { bot: String },
+    Project { project: String },
+    Ask { bot: String, thread: String, ask: String },
+    Thread { bot: String, thread: String },
+    Issue { project: String, issue: String },
+    Dispatch { bot: String, dispatch: String },
+    Pull { repo: String, number: u64, url: String },
+    Proposal { proposal: String },
+}
+
+impl RootAnswerDto {
+    pub fn from_domain(answer: &RootAnswer) -> RootAnswerDto {
+        RootAnswerDto {
+            version: answer.version(),
+            person_entry_id: answer.person_entry_id().to_string(),
+            status: answer.status().as_str().to_string(),
+            observed_at: stamp_to_string(answer.observed_at()),
+            coverage: answer.coverage().to_vec(),
+            sections: answer
+                .sections()
+                .iter()
+                .map(|section| RootAnswerSectionDto {
+                    kind: section.kind().as_str().to_string(),
+                    title: section.title().to_string(),
+                    items: section
+                        .items()
+                        .iter()
+                        .map(|item| RootAnswerItemDto {
+                            text: item.text().to_string(),
+                            refs: item.refs().to_vec(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            sources: answer
+                .sources()
+                .iter()
+                .map(|source| RootAnswerSourceDto {
+                    reference: source.reference().to_string(),
+                    kind: source.kind().as_str().to_string(),
+                    label: source.label().to_string(),
+                    observed_at: stamp_to_string(source.observed_at()),
+                    target: target_from_domain(source.target()),
+                })
+                .collect(),
+            actions: answer
+                .actions()
+                .iter()
+                .map(|action| RootAnswerActionDto {
+                    kind: action.kind().as_str().to_string(),
+                    label: action.label().to_string(),
+                    target: target_from_domain(action.target()),
+                    refs: action.refs().to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<RootAnswer, StoreError> {
+        let invalid = |why: String| StoreError::Invalid {
+            what: "root answer",
+            why,
+        };
+        if self.version != ROOT_ANSWER_VERSION {
+            return Err(invalid(format!(
+                "a root answer is version {ROOT_ANSWER_VERSION}, not {}",
+                self.version
+            )));
+        }
+        let person_entry_id = Id::parse(self.person_entry_id.clone()).map_err(|e| invalid(e.to_string()))?;
+        let status = RootAnswerStatus::parse(&self.status)
+            .ok_or_else(|| invalid(format!("unknown root answer status {:?}", self.status)))?;
+        let observed_at = stamp_from_string(&self.observed_at)
+            .ok_or_else(|| invalid(format!("unknown root answer time {:?}", self.observed_at)))?;
+        let sections = self
+            .sections
+            .iter()
+            .map(|section| {
+                let kind = RootAnswerSectionKind::parse(&section.kind).ok_or_else(|| {
+                    invalid(format!("unknown root answer section kind {:?}", section.kind))
+                })?;
+                let items = section
+                    .items
+                    .iter()
+                    .map(|item| {
+                        RootAnswerItem::new(item.text.clone(), item.refs.clone())
+                            .map_err(|e| invalid(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                RootAnswerSection::new(kind, section.title.clone(), items)
+                    .map_err(|e| invalid(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources = self
+            .sources
+            .iter()
+            .map(|source| {
+                let kind = RootAnswerSourceKind::parse(&source.kind).ok_or_else(|| {
+                    invalid(format!("unknown root answer source kind {:?}", source.kind))
+                })?;
+                let observed_at = stamp_from_string(&source.observed_at).ok_or_else(|| {
+                    invalid(format!("unknown root answer source time {:?}", source.observed_at))
+                })?;
+                let target = source.target.to_domain()?;
+                RootAnswerSource::new(
+                    source.reference.clone(),
+                    kind,
+                    source.label.clone(),
+                    observed_at,
+                    target,
+                )
+                .map_err(|e| invalid(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let actions = self
+            .actions
+            .iter()
+            .map(|action| {
+                let kind = RootAnswerActionKind::parse(&action.kind).ok_or_else(|| {
+                    invalid(format!("unknown root answer action kind {:?}", action.kind))
+                })?;
+                let target = action.target.to_domain()?;
+                RootAnswerAction::new(kind, action.label.clone(), target, action.refs.clone())
+                    .map_err(|e| invalid(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        RootAnswer::restore(
+            self.version,
+            person_entry_id,
+            status,
+            observed_at,
+            self.coverage.clone(),
+            sections,
+            sources,
+            actions,
+        )
+        .map_err(|e| invalid(e.to_string()))
+    }
+}
+
+impl RootAnswerTargetDto {
+    pub fn to_domain(&self) -> Result<RootAnswerTarget, StoreError> {
+        let invalid = |why: String| StoreError::Invalid {
+            what: "root answer target",
+            why,
+        };
+        let id = |raw: &str| Id::parse(raw.to_string()).map_err(|e| invalid(e.to_string()));
+        Ok(match self {
+            RootAnswerTargetDto::Bot { bot } => RootAnswerTarget::Bot { bot: id(bot)? },
+            RootAnswerTargetDto::Project { project } => RootAnswerTarget::Project {
+                project: id(project)?,
+            },
+            RootAnswerTargetDto::Ask { bot, thread, ask } => RootAnswerTarget::Ask {
+                bot: id(bot)?,
+                thread: id(thread)?,
+                ask: id(ask)?,
+            },
+            RootAnswerTargetDto::Thread { bot, thread } => RootAnswerTarget::Thread {
+                bot: id(bot)?,
+                thread: id(thread)?,
+            },
+            RootAnswerTargetDto::Issue { project, issue } => RootAnswerTarget::Issue {
+                project: id(project)?,
+                issue: id(issue)?,
+            },
+            RootAnswerTargetDto::Dispatch { bot, dispatch } => RootAnswerTarget::Dispatch {
+                bot: id(bot)?,
+                dispatch: id(dispatch)?,
+            },
+            RootAnswerTargetDto::Pull { repo, number, url } => RootAnswerTarget::Pull {
+                repo: repo.clone(),
+                number: *number,
+                url: url.clone(),
+            },
+            RootAnswerTargetDto::Proposal { proposal } => RootAnswerTarget::Proposal {
+                proposal: id(proposal)?,
+            },
+        })
+    }
+}
+
+fn target_from_domain(target: &RootAnswerTarget) -> RootAnswerTargetDto {
+    match target {
+        RootAnswerTarget::Bot { bot } => RootAnswerTargetDto::Bot {
+            bot: bot.to_string(),
+        },
+        RootAnswerTarget::Project { project } => RootAnswerTargetDto::Project {
+            project: project.to_string(),
+        },
+        RootAnswerTarget::Ask { bot, thread, ask } => RootAnswerTargetDto::Ask {
+            bot: bot.to_string(),
+            thread: thread.to_string(),
+            ask: ask.to_string(),
+        },
+        RootAnswerTarget::Thread { bot, thread } => RootAnswerTargetDto::Thread {
+            bot: bot.to_string(),
+            thread: thread.to_string(),
+        },
+        RootAnswerTarget::Issue { project, issue } => RootAnswerTargetDto::Issue {
+            project: project.to_string(),
+            issue: issue.to_string(),
+        },
+        RootAnswerTarget::Dispatch { bot, dispatch } => RootAnswerTargetDto::Dispatch {
+            bot: bot.to_string(),
+            dispatch: dispatch.to_string(),
+        },
+        RootAnswerTarget::Pull { repo, number, url } => RootAnswerTargetDto::Pull {
+            repo: repo.clone(),
+            number: *number,
+            url: url.clone(),
+        },
+        RootAnswerTarget::Proposal { proposal } => RootAnswerTargetDto::Proposal {
+            proposal: proposal.to_string(),
+        },
+    }
+}
+
+/// The wire/disk shape of one root answer as a JSON value.
+pub fn root_answer_to_value(answer: &RootAnswer) -> serde_json::Value {
+    serde_json::to_value(RootAnswerDto::from_domain(answer))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// Reads a stored root answer, ignoring unknown or malformed versions so the
+/// entry's plain-text fallback stays readable.
+pub fn root_answer_from_value(value: &serde_json::Value) -> Option<RootAnswer> {
+    let version = value.get("version")?.as_u64()?;
+    if version != u64::from(ROOT_ANSWER_VERSION) {
+        return None;
+    }
+    let dto: RootAnswerDto = serde_json::from_value(value.clone()).ok()?;
+    dto.to_domain().ok()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1179,6 +1469,10 @@ impl EntryDto {
             route: entry.route().map(RouteRecordDto::from_domain),
             reply_to: entry.reply_to().map(|reply_to| reply_to.to_string()),
             duration_ms: entry.duration_ms(),
+            root_answer: entry
+                .root_answer()
+                .map(root_answer_to_value)
+                .filter(|value| !value.is_null()),
         }
     }
 
@@ -1213,6 +1507,10 @@ impl EntryDto {
             Some(reply_to) => Some(Id::parse(reply_to.clone()).map_err(invalid_entry)?),
             None => None,
         };
+        let root_answer = self
+            .root_answer
+            .as_ref()
+            .and_then(root_answer_from_value);
         Entry::from_parts(id, at, role, parts)
             .map(|entry| {
                 entry
@@ -1222,6 +1520,7 @@ impl EntryDto {
                     .with_route(route)
                     .with_reply_to(reply_to)
                     .with_duration_ms(self.duration_ms)
+                    .with_root_answer(root_answer)
             })
             .map_err(invalid_entry)
     }
