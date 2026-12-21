@@ -17,8 +17,8 @@ use monkey_app::{
     ProjectStore, PullChecks, PullComments, PullOverview, UseCaseError, avatar, prs, use_cases,
 };
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, Bot, BotKind, Entry, Id, Issue, IssuePriority, IssueStatus,
-    Plan, Project, Thread,
+    Annotation, AnnotationKind, Ask, Bot, BotKind, DispatchAcknowledgement, Entry, Id, Issue,
+    IssuePriority, IssueStatus, Plan, Project, Thread,
 };
 use monkey_fs::FsStore;
 use monkey_fs::dto::stamp_to_string;
@@ -400,7 +400,41 @@ impl Api {
             ("GET", ["bots", bot, "inbox"]) => {
                 let inbox = use_cases::bot_inbox(self.store(), bot)?;
                 let proposals = self.store().proposals(inbox.bot.id())?;
-                Ok(Response::ok(&bot_inbox_json(&inbox, &proposals)))
+                Ok(Response::ok(&bot_inbox_json(
+                    &inbox,
+                    &proposals,
+                    self.store.root(),
+                )))
+            }
+            ("POST", ["bots", bot, "inbox", "completions", dispatch, "ack"]) => {
+                let revision = ack_revision(&request.body)?;
+                match use_cases::acknowledge_completion(
+                    self.store(),
+                    &*self.clock,
+                    bot,
+                    dispatch,
+                    revision,
+                )? {
+                    use_cases::AcknowledgedCompletion::Acknowledged(ack)
+                    | use_cases::AcknowledgedCompletion::AlreadyAcknowledged(ack) => {
+                        Ok(Response::ok(&ack_json(&ack)))
+                    }
+                    use_cases::AcknowledgedCompletion::Stale { current_revision } => {
+                        Ok(Response::error(
+                            409,
+                            format!(
+                                "completion revision is now {current_revision}; observed revision {revision} is stale"
+                            ),
+                        ))
+                    }
+                    use_cases::AcknowledgedCompletion::NotSettled { state } => Ok(Response::error(
+                        409,
+                        format!(
+                            "dispatch {dispatch} is {}; only settled completions can be acknowledged",
+                            state.as_str()
+                        ),
+                    )),
+                }
             }
             ("GET", ["bots", bot, "avatar"]) => {
                 let current = avatar::avatar_bytes(self.store(), bot)?;
@@ -1769,7 +1803,22 @@ fn inbox_ask_json(item: &use_cases::InboxAsk, proposals: &[monkey_domain::Propos
     })
 }
 
-fn bot_inbox_json(inbox: &use_cases::BotInbox, proposals: &[monkey_domain::Proposal]) -> Value {
+fn inbox_completion_json(
+    item: &use_cases::InboxCompletion,
+    state_root: &std::path::Path,
+) -> Value {
+    json!({
+        "bot": item.bot.as_str(),
+        "revision": item.revision,
+        "dispatch": crate::briefing::dispatch_json(state_root, &item.dispatch),
+    })
+}
+
+fn bot_inbox_json(
+    inbox: &use_cases::BotInbox,
+    proposals: &[monkey_domain::Proposal],
+    state_root: &std::path::Path,
+) -> Value {
     json!({
         "bot": inbox.bot.id().as_str(),
         "kind": inbox.bot.kind().as_str(),
@@ -1778,6 +1827,33 @@ fn bot_inbox_json(inbox: &use_cases::BotInbox, proposals: &[monkey_domain::Propo
             .iter()
             .map(|item| inbox_ask_json(item, proposals))
             .collect::<Vec<_>>(),
+        "completions": inbox
+            .completions
+            .iter()
+            .map(|item| inbox_completion_json(item, state_root))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn ack_revision(body: &str) -> Result<u64, UseCaseError> {
+    let value = json_body(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("body must be a JSON object"))?;
+    let revision = object
+        .get("revision")
+        .ok_or_else(|| invalid("\"revision\" is required"))?;
+    revision
+        .as_u64()
+        .ok_or_else(|| invalid("\"revision\" must be a non-negative integer"))
+}
+
+fn ack_json(ack: &DispatchAcknowledgement) -> Value {
+    json!({
+        "bot": ack.bot().as_str(),
+        "dispatch": ack.dispatch().as_str(),
+        "revision": ack.revision(),
+        "acknowledged_at": stamp_to_string(ack.acknowledged_at()),
     })
 }
 

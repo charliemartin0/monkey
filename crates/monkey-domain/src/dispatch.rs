@@ -405,6 +405,50 @@ impl DispatchPull {
     }
 }
 
+/// A remembered person acknowledgement of one exact completion revision.
+///
+/// It sits beside the dispatch as audit evidence: recording it changes no
+/// dispatch state, issue, pull request, ask or branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchAcknowledgement {
+    bot: Id,
+    dispatch: Id,
+    revision: u64,
+    acknowledged_at: Timestamp,
+}
+
+impl DispatchAcknowledgement {
+    pub fn new(
+        bot: Id,
+        dispatch: Id,
+        revision: u64,
+        acknowledged_at: Timestamp,
+    ) -> DispatchAcknowledgement {
+        DispatchAcknowledgement {
+            bot,
+            dispatch,
+            revision,
+            acknowledged_at,
+        }
+    }
+
+    pub fn bot(&self) -> &Id {
+        &self.bot
+    }
+
+    pub fn dispatch(&self) -> &Id {
+        &self.dispatch
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn acknowledged_at(&self) -> Timestamp {
+        self.acknowledged_at
+    }
+}
+
 /// One piece of background work: who took it, from which conversation, and what
 /// came back.
 ///
@@ -433,6 +477,10 @@ pub struct Dispatch {
     pull: Option<DispatchPull>,
     route: Option<RouteRecord>,
     duration_ms: Option<u64>,
+    /// Monotonic revision of this record's persisted content. The store bumps
+    /// it whenever a save changes any content field, so an acknowledgement can
+    /// name the exact completion the person saw without relying on a hash.
+    revision: u64,
 }
 
 impl Dispatch {
@@ -471,6 +519,7 @@ impl Dispatch {
             pull: None,
             route: None,
             duration_ms: None,
+            revision: 0,
         })
     }
 
@@ -704,6 +753,42 @@ impl Dispatch {
     pub fn with_duration_ms(mut self, duration_ms: Option<u64>) -> Dispatch {
         self.duration_ms = duration_ms;
         self
+    }
+
+    /// The persisted content revision, starting at 0 on records written before
+    /// revisions were recorded and never reused after a content change.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Rebuilds the content revision a file stored.
+    pub fn with_revision(mut self, revision: u64) -> Dispatch {
+        self.revision = revision;
+        self
+    }
+
+    /// Whether two records hold the same product content. The content
+    /// revision is storage metadata, so a change to any other field makes
+    /// this false even when a stale copy carries the old revision.
+    pub fn same_content(&self, other: &Dispatch) -> bool {
+        self.id == other.id
+            && self.bot == other.bot
+            && self.thread == other.thread
+            && self.project == other.project
+            && self.assignment == other.assignment
+            && self.state == other.state
+            && self.at == other.at
+            && self.engine == other.engine
+            && self.branch == other.branch
+            && self.artifact == other.artifact
+            && self.cost == other.cost
+            && self.result == other.result
+            && self.reason == other.reason
+            && self.issue == other.issue
+            && self.applied == other.applied
+            && self.pull == other.pull
+            && self.route == other.route
+            && self.duration_ms == other.duration_ms
     }
 
     /// Records the route decision before the engine is spawned.

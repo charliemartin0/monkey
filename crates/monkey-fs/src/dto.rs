@@ -219,6 +219,52 @@ pub struct DispatchDto {
     /// while it is still live and on records written before durations existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Monotonic content revision, bumped by the store whenever a save changes
+    /// any content field. Absent on records written before revisions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+/// A remembered person acknowledgement of one exact completion revision.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DispatchAcknowledgementDto {
+    pub bot: String,
+    pub dispatch: String,
+    pub revision: u64,
+    pub acknowledged_at: String,
+}
+
+impl DispatchAcknowledgementDto {
+    pub fn from_domain(
+        acknowledgement: &monkey_domain::DispatchAcknowledgement,
+    ) -> DispatchAcknowledgementDto {
+        DispatchAcknowledgementDto {
+            bot: acknowledgement.bot().to_string(),
+            dispatch: acknowledgement.dispatch().to_string(),
+            revision: acknowledgement.revision(),
+            acknowledged_at: stamp_to_string(acknowledgement.acknowledged_at()),
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<monkey_domain::DispatchAcknowledgement, StoreError> {
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "dispatch-ack",
+            why: error.to_string(),
+        };
+        let bot = Id::parse(self.bot.clone()).map_err(invalid)?;
+        let dispatch = Id::parse(self.dispatch.clone()).map_err(invalid)?;
+        let acknowledged_at =
+            stamp_from_string(&self.acknowledged_at).ok_or_else(|| StoreError::Invalid {
+                what: "dispatch-ack",
+                why: format!("unknown time {:?}", self.acknowledged_at),
+            })?;
+        Ok(monkey_domain::DispatchAcknowledgement::new(
+            bot,
+            dispatch,
+            self.revision,
+            acknowledged_at,
+        ))
+    }
 }
 
 /// A dispatch's route decision on disk: the chosen model (or none, left to the
