@@ -234,6 +234,9 @@ impl Api {
             // --- activity: one cheap poll for the server TUI ----------------
             ("GET", ["activity"]) => crate::activity::snapshot(self),
 
+            // --- briefing: grounded root projection for the person ----------
+            ("GET", ["briefing"]) => crate::briefing::snapshot(self),
+
             // --- dispatches: background work, not a conversation -----------
             ("GET", ["dispatches"]) => {
                 let dispatches = use_cases::dispatches(self.store())?;
@@ -393,6 +396,11 @@ impl Api {
             ("GET", ["bots", bot]) => {
                 let bot = use_cases::bot(self.store(), bot)?;
                 Ok(Response::ok(&self.bot_json(&bot)?))
+            }
+            ("GET", ["bots", bot, "inbox"]) => {
+                let inbox = use_cases::bot_inbox(self.store(), bot)?;
+                let proposals = self.store().proposals(inbox.bot.id())?;
+                Ok(Response::ok(&bot_inbox_json(&inbox, &proposals)))
             }
             ("GET", ["bots", bot, "avatar"]) => {
                 let current = avatar::avatar_bytes(self.store(), bot)?;
@@ -1750,6 +1758,29 @@ fn ask_json(ask: &Ask) -> Value {
     })
 }
 
+fn inbox_ask_json(item: &use_cases::InboxAsk, proposals: &[monkey_domain::Proposal]) -> Value {
+    json!({
+        "bot": item.bot.as_str(),
+        "thread": item.thread.as_str(),
+        "project": item.project.as_ref().map(|project| project.as_str()),
+        "ask": ask_with_proposal(&item.ask, proposals),
+        "audience": item.audience.as_str(),
+        "actionable": item.actionable,
+    })
+}
+
+fn bot_inbox_json(inbox: &use_cases::BotInbox, proposals: &[monkey_domain::Proposal]) -> Value {
+    json!({
+        "bot": inbox.bot.id().as_str(),
+        "kind": inbox.bot.kind().as_str(),
+        "asks": inbox
+            .asks
+            .iter()
+            .map(|item| inbox_ask_json(item, proposals))
+            .collect::<Vec<_>>(),
+    })
+}
+
 fn ask_with_proposal(ask: &Ask, proposals: &[monkey_domain::Proposal]) -> Value {
     let mut value = ask_json(ask);
     if let Some(proposal) = proposals.iter().find(|proposal| proposal.ask() == ask.id()) {
@@ -1781,7 +1812,7 @@ fn project_ask_json(open: &use_cases::OpenAsk) -> Value {
     ask
 }
 
-fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
+pub(crate) fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
     json!({
         "id": proposal.id().as_str(),
         "pattern": proposal.pattern(),
@@ -1820,7 +1851,7 @@ fn proposal_json(proposal: &monkey_domain::Proposal) -> Value {
 
 /// One piece of dispatch evidence on the wire: kind, label and size, with
 /// inline `content` or the state-relative `path` of the captured artifact.
-fn evidence_json(
+pub(crate) fn evidence_json(
     state_root: &std::path::Path,
     dispatch_id: &str,
     item: &monkey_domain::DispatchEvidence,

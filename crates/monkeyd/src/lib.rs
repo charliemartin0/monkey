@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod api;
 pub mod bots;
+pub mod briefing;
 pub mod client;
 pub mod clock;
 pub mod config;
