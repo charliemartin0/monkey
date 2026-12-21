@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_domain::{
-    Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchEngine, DispatchState,
+    Annotation, AnnotationKind, Ask, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement,
+    DispatchEngine, DispatchState,
     DomainError, Entry, Evidence, EvidenceSource, Gate, Id, Issue, IssueComment, IssuePriority,
     IssueStatus, Part,
     Plan, Project, Proposal, ProposalState, Role, RouteBackend, RouteRecord, Routine, SessionId,
@@ -19,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::live::{self, Activity, Live, LiveView};
 use crate::ports::{
-    AttachmentRequest, BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
+    AcknowledgeOutcome, AttachmentRequest, BotRules, Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun,
     Dispatcher, Engine, EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore,
     RosterEntry, SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
 };
@@ -1273,15 +1274,29 @@ pub struct InboxAsk {
     pub actionable: bool,
 }
 
-/// A bot's inbox: every open ask on the bot's own threads, across projects.
+/// One settled dispatch in a bot's inbox: its typed result, evidence and
+/// recorded draft details, paired with the exact content revision observed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxCompletion {
+    pub bot: Id,
+    pub dispatch: Dispatch,
+    pub revision: u64,
+}
+
+/// A bot's inbox: every open ask on the bot's own threads, across projects,
+/// plus every settled dispatch the person has not yet acknowledged at its
+/// current content revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BotInbox {
     pub bot: Bot,
     pub asks: Vec<InboxAsk>,
+    pub completions: Vec<InboxCompletion>,
 }
 
-/// Reads one bot's inbox from persisted asks. Only open asks are included,
-/// oldest first with stable tie-breaks; nothing is written.
+/// Reads one bot's inbox from persisted asks and settled dispatches. Only open
+/// asks and unacknowledged revisions of settled dispatches owned by this bot
+/// are included; asks are oldest first and completions newest first with stable
+/// tie-breaks. Nothing is written.
 pub fn bot_inbox(store: &dyn ProjectStore, bot_id: &str) -> Result<BotInbox, UseCaseError> {
     let bot = bot(store, bot_id)?;
     let root = bot.is_root();
@@ -1315,7 +1330,85 @@ pub fn bot_inbox(store: &dyn ProjectStore, bot_id: &str) -> Result<BotInbox, Use
             .then_with(|| a.thread.as_str().cmp(b.thread.as_str()))
             .then_with(|| a.ask.id().as_str().cmp(b.ask.id().as_str()))
     });
-    Ok(BotInbox { bot, asks })
+    let acknowledged = store.dispatch_acknowledgements(bot.id())?;
+    let mut completions = Vec::new();
+    for dispatch in store.dispatches()? {
+        if dispatch.bot() != bot.id() || dispatch.state() != DispatchState::Settled {
+            continue;
+        }
+        let hidden = acknowledged.iter().any(|ack| {
+            ack.bot() == bot.id()
+                && ack.dispatch() == dispatch.id()
+                && ack.revision() == dispatch.revision()
+        });
+        if hidden {
+            continue;
+        }
+        completions.push(InboxCompletion {
+            bot: dispatch.bot().clone(),
+            revision: dispatch.revision(),
+            dispatch,
+        });
+    }
+    completions.sort_by(|a, b| {
+        b.dispatch
+            .at()
+            .cmp(&a.dispatch.at())
+            .then_with(|| a.dispatch.id().cmp(b.dispatch.id()))
+    });
+    Ok(BotInbox {
+        bot,
+        asks,
+        completions,
+    })
+}
+
+/// What acknowledging a completion did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcknowledgedCompletion {
+    /// The acknowledgement record was written.
+    Acknowledged(DispatchAcknowledgement),
+    /// This exact revision was already acknowledged; the stored record stands.
+    AlreadyAcknowledged(DispatchAcknowledgement),
+    /// The completion moved to another revision; nothing was written.
+    Stale { current_revision: u64 },
+    /// The dispatch is not settled; there is no completion to acknowledge.
+    NotSettled { state: DispatchState },
+}
+
+/// Records the person's explicit acknowledgement of one observed completion
+/// revision for a dispatch owned by `bot_id`. Only the acknowledgement record is
+/// written: dispatch, issue, pull request, asks/questions and landing state stay
+/// untouched.
+pub fn acknowledge_completion(
+    store: &dyn ProjectStore,
+    clock: &dyn Clock,
+    bot_id: &str,
+    dispatch_id: &str,
+    revision: u64,
+) -> Result<AcknowledgedCompletion, UseCaseError> {
+    let bot = bot(store, bot_id)?;
+    let dispatch = Id::parse(dispatch_id)?;
+    let acknowledgement = DispatchAcknowledgement::new(
+        bot.id().clone(),
+        dispatch,
+        revision,
+        clock.now(),
+    );
+    match store.acknowledge_dispatch(&acknowledgement)? {
+        AcknowledgeOutcome::Recorded(record) => {
+            Ok(AcknowledgedCompletion::Acknowledged(record))
+        }
+        AcknowledgeOutcome::AlreadyAcknowledged(record) => {
+            Ok(AcknowledgedCompletion::AlreadyAcknowledged(record))
+        }
+        AcknowledgeOutcome::Stale { current_revision } => {
+            Ok(AcknowledgedCompletion::Stale { current_revision })
+        }
+        AcknowledgeOutcome::NotSettled { state } => {
+            Ok(AcknowledgedCompletion::NotSettled { state })
+        }
+    }
 }
 
 /// A project's asks, ready for the person: what is blocking first, then what was
@@ -2294,7 +2387,7 @@ pub fn route_dispatch(
         routing.clock.now(),
     );
     dispatch.record_route(decision_record(decision))?;
-    store.save_dispatch(dispatch)?;
+    *dispatch = store.save_dispatch(dispatch)?;
     Ok(())
 }
 
@@ -2613,7 +2706,7 @@ pub fn file_dispatch_linked_with_retry(
         store.save_issue(project.id(), &record)?;
         dispatch.tie(issue_id)?;
     }
-    store.save_dispatch(&dispatch)?;
+    let dispatch = store.save_dispatch(&dispatch)?;
     Ok(dispatch)
 }
 
@@ -3608,7 +3701,7 @@ pub fn reconcile_dispatches(store: &dyn ProjectStore) -> Result<usize, UseCaseEr
             continue;
         }
         dispatch.fail("the daemon stopped before it settled", None)?;
-        store.save_dispatch(&dispatch)?;
+        dispatch = store.save_dispatch(&dispatch)?;
         report_terminal_at(store, None, &dispatch)?;
         filed += 1;
     }
@@ -3810,7 +3903,7 @@ pub fn apply_dispatch(
     let project = project_of(store, &dispatch)?;
     landing.apply(project.roots(), branch)?;
     dispatch.mark_applied()?;
-    store.save_dispatch(&dispatch)?;
+    let dispatch = store.save_dispatch(&dispatch)?;
     Ok(dispatch)
 }
 
@@ -3928,7 +4021,7 @@ pub fn open_dispatch_pull(
     let opened = landing.open_draft(project.roots(), &branch, &title, &body)?;
     dispatch.tie(issue.id().clone())?;
     dispatch.record_pull(opened.url, opened.number)?;
-    store.save_dispatch(&dispatch)?;
+    let dispatch = store.save_dispatch(&dispatch)?;
     Ok(dispatch)
 }
 
@@ -4098,7 +4191,7 @@ pub fn reconcile_dispatch_pulls(
             let issue = issue_for_pull(store, clock, &project, &dispatch)?;
             dispatch.tie(issue.id().clone())?;
             dispatch.record_pull(pull.url, pull.number)?;
-            store.save_dispatch(&dispatch)?;
+            dispatch = store.save_dispatch(&dispatch)?;
         }
         link_dispatch_pull(store, clock, &dispatch)?;
     }
@@ -4170,7 +4263,7 @@ pub fn cancel_dispatch(
         .millis()
         .saturating_sub(dispatch.at().millis());
     let dispatch = dispatch.with_duration_ms(Some(elapsed));
-    store.save_dispatch(&dispatch)?;
+    let dispatch = store.save_dispatch(&dispatch)?;
     report_terminal_at(store, None, &dispatch)?;
     Ok(dispatch)
 }

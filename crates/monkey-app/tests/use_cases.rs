@@ -7,17 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monkey_app::ports::{
-    AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, Clock, Cost,
-    DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError, EngineEvent,
-    GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore, Prompt, Root, RosterThread,
-    Session, SessionRequest, StoredAttachment, ThreadRef, Tunables,
+    AcknowledgeOutcome, AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp,
+    Clock, Cost, DispatchEvent, DispatchRequest, DispatchRun, Dispatcher, Engine, EngineError,
+    EngineEvent, GeneratedImage, Image, ImageError, Model, ModelError, ProjectStore, Prompt, Root,
+    RosterThread, Session, SessionRequest, StoredAttachment, ThreadRef, Tunables,
 };
 use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
-    AnnotationKind, Avatar, Bot, BotKind, Dispatch, DomainError, Gate, Id, Issue, IssuePriority,
-    IssueStatus,
-    Plan,
+    AnnotationKind, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement, DispatchEngine,
+    DispatchResult, DispatchState, DomainError, Gate, Id, Issue, IssuePriority, IssueStatus, Plan,
     Project, Proposal, Routine, Thread, Timestamp,
 };
 
@@ -55,6 +54,7 @@ struct MemoryStore {
     issues: Mutex<Vec<(String, Issue)>>,
     asks: Mutex<Vec<(String, Ask)>>,
     dispatches: Mutex<Vec<Dispatch>>,
+    acknowledgements: Mutex<Vec<DispatchAcknowledgement>>,
     costs: Mutex<Vec<(String, String, Cost)>>,
     catch_ups: Mutex<Vec<(String, String)>>,
     avatars: Mutex<Vec<(Id, Avatar, Vec<u8>)>>,
@@ -462,11 +462,18 @@ impl ProjectStore for MemoryStore {
             })
     }
 
-    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError> {
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
         let mut dispatches = self.dispatches.lock().unwrap();
-        dispatches.retain(|known| known.id() != dispatch.id());
-        dispatches.push(dispatch.clone());
-        Ok(())
+        let previous = dispatches
+            .iter()
+            .find(|known| known.id() == dispatch.id())
+            .cloned();
+        let saved = dispatch
+            .clone()
+            .with_revision(next_dispatch_revision(previous.as_ref(), dispatch)?);
+        dispatches.retain(|known| known.id() != saved.id());
+        dispatches.push(saved.clone());
+        Ok(saved)
     }
 
     fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError> {
@@ -476,9 +483,88 @@ impl ProjectStore for MemoryStore {
         {
             return Ok(current.clone());
         }
-        dispatches.retain(|known| known.id() != dispatch.id());
-        dispatches.push(dispatch.clone());
-        Ok(dispatch.clone())
+        let previous = dispatches
+            .iter()
+            .find(|known| known.id() == dispatch.id())
+            .cloned();
+        let saved = dispatch
+            .clone()
+            .with_revision(next_dispatch_revision(previous.as_ref(), dispatch)?);
+        dispatches.retain(|known| known.id() != saved.id());
+        dispatches.push(saved.clone());
+        Ok(saved)
+    }
+
+    fn dispatch_acknowledgements(
+        &self,
+        bot: &Id,
+    ) -> Result<Vec<DispatchAcknowledgement>, StoreError> {
+        let mut out: Vec<DispatchAcknowledgement> = self
+            .acknowledgements
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|acknowledgement| acknowledgement.bot() == bot)
+            .cloned()
+            .collect();
+        out.sort_by(|left, right| left.dispatch().cmp(right.dispatch()));
+        Ok(out)
+    }
+
+    fn acknowledge_dispatch(
+        &self,
+        acknowledgement: &DispatchAcknowledgement,
+    ) -> Result<AcknowledgeOutcome, StoreError> {
+        let dispatches = self.dispatches.lock().unwrap();
+        self.bot(acknowledgement.bot())?;
+        let dispatch = dispatches
+            .iter()
+            .find(|known| known.id() == acknowledgement.dispatch())
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                kind: "dispatch",
+                id: acknowledgement.dispatch().to_string(),
+            })?;
+        if dispatch.bot() != acknowledgement.bot() {
+            return Err(StoreError::NotFound {
+                kind: "dispatch",
+                id: acknowledgement.dispatch().to_string(),
+            });
+        }
+        if dispatch.state() != DispatchState::Settled {
+            return Ok(AcknowledgeOutcome::NotSettled {
+                state: dispatch.state(),
+            });
+        }
+        if dispatch.revision() != acknowledgement.revision() {
+            return Ok(AcknowledgeOutcome::Stale {
+                current_revision: dispatch.revision(),
+            });
+        }
+        let mut acknowledgements = self.acknowledgements.lock().unwrap();
+        if let Some(existing) = acknowledgements.iter().find(|known| {
+            known.bot() == acknowledgement.bot()
+                && known.dispatch() == acknowledgement.dispatch()
+                && known.revision() == acknowledgement.revision()
+        }) {
+            return Ok(AcknowledgeOutcome::AlreadyAcknowledged(existing.clone()));
+        }
+        if let Some(newer) = acknowledgements
+            .iter()
+            .filter(|known| {
+                known.bot() == acknowledgement.bot()
+                    && known.dispatch() == acknowledgement.dispatch()
+            })
+            .map(DispatchAcknowledgement::revision)
+            .filter(|revision| *revision > acknowledgement.revision())
+            .max()
+        {
+            return Ok(AcknowledgeOutcome::Stale {
+                current_revision: newer,
+            });
+        }
+        acknowledgements.push(acknowledgement.clone());
+        Ok(AcknowledgeOutcome::Recorded(acknowledgement.clone()))
     }
 
     fn proposals(&self, _bot: &Id) -> Result<Vec<Proposal>, StoreError> {
@@ -487,6 +573,22 @@ impl ProjectStore for MemoryStore {
 
     fn save_proposal(&self, _bot: &Id, _proposal: &Proposal) -> Result<(), StoreError> {
         Ok(())
+    }
+}
+
+fn next_dispatch_revision(
+    previous: Option<&Dispatch>,
+    dispatch: &Dispatch,
+) -> Result<u64, StoreError> {
+    match previous {
+        None => Ok(1),
+        Some(previous) if previous.same_content(dispatch) => Ok(previous.revision()),
+        Some(previous) => previous.revision().checked_add(1).ok_or_else(|| {
+            StoreError::Failed(format!(
+                "dispatch {} content revision overflowed",
+                dispatch.id()
+            ))
+        }),
     }
 }
 
@@ -2434,6 +2536,159 @@ fn root_asks_are_person_addressed_and_child_asks_are_parent_addressed() {
             .asks
             .is_empty(),
         "a resolved ask disappears from the inbox"
+    );
+}
+
+#[test]
+fn completed_dispatches_stay_in_their_bot_inbox_until_the_exact_revision_is_acknowledged() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/alpha").unwrap();
+    let worker = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "worker",
+        BotKind::Specialist,
+        "does the work",
+    )
+    .unwrap();
+    let mut stored = store.project(project.id()).unwrap();
+    stored.add_bot(worker.id().clone()).unwrap();
+    store.save_project(&stored).unwrap();
+    let thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        Some(project.id().as_str()),
+    )
+    .unwrap();
+    let mut dispatch = Dispatch::start(
+        Id::parse("worker-completion").unwrap(),
+        worker.id().clone(),
+        Some(thread.id().clone()),
+        Some(project.id().clone()),
+        "do the work",
+        FixedClock.now(),
+    )
+    .unwrap();
+    dispatch
+        .begin(DispatchEngine::new("session-completion").unwrap())
+        .unwrap();
+    dispatch
+        .settle(
+            DispatchResult::new(
+                "finished",
+                vec!["src/lib.rs".to_string()],
+                vec![],
+                vec!["Should I open the PR?".to_string()],
+                None,
+            )
+            .unwrap(),
+            Some(0.1),
+            Some("omp/task/worker-completion".to_string()),
+            None,
+        )
+        .unwrap();
+    let saved = store.save_dispatch(&dispatch).unwrap();
+    assert_eq!(saved.revision(), 1);
+
+    let inbox = use_cases::bot_inbox(&store, worker.id().as_str()).unwrap();
+    assert_eq!(inbox.completions.len(), 1);
+    assert_eq!(inbox.completions[0].dispatch.id(), saved.id());
+    assert_eq!(inbox.completions[0].revision, 1);
+    assert_eq!(
+        use_cases::bot_inbox(&store, project.default_bot().as_str())
+            .unwrap()
+            .completions
+            .len(),
+        0,
+        "another bot never sees this completion"
+    );
+
+    let acknowledged = use_cases::acknowledge_completion(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        "worker-completion",
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        acknowledged,
+        use_cases::AcknowledgedCompletion::Acknowledged(ref record) if record.revision() == 1
+    ));
+    assert!(
+        use_cases::bot_inbox(&store, worker.id().as_str())
+            .unwrap()
+            .completions
+            .is_empty()
+    );
+    let retried = use_cases::acknowledge_completion(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        "worker-completion",
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        retried,
+        use_cases::AcknowledgedCompletion::AlreadyAcknowledged(_)
+    ));
+
+    let mut late = store.dispatch(&Id::parse("worker-completion").unwrap()).unwrap();
+    late.record_pull("https://github.com/example/repo/pull/9", 9)
+        .unwrap();
+    let changed = store.save_dispatch(&late).unwrap();
+    assert_eq!(changed.revision(), 2);
+    let resurfaced = use_cases::bot_inbox(&store, worker.id().as_str()).unwrap();
+    assert_eq!(resurfaced.completions.len(), 1);
+    assert_eq!(resurfaced.completions[0].revision, 2);
+    assert_eq!(
+        resurfaced.completions[0]
+            .dispatch
+            .pull()
+            .map(|pull| pull.number()),
+        Some(9)
+    );
+    let stale = use_cases::acknowledge_completion(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        "worker-completion",
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        stale,
+        use_cases::AcknowledgedCompletion::Stale {
+            current_revision: 2
+        }
+    ));
+    assert_eq!(
+        use_cases::bot_inbox(&store, worker.id().as_str())
+            .unwrap()
+            .completions
+            .len(),
+        1,
+        "the stale request hides nothing"
+    );
+    let newer = use_cases::acknowledge_completion(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        "worker-completion",
+        2,
+    )
+    .unwrap();
+    assert!(matches!(
+        newer,
+        use_cases::AcknowledgedCompletion::Acknowledged(ref record) if record.revision() == 2
+    ));
+    assert!(
+        use_cases::bot_inbox(&store, worker.id().as_str())
+            .unwrap()
+            .completions
+            .is_empty()
     );
 }
 

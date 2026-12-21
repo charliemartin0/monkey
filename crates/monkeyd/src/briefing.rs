@@ -146,7 +146,7 @@ fn build(api: &Api) -> Result<Value, monkey_app::UseCaseError> {
     }))
 }
 
-fn dispatch_json(state_root: &Path, dispatch: &monkey_domain::Dispatch) -> Value {
+pub(crate) fn dispatch_json(state_root: &Path, dispatch: &monkey_domain::Dispatch) -> Value {
     json!({
         "id": dispatch.id().as_str(),
         "bot": dispatch.bot().as_str(),

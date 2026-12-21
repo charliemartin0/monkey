@@ -39,7 +39,7 @@ pub use route::{
     expected_cost_usd, route_by_rules,
 };
 pub use ports::{
-    AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, ChangedPath,
+    AcknowledgeOutcome, AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, ChangedPath,
     CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead, MAX_ATTACHMENT_FILE_BYTES,
     MAX_ATTACHMENT_TOTAL_BYTES, PULL_LIST_CLOSED_LIMIT, PULL_LIST_OPEN_LIMIT, StoredAttachment,
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
