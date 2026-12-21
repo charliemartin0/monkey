@@ -1577,6 +1577,13 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
                         .as_array()
                         .map(|parts| parts.iter().map(part_view).collect())
                         .unwrap_or_default();
+                    if entry["role"].as_str() == Some("captain")
+                        && parts.len() == 1
+                        && matches!(parts.first(), Some(crate::state::PartView::Text(_)))
+                        && let Some(answer) = crate::root_answer::parse(&entry["root_answer"])
+                    {
+                        parts.push(crate::state::PartView::RootAnswer(Box::new(answer)));
+                    }
                     if let Some(work) = entry["work"].as_str() {
                         parts.push(crate::state::PartView::WorkJournal {
                             work: work.to_string(),

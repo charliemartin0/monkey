@@ -23,6 +23,7 @@ pub fn draw(part: &PartView, key: &str) -> El {
 pub fn draw_in(part: &PartView, key: &str, font: rune::tok::TextStyle) -> El {
     match part {
         PartView::Text(prose) => prose_in(key, prose, font, theme::text()),
+        PartView::RootAnswer(_) => col().key(key).w_full(),
         PartView::Table { columns, rows } => table(key, columns, rows),
         PartView::Graph { title, series } => graph(key, title, series),
         PartView::Report { title, body } => report(key, title, body),

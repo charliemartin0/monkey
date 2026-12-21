@@ -1769,6 +1769,7 @@ version = "0.4.0"
 dependencies = [
  "monkey-app",
  "rune",
+ "serde",
  "serde_json",
  "ureq",
 ]
