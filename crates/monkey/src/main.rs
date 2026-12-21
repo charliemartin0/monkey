@@ -115,6 +115,8 @@ const SCENES: &[Scene] = &[
     ("bot-inbox-fixture", monkey::demo::bot_inbox_fixture_scene),
     ("home-briefing-fixture", monkey::demo::home_briefing_fixture_scene),
     ("home-digest-fixture", monkey::demo::home_digest_fixture_scene),
+    ("root-answer-fixture", monkey::demo::root_answer_fixture),
+    ("root-answer-fallback-fixture", monkey::demo::root_answer_fallback_fixture),
     ("home-digest-stale-fixture", monkey::demo::home_digest_stale_fixture_scene),
     ("home-digest-unavailable-fixture", monkey::demo::home_digest_unavailable_fixture_scene),
     ("bot-inbox-digest-fixture", monkey::demo::bot_inbox_digest_fixture_scene),

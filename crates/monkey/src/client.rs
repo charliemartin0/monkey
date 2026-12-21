@@ -4838,7 +4838,7 @@ mod pull_wire_tests {
     }
 
     #[test]
-    fn thread_view_ignores_root_answer_fields_and_keeps_the_text_fallback() {
+    fn thread_view_keeps_fallback_and_reads_supported_root_answer() {
         let thread = thread_view(&json!({"id":"t1","entries":[
             {"id":"e1","role":"person","parts":[{"kind":"text","text":"status?"}]},
             {"id":"e2","role":"captain","parts":[{"kind":"text","text":"Two issues need attention."}],
@@ -4860,11 +4860,12 @@ mod pull_wire_tests {
         ]}));
         assert_eq!(thread.entries.len(), 3);
         assert_eq!(
-            thread.entries[1].parts,
-            vec![crate::state::PartView::Text(
+            thread.entries[1].parts[0],
+            crate::state::PartView::Text(
                 "Two issues need attention.".into()
-            )]
+            )
         );
+        assert!(matches!(&thread.entries[1].parts[1], crate::state::PartView::RootAnswer(_)));
         assert_eq!(
             thread.entries[2].parts,
             vec![crate::state::PartView::Text(

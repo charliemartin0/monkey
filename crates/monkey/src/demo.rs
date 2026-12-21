@@ -3195,6 +3195,51 @@ pub fn proposal_scene(state: &mut State) {
         .push(proposal_ask(citations()[..2].to_vec(), None));
 }
 
+pub fn root_answer_fixture(state: &mut State) {
+    root_answer_fixture_with_card(state, true);
+}
+
+pub fn root_answer_fallback_fixture(state: &mut State) {
+    root_answer_fixture_with_card(state, false);
+}
+
+fn root_answer_fixture_with_card(state: &mut State, card: bool) {
+    root_conversation(state);
+    state.rail_open = false;
+    state.issues_open = false;
+    state.snapshot.asks.clear();
+    let answer = serde_json::json!({
+        "version": 1, "person_entry_id": "root-1", "status": "partial",
+        "observed_at": "2026-12-21T18:00:00Z", "coverage": ["Some projects were omitted."],
+        "sections": [{"kind":"status", "title":"Needs attention",
+            "items":[{"text":"An issue is in review.", "refs":["issue:p1:i1"]}]}],
+        "sources":[{"ref":"issue:p1:i1", "kind":"issue", "label":"Recorded issue",
+            "observed_at":"2026-12-21T18:00:00Z",
+            "target":{"kind":"issue","project":"p1","issue":"i1"}}],
+        "actions":[{"kind":"open_issue","label":"Open issue","refs":["issue:p1:i1"],
+            "target":{"kind":"issue","project":"p1","issue":"i1"}}]
+    });
+    if let Some(thread) = state.snapshot.captains.iter_mut().flat_map(|bot| bot.threads.iter_mut())
+        .find(|thread| thread.id == "monkey-thread")
+    {
+        thread.entries = vec![
+            EntryView { id: "root-1".into(), role: "person".into(),
+                parts: vec![PartView::Text("What needs my attention?".into())], ..Default::default() },
+            EntryView { id: "earlier".into(), role: "captain".into(),
+                parts: vec![PartView::Text("Here is what I found.".into())], ..Default::default() },
+            EntryView { id: "answer".into(), role: "captain".into(),
+                parts: {
+                    let mut parts = vec![PartView::Text("An issue needs attention.".into())];
+                    if card && let Some(answer) = crate::root_answer::parse(&answer) {
+                        parts.push(PartView::RootAnswer(Box::new(answer)));
+                    }
+                    parts
+                }, ..Default::default() },
+        ];
+        thread.live = LiveView::default();
+    }
+}
+
 /// The same ask with five citations: three read in the open, the rest behind one quiet count.
 pub fn proposal_more_scene(state: &mut State) {
     root_conversation(state);
