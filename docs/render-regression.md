@@ -48,6 +48,10 @@ The scene set covers the wave 1/2 surfaces:
 | `diff-unified` | `diff-unified-fixture` | unified diff viewer with added, removed and folded rows |
 | `toast-home` | `toast-home-fixture` | the quiet toast above Home's composer |
 | `live-chip-running` | `live-chip-running-fixture` | the `2 running · 2 queued` live-work chip above the composer |
+| `home-digest` | `home-digest-fixture` | Home's grounded digest card with lines, suggestions and raw cards below |
+| `home-digest-stale` | `home-digest-stale-fixture` | a stale digest with partial-drop honesty and explicit refresh |
+| `home-digest-unavailable` | `home-digest-unavailable-fixture` | no-record digest availability note beside the raw Home cards |
+| `bot-inbox-digest` | `bot-inbox-digest-fixture` | a per-bot inbox digest using fresh completion and thread actions |
 
 Scripted scenes run the same deterministic virtual clock at `--fps 2 --at 0.5` so a
 wheel scroll settles before the single captured frame; this keeps the frame cost low

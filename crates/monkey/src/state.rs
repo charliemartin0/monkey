@@ -2008,6 +2008,228 @@ pub enum BotInboxWaitError {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestStaleness {
+    Unchanged,
+    Changed,
+}
+
+impl DigestStaleness {
+    pub fn label(self) -> &'static str {
+        match self {
+            DigestStaleness::Unchanged => "Input unchanged",
+            DigestStaleness::Changed => "Input changed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestGeneration {
+    pub available: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestLineKind {
+    Attention,
+    Fact,
+}
+
+impl DigestLineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DigestLineKind::Attention => "Attention",
+            DigestLineKind::Fact => "Fact",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestLine {
+    pub kind: DigestLineKind,
+    pub text: String,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestSuggestionKind {
+    AnswerAsk,
+    DeclineAsk,
+    AckCompletion,
+    ReadResult,
+    CheckPull,
+    OpenThread,
+}
+
+impl DigestSuggestionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DigestSuggestionKind::AnswerAsk => "Answer ask",
+            DigestSuggestionKind::DeclineAsk => "Decline ask",
+            DigestSuggestionKind::AckCompletion => "Acknowledge completion",
+            DigestSuggestionKind::ReadResult => "Read result",
+            DigestSuggestionKind::CheckPull => "Check pull",
+            DigestSuggestionKind::OpenThread => "Open thread",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DigestSuggestionTarget {
+    Ask(String),
+    Dispatch(String),
+    Pull(String),
+    Thread(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestSuggestion {
+    pub kind: DigestSuggestionKind,
+    pub target: DigestSuggestionTarget,
+    pub title: String,
+    pub detail: Option<String>,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestModelCoverage {
+    pub model: String,
+    pub generated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestPullCoverage {
+    pub read: String,
+    pub cached_rows: u64,
+    pub unknown_refs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DigestDropped {
+    pub lines: u64,
+    pub suggestions: u64,
+    pub unresolved_refs: u64,
+    pub kinds: Vec<String>,
+}
+
+impl DigestDropped {
+    pub fn any(&self) -> bool {
+        self.lines > 0 || self.suggestions > 0 || self.unresolved_refs > 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestCoverage {
+    pub state_status: Option<String>,
+    pub state_read_at: Option<String>,
+    pub model: Option<DigestModelCoverage>,
+    pub github_pulls: Option<DigestPullCoverage>,
+    pub dropped: DigestDropped,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestRecord {
+    pub digest_version: u64,
+    pub bot: String,
+    pub kind: String,
+    pub scope: String,
+    pub generated_at: String,
+    pub input_at: String,
+    pub input_fingerprint: String,
+    pub regenerated: Option<bool>,
+    pub lines: Vec<DigestLine>,
+    pub suggestions: Vec<DigestSuggestion>,
+    pub coverage: DigestCoverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotDigestView {
+    pub digest: Option<DigestRecord>,
+    pub stale: Option<DigestStaleness>,
+    pub generated: DigestGeneration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotDigestReadError {
+    Unsupported,
+    Refused { status: u16, message: String },
+    Failed(String),
+}
+
+impl BotDigestReadError {
+    pub fn message(&self) -> String {
+        match self {
+            BotDigestReadError::Unsupported => "Reading this bot's digest is unavailable on this daemon.".into(),
+            BotDigestReadError::Refused { message, .. } | BotDigestReadError::Failed(message) => message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotDigestGenerateOutcome {
+    Empty,
+    Stored { digest: Box<DigestRecord>, regenerated: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotDigestGenerateError {
+    Unsupported,
+    Refused { status: u16, message: String },
+    Failed(String),
+}
+
+impl BotDigestGenerateError {
+    pub fn message(&self) -> String {
+        match self {
+            BotDigestGenerateError::Unsupported => "Digest generation is unavailable on this daemon.".into(),
+            BotDigestGenerateError::Refused { message, .. } | BotDigestGenerateError::Failed(message) => message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestGenerationNotice {
+    Generated,
+    Unchanged,
+    Empty,
+}
+
+impl DigestGenerationNotice {
+    pub fn label(self) -> &'static str {
+        match self {
+            DigestGenerationNotice::Generated => "Digest updated.",
+            DigestGenerationNotice::Unchanged => "Input unchanged; the stored digest was kept.",
+            DigestGenerationNotice::Empty => "Nothing to summarize yet.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotDigestSlot {
+    pub view: Option<Result<BotDigestView, BotDigestReadError>>,
+    pub loading: bool,
+    pub generating: bool,
+    pub load_request: u64,
+    pub generate_request: u64,
+    pub generate_error: Option<String>,
+    pub generate_notice: Option<DigestGenerationNotice>,
+}
+
+impl BotDigestSlot {
+    pub fn view(&self) -> Option<&BotDigestView> {
+        self.view.as_ref().and_then(|result| result.as_ref().ok())
+    }
+
+    pub fn read_error(&self) -> Option<&BotDigestReadError> {
+        self.view.as_ref().and_then(|result| result.as_ref().err())
+    }
+
+    pub fn available(&self) -> bool {
+        self.view().is_some_and(|view| view.generated.available)
+    }
+}
+
 impl AskView {
     /// The thing an approval is about — the word after the colon in "Allow tool: bash" —
     /// so the record can say "Approved · bash" rather than "Approved · Allow tool: bash".
@@ -3181,6 +3403,12 @@ pub trait Backend: Send + Sync {
     fn acknowledge_completion(&self, _bot: &str, _dispatch: &str, _revision: u64) -> Result<(), String> {
         Err("Acknowledging this completion is unavailable".into())
     }
+    fn bot_digest(&self, _bot: &str) -> Result<BotDigestView, BotDigestReadError> {
+        Err(BotDigestReadError::Unsupported)
+    }
+    fn generate_bot_digest(&self, _bot: &str) -> Result<BotDigestGenerateOutcome, BotDigestGenerateError> {
+        Err(BotDigestGenerateError::Unsupported)
+    }
     /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
     /// through the latest entry when none is named) and answers with the daemon's cursor and
     /// unread state.
@@ -3537,6 +3765,8 @@ enum Command {
     },
     AnswerAsk(String, Option<String>, bool),
     LoadBriefing(u64),
+    LoadBotDigest { bot: String, generation: u64 },
+    GenerateBotDigest { bot: String, generation: u64 },
     AcknowledgeCompletion { bot: String, dispatch: String, revision: u64 },
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
@@ -3574,6 +3804,8 @@ pub enum Message {
     AskAnswered(String),
     BotInboxLoaded { bot: String, generation: u64, result: Result<BotInboxView, String> },
     BriefingLoaded { generation: u64, result: Result<GroundedBriefing, String> },
+    BotDigestLoaded { bot: String, generation: u64, result: Result<BotDigestView, BotDigestReadError> },
+    BotDigestGenerated { bot: String, generation: u64, result: Result<BotDigestGenerateOutcome, BotDigestGenerateError> },
     CompletionAcknowledged { bot: String, dispatch: String, revision: u64, result: Result<(), String> },
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
@@ -3933,6 +4165,14 @@ impl Link {
         let _ = self.commands.send(Command::LoadBriefing(generation));
     }
 
+    pub fn load_bot_digest(&self, bot: String, generation: u64) {
+        let _ = self.commands.send(Command::LoadBotDigest { bot, generation });
+    }
+
+    pub fn generate_bot_digest(&self, bot: String, generation: u64) {
+        let _ = self.commands.send(Command::GenerateBotDigest { bot, generation });
+    }
+
     pub fn acknowledge_completion(&self, bot: String, dispatch: String, revision: u64) {
         let _ = self.commands.send(Command::AcknowledgeCompletion { bot, dispatch, revision });
     }
@@ -4084,6 +4324,26 @@ impl Link {
                             Arc::clone(&wake),
                             id,
                             index,
+                        );
+                        None
+                    }
+                    Ok(Command::LoadBotDigest { bot, generation }) => {
+                        digest_load_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            bot,
+                            generation,
+                        );
+                        None
+                    }
+                    Ok(Command::GenerateBotDigest { bot, generation }) => {
+                        digest_generate_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            bot,
+                            generation,
                         );
                         None
                     }
@@ -4630,6 +4890,46 @@ fn offload_pull(
         inbox.lock().expect("inbox lock").push_back(message);
         if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
             wake();
+        }
+    });
+}
+
+fn digest_load_offload(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    bot: String,
+    generation: u64,
+) {
+    thread::spawn(move || {
+        let result = backend.bot_digest(&bot);
+        inbox.lock().expect("inbox lock").push_back(Message::BotDigestLoaded {
+            bot,
+            generation,
+            result,
+        });
+        if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
+            waker();
+        }
+    });
+}
+
+fn digest_generate_offload(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    bot: String,
+    generation: u64,
+) {
+    thread::spawn(move || {
+        let result = backend.generate_bot_digest(&bot);
+        inbox.lock().expect("inbox lock").push_back(Message::BotDigestGenerated {
+            bot,
+            generation,
+            result,
+        });
+        if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
+            waker();
         }
     });
 }
@@ -5581,6 +5881,7 @@ pub struct State {
     watched_bot_inbox: Option<(String, u64)>,
     pub briefing: Option<Result<GroundedBriefing, String>>,
     briefing_generation: u64,
+    pub digests: std::collections::BTreeMap<String, BotDigestSlot>,
     pub pending_completions: std::collections::BTreeSet<(String, String, u64)>,
     pub completion_errors: std::collections::BTreeMap<(String, String, u64), String>,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
@@ -5824,6 +6125,7 @@ impl State {
             watched_bot_inbox: None,
             briefing: None,
             briefing_generation: 1,
+            digests: Default::default(),
             pending_completions: Default::default(),
             completion_errors: Default::default(),
             seen_in_flight: std::collections::BTreeSet::new(),
@@ -7663,7 +7965,8 @@ impl State {
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
-        if self.page != page {
+        let changed_page = self.page != page;
+        if changed_page {
             if matches!(self.page, Page::Home | Page::Thread | Page::BotInbox(_)) {
                 let key = self.conversation_key();
                 self.stash_composer(&key);
@@ -7679,6 +7982,9 @@ impl State {
         self.pulls_scope_menu_open = false;
         self.close_issue_popover();
         self.sync_bot_inbox_watch();
+        if changed_page {
+            self.refresh_page_digest();
+        }
     }
 
     pub fn conversation_key(&self) -> String {
@@ -8929,9 +9235,13 @@ impl State {
         if !self.bot_inbox_tabs.iter().any(|known| known == id) {
             self.bot_inbox_tabs.push(id.to_string());
         }
+        let already_open = matches!(&self.page, Page::BotInbox(current) if current == id);
         self.bot_inbox = Some((id.to_string(), None));
         self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
         self.goto(Page::BotInbox(id.to_string()));
+        if already_open {
+            self.refresh_bot_digest(id);
+        }
         self.sync_bot_inbox_watch();
     }
 
@@ -8959,6 +9269,155 @@ impl State {
         self.briefing_generation = self.briefing_generation.wrapping_add(1);
         self.briefing = None;
         self.link.load_briefing(self.briefing_generation);
+    }
+
+    /// Reads one bot's stored digest without ever generating. A page open, an explicit
+    /// refresh or an action's follow-up read uses this; only `generate_digest` posts.
+    pub fn refresh_bot_digest(&mut self, bot: &str) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        let slot = self.digests.entry(bot.to_string()).or_default();
+        slot.load_request = slot.load_request.wrapping_add(1);
+        let generation = slot.load_request;
+        slot.loading = true;
+        self.link.load_bot_digest(bot.to_string(), generation);
+    }
+
+    /// Runs one explicit model-backed generation for this bot. Never called by a page load,
+    /// a poll or an action; the person presses the digest button.
+    pub fn generate_digest(&mut self, bot: &str) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        let Some(slot) = self.digests.get_mut(bot) else {
+            return;
+        };
+        if slot.generating || slot.loading || !slot.available() {
+            return;
+        }
+        slot.generating = true;
+        slot.generate_error = None;
+        slot.generate_notice = None;
+        slot.generate_request = slot.generate_request.wrapping_add(1);
+        let generation = slot.generate_request;
+        self.link.generate_bot_digest(bot.to_string(), generation);
+    }
+
+    fn digest_bot_for_page(&self) -> Option<String> {
+        match &self.page {
+            Page::Home | Page::Triage => self.root_bot_id(),
+            Page::BotInbox(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn refresh_page_digest(&mut self) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if let Some(bot) = self.digest_bot_for_page() {
+            self.refresh_bot_digest(&bot);
+        }
+    }
+
+    fn ensure_visible_digest(&mut self) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if let Some(bot) = self.digest_bot_for_page()
+            && !self.digests.contains_key(&bot)
+        {
+            self.refresh_bot_digest(&bot);
+        }
+    }
+
+    pub fn digest_slot(&self, bot: &str) -> Option<&BotDigestSlot> {
+        self.digests.get(bot)
+    }
+
+    pub fn digest_ask(&self, bot: &str, ask_id: &str) -> Option<&AskView> {
+        if self.cleared_home_asks.contains(ask_id) {
+            return None;
+        }
+        if let Some((current, Some(Ok(inbox)))) = &self.bot_inbox
+            && current == bot
+            && let Some(row) = inbox.asks.iter().find(|row| row.ask.id == ask_id)
+        {
+            if row.actionable && row.ask.resolution == AskResolution::Open {
+                return Some(&row.ask);
+            }
+            return None;
+        }
+        if self.is_root(bot) {
+            return self
+                .snapshot
+                .asks
+                .iter()
+                .find(|ask| ask.id == ask_id && ask.resolution == AskResolution::Open);
+        }
+        None
+    }
+
+    pub fn digest_completion_revision(&self, bot: &str, dispatch_id: &str) -> Option<u64> {
+        self.bot_inbox
+            .as_ref()
+            .filter(|(current, _)| current == bot)
+            .and_then(|(_, result)| result.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|inbox| {
+                inbox
+                    .completions
+                    .iter()
+                    .find(|item| item.dispatch.id == dispatch_id)
+                    .map(|item| item.revision)
+            })
+    }
+
+    pub fn digest_dispatch(&self, id: &str) -> Option<&ConversationDispatch> {
+        self.dispatch_ref(id)
+    }
+
+    pub fn digest_thread_belongs(&self, bot: &str, thread: &str) -> bool {
+        self.captain_of(thread).is_some_and(|captain| captain.id == bot)
+    }
+
+    pub fn digest_pull_recorded(&self, url: &str) -> bool {
+        let url = url.trim();
+        if url.is_empty() {
+            return false;
+        }
+        let on_dispatch = |dispatch: &ConversationDispatch| {
+            dispatch.pull.as_ref().is_some_and(|pull| pull.url == url)
+        };
+        self.snapshot.home.changed_dispatches.iter().any(on_dispatch)
+            || self
+                .briefing
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|briefing| {
+                    briefing.completed.iter().any(|row| on_dispatch(&row.dispatch))
+                })
+            || self
+                .bot_inbox
+                .as_ref()
+                .and_then(|(_, result)| result.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|inbox| {
+                    inbox.completions.iter().any(|row| on_dispatch(&row.dispatch))
+                })
+            || self
+                .snapshot
+                .home
+                .projects
+                .iter()
+                .flat_map(|project| project.issues.iter())
+                .any(|issue| issue.pull_request.as_deref() == Some(url))
+            || self
+                .snapshot
+                .issues
+                .iter()
+                .any(|issue| issue.pull_request.as_deref() == Some(url))
     }
 
     pub fn acknowledge_completion(&mut self, bot: &str, dispatch: &str, revision: u64) {
@@ -9668,6 +10127,56 @@ impl State {
                     false
                 }
             }
+            Some(Message::BotDigestLoaded { bot, generation, result }) => {
+                match self.digests.get_mut(&bot) {
+                    Some(slot) if generation == slot.load_request => {
+                        slot.loading = false;
+                        let next = Some(result);
+                        if slot.view == next {
+                            false
+                        } else {
+                            slot.view = next;
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            Some(Message::BotDigestGenerated { bot, generation, result }) => {
+                let mut refresh = false;
+                let changed = match self.digests.get_mut(&bot) {
+                    Some(slot) if generation == slot.generate_request => {
+                        slot.generating = false;
+                        match result {
+                            Ok(BotDigestGenerateOutcome::Empty) => {
+                                slot.generate_error = None;
+                                slot.generate_notice = Some(DigestGenerationNotice::Empty);
+                                refresh = true;
+                                true
+                            }
+                            Ok(BotDigestGenerateOutcome::Stored { regenerated, .. }) => {
+                                slot.generate_error = None;
+                                slot.generate_notice = Some(if regenerated {
+                                    DigestGenerationNotice::Generated
+                                } else {
+                                    DigestGenerationNotice::Unchanged
+                                });
+                                refresh = true;
+                                true
+                            }
+                            Err(error) => {
+                                slot.generate_error = Some(error.message());
+                                true
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if refresh {
+                    self.refresh_bot_digest(&bot);
+                }
+                changed
+            }
             Some(Message::CompletionAcknowledged { bot, dispatch, revision, result }) => {
                 let key = (bot.clone(), dispatch.clone(), revision);
                 self.pending_completions.remove(&key);
@@ -9683,6 +10192,9 @@ impl State {
                             }
                         }
                         self.completion_errors.remove(&key);
+                        if self.digests.contains_key(&bot) {
+                            self.refresh_bot_digest(&bot);
+                        }
                     }
                     Err(error) => { self.completion_errors.insert(key, error); }
                 }
@@ -9691,6 +10203,11 @@ impl State {
             Some(Message::AskAnswered(ask)) => {
                 self.pending_ask_answers.remove(&ask);
                 self.cleared_home_asks.insert(ask);
+                if let Some(root) = self.root_bot_id()
+                    && self.digests.contains_key(&root)
+                {
+                    self.refresh_bot_digest(&root);
+                }
                 true
             }
             Some(Message::SendFailed { error, restore }) => {
@@ -9947,6 +10464,7 @@ impl State {
         };
         self.ensure_home_pulls();
         self.sync_bot_inbox_watch();
+        self.ensure_visible_digest();
         changed
     }
 

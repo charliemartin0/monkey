@@ -141,6 +141,10 @@ SCENES=(
   "diff-unified|diff-unified-fixture|"
   "toast-home|toast-home-fixture|"
   "live-chip-running|live-chip-running-fixture|"
+  "home-digest|home-digest-fixture|"
+  "home-digest-stale|home-digest-stale-fixture|"
+  "home-digest-unavailable|home-digest-unavailable-fixture|"
+  "bot-inbox-digest|bot-inbox-digest-fixture|"
 )
 
 selected() {

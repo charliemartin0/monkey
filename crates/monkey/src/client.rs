@@ -507,6 +507,65 @@ impl Backend for UnixBackend {
         Err(crate::state::BotInboxWaitError::Refused { status, message })
     }
 
+    fn bot_digest(
+        &self,
+        bot: &str,
+    ) -> Result<crate::state::BotDigestView, crate::state::BotDigestReadError> {
+        let request = format!("GET /bots/{bot}/digest HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n");
+        let raw = unix_request(&self.socket, &request)
+            .map_err(crate::state::BotDigestReadError::Failed)?;
+        let (status, text) = split_response(&raw)
+            .map_err(crate::state::BotDigestReadError::Failed)?;
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            crate::state::BotDigestReadError::Failed(format!("monkeyd answered with something odd: {error}"))
+        })?;
+        if status == 200 {
+            return bot_digest_view(bot, &value).map_err(crate::state::BotDigestReadError::Failed);
+        }
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given")
+            .to_string();
+        if status == 404 && message.contains("is not a route") {
+            return Err(crate::state::BotDigestReadError::Unsupported);
+        }
+        Err(crate::state::BotDigestReadError::Refused { status, message })
+    }
+
+    fn generate_bot_digest(
+        &self,
+        bot: &str,
+    ) -> Result<crate::state::BotDigestGenerateOutcome, crate::state::BotDigestGenerateError> {
+        let request = format!(
+            "POST /bots/{bot}/digest HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let raw = unix_request_with_timeout(
+            &self.socket,
+            &request,
+            Some(Duration::from_secs(70)),
+        )
+        .map_err(crate::state::BotDigestGenerateError::Failed)?;
+        let (status, text) = split_response(&raw)
+            .map_err(crate::state::BotDigestGenerateError::Failed)?;
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            crate::state::BotDigestGenerateError::Failed(format!("monkeyd answered with something odd: {error}"))
+        })?;
+        if status == 200 {
+            return bot_digest_generate_view(bot, &value)
+                .map_err(crate::state::BotDigestGenerateError::Failed);
+        }
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given")
+            .to_string();
+        if status == 404 && message.contains("is not a route") {
+            return Err(crate::state::BotDigestGenerateError::Unsupported);
+        }
+        Err(crate::state::BotDigestGenerateError::Refused { status, message })
+    }
+
     fn briefing(&self) -> Result<crate::state::GroundedBriefing, String> {
         briefing_view(&self.get("/briefing")?)
     }
@@ -2306,6 +2365,579 @@ mod inbox_wire_tests {
         assert_eq!(
             backend.wait_bot_inbox("b", None, 0).unwrap_err(),
             BotInboxWaitError::Unsupported
+        );
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+fn digest_invalid() -> String {
+    "The daemon returned an invalid digest.".into()
+}
+
+fn digest_refs(value: &Value) -> Result<Vec<String>, String> {
+    let refs = value.as_array().ok_or_else(digest_invalid)?;
+    if refs.is_empty() || refs.len() > 6 {
+        return Err(digest_invalid());
+    }
+    refs.iter()
+        .map(|item| {
+            item.as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)
+        })
+        .collect()
+}
+
+fn digest_generated_view(value: &Value) -> Result<crate::state::DigestGeneration, String> {
+    let object = value.as_object().ok_or_else(digest_invalid)?;
+    let available = object
+        .get("available")
+        .and_then(Value::as_bool)
+        .ok_or_else(digest_invalid)?;
+    let note = match object.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(note)) if note.trim().is_empty() => None,
+        Some(Value::String(note)) => Some(note.clone()),
+        Some(_) => return Err(digest_invalid()),
+    };
+    Ok(crate::state::DigestGeneration { available, note })
+}
+
+fn digest_record(bot: &str, value: &Value) -> Result<crate::state::DigestRecord, String> {
+    use crate::state::{
+        DigestCoverage, DigestDropped, DigestLine, DigestLineKind, DigestModelCoverage,
+        DigestPullCoverage, DigestRecord, DigestSuggestion, DigestSuggestionKind,
+        DigestSuggestionTarget,
+    };
+    let object = value.as_object().ok_or_else(digest_invalid)?;
+    if object.get("digest_version").and_then(Value::as_u64) != Some(1) {
+        return Err(digest_invalid());
+    }
+    let text_field = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(digest_invalid)
+    };
+    if text_field("bot")? != bot {
+        return Err(digest_invalid());
+    }
+    let kind = text_field("kind")?;
+    let scope = text_field("scope")?;
+    if !matches!(scope.as_str(), "root" | "bot") {
+        return Err(digest_invalid());
+    }
+    let generated_at = text_field("generated_at")?;
+    let input_at = text_field("input_at")?;
+    let input_fingerprint = text_field("input_fingerprint")?;
+    let regenerated = match object.get("regenerated") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err(digest_invalid()),
+    };
+    let line_rows = object
+        .get("lines")
+        .and_then(Value::as_array)
+        .ok_or_else(digest_invalid)?;
+    if line_rows.len() > 8 {
+        return Err(digest_invalid());
+    }
+    let mut lines = Vec::with_capacity(line_rows.len());
+    for row in line_rows {
+        let row = row.as_object().ok_or_else(digest_invalid)?;
+        let kind = match row.get("kind").and_then(Value::as_str) {
+            Some("attention") => DigestLineKind::Attention,
+            Some("fact") => DigestLineKind::Fact,
+            _ => return Err(digest_invalid()),
+        };
+        let text = row
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(digest_invalid)?;
+        if text.chars().count() > 240 {
+            return Err(digest_invalid());
+        }
+        let refs = digest_refs(row.get("refs").ok_or_else(digest_invalid)?)?;
+        lines.push(DigestLine {
+            kind,
+            text: text.to_string(),
+            refs,
+        });
+    }
+    let suggestion_rows = object
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .ok_or_else(digest_invalid)?;
+    if suggestion_rows.len() > 5 {
+        return Err(digest_invalid());
+    }
+    let mut suggestions = Vec::with_capacity(suggestion_rows.len());
+    for row in suggestion_rows {
+        let row = row.as_object().ok_or_else(digest_invalid)?;
+        let kind = match row.get("kind").and_then(Value::as_str) {
+            Some("answer_ask") => DigestSuggestionKind::AnswerAsk,
+            Some("decline_ask") => DigestSuggestionKind::DeclineAsk,
+            Some("ack_completion") => DigestSuggestionKind::AckCompletion,
+            Some("read_result") => DigestSuggestionKind::ReadResult,
+            Some("check_pull") => DigestSuggestionKind::CheckPull,
+            Some("open_thread") => DigestSuggestionKind::OpenThread,
+            _ => return Err(digest_invalid()),
+        };
+        let title = row
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .ok_or_else(digest_invalid)?;
+        if title.chars().count() > 80 {
+            return Err(digest_invalid());
+        }
+        let detail = match row.get("detail") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(detail)) if detail.chars().count() <= 240 => Some(detail.clone()),
+            Some(_) => return Err(digest_invalid()),
+        };
+        let target = row
+            .get("target")
+            .and_then(Value::as_object)
+            .ok_or_else(digest_invalid)?;
+        let target_text = |key: &str| {
+            target
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)
+        };
+        let target = match kind {
+            DigestSuggestionKind::AnswerAsk | DigestSuggestionKind::DeclineAsk => {
+                DigestSuggestionTarget::Ask(target_text("ask")?)
+            }
+            DigestSuggestionKind::AckCompletion | DigestSuggestionKind::ReadResult => {
+                DigestSuggestionTarget::Dispatch(target_text("dispatch")?)
+            }
+            DigestSuggestionKind::CheckPull => {
+                DigestSuggestionTarget::Pull(target_text("pull")?)
+            }
+            DigestSuggestionKind::OpenThread => {
+                DigestSuggestionTarget::Thread(target_text("thread")?)
+            }
+        };
+        let refs = digest_refs(row.get("refs").ok_or_else(digest_invalid)?)?;
+        suggestions.push(DigestSuggestion {
+            kind,
+            target,
+            title: title.to_string(),
+            detail,
+            refs,
+        });
+    }
+    if lines.is_empty() && suggestions.is_empty() {
+        return Err(digest_invalid());
+    }
+    let coverage = object
+        .get("coverage")
+        .and_then(Value::as_object)
+        .ok_or_else(digest_invalid)?;
+    let (state_status, state_read_at) = match coverage.get("state") {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::Object(state)) => {
+            let status = state
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)?;
+            let read_at = state
+                .get("read_at")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)?;
+            (Some(status), Some(read_at))
+        }
+        Some(_) => return Err(digest_invalid()),
+    };
+    let model = match coverage.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(model)) => Some(DigestModelCoverage {
+            model: model
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)?,
+            generated_ms: model
+                .get("generated_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(digest_invalid)?,
+        }),
+        Some(_) => return Err(digest_invalid()),
+    };
+    let github_pulls = match coverage.get("github_pulls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(pulls)) => Some(DigestPullCoverage {
+            read: pulls
+                .get("read")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(digest_invalid)?,
+            cached_rows: pulls
+                .get("cached_rows")
+                .and_then(Value::as_u64)
+                .ok_or_else(digest_invalid)?,
+            unknown_refs: pulls
+                .get("unknown_refs")
+                .and_then(Value::as_u64)
+                .ok_or_else(digest_invalid)?,
+        }),
+        Some(_) => return Err(digest_invalid()),
+    };
+    let dropped = match coverage.get("dropped") {
+        None | Some(Value::Null) => DigestDropped::default(),
+        Some(Value::Object(dropped)) => {
+            let kinds = match dropped.get("kinds") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(kinds)) => kinds
+                    .iter()
+                    .map(|kind| kind.as_str().map(str::to_string).ok_or_else(digest_invalid))
+                    .collect::<Result<Vec<_>, String>>()?,
+                Some(_) => return Err(digest_invalid()),
+            };
+            DigestDropped {
+                lines: dropped
+                    .get("lines")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(digest_invalid)?,
+                suggestions: dropped
+                    .get("suggestions")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(digest_invalid)?,
+                unresolved_refs: dropped
+                    .get("unresolved_refs")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(digest_invalid)?,
+                kinds,
+            }
+        }
+        Some(_) => return Err(digest_invalid()),
+    };
+    let limitations = coverage
+        .get("limitations")
+        .and_then(Value::as_array)
+        .ok_or_else(digest_invalid)?
+        .iter()
+        .map(|item| item.as_str().map(str::to_string).ok_or_else(digest_invalid))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(DigestRecord {
+        digest_version: 1,
+        bot: bot.to_string(),
+        kind,
+        scope,
+        generated_at,
+        input_at,
+        input_fingerprint,
+        regenerated,
+        lines,
+        suggestions,
+        coverage: DigestCoverage {
+            state_status,
+            state_read_at,
+            model,
+            github_pulls,
+            dropped,
+            limitations,
+        },
+    })
+}
+
+fn bot_digest_view(bot: &str, value: &Value) -> Result<crate::state::BotDigestView, String> {
+    use crate::state::{BotDigestView, DigestStaleness};
+    let object = value.as_object().ok_or_else(digest_invalid)?;
+    let digest = if let Some(record) = object.get("digest") {
+        if record.is_null() {
+            None
+        } else {
+            Some(digest_record(bot, record)?)
+        }
+    } else if object.contains_key("digest_version") {
+        Some(digest_record(bot, value)?)
+    } else {
+        return Err(digest_invalid());
+    };
+    let stale = match object.get("stale") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.as_str() == "unchanged" => Some(DigestStaleness::Unchanged),
+        Some(Value::String(value)) if value.as_str() == "changed" => Some(DigestStaleness::Changed),
+        Some(_) => return Err(digest_invalid()),
+    };
+    if digest.is_some() && stale.is_none() {
+        return Err(digest_invalid());
+    }
+    let generated = digest_generated_view(object.get("generated").ok_or_else(digest_invalid)?)?;
+    Ok(BotDigestView {
+        digest,
+        stale,
+        generated,
+    })
+}
+
+fn bot_digest_generate_view(
+    bot: &str,
+    value: &Value,
+) -> Result<crate::state::BotDigestGenerateOutcome, String> {
+    use crate::state::BotDigestGenerateOutcome;
+    let object = value.as_object().ok_or_else(digest_invalid)?;
+    if let Some(status) = object.get("status") {
+        if status.as_str() == Some("empty") {
+            return Ok(BotDigestGenerateOutcome::Empty);
+        }
+        if !status.is_null() {
+            return Err(digest_invalid());
+        }
+    }
+    let regenerated = object
+        .get("regenerated")
+        .and_then(Value::as_bool)
+        .ok_or_else(digest_invalid)?;
+    let record = if let Some(record) = object.get("digest") {
+        if record.is_null() {
+            return Err(digest_invalid());
+        }
+        record
+    } else if object.contains_key("digest_version") {
+        value
+    } else {
+        return Err(digest_invalid());
+    };
+    Ok(BotDigestGenerateOutcome::Stored {
+        digest: Box::new(digest_record(bot, record)?),
+        regenerated,
+    })
+}
+
+#[cfg(test)]
+mod digest_wire_tests {
+    use super::{bot_digest_generate_view, bot_digest_view};
+    use crate::state::{
+        BotDigestGenerateOutcome, DigestLineKind, DigestStaleness, DigestSuggestionKind,
+        DigestSuggestionTarget,
+    };
+    use serde_json::{Value, json};
+
+    fn record() -> Value {
+        json!({
+            "digest_version": 1,
+            "bot": "monkey",
+            "kind": "root",
+            "scope": "root",
+            "generated_at": "2026-12-21T09:00:00Z",
+            "input_at": "2026-12-21T08:59:57Z",
+            "input_fingerprint": "sha256-test",
+            "regenerated": null,
+            "lines": [
+                {"kind": "attention", "text": "A question is waiting.", "refs": ["ask:a1"]},
+                {"kind": "fact", "text": "A dispatch settled.", "refs": ["dispatch:d1", "pull:https://github.com/a/b/pull/1"]}
+            ],
+            "suggestions": [
+                {"kind": "answer_ask", "target": {"ask": "a1"}, "title": "Answer the question", "detail": null, "refs": ["ask:a1"]},
+                {"kind": "ack_completion", "target": {"dispatch": "d1"}, "title": "Acknowledge the result", "detail": "Confirm you saw it.", "refs": ["dispatch:d1"]},
+                {"kind": "read_result", "target": {"dispatch": "d1"}, "title": "Read the result", "detail": null, "refs": ["dispatch:d1"]},
+                {"kind": "check_pull", "target": {"pull": "https://github.com/a/b/pull/1"}, "title": "Check the draft", "detail": null, "refs": ["pull:https://github.com/a/b/pull/1"]},
+                {"kind": "open_thread", "target": {"thread": "t1"}, "title": "Open the thread", "detail": null, "refs": ["thread:t1"]}
+            ],
+            "coverage": {
+                "state": {"status": "ok", "read_at": "2026-12-21T08:59:57Z"},
+                "model": {"model": "test-model", "generated_ms": 4210},
+                "github_pulls": {"read": "cache_only", "cached_rows": 2, "unknown_refs": 3},
+                "dropped": {"lines": 1, "suggestions": 0, "unresolved_refs": 2, "kinds": ["fact"]},
+                "limitations": ["Pull state is cache only."]
+            }
+        })
+    }
+
+    #[test]
+    fn digest_reads_typed_lines_suggestions_staleness_and_coverage() {
+        let value = json!({
+            "digest": record(),
+            "stale": "changed",
+            "generated": {"available": true, "note": null}
+        });
+        let view = bot_digest_view("monkey", &value).unwrap();
+        assert_eq!(view.stale, Some(DigestStaleness::Changed));
+        assert!(view.generated.available);
+        let digest = view.digest.unwrap();
+        assert_eq!(digest.lines[0].kind, DigestLineKind::Attention);
+        assert_eq!(digest.lines[1].refs.len(), 2);
+        assert_eq!(digest.suggestions.len(), 5);
+        assert_eq!(digest.suggestions[0].kind, DigestSuggestionKind::AnswerAsk);
+        assert_eq!(digest.suggestions[0].target, DigestSuggestionTarget::Ask("a1".into()));
+        assert_eq!(digest.suggestions[1].target, DigestSuggestionTarget::Dispatch("d1".into()));
+        assert_eq!(digest.suggestions[3].target, DigestSuggestionTarget::Pull("https://github.com/a/b/pull/1".into()));
+        assert_eq!(digest.suggestions[4].target, DigestSuggestionTarget::Thread("t1".into()));
+        assert_eq!(digest.coverage.model.as_ref().unwrap().generated_ms, 4210);
+        assert_eq!(digest.coverage.github_pulls.as_ref().unwrap().cached_rows, 2);
+        assert_eq!(digest.coverage.dropped.unresolved_refs, 2);
+        assert_eq!(digest.coverage.limitations, ["Pull state is cache only."]);
+    }
+
+    #[test]
+    fn digest_reads_no_record_unavailable_and_flattened_record() {
+        let null_value = json!({
+            "digest": null,
+            "stale": null,
+            "generated": {"available": false, "note": "no model endpoint configured"}
+        });
+        let view = bot_digest_view("monkey", &null_value).unwrap();
+        assert!(view.digest.is_none());
+        assert!(!view.generated.available);
+        assert_eq!(view.generated.note.as_deref(), Some("no model endpoint configured"));
+
+        let mut flat = record();
+        flat["stale"] = json!("unchanged");
+        flat["generated"] = json!({"available": true});
+        let view = bot_digest_view("monkey", &flat).unwrap();
+        assert_eq!(view.stale, Some(DigestStaleness::Unchanged));
+        assert_eq!(view.digest.unwrap().input_fingerprint, "sha256-test");
+    }
+
+    #[test]
+    fn digest_rejects_malformed_or_unbounded_rows() {
+        let mut wrong_bot = record();
+        assert!(bot_digest_view("monkey", &json!({"digest": wrong_bot.clone(), "stale": "changed", "generated": {"available": true}})).is_ok());
+        assert!(bot_digest_view("other", &json!({"digest": wrong_bot.clone(), "stale": "changed", "generated": {"available": true}})).is_err());
+
+        wrong_bot["lines"][0]["kind"] = json!("guess");
+        assert!(bot_digest_view("monkey", &json!({"digest": wrong_bot, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut overlong = record();
+        overlong["lines"][0]["text"] = json!("x".repeat(241));
+        assert!(bot_digest_view("monkey", &json!({"digest": overlong, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut too_many = record();
+        let line = too_many["lines"][0].clone();
+        too_many["lines"] = Value::Array(vec![line; 9]);
+        assert!(bot_digest_view("monkey", &json!({"digest": too_many, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut missing_refs = record();
+        missing_refs["lines"][0]["refs"] = json!([]);
+        assert!(bot_digest_view("monkey", &json!({"digest": missing_refs, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut bad_suggestion = record();
+        bad_suggestion["suggestions"][0]["kind"] = json!("merge_pr");
+        assert!(bot_digest_view("monkey", &json!({"digest": bad_suggestion, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut missing_target = record();
+        missing_target["suggestions"][0]["target"] = json!({"dispatch": "a1"});
+        assert!(bot_digest_view("monkey", &json!({"digest": missing_target, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut no_stale = json!({"digest": record(), "generated": {"available": true}});
+        assert!(bot_digest_view("monkey", &no_stale).is_err());
+        no_stale["stale"] = json!("soon");
+        assert!(bot_digest_view("monkey", &no_stale).is_err());
+
+        let mut bad_coverage = record();
+        bad_coverage["coverage"]["github_pulls"]["cached_rows"] = json!("two");
+        assert!(bot_digest_view("monkey", &json!({"digest": bad_coverage, "stale": "changed", "generated": {"available": true}})).is_err());
+
+        let mut empty = record();
+        empty["lines"] = json!([]);
+        empty["suggestions"] = json!([]);
+        assert!(bot_digest_view("monkey", &json!({"digest": empty, "stale": "changed", "generated": {"available": true}})).is_err());
+    }
+
+    #[test]
+    fn digest_generation_reads_stored_unchanged_empty_and_rejects_bad_rows() {
+        let mut stored = record();
+        stored["regenerated"] = json!(true);
+        let outcome = bot_digest_generate_view("monkey", &json!({"digest": stored, "regenerated": true})).unwrap();
+        match outcome {
+            BotDigestGenerateOutcome::Stored { digest, regenerated } => {
+                assert!(regenerated);
+                assert_eq!(digest.bot, "monkey");
+            }
+            BotDigestGenerateOutcome::Empty => panic!("stored digest read as empty"),
+        }
+        let mut flat = record();
+        flat["regenerated"] = json!(false);
+        let outcome = bot_digest_generate_view("monkey", &flat).unwrap();
+        assert!(matches!(outcome, BotDigestGenerateOutcome::Stored { regenerated: false, .. }));
+        assert!(matches!(bot_digest_generate_view("monkey", &json!({"status": "empty"})).unwrap(), BotDigestGenerateOutcome::Empty));
+        assert!(bot_digest_generate_view("monkey", &json!({"digest": record()})).is_err());
+        assert!(bot_digest_generate_view("monkey", &json!({"status": "queued"})).is_err());
+        assert!(bot_digest_generate_view("other", &json!({"digest": record(), "regenerated": true})).is_err());
+    }
+
+    #[test]
+    fn digest_routes_read_and_post_and_map_missing_route_to_unsupported() {
+        use super::UnixBackend;
+        use crate::state::{Backend, BotDigestGenerateError, BotDigestReadError};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!("monkey-digest-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stored = record();
+            stored["regenerated"] = json!(true);
+            let replies = [
+                (
+                    200,
+                    json!({"digest": record(), "stale": "unchanged", "generated": {"available": true}}).to_string(),
+                ),
+                (200, json!({"digest": stored, "regenerated": true}).to_string()),
+                (409, json!({"error": "a digest generation is already in flight"}).to_string()),
+                (404, json!({"error": "GET /bots/monkey/digest is not a route"}).to_string()),
+                (404, json!({"error": "unknown bot"}).to_string()),
+            ];
+            for (index, (status, body)) in replies.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                match index {
+                    0 => assert!(request.starts_with("GET /bots/monkey/digest HTTP/1.1"), "{request}"),
+                    1 => {
+                        assert!(request.starts_with("POST /bots/monkey/digest HTTP/1.1"), "{request}");
+                        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, "{}");
+                    }
+                    2 => assert!(request.starts_with("POST /bots/monkey/digest HTTP/1.1"), "{request}"),
+                    3 => assert!(request.starts_with("GET /bots/monkey/digest HTTP/1.1"), "{request}"),
+                    _ => assert!(request.starts_with("GET /bots/other/digest HTTP/1.1"), "{request}"),
+                }
+                write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let backend = UnixBackend::new(&path, None);
+        let view = backend.bot_digest("monkey").unwrap();
+        assert_eq!(view.digest.unwrap().bot, "monkey");
+        assert!(matches!(
+            backend.generate_bot_digest("monkey").unwrap(),
+            BotDigestGenerateOutcome::Stored { regenerated: true, .. }
+        ));
+        assert_eq!(
+            backend.generate_bot_digest("monkey").unwrap_err(),
+            BotDigestGenerateError::Refused {
+                status: 409,
+                message: "a digest generation is already in flight".into()
+            }
+        );
+        assert_eq!(
+            backend.bot_digest("monkey").unwrap_err(),
+            BotDigestReadError::Unsupported
+        );
+        assert_eq!(
+            backend.bot_digest("other").unwrap_err(),
+            BotDigestReadError::Refused {
+                status: 404,
+                message: "unknown bot".into()
+            }
         );
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();

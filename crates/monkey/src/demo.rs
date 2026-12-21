@@ -1497,6 +1497,208 @@ pub fn home_briefing_fixture_scene(state: &mut State) {
     }));
 }
 
+fn digest_fixture_record(
+    bot: &str,
+    scope: &str,
+    lines: Vec<crate::state::DigestLine>,
+    suggestions: Vec<crate::state::DigestSuggestion>,
+) -> crate::state::DigestRecord {
+    use crate::state::{
+        DigestCoverage, DigestDropped, DigestModelCoverage, DigestPullCoverage, DigestRecord,
+    };
+    DigestRecord {
+        digest_version: 1,
+        bot: bot.into(),
+        kind: if scope == "root" { "root".into() } else { "specialist".into() },
+        scope: scope.into(),
+        generated_at: "2026-12-21T09:00:00Z".into(),
+        input_at: "2026-12-21T08:59:57Z".into(),
+        input_fingerprint: "sha256-fixture".into(),
+        regenerated: None,
+        lines,
+        suggestions,
+        coverage: DigestCoverage {
+            state_status: Some("ok".into()),
+            state_read_at: Some("2026-12-21T08:59:57Z".into()),
+            model: Some(DigestModelCoverage {
+                model: "fixture-model".into(),
+                generated_ms: 4210,
+            }),
+            github_pulls: Some(DigestPullCoverage {
+                read: "cache_only".into(),
+                cached_rows: 2,
+                unknown_refs: 1,
+            }),
+            dropped: DigestDropped::default(),
+            limitations: vec![
+                "Recorded pull status is cache-only and never implies readiness or merge.".into(),
+                "Child-addressed asks are summarized for the parent, never answerable here.".into(),
+            ],
+        },
+    }
+}
+
+fn digest_fixture_slot(
+    view: crate::state::BotDigestView,
+) -> crate::state::BotDigestSlot {
+    crate::state::BotDigestSlot {
+        view: Some(Ok(view)),
+        ..Default::default()
+    }
+}
+
+fn home_digest_record() -> crate::state::DigestRecord {
+    use crate::state::{DigestLine, DigestLineKind, DigestSuggestion, DigestSuggestionKind, DigestSuggestionTarget};
+    digest_fixture_record(
+        "monkey",
+        "root",
+        vec![
+            DigestLine {
+                kind: DigestLineKind::Attention,
+                text: "The release check failed and asks whether to investigate.".into(),
+                refs: vec!["ask:mission-check".into()],
+            },
+            DigestLine {
+                kind: DigestLineKind::Fact,
+                text: "The queue-worker review settled with a recorded result.".into(),
+                refs: vec!["dispatch:d-settled".into()],
+            },
+            DigestLine {
+                kind: DigestLineKind::Fact,
+                text: "The soak summary opened recorded draft #7; its status is unknown here.".into(),
+                refs: vec!["dispatch:d-landed".into(), "pull:https://github.com/example/monkey/pull/7".into()],
+            },
+        ],
+        vec![
+            DigestSuggestion {
+                kind: DigestSuggestionKind::AnswerAsk,
+                target: DigestSuggestionTarget::Ask("mission-check".into()),
+                title: "Decide whether to investigate the failed check".into(),
+                detail: Some("The raw ask carries the actual options below.".into()),
+                refs: vec!["ask:mission-check".into()],
+            },
+            DigestSuggestion {
+                kind: DigestSuggestionKind::ReadResult,
+                target: DigestSuggestionTarget::Dispatch("d-settled".into()),
+                title: "Read the queue-worker review result".into(),
+                detail: None,
+                refs: vec!["dispatch:d-settled".into()],
+            },
+            DigestSuggestion {
+                kind: DigestSuggestionKind::CheckPull,
+                target: DigestSuggestionTarget::Pull("https://github.com/example/monkey/pull/7".into()),
+                title: "Open recorded draft #7".into(),
+                detail: Some("This opens the existing pull view; status is fetched there.".into()),
+                refs: vec!["pull:https://github.com/example/monkey/pull/7".into()],
+            },
+        ],
+    )
+}
+
+pub fn home_digest_fixture_scene(state: &mut State) {
+    use crate::state::{BotDigestView, DigestGeneration, DigestStaleness};
+    home_mission_fixture_scene(state);
+    state.digests.insert(
+        "monkey".into(),
+        digest_fixture_slot(BotDigestView {
+            digest: Some(home_digest_record()),
+            stale: Some(DigestStaleness::Unchanged),
+            generated: DigestGeneration { available: true, note: None },
+        }),
+    );
+}
+
+pub fn home_digest_stale_fixture_scene(state: &mut State) {
+    use crate::state::{BotDigestView, DigestGeneration, DigestStaleness};
+    home_mission_fixture_scene(state);
+    let mut record = home_digest_record();
+    record.coverage.dropped = crate::state::DigestDropped {
+        lines: 1,
+        suggestions: 0,
+        unresolved_refs: 2,
+        kinds: vec!["fact".into()],
+    };
+    state.digests.insert(
+        "monkey".into(),
+        digest_fixture_slot(BotDigestView {
+            digest: Some(record),
+            stale: Some(DigestStaleness::Changed),
+            generated: DigestGeneration { available: true, note: None },
+        }),
+    );
+}
+
+pub fn home_digest_unavailable_fixture_scene(state: &mut State) {
+    use crate::state::{BotDigestView, DigestGeneration};
+    home_mission_fixture_scene(state);
+    state.digests.insert(
+        "monkey".into(),
+        digest_fixture_slot(BotDigestView {
+            digest: None,
+            stale: None,
+            generated: DigestGeneration {
+                available: false,
+                note: Some("no model endpoint configured".into()),
+            },
+        }),
+    );
+}
+
+pub fn bot_inbox_digest_fixture_scene(state: &mut State) {
+    use crate::state::{
+        BotDigestView, DigestGeneration, DigestLine, DigestLineKind, DigestStaleness,
+        DigestSuggestion, DigestSuggestionKind, DigestSuggestionTarget,
+    };
+    bot_inbox_fixture_scene(state);
+    let record = digest_fixture_record(
+        "quality-lead",
+        "bot",
+        vec![
+            DigestLine {
+                kind: DigestLineKind::Attention,
+                text: "A parent-addressed ask is waiting for the parent bot.".into(),
+                refs: vec!["ask:bot-inbox-fixture-ask".into()],
+            },
+            DigestLine {
+                kind: DigestLineKind::Fact,
+                text: "Harden retry handling settled with recorded test evidence.".into(),
+                refs: vec!["dispatch:bot-inbox-fixture-work".into()],
+            },
+        ],
+        vec![
+            DigestSuggestion {
+                kind: DigestSuggestionKind::AckCompletion,
+                target: DigestSuggestionTarget::Dispatch("bot-inbox-fixture-work".into()),
+                title: "Acknowledge the completed retry work".into(),
+                detail: Some("Acknowledgement uses the fresh inbox revision, not the digest.".into()),
+                refs: vec!["dispatch:bot-inbox-fixture-work".into()],
+            },
+            DigestSuggestion {
+                kind: DigestSuggestionKind::ReadResult,
+                target: DigestSuggestionTarget::Dispatch("bot-inbox-fixture-work".into()),
+                title: "Read the retry test evidence".into(),
+                detail: None,
+                refs: vec!["dispatch:bot-inbox-fixture-work".into()],
+            },
+            DigestSuggestion {
+                kind: DigestSuggestionKind::OpenThread,
+                target: DigestSuggestionTarget::Thread("worst-thread".into()),
+                title: "Open the retry conversation".into(),
+                detail: None,
+                refs: vec!["thread:worst-thread".into()],
+            },
+        ],
+    );
+    state.digests.insert(
+        "quality-lead".into(),
+        digest_fixture_slot(BotDigestView {
+            digest: Some(record),
+            stale: Some(DigestStaleness::Unchanged),
+            generated: DigestGeneration { available: true, note: None },
+        }),
+    );
+}
+
 /// The attention fixture: the mission Home with the rail open, a bot working with unread
 /// activity, a bot waiting with unread activity, and a bot working with nothing unread. The
 /// paired render shows the old rail marks beside the new unread roll-up and both together.
