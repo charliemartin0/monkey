@@ -175,6 +175,7 @@ pub fn serve(state_root: &Path) -> Result<(), ServerError> {
         live,
         dispatches,
         image: Arc::new(crate::image::Images::new(state_root)),
+        summarizer: Arc::new(crate::digest::DigestChat::new(state_root)),
         github,
     });
     crate::scheduler::spawn_parents(

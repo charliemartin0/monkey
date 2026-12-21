@@ -135,6 +135,24 @@ pub trait Image: Send + Sync {
     fn generate(&self, prompt: &str) -> Result<GeneratedImage, ImageError>;
 }
 
+/// The bounded one-shot summarizer a digest calls, beside the conversational
+/// [`Model`] port: a digest must promise its own short wall box, not the
+/// 180-second conversational turn budget.
+pub trait Summarizer: Send + Sync {
+    fn summarize(&self, prompt: &Prompt, timeout: Duration) -> Result<String, ModelError>;
+}
+
+/// Why a digest could not be generated or parsed. Model errors keep the
+/// endpoint vocabulary so the daemon can map unconfigured separately from a
+/// failed call; an unparseable answer writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DigestError {
+    #[error(transparent)]
+    Model(#[from] ModelError),
+    #[error("the model's digest answer could not be accepted: {0}")]
+    Unparseable(String),
+}
+
 /// What one thread asks the engine to open: the bot answering, the project it
 /// works in when it has one, the thread with its session, and the rules it
 /// answers by.
@@ -1225,6 +1243,8 @@ pub enum UseCaseError {
     Engine(#[from] EngineError),
     #[error(transparent)]
     Image(#[from] ImageError),
+    #[error(transparent)]
+    Digest(#[from] DigestError),
     #[error(transparent)]
     Landing(#[from] LandingError),
     #[error(transparent)]

@@ -156,6 +156,7 @@ fn fixture(tmp: &TempDir, with_project: bool) -> Fixture {
     ));
     let image = Arc::new(monkeyd::Images::new(store.root()));
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(QuietEngine),
         omp: None,

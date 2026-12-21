@@ -199,6 +199,7 @@ mod tests {
             live: Arc::new(Live::new()),
             dispatches,
             image: Arc::new(crate::Images::new(state_root)),
+            summarizer: Arc::new(crate::digest::DigestChat::new(state_root)),
             github: Arc::new(crate::github::GhCli::new()),
         })
     }
