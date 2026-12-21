@@ -5543,7 +5543,7 @@ impl State {
             home_ask_drafts: std::collections::BTreeMap::new(),
             conversation_scrolls: std::collections::BTreeMap::new(),
             transcript_at_bottom: std::collections::BTreeMap::new(),
-            rail_open: true,
+            rail_open: false,
             plan_open: false,
             issues_open: false,
             selected_issue: None,

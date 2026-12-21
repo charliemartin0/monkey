@@ -464,6 +464,7 @@ fn scope_state_and_refresh_ask_the_wire_with_the_right_query() {
     let fake = Arc::new(Fake::loaded());
     let mut runtime = runtime_with(Arc::clone(&fake), (1440.0, 900.0));
     assert_eq!(runtime.state.page, Page::Home);
+    runtime.state.rail_open = true;
 
     // Opening from Home records the previous page and asks for all open pulls.
     runtime.update(|state, tx| {
