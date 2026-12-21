@@ -24,6 +24,7 @@ use crate::ports::{
     Dispatcher, Engine, EngineEvent, EngineKind, EngineStatus, Landing, LandingError, ProjectStore,
     RosterEntry, SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
 };
+use crate::briefing;
 use crate::data::snapshots;
 use crate::jev::{JevTrace, SystemOne, evaluate_with_jev};
 use crate::route::{
@@ -769,7 +770,18 @@ fn drive_turn(
         )?;
     }
     let rules = turn_rules(store, &bot, project.as_ref())?;
-    let prompt = prompt::prompt(&rules, &thread);
+    let root_snapshot = (bot.is_root() && mode.role() == Role::Person).then(|| {
+        let fallback_live = Live::new();
+        let live = mode.live().unwrap_or(&fallback_live);
+        match briefing::briefing(store, live, clock) {
+            Ok(seen) => briefing::prompt_snapshot(&seen),
+            Err(error) => briefing::prompt_snapshot_failure(&error, clock.now()),
+        }
+    });
+    let mut prompt = prompt::prompt(&rules, &thread);
+    if let Some(snapshot) = root_snapshot.as_deref() {
+        prompt = prompt::with_context(prompt, snapshot);
+    }
     let thread_route_engine = stored
         .entries()
         .iter()
@@ -800,7 +812,13 @@ fn drive_turn(
         started: live.begin(&id, thread.id(), started),
     });
     let reports = prompt::new_parent_reports(&thread, message.id());
-    let outgoing = prompt::session_prompt(&reports, &message, reply_target.as_ref(), &input.text);
+    let outgoing = prompt::session_prompt_with_snapshot(
+        root_snapshot.as_deref(),
+        &reports,
+        &message,
+        reply_target.as_ref(),
+        &input.text,
+    );
     session.prompt(&outgoing)?;
 
     let deadline = Instant::now() + timeout;

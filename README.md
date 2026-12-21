@@ -457,7 +457,9 @@ layer on it — reaching the state root is being the machine.
 | `GET /bots`, `POST /bots`, `GET /bots/:id` | bots, their rules and their threads |
 | `POST /bots/:id/rules`, `POST /bots/:id/agents` | the rules a turn is built from; explicit set of a bot's `AGENTS.md` |
 | `GET /bots/:id/avatar`, `POST /bots/:id/avatar`, `DELETE /bots/:id/avatar` | a bot's avatar bytes, generate one, clear it |
-| `GET /bots/:id/inbox` | open asks on the bot's own threads across projects, with ownership, linked proposal metadata, `audience` and `actionable` ([docs/inbox.md](docs/inbox.md)) |
+| `GET /bots/:id/inbox` | open asks on the bot's own threads across projects, with ownership, linked proposal metadata, `audience` and `actionable`; also unacknowledged settled completions ([docs/inbox.md](docs/inbox.md)) |
+| `GET /bots/:id/inbox/wait` | bounded change hint for re-reading that inbox: handshake/changed/timeout/reset cursor only, never rows ([docs/inbox.md](docs/inbox.md)) |
+| `POST /bots/:id/inbox/completions/:dispatch/ack` | acknowledge one exact observed completion revision ([docs/inbox.md](docs/inbox.md)) |
 | `GET /bots/:id/threads`, `POST /bots/:id/threads` | a bot's threads; start one |
 | `GET /bots/:id/threads/:thread`, `GET …/live`, `POST …/messages` | the transcript; what is happening now; one turn (answers when it settles). A message body takes optional `attachments` (`[{ "path", "name"? }]`, copied into thread storage, 10 MiB per file and 50 MiB per message) and `reply_to` (an entry id in the same thread) |
 | `GET /bots/:id/threads/:thread/tools/:call_id` | one tool call's whole output while live; 410 with the stored row after it settles |

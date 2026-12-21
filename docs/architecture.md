@@ -372,7 +372,15 @@ Reads and polling:
   typed result, indexed evidence and recorded draft link with no fabricated PR
   state; `POST /bots/:id/inbox/completions/:dispatch/ack` records the person's
   acknowledgement of one exact observed revision without touching the dispatch,
-  issue, pull request, questions or landing state. Contract: `docs/inbox.md`.
+  issue, pull request, questions or landing state. `GET /bots/:id/inbox/wait`
+  is a bounded long-poll hint over the same transport: it returns only an
+  opaque cursor, `handshake`/`changed`/`timeout`/`reset` and the effective
+  timeout, never inbox rows; the client handshakes before its first inbox GET
+  and re-reads the authoritative inbox after every response. Store commits mark
+  per-bot in-memory generations after the write; the epoch resets across daemon
+  restarts, concurrent waiters are capped at 128 with fast `503`, and
+  out-of-band filesystem edits rely on timeout resync. Contract:
+  `docs/inbox.md`.
 - `GET /briefing` is an additive read-only root projection for designed UI:
   the root catch-up, person-addressed open asks (child-owned asks stay routed to
   their parent and are only counted), bot/thread status, open and recently
@@ -383,6 +391,18 @@ Reads and polling:
   states, and never writes state; current PR status and checks stay on
   `GET /pulls`, `POST /pulls/get` and `POST /pulls/checks`. Store failures fail
   the route rather than returning empty data. Contract: `docs/briefing.md`.
+  Root person turns also ground the root bot in a fresh bounded snapshot of the
+  same projection (`monkey_app::briefing::prompt_snapshot`) read at turn start
+  and injected into the per-turn session prompt payload (so reused persistent
+  sessions see fresh state) and the legacy model prompt history; root person
+  turns only. Stored text is flattened, JSON-quoted and fenced as untrusted
+  data with no instructions, fence delimiters inside stored values are
+  neutralized, lists/fields/total characters are capped with explicit
+  omissions, shown/total counts state that they are counts within the briefing
+  projection and its caps, recorded PR links keep unknown status with no
+  external fetch and current PR state is marked unavailable in the snapshot,
+  and a failed read renders an explicit unavailable/unknown snapshot instead of
+  failing the turn or implying no work.
 - `GET /activity` is a separate read-only snapshot for polling status TUIs
   (Otter's server-role TUI): health with cached engine states, roster, works in
   flight, active/recent dispatches per bot, pending questions/escalations, open
