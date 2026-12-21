@@ -3765,6 +3765,9 @@ enum Command {
     },
     AnswerAsk(String, Option<String>, bool),
     LoadBriefing(u64),
+    /// Read one bot's raw inbox once, beside the page's watch loop, for digest actions
+    /// offered on Home when that bot's inbox was not opened in the window.
+    LoadBotInbox { bot: String, generation: u64 },
     LoadBotDigest { bot: String, generation: u64 },
     GenerateBotDigest { bot: String, generation: u64 },
     AcknowledgeCompletion { bot: String, dispatch: String, revision: u64 },
@@ -4165,6 +4168,10 @@ impl Link {
         let _ = self.commands.send(Command::LoadBriefing(generation));
     }
 
+    pub fn load_bot_inbox(&self, bot: String, generation: u64) {
+        let _ = self.commands.send(Command::LoadBotInbox { bot, generation });
+    }
+
     pub fn load_bot_digest(&self, bot: String, generation: u64) {
         let _ = self.commands.send(Command::LoadBotDigest { bot, generation });
     }
@@ -4324,6 +4331,16 @@ impl Link {
                             Arc::clone(&wake),
                             id,
                             index,
+                        );
+                        None
+                    }
+                    Ok(Command::LoadBotInbox { bot, generation }) => {
+                        bot_inbox_load_offload(
+                            Arc::clone(&backend),
+                            Arc::clone(&inbox),
+                            Arc::clone(&wake),
+                            bot,
+                            generation,
                         );
                         None
                     }
@@ -4890,6 +4907,26 @@ fn offload_pull(
         inbox.lock().expect("inbox lock").push_back(message);
         if let Some(wake) = wake.lock().expect("wake lock").as_ref() {
             wake();
+        }
+    });
+}
+
+fn bot_inbox_load_offload(
+    backend: Arc<dyn Backend>,
+    inbox: Arc<Mutex<std::collections::VecDeque<Message>>>,
+    wake: Arc<Mutex<Option<Waker>>>,
+    bot: String,
+    generation: u64,
+) {
+    thread::spawn(move || {
+        let result = backend.bot_inbox(&bot);
+        inbox.lock().expect("inbox lock").push_back(Message::BotInboxLoaded {
+            bot,
+            generation,
+            result,
+        });
+        if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
+            waker();
         }
     });
 }
@@ -7737,8 +7774,11 @@ impl State {
             .find(|captain| captain.threads.iter().any(|known| known.id == thread))
     }
 
-    /// Goes back to what needs the person.
+    /// Goes back to what needs the person, full-screen with both sidebars closed.
     pub fn go_home(&mut self) {
+        self.rail_open = false;
+        self.issues_open = false;
+        self.issues_full = false;
         self.goto(Page::Home);
     }
 
@@ -7760,9 +7800,9 @@ impl State {
         );
     }
 
-    /// The window's front door.
+    /// The window's front door, full-screen with both sidebars closed.
     pub fn home(&mut self) {
-        self.goto(Page::Home);
+        self.go_home();
     }
 
     /// The captain's catch-up for home: one or two lines the captain already wrote. The
@@ -7984,6 +8024,7 @@ impl State {
         self.sync_bot_inbox_watch();
         if changed_page {
             self.refresh_page_digest();
+            self.refresh_page_digest_inbox();
         }
     }
 
@@ -9304,11 +9345,77 @@ impl State {
         self.link.generate_bot_digest(bot.to_string(), generation);
     }
 
+    /// Reads the bot's raw inbox once beside the window so digest suggestions on Home can
+    /// resolve their targets and fresh completion revisions without opening the inbox page.
+    pub fn refresh_digest_inbox(&mut self, bot: &str) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if matches!(&self.page, Page::BotInbox(current) if current == bot) {
+            return;
+        }
+        self.bot_inbox = Some((bot.to_string(), None));
+        self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
+        self.link.load_bot_inbox(bot.to_string(), self.bot_inbox_generation);
+    }
+
+    /// Retries the raw source behind digest actions: a fresh one-shot inbox read on Home,
+    /// or a full inbox-page refresh when that bot's inbox is already open.
+    pub fn retry_digest_inbox(&mut self, bot: &str) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if matches!(&self.page, Page::BotInbox(current) if current == bot) {
+            self.open_bot_inbox(bot);
+            return;
+        }
+        self.refresh_digest_inbox(bot);
+    }
+
+    pub fn digest_inbox_loading(&self, bot: &str) -> bool {
+        self.bot_inbox
+            .as_ref()
+            .is_none_or(|(current, result)| current != bot || result.is_none())
+    }
+
+    pub fn digest_inbox_error(&self, bot: &str) -> Option<&str> {
+        match &self.bot_inbox {
+            Some((current, Some(Err(error)))) if current == bot => Some(error.as_str()),
+            _ => None,
+        }
+    }
+
     fn digest_bot_for_page(&self) -> Option<String> {
         match &self.page {
             Page::Home | Page::Triage => self.root_bot_id(),
             Page::BotInbox(id) => Some(id.clone()),
             _ => None,
+        }
+    }
+
+    fn refresh_page_digest_inbox(&mut self) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if self.page == Page::Home
+            && let Some(bot) = self.root_bot_id()
+        {
+            self.refresh_digest_inbox(&bot);
+        }
+    }
+
+    fn ensure_visible_digest_inbox(&mut self) {
+        if self.fixture || self.scripted {
+            return;
+        }
+        if self.page != Page::Home {
+            return;
+        }
+        let Some(bot) = self.root_bot_id() else {
+            return;
+        };
+        if self.bot_inbox.as_ref().is_none_or(|(current, _)| current != &bot) {
+            self.refresh_digest_inbox(&bot);
         }
     }
 
@@ -10465,6 +10572,7 @@ impl State {
         self.ensure_home_pulls();
         self.sync_bot_inbox_watch();
         self.ensure_visible_digest();
+        self.ensure_visible_digest_inbox();
         changed
     }
 

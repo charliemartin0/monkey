@@ -1595,9 +1595,54 @@ fn home_digest_record() -> crate::state::DigestRecord {
     )
 }
 
+fn root_digest_inbox_fixture(state: &mut State) {
+    use crate::state::{
+        BotInboxCompletion, BotInboxRow, BotInboxView, ConversationDispatch, ConversationResult,
+    };
+    let asks = state
+        .snapshot
+        .asks
+        .iter()
+        .filter(|ask| ask.id == "mission-check" && ask.resolution == crate::state::AskResolution::Open)
+        .cloned()
+        .map(|ask| BotInboxRow {
+            bot: "monkey".into(),
+            thread: "monkey-thread".into(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask,
+        })
+        .collect();
+    state.bot_inbox = Some((
+        "monkey".into(),
+        Some(Ok(BotInboxView {
+            bot: "monkey".into(),
+            kind: "root".into(),
+            asks,
+            completions: vec![BotInboxCompletion {
+                revision: 5,
+                dispatch: ConversationDispatch {
+                    id: "d-settled".into(),
+                    bot: "quality-lead".into(),
+                    state: "settled".into(),
+                    assignment: "Review the queue worker before release.".into(),
+                    result: Some(ConversationResult {
+                        summary: "Reviewed the queue worker and updated the retry policy.".into(),
+                        ..ConversationResult::default()
+                    }),
+                    ..ConversationDispatch::default()
+                },
+                evidence: Vec::new(),
+            }],
+        })),
+    ));
+}
+
 pub fn home_digest_fixture_scene(state: &mut State) {
     use crate::state::{BotDigestView, DigestGeneration, DigestStaleness};
     home_mission_fixture_scene(state);
+    root_digest_inbox_fixture(state);
     state.digests.insert(
         "monkey".into(),
         digest_fixture_slot(BotDigestView {
@@ -1611,6 +1656,7 @@ pub fn home_digest_fixture_scene(state: &mut State) {
 pub fn home_digest_stale_fixture_scene(state: &mut State) {
     use crate::state::{BotDigestView, DigestGeneration, DigestStaleness};
     home_mission_fixture_scene(state);
+    root_digest_inbox_fixture(state);
     let mut record = home_digest_record();
     record.coverage.dropped = crate::state::DigestDropped {
         lines: 1,
