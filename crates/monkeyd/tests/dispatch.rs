@@ -287,6 +287,7 @@ fn an_mcp_dispatch_without_a_handing_thread_mirrors_its_question_to_the_root_thr
         cost: None,
     });
     until_dispatch(&fixture.api, &id, |d| d["state"] == "settled");
+    until_dispatch_idle(&fixture.api);
 
     let root_bot = monkey_domain::Id::parse(root.id().as_str()).unwrap();
     let root_id = monkey_domain::Id::parse(root_thread.as_str()).unwrap();
@@ -334,6 +335,7 @@ fn an_mcp_dispatch_without_a_handing_thread_mirrors_its_question_to_the_root_thr
         cost: None,
     });
     until_dispatch(&fixture.api, &quiet_id, |d| d["state"] == "settled");
+    until_dispatch_idle(&fixture.api);
     let quiet_work = monkey_domain::Id::parse(&quiet_id).unwrap();
     let parent = fixture.api.store.thread(&root_bot, &root_id).unwrap();
     assert!(
@@ -425,6 +427,17 @@ fn until_dispatch(api: &Api, id: &str, done: impl Fn(&Value) -> bool) -> Value {
             return value;
         }
         assert!(Instant::now() < deadline, "the dispatch never said it: {value}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn until_dispatch_idle(api: &Api) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while api.dispatches.running() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the dispatch runner never finished its settlement journal"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -620,6 +633,7 @@ fn root_turn_host_call_files_and_projects_dispatch_results() {
         cost: None,
     });
     until_dispatch(&api, &id, |d| d["state"] == "settled");
+    until_dispatch_idle(&api);
     let transcript = get(&api, &path).1;
     let delivered = transcript["dispatches"]
         .as_array()
