@@ -1969,6 +1969,14 @@ pub struct BotInboxView {
     pub bot: String,
     pub kind: String,
     pub asks: Vec<BotInboxRow>,
+    pub completions: Vec<BotInboxCompletion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotInboxCompletion {
+    pub revision: u64,
+    pub dispatch: ConversationDispatch,
+    pub evidence: Vec<BriefingEvidence>,
 }
 
 impl AskView {
@@ -3133,6 +3141,9 @@ pub trait Backend: Send + Sync {
     fn briefing(&self) -> Result<GroundedBriefing, String> {
         Err("Reading the briefing is unavailable".into())
     }
+    fn acknowledge_completion(&self, _bot: &str, _dispatch: &str, _revision: u64) -> Result<(), String> {
+        Err("Acknowledging this completion is unavailable".into())
+    }
     /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
     /// through the latest entry when none is named) and answers with the daemon's cursor and
     /// unread state.
@@ -3490,6 +3501,7 @@ enum Command {
     AnswerAsk(String, Option<String>, bool),
     LoadBotInbox(String, u64),
     LoadBriefing(u64),
+    AcknowledgeCompletion { bot: String, dispatch: String, revision: u64 },
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
     Seen {
@@ -3526,6 +3538,7 @@ pub enum Message {
     AskAnswered(String),
     BotInboxLoaded { bot: String, generation: u64, result: Result<BotInboxView, String> },
     BriefingLoaded { generation: u64, result: Result<GroundedBriefing, String> },
+    CompletionAcknowledged { bot: String, dispatch: String, revision: u64, result: Result<(), String> },
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
@@ -3863,6 +3876,10 @@ impl Link {
         let _ = self.commands.send(Command::LoadBriefing(generation));
     }
 
+    pub fn acknowledge_completion(&self, bot: String, dispatch: String, revision: u64) {
+        let _ = self.commands.send(Command::AcknowledgeCompletion { bot, dispatch, revision });
+    }
+
     /// Asks the daemon to mark one thread seen through the last displayed entry. False when
     /// the worker is gone, so the window never holds an optimistic clear that cannot land.
     pub fn mark_seen(&self, bot: String, thread: String, entry: Option<String>, signature: String) -> bool {
@@ -4043,6 +4060,7 @@ impl Link {
                         | Command::AnswerAsk(..)
                         | Command::LoadBotInbox(..)
                         | Command::LoadBriefing(..)
+                        | Command::AcknowledgeCompletion { .. }
                         | Command::ToolOutput(_)
                         | Command::BotToolOutput(..)
                         | Command::GenerateAvatar(_)),
@@ -4587,6 +4605,10 @@ fn offload(
             Command::LoadBriefing(generation) => {
                 let result = backend.briefing();
                 Ok(Some(Message::BriefingLoaded { generation, result }))
+            }
+            Command::AcknowledgeCompletion { bot, dispatch, revision } => {
+                let result = backend.acknowledge_completion(&bot, &dispatch, revision);
+                Ok(Some(Message::CompletionAcknowledged { bot, dispatch, revision, result }))
             }
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
@@ -5421,6 +5443,8 @@ pub struct State {
     bot_inbox_generation: u64,
     pub briefing: Option<Result<GroundedBriefing, String>>,
     briefing_generation: u64,
+    pub pending_completions: std::collections::BTreeSet<(String, String, u64)>,
+    pub completion_errors: std::collections::BTreeMap<(String, String, u64), String>,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
@@ -5661,6 +5685,8 @@ impl State {
             bot_inbox_generation: 0,
             briefing: None,
             briefing_generation: 1,
+            pending_completions: Default::default(),
+            completion_errors: Default::default(),
             seen_in_flight: std::collections::BTreeSet::new(),
             seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
@@ -6108,7 +6134,19 @@ impl State {
     }
 
     fn dispatch_ref(&self, id: &str) -> Option<&ConversationDispatch> {
-        self.snapshot
+        let selected = if matches!(self.page, Page::BotInbox(_)) {
+            self.bot_inbox.as_ref().and_then(|(_, result)| result.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|inbox| inbox.completions.iter().find(|row| row.dispatch.id == id))
+                .map(|row| &row.dispatch)
+        } else if self.page == Page::Home {
+            self.briefing.as_ref().and_then(|result| result.as_ref().ok())
+                .and_then(|briefing| briefing.completed.iter().find(|row| row.dispatch.id == id))
+                .map(|row| &row.dispatch)
+        } else {
+            None
+        };
+        selected.or_else(|| self.snapshot
             .captains
             .iter()
             .flat_map(|captain| &captain.threads)
@@ -6119,9 +6157,13 @@ impl State {
                     .changed_dispatches
                     .iter()
                     .find(|dispatch| dispatch.id == id)
-            })
+            }))
             .or_else(|| self.briefing.as_ref().and_then(|result| result.as_ref().ok())
                 .and_then(|briefing| briefing.completed.iter().find(|row| row.dispatch.id == id))
+                .map(|row| &row.dispatch))
+            .or_else(|| self.bot_inbox.as_ref().and_then(|(_, result)| result.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|inbox| inbox.completions.iter().find(|row| row.dispatch.id == id))
                 .map(|row| &row.dispatch))
     }
 
@@ -8753,6 +8795,19 @@ impl State {
         self.link.load_briefing(self.briefing_generation);
     }
 
+    pub fn acknowledge_completion(&mut self, bot: &str, dispatch: &str, revision: u64) {
+        let key = (bot.to_string(), dispatch.to_string(), revision);
+        let present = self.bot_inbox.as_ref().is_some_and(|(current, result)| {
+            current == bot && result.as_ref().and_then(|result| result.as_ref().ok())
+                .is_some_and(|inbox| inbox.completions.iter().any(|item| item.dispatch.id == dispatch && item.revision == revision))
+        });
+        if !present || !self.pending_completions.insert(key.clone()) {
+            return;
+        }
+        self.completion_errors.remove(&key);
+        self.link.acknowledge_completion(key.0, key.1, revision);
+    }
+
     /// One bot by id, as the rail's route gave it.
     pub fn bot(&self, id: &str) -> Option<&BotView> {
         self.snapshot.bots.iter().find(|bot| bot.id == id)
@@ -9441,6 +9496,26 @@ impl State {
                 } else {
                     false
                 }
+            }
+            Some(Message::CompletionAcknowledged { bot, dispatch, revision, result }) => {
+                let key = (bot.clone(), dispatch.clone(), revision);
+                self.pending_completions.remove(&key);
+                match result {
+                    Ok(()) => {
+                        if self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
+                            self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
+                            if let Some((_, Some(Ok(inbox)))) = &mut self.bot_inbox {
+                                inbox.completions.retain(|item| item.dispatch.id != dispatch || item.revision != revision);
+                            }
+                            if matches!(&self.page, Page::BotInbox(current) if *current == bot) {
+                                self.link.load_bot_inbox(bot, self.bot_inbox_generation);
+                            }
+                        }
+                        self.completion_errors.remove(&key);
+                    }
+                    Err(error) => { self.completion_errors.insert(key, error); }
+                }
+                true
             }
             Some(Message::AskAnswered(ask)) => {
                 self.pending_ask_answers.remove(&ask);

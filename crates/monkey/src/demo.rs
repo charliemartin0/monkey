@@ -1440,6 +1440,23 @@ pub fn bot_inbox_fixture_scene(state: &mut State) {
     state.bot_inbox = Some((bot.into(), Some(Ok(crate::state::BotInboxView {
         bot: bot.into(),
         kind: "specialist".into(),
+        completions: vec![crate::state::BotInboxCompletion {
+            revision: 2,
+            dispatch: crate::state::ConversationDispatch {
+                id: "bot-inbox-fixture-work".into(), bot: bot.into(), state: "settled".into(),
+                assignment: "Harden retry handling".into(),
+                result: Some(crate::state::ConversationResult {
+                    summary: "The retry test passed.".into(),
+                    evidence: vec![crate::evidence::EvidenceItem {
+                        index: 0, kind: crate::evidence::EvidenceKind::Note, label: "Test output".into(),
+                        size: None, body: crate::evidence::EvidenceBody::Inline("The retry test passed.".into()),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            evidence: vec![crate::state::BriefingEvidence { label: "Test output".into(), available: true }],
+        }],
         asks: vec![crate::state::BotInboxRow {
             bot: bot.into(),
             thread: "worst-thread".into(),
