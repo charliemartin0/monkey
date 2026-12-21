@@ -24,6 +24,7 @@
 //!     routines/<name>.toml
 //!     issues/<id>.toml
 //!   dispatches/<id>.toml  background work, at the root, with its content revision
+//!   digests/<bot>/current.toml  the bot's current grounded digest record
 //! ```
 //!
 //! A project's threads live in its folder; a bot's own threads, the ones about no
@@ -47,12 +48,12 @@ use monkey_app::{
     StoreChanges, StoreError, StoredAttachment, ThreadRef, ThreadUnread, Tunables,
 };
 use monkey_domain::{
-    Ask, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement, DispatchState, Entry, Id, Issue,
-    Plan, Project, Proposal, Routine, SessionId, Thread, Timestamp,
+    Ask, Avatar, Bot, BotKind, Digest, Dispatch, DispatchAcknowledgement, DispatchState, Entry, Id,
+    Issue, Plan, Project, Proposal, Routine, SessionId, Thread, Timestamp,
 };
 
 use crate::dto::{
-    self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DispatchAcknowledgementDto,
+    self, AnnotationDto, AskDto, AvatarDto, BotDto, CostDto, DigestDto, DispatchAcknowledgementDto,
     DispatchDto, EntryDto, IssueDto, PlanDto, ProjectDto, ProposalDto, RouteRecordDto, RoutineDto,
     ThreadFile,
 };
@@ -135,6 +136,13 @@ impl FsStore {
 
     fn avatar_path(&self, bot: &Id) -> PathBuf {
         self.bot_dir(bot).join("avatar.toml")
+    }
+
+    fn digest_path(&self, bot: &Id) -> PathBuf {
+        self.root
+            .join("digests")
+            .join(bot.as_str())
+            .join("current.toml")
     }
 
     fn project_dir(&self, id: &Id) -> PathBuf {
@@ -1131,6 +1139,39 @@ impl ProjectStore for FsStore {
         let dir = self.bot_dir(bot);
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
         write(&dir.join("catch-up.md"), text)
+    }
+
+    fn digest(&self, bot: &Id) -> Result<Option<Digest>, StoreError> {
+        let path = self.digest_path(bot);
+        let Some(text) = read_text(&path)? else {
+            return Ok(None);
+        };
+        let dto: DigestDto = toml::from_str(&text).map_err(|error| StoreError::Invalid {
+            what: "digest",
+            why: format!("{}: {error}", path.display()),
+        })?;
+        let digest = dto.to_domain()?;
+        if digest.bot() != bot {
+            return Err(StoreError::Invalid {
+                what: "digest",
+                why: format!(
+                    "{} holds the digest for {}, not {bot}",
+                    path.display(),
+                    digest.bot()
+                ),
+            });
+        }
+        Ok(Some(digest))
+    }
+
+    fn save_digest(&self, digest: &Digest) -> Result<(), StoreError> {
+        self.bot(digest.bot())?;
+        let dir = self.root.join("digests").join(digest.bot().as_str());
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        write_toml(
+            &dir.join("current.toml"),
+            &DigestDto::from_domain(digest),
+        )
     }
 
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError> {

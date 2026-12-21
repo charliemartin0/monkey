@@ -1414,3 +1414,262 @@ fn invalid_annotation(error: impl std::fmt::Display) -> StoreError {
         why: error.to_string(),
     }
 }
+
+/// A bot's current digest record on disk, under `digests/<bot>/current.toml`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestDto {
+    pub digest_version: u32,
+    pub bot: String,
+    pub kind: String,
+    pub scope: String,
+    pub generated_at: String,
+    pub input_at: String,
+    pub input_fingerprint: String,
+    #[serde(default)]
+    pub lines: Vec<DigestLineDto>,
+    #[serde(default)]
+    pub suggestions: Vec<DigestSuggestionDto>,
+    pub coverage: DigestCoverageDto,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestLineDto {
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestSuggestionDto {
+    pub kind: String,
+    pub target_key: String,
+    pub target_value: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestCoverageDto {
+    pub state: DigestStateCoverageDto,
+    pub model: DigestModelCoverageDto,
+    pub github_pulls: DigestGitHubCoverageDto,
+    pub dropped: DigestDroppedDto,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestStateCoverageDto {
+    pub status: String,
+    pub read_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestModelCoverageDto {
+    pub model: String,
+    pub generated_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestGitHubCoverageDto {
+    pub read: String,
+    pub cached_rows: usize,
+    pub unknown_refs: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DigestDroppedDto {
+    pub lines: usize,
+    pub suggestions: usize,
+    pub unresolved_refs: usize,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+impl DigestDto {
+    pub fn from_domain(digest: &monkey_domain::Digest) -> DigestDto {
+        let coverage = digest.coverage();
+        DigestDto {
+            digest_version: digest.version(),
+            bot: digest.bot().to_string(),
+            kind: digest.kind().as_str().to_string(),
+            scope: digest.scope().as_str().to_string(),
+            generated_at: stamp_to_string(digest.generated_at()),
+            input_at: stamp_to_string(digest.input_at()),
+            input_fingerprint: digest.input_fingerprint().to_string(),
+            lines: digest
+                .lines()
+                .iter()
+                .map(|line| DigestLineDto {
+                    kind: line.kind().as_str().to_string(),
+                    text: line.text().to_string(),
+                    refs: line.refs().to_vec(),
+                })
+                .collect(),
+            suggestions: digest
+                .suggestions()
+                .iter()
+                .map(|suggestion| DigestSuggestionDto {
+                    kind: suggestion.kind().as_str().to_string(),
+                    target_key: suggestion.target().key().to_string(),
+                    target_value: suggestion.target().value().to_string(),
+                    title: suggestion.title().to_string(),
+                    detail: suggestion.detail().map(str::to_string),
+                    refs: suggestion.refs().to_vec(),
+                })
+                .collect(),
+            coverage: DigestCoverageDto {
+                state: DigestStateCoverageDto {
+                    status: "ok".to_string(),
+                    read_at: stamp_to_string(coverage.read_at),
+                },
+                model: DigestModelCoverageDto {
+                    model: coverage.model.clone(),
+                    generated_ms: coverage.generated_ms,
+                },
+                github_pulls: DigestGitHubCoverageDto {
+                    read: "cache_only".to_string(),
+                    cached_rows: coverage.github_pulls.cached_rows,
+                    unknown_refs: coverage.github_pulls.unknown_refs,
+                },
+                dropped: DigestDroppedDto {
+                    lines: coverage.dropped.lines,
+                    suggestions: coverage.dropped.suggestions,
+                    unresolved_refs: coverage.dropped.unresolved_refs,
+                    kinds: coverage.dropped.kinds.clone(),
+                },
+                limitations: coverage.limitations.clone(),
+            },
+        }
+    }
+
+    pub fn to_domain(&self) -> Result<monkey_domain::Digest, StoreError> {
+        use monkey_domain::{
+            BotKind, Digest, DigestCoverage, DigestDropped, DigestGitHubCoverage, DigestKind,
+            DigestLine, DigestScope, DigestSuggestion, DigestTarget, Id, SuggestionKind,
+        };
+        let invalid = |error: monkey_domain::DomainError| StoreError::Invalid {
+            what: "digest",
+            why: error.to_string(),
+        };
+        let bot = Id::parse(self.bot.clone()).map_err(invalid)?;
+        let kind = BotKind::parse(&self.kind).ok_or_else(|| StoreError::Invalid {
+            what: "digest",
+            why: format!("unknown bot kind {:?}", self.kind),
+        })?;
+        let scope = DigestScope::parse(&self.scope).ok_or_else(|| StoreError::Invalid {
+            what: "digest",
+            why: format!("unknown digest scope {:?}", self.scope),
+        })?;
+        let generated_at =
+            stamp_from_string(&self.generated_at).ok_or_else(|| StoreError::Invalid {
+                what: "digest",
+                why: format!("unknown time {:?}", self.generated_at),
+            })?;
+        let input_at = stamp_from_string(&self.input_at).ok_or_else(|| StoreError::Invalid {
+            what: "digest",
+            why: format!("unknown time {:?}", self.input_at),
+        })?;
+        let lines = self
+            .lines
+            .iter()
+            .map(|line| {
+                let kind = DigestKind::parse(&line.kind).ok_or_else(|| StoreError::Invalid {
+                    what: "digest",
+                    why: format!("unknown line kind {:?}", line.kind),
+                })?;
+                DigestLine::new(kind, line.text.clone(), line.refs.clone()).map_err(invalid)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let suggestions = self
+            .suggestions
+            .iter()
+            .map(|suggestion| {
+                let kind =
+                    SuggestionKind::parse(&suggestion.kind).ok_or_else(|| StoreError::Invalid {
+                        what: "digest",
+                        why: format!("unknown suggestion kind {:?}", suggestion.kind),
+                    })?;
+                let value = suggestion.target_value.clone();
+                let target = match suggestion.target_key.as_str() {
+                    "ask" => DigestTarget::Ask(Id::parse(value).map_err(invalid)?),
+                    "dispatch" => DigestTarget::Dispatch(Id::parse(value).map_err(invalid)?),
+                    "thread" => DigestTarget::Thread(Id::parse(value).map_err(invalid)?),
+                    "pull" => DigestTarget::Pull(value),
+                    other => {
+                        return Err(StoreError::Invalid {
+                            what: "digest",
+                            why: format!("unknown suggestion target {other:?}"),
+                        });
+                    }
+                };
+                DigestSuggestion::new(
+                    kind,
+                    target,
+                    suggestion.title.clone(),
+                    suggestion.detail.clone(),
+                    suggestion.refs.clone(),
+                )
+                .map_err(invalid)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        if self.coverage.state.status != "ok" {
+            return Err(StoreError::Invalid {
+                what: "digest",
+                why: format!(
+                    "unknown coverage state status {:?}",
+                    self.coverage.state.status
+                ),
+            });
+        }
+        if self.coverage.github_pulls.read != "cache_only" {
+            return Err(StoreError::Invalid {
+                what: "digest",
+                why: format!(
+                    "unknown github_pulls read mode {:?}",
+                    self.coverage.github_pulls.read
+                ),
+            });
+        }
+        let read_at = stamp_from_string(&self.coverage.state.read_at).ok_or_else(|| {
+            StoreError::Invalid {
+                what: "digest",
+                why: format!("unknown time {:?}", self.coverage.state.read_at),
+            }
+        })?;
+        let coverage = DigestCoverage::new(
+            read_at,
+            self.coverage.model.model.clone(),
+            self.coverage.model.generated_ms,
+            DigestGitHubCoverage::new(
+                self.coverage.github_pulls.cached_rows,
+                self.coverage.github_pulls.unknown_refs,
+            ),
+            DigestDropped::new(
+                self.coverage.dropped.lines,
+                self.coverage.dropped.suggestions,
+                self.coverage.dropped.unresolved_refs,
+                self.coverage.dropped.kinds.clone(),
+            ),
+            self.coverage.limitations.clone(),
+        )
+        .map_err(invalid)?;
+        Digest::restore(
+            self.digest_version,
+            bot,
+            kind,
+            scope,
+            generated_at,
+            input_at,
+            self.input_fingerprint.clone(),
+            lines,
+            suggestions,
+            coverage,
+        )
+        .map_err(invalid)
+    }
+}

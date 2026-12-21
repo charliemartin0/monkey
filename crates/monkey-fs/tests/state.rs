@@ -2244,3 +2244,173 @@ fn inbox_change_cursors_advance_only_on_relevant_durable_writes() {
     );
     let _: &StoreChanges = reopened.changes();
 }
+
+#[test]
+fn digest_record_round_trips_replaces_and_reads_missing_as_none() {
+    use monkey_domain::{
+        BotKind, Digest, DigestCoverage, DigestDropped, DigestGitHubCoverage, DigestKind,
+        DigestLine, DigestScope, DigestSuggestion, DigestTarget, SuggestionKind,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let root_bot = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    assert_eq!(store.digest(root_bot.id()).unwrap(), None);
+
+    let coverage = DigestCoverage::new(
+        Timestamp::from_millis(1_700_000_000_000),
+        "mock-model",
+        42,
+        DigestGitHubCoverage::new(1, 2),
+        DigestDropped::new(0, 1, 1, vec!["answer_ask".into()]),
+        vec!["limitation".into()],
+    )
+    .unwrap();
+    let first = Digest::new(
+        root_bot.id().clone(),
+        BotKind::Root,
+        DigestScope::Root,
+        Timestamp::from_millis(1_700_000_000_900),
+        Timestamp::from_millis(1_700_000_000_100),
+        "a".repeat(64),
+        vec![DigestLine::new(DigestKind::Attention, "One ask waits", vec!["ask:ask-1".into()]).unwrap()],
+        vec![DigestSuggestion::new(
+            SuggestionKind::AnswerAsk,
+            DigestTarget::Ask(Id::parse("ask-1").unwrap()),
+            "Answer it",
+            Some("Pick yes or no".into()),
+            vec!["ask:ask-1".into()],
+        )
+        .unwrap()],
+        coverage.clone(),
+    )
+    .unwrap();
+    store.save_digest(&first).unwrap();
+    let path = root
+        .join("digests")
+        .join(root_bot.id().as_str())
+        .join("current.toml");
+    assert!(path.exists(), "digest lands at digests/<bot>/current.toml");
+    assert!(
+        !root
+            .join("digests")
+            .join(root_bot.id().as_str())
+            .join("current.tmp")
+            .exists(),
+        "write-then-rename leaves no temporary file"
+    );
+    assert_eq!(store.digest(root_bot.id()).unwrap(), Some(first.clone()));
+
+    let reopened = FsStore::open(&root).unwrap();
+    assert_eq!(
+        reopened.digest(root_bot.id()).unwrap(),
+        Some(first),
+        "the record survives reopening the store"
+    );
+
+    let second = Digest::new(
+        root_bot.id().clone(),
+        BotKind::Root,
+        DigestScope::Root,
+        Timestamp::from_millis(1_700_000_000_999),
+        Timestamp::from_millis(1_700_000_000_200),
+        "b".repeat(64),
+        vec![DigestLine::new(DigestKind::Fact, "Two facts", vec!["project:p1".into()]).unwrap()],
+        vec![],
+        coverage,
+    )
+    .unwrap();
+    reopened.save_digest(&second).unwrap();
+    assert_eq!(
+        reopened.digest(root_bot.id()).unwrap(),
+        Some(second),
+        "a second generation replaces the single current record"
+    );
+
+    let unknown = Id::parse("unknown-bot").unwrap();
+    assert_eq!(reopened.digest(&unknown).unwrap(), None);
+    let child = Id::parse("unknown-bot").unwrap();
+    let orphan = Digest::new(
+        child,
+        BotKind::Project,
+        DigestScope::Bot,
+        Timestamp::from_millis(1_700_000_000_999),
+        Timestamp::from_millis(1_700_000_000_200),
+        "c".repeat(64),
+        vec![DigestLine::new(DigestKind::Fact, "orphan", vec!["ask:a".into()]).unwrap()],
+        vec![],
+        DigestCoverage::new(
+            Timestamp::from_millis(1_700_000_000_200),
+            "mock-model",
+            1,
+            DigestGitHubCoverage::default(),
+            DigestDropped::default(),
+            vec![],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.save_digest(&orphan),
+        Err(monkey_app::StoreError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn a_malformed_digest_file_is_a_store_error_not_an_empty_digest() {
+    use monkey_domain::{BotKind, Digest, DigestCoverage, DigestDropped, DigestGitHubCoverage, DigestKind, DigestLine, DigestScope};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("state");
+    let store = FsStore::open(&root).unwrap();
+    let root_bot = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let dir = root.join("digests").join(root_bot.id().as_str());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("current.toml"), "digest_version = 1\nbot = [\n").unwrap();
+    assert!(matches!(
+        store.digest(root_bot.id()),
+        Err(monkey_app::StoreError::Invalid { .. })
+    ));
+
+    let valid = Digest::new(
+        root_bot.id().clone(),
+        BotKind::Root,
+        DigestScope::Root,
+        Timestamp::from_millis(2),
+        Timestamp::from_millis(1),
+        "a".repeat(64),
+        vec![DigestLine::new(DigestKind::Fact, "fact", vec!["bot:x".into()]).unwrap()],
+        vec![],
+        DigestCoverage::new(
+            Timestamp::from_millis(1),
+            "m",
+            1,
+            DigestGitHubCoverage::default(),
+            DigestDropped::default(),
+            vec![],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut text = toml::to_string(&monkey_fs::dto::DigestDto::from_domain(&valid)).unwrap();
+    text = text.replace("kind = \"root\"", "kind = \"project\"");
+    fs::write(dir.join("current.toml"), text).unwrap();
+    assert!(
+        matches!(
+            store.digest(root_bot.id()),
+            Err(monkey_app::StoreError::Invalid { .. })
+        ),
+        "scope/kind mismatch and bot mismatch are invalid records"
+    );
+}
