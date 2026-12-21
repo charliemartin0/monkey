@@ -9110,6 +9110,9 @@ fn bot_inbox_page(s: &State, id: &str) -> El {
         .child(row().gap(8.0)
             .child(home_card_quiet_button("bot-inbox-refresh", "Refresh", move |s: &mut State| s.open_bot_inbox(&refresh)))
             .child(home_card_quiet_button("bot-inbox-conversation", "Open conversation", move |s: &mut State| s.open_bot(&conversation))));
+    if let Some(digest) = bot_inbox_digest_section(s, id) {
+        body = body.child(digest);
+    }
     match s.bot_inbox.as_ref().filter(|(bot, _)| bot == id).and_then(|(_, result)| result.as_ref()) {
         None => {
             body = body.child(text("Loading inbox…").key("bot-inbox-loading").font(theme::SMALL).color(theme::muted()));
@@ -9316,6 +9319,9 @@ fn home(s: &State) -> El {
 fn home_dashboard(s: &State) -> El {
     let mut body = col().key("home-bands").w_full().gap(0.0);
     body = body.child(home_lead(s));
+    if let Some(digest) = home_digest_section(s) {
+        body = body.child(digest);
+    }
     body = body.child(home_section("inbox", "Inbox", None, home_inbox(s)));
     body = body.child(home_section(
         "briefing",
@@ -9330,6 +9336,586 @@ fn home_dashboard(s: &State) -> El {
         home_landing_section(s),
     ));
     body
+}
+
+fn home_digest_section(s: &State) -> Option<El> {
+    let bot = home_root_bot_id(s);
+    let slot = s.digest_slot(&bot)?;
+    if matches!(slot.view.as_ref(), Some(Err(crate::state::BotDigestReadError::Unsupported))) {
+        return None;
+    }
+    let action = digest_generate_action(&bot, "home-digest", slot);
+    Some(home_section(
+        "digest",
+        "Digest",
+        action,
+        digest_card(s, &bot, "home-digest", slot),
+    ))
+}
+
+fn bot_inbox_digest_section(s: &State, bot: &str) -> Option<El> {
+    let slot = s.digest_slot(bot)?;
+    if matches!(slot.view.as_ref(), Some(Err(crate::state::BotDigestReadError::Unsupported))) {
+        return None;
+    }
+    let action = digest_generate_action(bot, "bot-inbox-digest", slot);
+    let mut head = row()
+        .key("bot-inbox-digest-head")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("Digest")
+                .key("bot-inbox-digest-heading")
+                .font(theme::CAPTION)
+                .color(theme::muted())
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if let Some(action) = action {
+        head = head.child(action);
+    }
+    Some(
+        col()
+            .key("bot-inbox-digest-section")
+            .w_full()
+            .gap(10.0)
+            .child(head)
+            .child(digest_card(s, bot, "bot-inbox-digest", slot)),
+    )
+}
+
+fn digest_generate_action(
+    bot: &str,
+    prefix: &str,
+    slot: &crate::state::BotDigestSlot,
+) -> Option<El> {
+    if slot.generating {
+        return Some(
+            text("Generating…")
+                .key(format!("{prefix}-generating-label"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink(),
+        );
+    }
+    if slot.loading || !slot.available() {
+        return None;
+    }
+    let label = if slot.view().is_some_and(|view| view.digest.is_some()) {
+        "Refresh digest"
+    } else {
+        "Generate digest"
+    };
+    let bot = bot.to_string();
+    Some(home_card_quiet_button(
+        &format!("{prefix}-generate"),
+        label,
+        move |s: &mut State| s.generate_digest(&bot),
+    ))
+}
+
+fn digest_card(
+    s: &State,
+    bot: &str,
+    prefix: &str,
+    slot: &crate::state::BotDigestSlot,
+) -> El {
+    let card = home_card_shell(&format!("{prefix}-card"));
+    let mut body = col()
+        .key(format!("{prefix}-body"))
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0);
+    if slot.generating {
+        body = body.child(
+            text("Generating digest…")
+                .key(format!("{prefix}-generating"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(error) = &slot.generate_error {
+        body = body.child(
+            text(error.clone())
+                .key(format!("{prefix}-generate-error"))
+                .font(theme::SMALL)
+                .color(theme::danger())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(notice) = slot.generate_notice {
+        body = body.child(
+            text(notice.label())
+                .key(format!("{prefix}-notice"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    match &slot.view {
+        None => {
+            body = body.child(
+                text("Loading digest…")
+                    .key(format!("{prefix}-loading"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        Some(Err(error)) => {
+            body = body.child(
+                text(error.message())
+                    .key(format!("{prefix}-error"))
+                    .font(theme::SMALL)
+                    .color(theme::danger())
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        Some(Ok(view)) => {
+            if slot.loading {
+                body = body.child(
+                    text("Refreshing digest…")
+                        .key(format!("{prefix}-refreshing"))
+                        .font(theme::SMALL)
+                        .color(theme::muted())
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            body = digest_view_body(s, bot, prefix, view, body);
+        }
+    }
+    card.child(body)
+}
+
+fn digest_view_body(
+    s: &State,
+    bot: &str,
+    prefix: &str,
+    view: &crate::state::BotDigestView,
+    mut body: El,
+) -> El {
+    let title = match view.digest.as_ref() {
+        Some(record) if record.scope == "root" => "What needs you".to_string(),
+        Some(_) => format!(
+            "{}'s summary",
+            s.bot(bot)
+                .map(|bot| bot.name.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("This bot")
+        ),
+        None => "No digest yet".to_string(),
+    };
+    let mut head = row()
+        .key(format!("{prefix}-head"))
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(title)
+                .key(format!("{prefix}-title"))
+                .font(theme::HEADING)
+                .color(theme::text())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(stale) = view.stale {
+        let color = if stale == crate::state::DigestStaleness::Changed {
+            theme::warning()
+        } else {
+            theme::muted()
+        };
+        head = head.child(
+            text(stale.label())
+                .key(format!("{prefix}-stale"))
+                .font(theme::SMALL)
+                .color(color)
+                .shrink(),
+        );
+    }
+    body = body.child(head);
+    if let Some(record) = &view.digest {
+        let mut meta = vec![
+            format!("Generated {}", record.generated_at),
+            format!("Snapshot {}", record.input_at),
+        ];
+        if let Some(model) = &record.coverage.model {
+            meta.push(format!("Model {} · {} ms", model.model, model.generated_ms));
+        }
+        body = body.child(
+            text(meta.join(" · "))
+                .key(format!("{prefix}-meta"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+        if let Some(pulls) = &record.coverage.github_pulls {
+            body = body.child(
+                text(format!(
+                    "Pull status: {} · {} cached · {} unknown",
+                    pulls.read, pulls.cached_rows, pulls.unknown_refs
+                ))
+                .key(format!("{prefix}-pulls"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+            );
+        }
+    } else {
+        body = body.child(
+            text("Generate a short summary from the raw records below.")
+                .key(format!("{prefix}-empty-hint"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if !view.generated.available {
+        let note = view
+            .generated
+            .note
+            .clone()
+            .unwrap_or_else(|| "Digest generation is unavailable on this install.".into());
+        body = body.child(
+            text(note)
+                .key(format!("{prefix}-unavailable"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    let Some(record) = &view.digest else {
+        return body;
+    };
+    if !record.lines.is_empty() {
+        let mut lines = col().key(format!("{prefix}-lines")).w_full().gap(10.0);
+        for (index, line) in record.lines.iter().enumerate() {
+            let dot_color = match line.kind {
+                crate::state::DigestLineKind::Attention => theme::warning(),
+                crate::state::DigestLineKind::Fact => theme::info(),
+            };
+            lines = lines.child(
+                row()
+                    .key(format!("{prefix}-line-{index}"))
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .child(
+                        col()
+                            .key(format!("{prefix}-line-dot-{index}"))
+                            .pt(7.0)
+                            .child(
+                                el().key(format!("{prefix}-line-dot-shape-{index}"))
+                                    .size(6.0, 6.0)
+                                    .radius(3.0)
+                                    .fill(dot_color),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key(format!("{prefix}-line-body-{index}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(line.text.clone())
+                                    .key(format!("{prefix}-line-text-{index}"))
+                                    .font(theme::BODY)
+                                    .color(theme::text())
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} · Sources: {}",
+                                    line.kind.label(),
+                                    line.refs.join(" · ")
+                                ))
+                                .key(format!("{prefix}-line-refs-{index}"))
+                                .font(theme::SMALL)
+                                .color(theme::muted())
+                                .w_full()
+                                .wrap(),
+                            ),
+                    ),
+            );
+        }
+        body = body.child(lines);
+    }
+    if !record.suggestions.is_empty() {
+        let mut suggestions = col()
+            .key(format!("{prefix}-suggestions"))
+            .w_full()
+            .gap(8.0)
+            .child(
+                text("Next steps")
+                    .key(format!("{prefix}-suggestions-title"))
+                    .font(theme::CAPTION)
+                    .color(theme::muted())
+                    .w_full(),
+            );
+        for (index, suggestion) in record.suggestions.iter().enumerate() {
+            suggestions =
+                suggestions.child(digest_suggestion_card(s, bot, prefix, index, suggestion));
+        }
+        body = body.child(suggestions);
+    }
+    if record.lines.is_empty() && record.suggestions.is_empty() {
+        body = body.child(
+            text("This digest has no lines or suggestions.")
+                .key(format!("{prefix}-record-empty"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    if record.coverage.dropped.any() {
+        let dropped = &record.coverage.dropped;
+        let mut line = format!(
+            "Partial digest: {} lines, {} suggestions and {} unresolved refs were dropped.",
+            dropped.lines, dropped.suggestions, dropped.unresolved_refs
+        );
+        if !dropped.kinds.is_empty() {
+            line.push_str(&format!(" Kinds: {}.", dropped.kinds.join(", ")));
+        }
+        body = body.child(
+            text(line)
+                .key(format!("{prefix}-partial"))
+                .font(theme::SMALL)
+                .color(theme::warning())
+                .w_full()
+                .wrap(),
+        );
+    }
+    for (index, limitation) in record.coverage.limitations.iter().enumerate() {
+        body = body.child(
+            text(limitation.clone())
+                .key(format!("{prefix}-limitation-{index}"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    body
+}
+
+fn digest_suggestion_card(
+    s: &State,
+    bot: &str,
+    prefix: &str,
+    index: usize,
+    suggestion: &crate::state::DigestSuggestion,
+) -> El {
+    let key = format!("{prefix}-suggestion-{index}");
+    let mut card = col()
+        .key(key.clone())
+        .w_full()
+        .fill(theme::raised())
+        .border(1.0, theme::border())
+        .radius(theme::RADIUS_CONTROL)
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .child(
+            text(suggestion.kind.label())
+                .key(format!("{key}-kind"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full(),
+        )
+        .child(
+            text(suggestion.title.clone())
+                .key(format!("{key}-title"))
+                .font(theme::LABEL_STRONG)
+                .color(theme::text())
+                .w_full()
+                .wrap(),
+        );
+    if let Some(detail) = &suggestion.detail
+        && !detail.trim().is_empty()
+    {
+        card = card.child(
+            text(detail.clone())
+                .key(format!("{key}-detail"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .w_full()
+                .wrap(),
+        );
+    }
+    card = card.child(
+        text(format!("Sources: {}", suggestion.refs.join(" · ")))
+            .key(format!("{key}-refs"))
+            .font(theme::SMALL)
+            .color(theme::muted())
+            .w_full()
+            .wrap(),
+    );
+    card.child(digest_suggestion_actions(s, bot, &key, suggestion))
+}
+
+fn digest_suggestion_unavailable(key: &str) -> El {
+    text("This item is not in the current raw view.")
+        .key(format!("{key}-unavailable"))
+        .font(theme::SMALL)
+        .color(theme::muted())
+        .w_full()
+        .wrap()
+}
+
+fn digest_suggestion_actions(
+    s: &State,
+    bot: &str,
+    key: &str,
+    suggestion: &crate::state::DigestSuggestion,
+) -> El {
+    use crate::state::{DigestSuggestionKind, DigestSuggestionTarget};
+    match suggestion.kind {
+        DigestSuggestionKind::AnswerAsk => {
+            let DigestSuggestionTarget::Ask(id) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            let Some(ask) = s.digest_ask(bot, id) else {
+                return digest_suggestion_unavailable(key);
+            };
+            if s.pending_ask_answers.contains(id) {
+                return text("Sending decision…")
+                    .key(format!("{key}-pending"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap();
+            }
+            if ask.options.is_empty() {
+                return text("Answer in the ask card below.")
+                    .key(format!("{key}-freeform"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap();
+            }
+            let mut options = row()
+                .key(format!("{key}-options"))
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .items_center();
+            for (index, option) in ask.options.iter().enumerate() {
+                let ask_id = id.clone();
+                let answer = option.clone();
+                options = options.child(home_card_button(
+                    &format!("{key}-opt-{index}"),
+                    option,
+                    index == 0,
+                    move |s: &mut State| s.answer_ask(&ask_id, &answer),
+                ));
+            }
+            options
+        }
+        DigestSuggestionKind::DeclineAsk => {
+            let DigestSuggestionTarget::Ask(id) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            if s.digest_ask(bot, id).is_none() {
+                return digest_suggestion_unavailable(key);
+            }
+            if s.pending_ask_answers.contains(id) {
+                return text("Sending decision…")
+                    .key(format!("{key}-pending"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap();
+            }
+            let ask_id = id.clone();
+            home_card_quiet_button(&format!("{key}-decline"), "Decline", move |s: &mut State| {
+                s.answer_ask(&ask_id, "Decline")
+            })
+        }
+        DigestSuggestionKind::AckCompletion => {
+            let DigestSuggestionTarget::Dispatch(id) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            let Some(revision) = s.digest_completion_revision(bot, id) else {
+                return digest_suggestion_unavailable(key);
+            };
+            let pending_key = (bot.to_string(), id.clone(), revision);
+            if s.pending_completions.contains(&pending_key) {
+                return text("Acknowledging…")
+                    .key(format!("{key}-pending"))
+                    .font(theme::SMALL)
+                    .color(theme::muted())
+                    .w_full()
+                    .wrap();
+            }
+            let bot = bot.to_string();
+            let dispatch = id.clone();
+            home_card_quiet_button(
+                &format!("{key}-ack"),
+                "Acknowledge",
+                move |s: &mut State| s.acknowledge_completion(&bot, &dispatch, revision),
+            )
+        }
+        DigestSuggestionKind::ReadResult => {
+            let DigestSuggestionTarget::Dispatch(id) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            if s.digest_dispatch(id).is_none_or(|dispatch| dispatch.result.is_none()) {
+                return digest_suggestion_unavailable(key);
+            }
+            let dispatch = id.clone();
+            home_card_quiet_button(
+                &format!("{key}-evidence"),
+                "View evidence",
+                move |s: &mut State| {
+                    s.open_dispatch_evidence(&dispatch);
+                },
+            )
+        }
+        DigestSuggestionKind::CheckPull => {
+            let DigestSuggestionTarget::Pull(url) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            if !s.digest_pull_recorded(url) {
+                return digest_suggestion_unavailable(key);
+            }
+            let url = url.clone();
+            home_card_quiet_button(
+                &format!("{key}-pull"),
+                "Open pull request",
+                move |s: &mut State| s.open_pull(&url),
+            )
+        }
+        DigestSuggestionKind::OpenThread => {
+            let DigestSuggestionTarget::Thread(thread) = &suggestion.target else {
+                return digest_suggestion_unavailable(key);
+            };
+            if !s.digest_thread_belongs(bot, thread) {
+                return digest_suggestion_unavailable(key);
+            }
+            let thread = thread.clone();
+            home_card_quiet_button(
+                &format!("{key}-thread"),
+                "Open conversation",
+                move |s: &mut State| s.open_thread(&thread),
+            )
+        }
+    }
 }
 
 fn home_briefing(s: &State) -> El {
