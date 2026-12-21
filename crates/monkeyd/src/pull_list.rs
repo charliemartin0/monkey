@@ -72,6 +72,52 @@ impl Cache {
         );
         (rows, fetched_ms, false)
     }
+
+    /// Resident, fresh rows for this state root, without loading anything: a
+    /// peek never runs `gh` or a closure. A repo with both open and closed
+    /// listings resident prefers the closed-inclusive listing, which carries
+    /// the open rows too.
+    fn peek_all_at(&self, root: &Path, now: Instant, ttl: Duration) -> Vec<CachedPullRows> {
+        let entries = self.entries.lock().unwrap_or_else(|error| error.into_inner());
+        let mut by_repo: BTreeMap<String, &Entry> = BTreeMap::new();
+        for (key, entry) in entries.iter() {
+            if key.root != root || now.saturating_duration_since(entry.at) >= ttl {
+                continue;
+            }
+            match by_repo.get(&key.repo) {
+                Some(_) if !key.include_closed => continue,
+                _ => {
+                    by_repo.insert(key.repo.clone(), entry);
+                }
+            }
+        }
+        by_repo
+            .into_iter()
+            .filter_map(|(repo, entry)| match &entry.rows {
+                Ok(rows) => Some(CachedPullRows {
+                    repo,
+                    rows: rows.clone(),
+                    fetched_ms: entry.fetched_ms,
+                }),
+                Err(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Resident rows of one repository's listing, read from the TTL cache without
+/// loading or spawning anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPullRows {
+    pub repo: String,
+    pub rows: Vec<PullListItem>,
+    pub fetched_ms: u64,
+}
+
+/// Peeks at every resident, fresh cache entry for a state root. Hit-only: a
+/// cold or expired repo is omitted and nothing is fetched.
+pub fn peek_cached(state_root: &Path) -> Vec<CachedPullRows> {
+    cache().peek_all_at(state_root, Instant::now(), TTL)
 }
 
 fn cache() -> &'static Cache {
@@ -338,6 +384,92 @@ mod tests {
         );
         assert!(!cached, "include_closed is part of the cache key");
         assert_eq!(calls.get(), 3);
+    }
+
+    fn pull_row(repo: &str, number: u64) -> PullListItem {
+        PullListItem {
+            repo: repo.to_string(),
+            number,
+            title: format!("Pull {number}"),
+            state: "open".to_string(),
+            draft: true,
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            author: "someone".to_string(),
+            base: "main".to_string(),
+            head: "branch".to_string(),
+            additions: 1,
+            deletions: 0,
+            created_at: None,
+            updated_at: None,
+            verdict: "passing".to_string(),
+            total_checks: 1,
+        }
+    }
+
+    #[test]
+    fn peek_reads_only_fresh_resident_rows_and_never_loads() {
+        let cache = Cache::new();
+        let root = PathBuf::from("/state");
+        let key = CacheKey {
+            root: root.clone(),
+            repo: "acme/alpha".to_string(),
+            include_closed: false,
+        };
+        let start = Instant::now();
+        let row = pull_row("acme/alpha", 7);
+        let (_, _, cached) = cache.load(
+            key.clone(),
+            start,
+            1_000,
+            TTL,
+            || Ok(vec![row.clone()]),
+        );
+        assert!(!cached);
+        let peeked = cache.peek_all_at(&root, start + Duration::from_secs(29), TTL);
+        assert_eq!(
+            peeked,
+            vec![CachedPullRows {
+                repo: "acme/alpha".to_string(),
+                rows: vec![row.clone()],
+                fetched_ms: 1_000,
+            }],
+            "a fresh resident row is returned with its fetch time"
+        );
+        assert!(
+            cache
+                .peek_all_at(&root, start + Duration::from_secs(30), TTL)
+                .is_empty(),
+            "an expired entry is cold, not loaded"
+        );
+        assert!(
+            cache
+                .peek_all_at(&PathBuf::from("/other"), start + Duration::from_secs(1), TTL)
+                .is_empty(),
+            "another state root does not see this cache"
+        );
+
+        let closed = CacheKey {
+            include_closed: true,
+            ..key
+        };
+        let closed_row = pull_row("acme/alpha", 8);
+        let (loaded, _, _) = cache.load(closed, start, 2_000, TTL, || Ok(vec![closed_row.clone()]));
+        assert!(loaded.is_ok());
+        let peeked = cache.peek_all_at(&root, start + Duration::from_secs(1), TTL);
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(peeked[0].rows, vec![closed_row], "closed-inclusive listing wins");
+        assert_eq!(peeked[0].fetched_ms, 2_000);
+
+        let broken_key = CacheKey {
+            root: root.clone(),
+            repo: "acme/broken".to_string(),
+            include_closed: false,
+        };
+        let (loaded, _, cached) = cache.load(broken_key, start, 3_000, TTL, || Err("gh refused".to_string()));
+        assert!(loaded.is_err());
+        assert!(!cached);
+        let peeked = cache.peek_all_at(&root, start + Duration::from_secs(1), TTL);
+        assert_eq!(peeked.len(), 1, "a cached failure contributes no rows");
     }
 
     #[test]
