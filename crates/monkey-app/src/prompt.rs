@@ -386,6 +386,37 @@ mod tests {
     }
 
     #[test]
+    fn scenes_keep_dispatch_questions_parent_answerable_and_nonblocking() {
+        let root = system_prompt(&rules("root", ""));
+        let project = system_prompt(&rules("project", ""));
+        let specialist = system_prompt(&rules("specialist", ""));
+        for scene in [&project, &specialist] {
+            assert!(
+                scene.contains("genuinely unresolved decision or question"),
+                "{scene}"
+            );
+            assert!(
+                scene.contains("for your parent bot or the person"),
+                "{scene}"
+            );
+            assert!(
+                scene.contains(
+                    "continue independent work and yield the normal structured result without waiting"
+                ),
+                "{scene}"
+            );
+        }
+        assert!(
+            root.contains("any genuinely unresolved questions for you or the person"),
+            "{root}"
+        );
+        assert!(
+            root.contains("Answer what you can from your own context"),
+            "{root}"
+        );
+    }
+
+    #[test]
     fn agents_md_is_included_after_the_kind_scene() {
         let prompt = system_prompt(&rules("project", "Prefer small diffs.\n"));
         let scene_at = prompt

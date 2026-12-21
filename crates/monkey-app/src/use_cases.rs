@@ -3535,7 +3535,7 @@ fn child_question_prompt(
         .map(|bot| format!("{} ({})", bot.name(), bot.id()))
         .unwrap_or_else(|_| question.origin_bot.to_string());
     let mut text = String::from(
-        "A child bot is waiting on this question. Answer it from your own context and tools when you can; if only the person can decide, raise an ask and it will be escalated to the person.",
+        "A child bot left this question in its settled result. Answer it from your own context and tools when you can; if only the person can decide, raise an ask and it will be escalated to the person. The settled dispatch does not resume: if follow-up work is needed after your answer, file a new dispatch.",
     );
     text.push_str(&format!("\n\nChild bot: {origin}"));
     if let Some(dispatch_id) = &question.dispatch {

@@ -657,7 +657,8 @@ pub trait DispatchRun: Send + Sync {
 ```
 
 A dispatch is kept apart from a conversation because it is not one: it cannot ask
-the person, has no transcript the person writes into, and ends forever.
+anyone mid-work or wait for a reply, has no transcript the person writes into,
+and ends forever.
 `DispatchEvent` reports progress, the spawned agent, a `Settled` event carrying the
 typed `DispatchResult`, branch, artifact and cost, or `Failed`/`Cancelled`.
 
@@ -673,11 +674,13 @@ stored. A terminal dispatch is recorded in that conversation with its typed
 result or failure reason, and reconciliation retries terminal reporting on
 daemon restart. The app derives child reports added since the previous person
 message and feeds them, once, as input ahead of the parent's next turn. Isolated
-dispatch children and vendor engines expose no host tools, so a dispatch reports
-stuck by finishing with its question in the typed result's `questions`;
-conversational omp sessions can additionally call `monkey.report_parent` for a
-dispatch owned by that bot, using status `stuck` or `finished`, which records a
-report without pausing work.
+dispatch children and vendor engines expose no host tools, so a dispatch records
+any genuinely unresolved decision or question — for the parent bot or the person
+— in the typed result's `questions`, continues independent work, and yields its
+normal typed result without waiting; this is a result contract, not a live
+question channel. Conversational omp sessions can additionally call
+`monkey.report_parent` for a dispatch owned by that bot, using status `stuck` or
+`finished`, which records a report without pausing work.
 
 #### Escalation ladder: child → parent → person
 
@@ -960,9 +963,11 @@ alongside it.
    its only job is one `task` tool call: copy the JSON task batch into it
    unchanged, wait for the result, then reply `done`. The batch contains:
    - context naming the executing bot, the project folder, that no one is present
-     and questions belong in the result's `questions`, the bot's rules, and — when
-     the dispatch is tied to an issue — the issue's persisted title and description
-     as context, not permission;
+     mid-work and any genuinely unresolved decision or question for the parent or
+     person belongs in the result's `questions` while the child continues
+     independent work, the bot's rules, and — when the dispatch is tied to an
+     issue — the issue's persisted title and description as context, not
+     permission;
    - one task item named after the dispatch id, whose agent is the bot's id (the
      projected definition at `engine/omp/agents/<bot-id>.md`), whose `task` is the
      person's assignment plus the required yield contract, with the strict
@@ -973,7 +978,9 @@ alongside it.
    settled dispatch's `branch` is recorded only when the engine reports one (it
    changed something), normally `omp/task/<dispatch id>`.
 6. **The typed result.** The child yields `summary` (required), `changed`,
-   `findings`, `questions`, `report` and optional `evidence`. An evidence item has
+   `findings`, `questions` (any genuinely unresolved decision or question for its
+   parent bot or the person; it continues independent work and yields without
+   waiting), `report` and optional `evidence`. An evidence item has
    `kind` (`image_before`, `image_after`, `diagram_before`, `diagram_after`,
    `proof_before`, `proof_after`), `label`, and either a `path` relative to the
    private evidence staging directory (images) or inline `content` (mermaid diagrams and
@@ -1004,12 +1011,15 @@ alongside it.
    at next boot (`reconcile_dispatches`) and reconciles journal rows; it is never
    left looking alive.
 8. **Questions go to the parent first.** On settlement, the typed result's
-   `questions` are read as child questions from the durable parent report: in the
+   `questions` (any genuinely unresolved decision or question for the parent or
+   person) are read as child questions from the durable parent report: in the
    handing thread when the dispatch named one, else mirrored once by the daemon
    into the executing bot's parent thread (project bot to the root thread,
-   specialist to its project bot's thread). The parent answers first; only a
-   question it cannot answer escalates to the person as a root ask. A dispatch
-   without questions and without a handing thread is not mirrored. Journal entries
+   specialist to its project bot's thread). The parent gets one automatic answer
+   attempt; only a question it cannot answer escalates to the person as a root
+   ask. The settled dispatch does not resume after an answer; follow-up work is a
+   new dispatch. A dispatch without questions and without a handing thread is not
+   mirrored. Journal entries
    carrying the work id and state are appended to the executing bot's own thread
    (the project thread if it has one, else its first, else a newly started
    conversation). While it runs, the executing bot's

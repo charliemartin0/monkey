@@ -51,7 +51,7 @@ pub fn output_schema() -> Value {
             "questions": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Anything only a person can decide. No one is here to answer, so this becomes an ask on their return."
+                "description": "Any genuinely unresolved decision or question for your parent bot or the person. No one is present to answer mid-work: continue independent work, record these here, and finish with your normal typed result without waiting."
             },
             "report": {
                 "type": "string",
@@ -99,9 +99,11 @@ input and what it does now) items with inline `content` and a short `label`.";
 
 const DISPATCH_SYSTEM: &str = "\
 You are monkeyd's dispatch worker. You run headless in an isolated git worktree. No one is \
-present to answer questions: never ask mid-work, and put anything only a person can decide in \
-the result's `questions`. Do not run git commit; Monkey commits the worktree to the dispatch \
-branch when you finish. Finish with the JSON result object required by the assignment.";
+present to answer mid-work: never ask and never wait for a reply. If you hit any genuinely \
+unresolved decision or question — for your parent bot or the person — continue independent \
+work and record it in the result's `questions`. Do not run git commit; Monkey commits the \
+worktree to the dispatch branch when you finish. Finish with the normal JSON result object \
+required by the assignment.";
 
 /// The engine behind [`Dispatcher`].
 pub struct ClaudeDispatcher {
@@ -182,8 +184,10 @@ fn dispatch_prompt(request: &DispatchRequest<'_>, issue: Option<&Issue>) -> Stri
     prompt.push_str(
         "You are in an isolated git worktree. Do not commit; Monkey commits your changes to \
          the dispatch branch when you finish.\n\
-         No one is present: never ask a question mid-work. Anything only a person can decide \
-         belongs in the result's `questions`.\n",
+         No one is present to answer mid-work: never ask a question mid-work and never wait for \
+         a reply. If you hit any genuinely unresolved decision or question — for your parent bot \
+         or the person — continue independent work, record it in the result's `questions`, and \
+         yield the normal structured result without waiting.\n",
     );
     if !request.rules.rules.trim().is_empty() {
         prompt.push_str("\n## The rules you answer by\n\n");
@@ -208,9 +212,10 @@ fn dispatch_prompt(request: &DispatchRequest<'_>, issue: Option<&Issue>) -> Stri
         "\n# Your assignment\n\n{}\n\n# What you must end with\n\
          Finish with a single JSON object matching the output schema and nothing after it: \
          `summary` (what you did and found), `changed` (files you changed), `findings` \
-         (what the person needs to know), `questions` (what only a person can decide; empty \
-         when there is none), `report` (the path of a report you wrote, if any), and optional \
-         `evidence` (see below). \
+         (what the person needs to know), `questions` (any genuinely unresolved decision or \
+         question for your parent bot or the person; empty when there is none — continue \
+         independent work and yield the normal structured result without waiting), `report` \
+         (the path of a report you wrote, if any), and optional `evidence` (see below). \
          Monkey also derives changed files from git and saves your final message as a report.\n\n{}\n\n{}",
         request.dispatch.assignment(),
         EVIDENCE_GUIDE,
@@ -948,6 +953,23 @@ mod tests {
         assert_eq!(parse_terminal(embedded).unwrap()["summary"], "embedded");
         assert!(parse_terminal("just prose").is_none());
         assert!(parse_terminal("{\"changed\":[]}").is_none());
+    }
+
+    #[test]
+    fn the_schema_guides_parent_answerable_questions_and_independent_progress() {
+        let schema = output_schema();
+        assert_eq!(schema["required"], json!(["summary"]));
+        let description = schema["properties"]["questions"]["description"]
+            .as_str()
+            .unwrap();
+        for expected in [
+            "Any genuinely unresolved decision or question",
+            "parent bot or the person",
+            "continue independent work",
+            "normal typed result without waiting",
+        ] {
+            assert!(description.contains(expected), "schema missing {expected}: {description}");
+        }
     }
 
     #[test]
