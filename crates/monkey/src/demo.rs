@@ -1451,6 +1451,35 @@ pub fn bot_inbox_fixture_scene(state: &mut State) {
     }))));
 }
 
+pub fn home_briefing_fixture_scene(state: &mut State) {
+    use crate::state::{BriefingCompletion, BriefingEvidence, ConversationDispatch, ConversationResult, GroundedBriefing};
+    home_mission_fixture_scene(state);
+    state.briefing = Some(Ok(GroundedBriefing {
+        generated_at: "2026-12-21T10:00:00Z".into(),
+        active: vec![ConversationDispatch {
+            id: "fixture-active".into(), state: "running".into(),
+            assignment: "Investigate retry failures".into(), ..Default::default()
+        }],
+        completed: vec![BriefingCompletion {
+            dispatch: ConversationDispatch {
+                id: "fixture-settled".into(), state: "settled".into(),
+                assignment: "Harden retry handling".into(),
+                result: Some(ConversationResult {
+                    summary: "The retry cap is covered by the recorded test.".into(),
+                    evidence: vec![crate::evidence::EvidenceItem {
+                        index: 0, kind: crate::evidence::EvidenceKind::Note, label: "Test output".into(),
+                        size: None, body: crate::evidence::EvidenceBody::Inline("The retry test passed.".into()),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            issue_title: Some("Harden retry handling".into()),
+            evidence: vec![BriefingEvidence { label: "Test output".into(), available: true }],
+        }],
+    }));
+}
+
 /// The attention fixture: the mission Home with the rail open, a bot working with unread
 /// activity, a bot waiting with unread activity, and a bot working with nothing unread. The
 /// paired render shows the old rail marks beside the new unread roll-up and both together.

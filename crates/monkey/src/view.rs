@@ -9274,11 +9274,73 @@ fn home_dashboard(s: &State) -> El {
     body = body.child(home_lead(s));
     body = body.child(home_section("inbox", "Inbox", None, home_inbox(s)));
     body = body.child(home_section(
+        "briefing",
+        "Work update",
+        Some(home_card_quiet_button("briefing-refresh", "Refresh", |s: &mut State| s.refresh_briefing())),
+        home_briefing(s),
+    ));
+    body = body.child(home_section(
         "landing",
         "Landing",
         Some(home_pulls_expand()),
         home_landing_section(s),
     ));
+    body
+}
+
+fn home_briefing(s: &State) -> El {
+    let mut body = col().key("home-briefing").w_full().gap(10.0);
+    let briefing = match &s.briefing {
+        None => return body.child(text("Loading work update…").key("briefing-loading").font(theme::SMALL).color(theme::muted())),
+        Some(Err(error)) => return body.child(text(error.clone()).key("briefing-error").font(theme::SMALL).color(theme::danger()).w_full().wrap()),
+        Some(Ok(briefing)) => briefing,
+    };
+    body = body.child(text(format!("Snapshot: {}", briefing.generated_at))
+        .key("briefing-time").font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    if briefing.active.is_empty() && briefing.completed.is_empty() {
+        return body.child(text("No active or settled dispatches in this snapshot.")
+            .key("briefing-empty").font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    }
+    for dispatch in &briefing.active {
+        let label = if dispatch.state == "queued" { "Queued" } else { "Running" };
+        let mut card = home_card_shell(&format!("briefing-active-{}", dispatch.id))
+            .child(col().w_full().px(16.0).py(14.0).gap(6.0)
+                .child(text(label).font(theme::SMALL).color(theme::muted()))
+                .child(text(dispatch.assignment.clone()).font(theme::HEADING).color(theme::text()).w_full().wrap()));
+        if let Some(thread) = dispatch.thread.as_ref().filter(|thread| s.captain_of(thread).is_some()).cloned() {
+            card = card.child(home_card_quiet_button(&format!("briefing-open-{}", dispatch.id), "Open conversation", move |s: &mut State| s.open_thread(&thread)));
+        }
+        body = body.child(card);
+    }
+    for completion in &briefing.completed {
+        let dispatch = &completion.dispatch;
+        let heading = completion.issue_title.as_deref().unwrap_or(&dispatch.assignment);
+        let mut details = col().w_full().px(16.0).py(14.0).gap(6.0)
+            .child(text("Settled dispatch").font(theme::SMALL).color(theme::muted()))
+            .child(text(heading.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap())
+            .child(text(dispatch.result.as_ref().map(|result| result.summary.as_str()).unwrap_or("No typed result recorded.").to_string())
+                .font(theme::SMALL).color(theme::text()).w_full().wrap());
+        for item in &completion.evidence {
+            let availability = if item.available { "available" } else { "unavailable" };
+            details = details.child(text(format!("Evidence: {} · {availability}", item.label))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        let mut card = home_card_shell(&format!("briefing-completed-{}", dispatch.id)).child(details);
+        if dispatch.result.as_ref().is_some_and(|result| !result.evidence.is_empty()) {
+            let id = dispatch.id.clone();
+            card = card.child(home_card_quiet_button(&format!("briefing-evidence-{}", dispatch.id), "View evidence", move |s: &mut State| {
+                s.open_dispatch_evidence(&id);
+            }));
+        }
+        if let Some(thread) = dispatch.thread.as_ref().filter(|thread| s.captain_of(thread).is_some()).cloned() {
+            card = card.child(home_card_quiet_button(&format!("briefing-open-{}", dispatch.id), "Open conversation", move |s: &mut State| s.open_thread(&thread)));
+        }
+        if let Some(pull) = &dispatch.pull {
+            let url = pull.url.clone();
+            card = card.child(home_card_quiet_button(&format!("briefing-pull-{}", dispatch.id), &format!("Recorded draft #{}", pull.number), move |s: &mut State| s.open_pull(&url)));
+        }
+        body = body.child(card);
+    }
     body
 }
 
