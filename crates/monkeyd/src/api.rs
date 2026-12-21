@@ -1472,6 +1472,10 @@ fn failure(error: UseCaseError) -> Response {
             ImageError::Unconfigured(_) => 409,
             _ => 502,
         },
+        UseCaseError::Digest(digest) => match digest {
+            monkey_app::DigestError::Model(ModelError::Unconfigured(_)) => 409,
+            _ => 502,
+        },
         UseCaseError::Landing(_) => 409,
         UseCaseError::GitHub(github) => match github {
             GitHubError::NotFound => 404,

@@ -15,9 +15,9 @@ use monkey_app::ports::{
 use monkey_app::{Activity, Live, StoreError, avatar, use_cases};
 use monkey_domain::Ask;
 use monkey_domain::{
-    AnnotationKind, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement, DispatchEngine,
-    DispatchResult, DispatchState, DomainError, Gate, Id, Issue, IssuePriority, IssueStatus, Plan,
-    Project, Proposal, Routine, Thread, Timestamp,
+    AnnotationKind, Avatar, Bot, BotKind, Digest, Dispatch, DispatchAcknowledgement,
+    DispatchEngine, DispatchResult, DispatchState, DomainError, Gate, Id, Issue, IssuePriority,
+    IssueStatus, Plan, Project, Proposal, Routine, Thread, Timestamp,
 };
 
 struct FixedClock;
@@ -57,6 +57,7 @@ struct MemoryStore {
     acknowledgements: Mutex<Vec<DispatchAcknowledgement>>,
     costs: Mutex<Vec<(String, String, Cost)>>,
     catch_ups: Mutex<Vec<(String, String)>>,
+    digests: Mutex<Vec<(String, Digest)>>,
     avatars: Mutex<Vec<(Id, Avatar, Vec<u8>)>>,
     rules: Mutex<BotRules>,
     fail_reads: AtomicBool,
@@ -361,6 +362,24 @@ impl ProjectStore for MemoryStore {
         let mut catch_ups = self.catch_ups.lock().unwrap();
         catch_ups.retain(|(owner, _)| owner != bot.as_str());
         catch_ups.push((bot.to_string(), text.to_string()));
+        Ok(())
+    }
+
+    fn digest(&self, bot: &Id) -> Result<Option<Digest>, StoreError> {
+        Ok(self
+            .digests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(owner, _)| owner == bot.as_str())
+            .map(|(_, digest)| digest.clone()))
+    }
+
+    fn save_digest(&self, digest: &Digest) -> Result<(), StoreError> {
+        self.bot(digest.bot())?;
+        let mut digests = self.digests.lock().unwrap();
+        digests.retain(|(owner, _)| owner != digest.bot().as_str());
+        digests.push((digest.bot().to_string(), digest.clone()));
         Ok(())
     }
 
@@ -6376,4 +6395,432 @@ mod use_cases_dispatch_event {
             session_file: Some(format!("/tmp/agents/{agent}.jsonl")),
         }
     }
+}
+
+struct ScriptedSummarizer {
+    replies: Mutex<VecDeque<Result<String, ModelError>>>,
+    seen: Mutex<Vec<Prompt>>,
+    timeouts: Mutex<Vec<Duration>>,
+}
+
+impl ScriptedSummarizer {
+    fn new(replies: Vec<Result<String, ModelError>>) -> ScriptedSummarizer {
+        ScriptedSummarizer {
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn prompts(&self) -> Vec<Prompt> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl monkey_app::ports::Summarizer for ScriptedSummarizer {
+    fn summarize(&self, prompt: &Prompt, timeout: Duration) -> Result<String, ModelError> {
+        self.seen.lock().unwrap().push(prompt.clone());
+        self.timeouts.lock().unwrap().push(timeout);
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(ModelError::Empty))
+    }
+}
+
+fn digest_ports<'a>(
+    store: &'a MemoryStore,
+    live: &'a Live,
+    cached: &'a [monkey_app::digest::PullCacheRows],
+    evidence: &'a dyn Fn(&Id, &str) -> bool,
+) -> monkey_app::digest::DigestInputPorts<'a> {
+    monkey_app::digest::DigestInputPorts {
+        store,
+        live,
+        clock: &FixedClock,
+        cached_pulls: cached,
+        evidence_available: evidence,
+    }
+}
+
+#[test]
+fn digest_use_case_generates_reads_staleness_reuses_and_honours_force() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let issue = Issue::new(
+        Id::parse("issue-open").unwrap(),
+        root.clone(),
+        "Open issue",
+        "goal",
+    )
+    .unwrap();
+    store.save_issue(project.id(), &issue).unwrap();
+    let ask = Ask::new(
+        Id::parse("root-ask").unwrap(),
+        FixedClock.now(),
+        "Answer this",
+        None,
+        vec!["Yes".into(), "No".into()],
+    )
+    .unwrap();
+    store.save_ask(&root, &root_thread, &ask).unwrap();
+
+    let answer = serde_json::json!({
+        "lines": [
+            {"kind": "attention", "text": "One ask waits for you", "refs": ["ask:root-ask"]},
+            {"kind": "fact", "text": "An issue is open", "refs": [format!("issue:{}/issue-open", project.id())]},
+        ],
+        "suggestions": [
+            {"kind": "answer_ask", "target": {"ask": "root-ask"}, "title": "Answer the ask", "detail": null, "refs": ["ask:root-ask"]},
+        ],
+    })
+    .to_string();
+    let summarizer = ScriptedSummarizer::new(vec![
+        Ok(answer.clone()),
+        Ok(answer.clone()),
+        Ok(answer),
+    ]);
+    let live = Live::new();
+    let cached: Vec<monkey_app::digest::PullCacheRows> = Vec::new();
+    let evidence = |_: &Id, _: &str| true;
+    let ports = digest_ports(&store, &live, &cached, &evidence);
+
+    let generated = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(20),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    let monkey_app::digest::DigestGeneration::Generated(digest) = generated else {
+        panic!("expected a generated digest");
+    };
+    assert_eq!(digest.bot(), &root);
+    assert_eq!(digest.scope(), monkey_domain::DigestScope::Root);
+    assert_eq!(digest.lines().len(), 2);
+    assert_eq!(digest.suggestions().len(), 1);
+    assert_eq!(digest.coverage().model, "mock-model");
+    assert_eq!(digest.coverage().github_pulls.cached_rows, 0);
+    assert_eq!(digest.coverage().github_pulls.unknown_refs, 0);
+    assert_eq!(digest.coverage().dropped, monkey_domain::DigestDropped::default());
+    assert!(digest.coverage().limitations.iter().any(|line| line.contains("unknown")));
+    assert_eq!(store.digest(&root).unwrap(), Some(digest.clone()));
+    assert_eq!(summarizer.calls(), 1);
+    assert_eq!(
+        summarizer.timeouts.lock().unwrap().as_slice(),
+        &[Duration::from_secs(20)]
+    );
+    let prompts = summarizer.prompts();
+    let prompt = &prompts[0];
+    assert!(prompt.system.contains("You write one bot's short digest card"));
+    assert!(prompt.history[0].text.contains("<<<UNTRUSTED_LOCAL_STATE_DATA>>>"));
+    assert!(prompt.history[0].text.contains("  - id=root-ask title=\"Answer this\""));
+    assert!(prompt.history[0].text.contains("issue id=issue-open"));
+
+    let read = monkey_app::digest::read_digest(&ports, root.as_str()).unwrap();
+    assert_eq!(read.digest, Some(digest.clone()));
+    assert_eq!(read.stale, Some(monkey_app::digest::DigestStale::Unchanged));
+
+    let unchanged = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(20),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(unchanged, monkey_app::digest::DigestGeneration::Unchanged(digest.clone()));
+    assert_eq!(summarizer.calls(), 1, "unchanged input costs no model call");
+
+    let second = Ask::new(
+        Id::parse("root-ask-2").unwrap(),
+        FixedClock.now(),
+        "Another ask",
+        None,
+        vec!["Yes".into(), "No".into()],
+    )
+    .unwrap();
+    store.save_ask(&root, &root_thread, &second).unwrap();
+    let read = monkey_app::digest::read_digest(&ports, root.as_str()).unwrap();
+    assert_eq!(read.stale, Some(monkey_app::digest::DigestStale::Changed));
+    assert_eq!(summarizer.calls(), 1, "GET staleness costs no model call");
+
+    let regenerated = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(20),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    assert!(matches!(regenerated, monkey_app::digest::DigestGeneration::Generated(_)));
+    assert_eq!(summarizer.calls(), 2);
+    let forced = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(20),
+        root.as_str(),
+        true,
+    )
+    .unwrap();
+    assert!(matches!(forced, monkey_app::digest::DigestGeneration::Generated(_)));
+    assert_eq!(summarizer.calls(), 3, "force re-runs even when unchanged");
+}
+
+#[test]
+fn digest_use_case_validates_child_scope_and_reports_drops() {
+    let store = MemoryStore::with_rules(rules());
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let bot = bot_of(&project);
+    let thread = thread_of(&store, &project);
+    let child_ask = Ask::new(
+        Id::parse("child-ask").unwrap(),
+        FixedClock.now(),
+        "Should I touch tests?",
+        None,
+        vec!["Yes".into(), "No".into()],
+    )
+    .unwrap();
+    store.save_ask(&bot, &thread, &child_ask).unwrap();
+    let long = "x".repeat(241);
+    let answer = serde_json::json!({
+        "lines": [
+            {"kind": "fact", "text": "The ask is addressed to the parent", "refs": ["ask:child-ask"]},
+            {"kind": "fact", "text": "Invented reference", "refs": ["dispatch:nope"]},
+            {"kind": "attention", "text": long, "refs": ["ask:child-ask"]},
+        ],
+        "suggestions": [
+            {"kind": "answer_ask", "target": {"ask": "child-ask"}, "title": "Answer for the person", "detail": null, "refs": ["ask:child-ask"]},
+            {"kind": "open_thread", "target": {"thread": thread.as_str()}, "title": "Open the thread", "detail": null, "refs": [format!("thread:{thread}")]},
+        ],
+    })
+    .to_string();
+    let summarizer = ScriptedSummarizer::new(vec![Ok(answer)]);
+    let live = Live::new();
+    let cached: Vec<monkey_app::digest::PullCacheRows> = Vec::new();
+    let evidence = |_: &Id, _: &str| true;
+    let ports = digest_ports(&store, &live, &cached, &evidence);
+    let generated = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(10),
+        bot.as_str(),
+        false,
+    )
+    .unwrap();
+    let monkey_app::digest::DigestGeneration::Generated(digest) = generated else {
+        panic!("expected generated");
+    };
+    assert_eq!(digest.scope(), monkey_domain::DigestScope::Bot);
+    assert_eq!(digest.kind(), monkey_domain::BotKind::Project);
+    assert_eq!(digest.lines().len(), 1);
+    assert_eq!(digest.suggestions().len(), 1);
+    assert_eq!(
+        digest.suggestions()[0].kind(),
+        monkey_domain::SuggestionKind::OpenThread
+    );
+    let dropped = &digest.coverage().dropped;
+    assert_eq!(dropped.lines, 2);
+    assert_eq!(dropped.suggestions, 1);
+    assert_eq!(dropped.unresolved_refs, 1);
+    assert_eq!(dropped.kinds, vec!["fact", "attention", "answer_ask"]);
+    let prompts = summarizer.prompts();
+    let snapshot = &prompts[0].history[0].text;
+    assert!(snapshot.contains("audience=parent actionable=false"));
+    assert!(snapshot.contains("<<<UNTRUSTED_LOCAL_STATE_DATA>>>"));
+}
+
+#[test]
+fn digest_use_case_empty_input_and_failures_write_nothing_and_keep_the_previous_record() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, root_thread) = root_conversation(&store);
+    let live = Live::new();
+    let cached: Vec<monkey_app::digest::PullCacheRows> = Vec::new();
+    let evidence = |_: &Id, _: &str| true;
+    let ports = digest_ports(&store, &live, &cached, &evidence);
+    let summarizer = ScriptedSummarizer::new(vec![
+        Ok("not json".into()),
+        Err(ModelError::Unreachable("down".into())),
+        Ok(serde_json::json!({
+            "lines": [{"kind": "fact", "text": "A grounded fact", "refs": ["ask:root-ask"]}],
+            "suggestions": [],
+        })
+        .to_string()),
+    ]);
+
+    let empty = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(5),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(empty, monkey_app::digest::DigestGeneration::Empty);
+    assert_eq!(summarizer.calls(), 0, "empty input costs no model call");
+    assert_eq!(store.digest(&root).unwrap(), None);
+
+    let ask = Ask::new(
+        Id::parse("root-ask").unwrap(),
+        FixedClock.now(),
+        "Answer this",
+        None,
+        vec!["Yes".into(), "No".into()],
+    )
+    .unwrap();
+    store.save_ask(&root, &root_thread, &ask).unwrap();
+
+    let unparseable = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(5),
+        root.as_str(),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(unparseable, monkey_app::UseCaseError::Digest(_)));
+    assert_eq!(store.digest(&root).unwrap(), None);
+
+    let model_failure = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(5),
+        root.as_str(),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        model_failure,
+        monkey_app::UseCaseError::Digest(monkey_app::DigestError::Model(ModelError::Unreachable(_)))
+    ));
+    assert_eq!(store.digest(&root).unwrap(), None);
+
+    let generated = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(5),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    let monkey_app::digest::DigestGeneration::Generated(previous) = generated else {
+        panic!("expected generated");
+    };
+    assert_eq!(store.digest(&root).unwrap(), Some(previous.clone()));
+
+    let summarizer = ScriptedSummarizer::new(vec![Ok("not json".into())]);
+    let failed = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(5),
+        root.as_str(),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(failed, monkey_app::UseCaseError::Digest(_)));
+    assert_eq!(
+        store.digest(&root).unwrap(),
+        Some(previous),
+        "a failed generation leaves the previous record untouched"
+    );
+}
+
+#[test]
+fn digest_use_case_uses_only_cached_pull_rows_and_counts_unknown_refs() {
+    let store = MemoryStore::with_rules(rules());
+    let (root, _root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let mut issue = Issue::new(
+        Id::parse("issue-cached").unwrap(),
+        root.clone(),
+        "Cached PR",
+        "goal",
+    )
+    .unwrap();
+    issue
+        .link_pull_request("https://github.com/acme/demo/pull/12")
+        .unwrap();
+    store.save_issue(project.id(), &issue).unwrap();
+    let mut unknown = Issue::new(
+        Id::parse("issue-unknown").unwrap(),
+        root.clone(),
+        "Unknown PR",
+        "goal",
+    )
+    .unwrap();
+    unknown
+        .link_pull_request("https://github.com/acme/demo/pull/99")
+        .unwrap();
+    store.save_issue(project.id(), &unknown).unwrap();
+
+    let cached = vec![monkey_app::digest::PullCacheRows {
+        repo: "acme/demo".to_string(),
+        rows: vec![monkey_app::PullListItem {
+            repo: "acme/demo".into(),
+            number: 12,
+            title: "Draft work".into(),
+            state: "open".into(),
+            draft: true,
+            url: "https://github.com/acme/demo/pull/12".into(),
+            author: "bot".into(),
+            base: "main".into(),
+            head: "branch".into(),
+            additions: 1,
+            deletions: 0,
+            created_at: None,
+            updated_at: None,
+            verdict: "passing".into(),
+            total_checks: 1,
+        }],
+    }];
+    let answer = serde_json::json!({
+        "lines": [
+            {"kind": "fact", "text": "The cached draft PR is open", "refs": ["pull_row:acme/demo"]},
+            {"kind": "fact", "text": "The other PR status is unknown", "refs": ["pull:https://github.com/acme/demo/pull/99"]},
+        ],
+        "suggestions": [
+            {"kind": "check_pull", "target": {"pull": "https://github.com/acme/demo/pull/12"}, "title": "Check PR 12", "detail": null, "refs": ["pull:https://github.com/acme/demo/pull/12", "pull_row:acme/demo"]},
+        ],
+    })
+    .to_string();
+    let summarizer = ScriptedSummarizer::new(vec![Ok(answer)]);
+    let live = Live::new();
+    let evidence = |_: &Id, _: &str| true;
+    let ports = digest_ports(&store, &live, &cached, &evidence);
+    let generated = monkey_app::digest::generate_digest(
+        &ports,
+        &summarizer,
+        "mock-model",
+        Duration::from_secs(10),
+        root.as_str(),
+        false,
+    )
+    .unwrap();
+    let monkey_app::digest::DigestGeneration::Generated(digest) = generated else {
+        panic!("expected generated");
+    };
+    assert_eq!(digest.coverage().github_pulls.cached_rows, 1);
+    assert_eq!(digest.coverage().github_pulls.unknown_refs, 1);
+    let prompts = summarizer.prompts();
+    let snapshot = &prompts[0].history[0].text;
+    assert!(snapshot.contains("cached_pull_rows (shown 1 of 1 matched recorded references"));
+    assert!(snapshot.contains("title=\"Draft work\""));
+    assert!(snapshot.contains("verdict=\"passing\""));
 }

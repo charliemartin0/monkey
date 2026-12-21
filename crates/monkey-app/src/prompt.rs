@@ -26,6 +26,12 @@ use crate::ports::{BotRules, Prompt, PromptLine, Speaker};
 const ROOT_SCENE: &str = include_str!("../prompts/root.md");
 const PROJECT_SCENE: &str = include_str!("../prompts/project.md");
 const SPECIALIST_SCENE: &str = include_str!("../prompts/specialist.md");
+const DIGEST_SCENE: &str = include_str!("../prompts/digest.md");
+
+/// The digest scene, read from the prompt file beside the other scenes.
+pub fn digest_scene() -> &'static str {
+    DIGEST_SCENE
+}
 
 /// The built-in scene for one kind. Unknown kinds get none: a missing kind is
 /// not guessed into a specialist.
