@@ -76,12 +76,17 @@ The rule is layering, not preference:
   request use cases (read overview/checks/comments, open a draft, comment, edit
   title/body, optionally link the URL onto an issue); `release.rs` compares release
   versions; `avatar.rs` builds the avatar brief and validates generation;
-  `dispatch` result parsing and dispatch transitions also live here. It depends
+  `dispatch` result parsing and dispatch transitions also live here. `digest.rs`
+  renders the bounded root/bot digest inputs, keeps the citation registry, hashes
+  fingerprints excluding volatile stamps, strictly parses and validates the
+  model answer, and exposes `read_digest`/`generate_digest` beside the
+  `Summarizer` port; its scene is `prompts/digest.md`. It depends
   on `monkey-domain`, `thiserror`, `uuid` and `sha2`, and on no filesystem, HTTP
   or process crate.
 - **`monkey-fs`** — the store adapter. `FsStore` implements `ProjectStore` over a
   state root. `dto.rs` holds the on-disk TOML and JSONL shapes and their mapping
-  to and from domain records; no other crate knows that a transcript is JSONL or
+  to and from domain records, including the per-bot current digest at
+  `digests/<bot>/current.toml`; no other crate knows that a transcript is JSONL or
   that a bot record is TOML. Opening a root creates the directories, upgrades a
   version 1 project in place (keeping `project.toml.v1`), ensures the one root bot
   and its thread, and creates empty per-bot `AGENTS.md` files without overwriting
@@ -121,7 +126,11 @@ The rule is layering, not preference:
   results with evidence and recorded linked draft references, no GitHub/`gh`
   call, explicit GitHub/external/communications coverage, child-owned asks kept
   with their parent, no model work and no state mutation; contract
-  `docs/briefing.md`. `dispatch.rs` owns the in-flight dispatch registry and its journaler.
+  `docs/briefing.md`. `digest.rs` owns the `DigestChat` summarizer adapter over
+  the configured `[model]` endpoint, `[digest]` config, the per-bot in-flight
+  guard and the two digest routes (`GET`/`POST /bots/:id/digest`), peeking the
+  pull-list cache without fetching; its contract is `docs/digest.md`.
+  `dispatch.rs` owns the in-flight dispatch registry and its journaler.
   `scheduler.rs` runs routines, the pull watch and the idle-session supervisor.
   `bots.rs` rewrites engine agent definitions from bot records. `activity.rs`
   builds `GET /activity` (and MCP `activity_get`), one cheap read-only snapshot
@@ -403,6 +412,17 @@ Reads and polling:
   external fetch and current PR state is marked unavailable in the snapshot,
   and a failed read renders an explicit unavailable/unknown snapshot instead of
   failing the turn or implying no work.
+- `GET /bots/:id/digest` and `POST /bots/:id/digest` are the grounded assistant
+  digest: one stored typed record per bot (`digests/<bot>/current.toml`) with
+  capped summary lines and closed-enum next-step suggestions over existing
+  routes. GET serves the record with computed staleness and generation
+  availability and writes nothing; POST renders a bounded root or bot snapshot,
+  makes one time-boxed `Summarizer` call on the configured `[model]` endpoint
+  only when the input fingerprint changed (or `force` is true) and the input is
+  non-empty, strictly parses and citation-validates the answer, and stores it
+  write-then-rename. GitHub truth is limited to a hit-only peek at the
+  pull-list cache; no fetch or `gh` call happens, no scheduler exists, and a
+  second POST while one is in flight returns `409`. Contract: `docs/digest.md`.
 - `GET /activity` is a separate read-only snapshot for polling status TUIs
   (Otter's server-role TUI): health with cached engine states, roster, works in
   flight, active/recent dispatches per bot, pending questions/escalations, open

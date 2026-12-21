@@ -14,8 +14,8 @@ use base64::Engine as _;
 use monkey_app::ports::{AttachmentError, EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
     AttachmentRequest, BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image,
-    InboxWaitError, Live, ProjectStore, PullChecks, PullComments, PullOverview, UseCaseError,
-    avatar, prs, use_cases,
+    InboxWaitError, Live, ProjectStore, PullChecks, PullComments, PullOverview, Summarizer,
+    UseCaseError, avatar, prs, use_cases,
 };
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, DispatchAcknowledgement, Entry, Id, Issue,
@@ -106,6 +106,9 @@ pub struct Api {
     /// only when a route asks or a bot is created, and it says plainly when it
     /// has no endpoint to reach.
     pub image: Arc<dyn Image>,
+    /// The digest's bounded one-shot summarizer. Asked only by an explicit
+    /// POST that needs a fresh model call.
+    pub summarizer: Arc<dyn Summarizer>,
     /// The GitHub adapter the PR tools use. It shells out to the machine's `gh`
     /// login and never merges, marks ready or approves.
     pub github: Arc<dyn GitHub>,
@@ -262,6 +265,12 @@ impl Api {
 
             // --- briefing: grounded root projection for the person ----------
             ("GET", ["briefing"]) => crate::briefing::snapshot(self),
+
+            // --- digest: grounded assistant cards over local facts ----------
+            ("GET", ["bots", bot, "digest"]) => crate::digest::read_route(self, bot),
+            ("POST", ["bots", bot, "digest"]) => {
+                crate::digest::generate_route(self, bot, &request.body)
+            }
 
             // --- dispatches: background work, not a conversation -----------
             ("GET", ["dispatches"]) => {
