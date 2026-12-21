@@ -105,6 +105,7 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
 
     assert_eq!(element(&runtime, "home-title").text.as_deref(), Some("Monkey"));
     assert_eq!(element(&runtime, "home-title").text_color, Some(theme::text()));
+    assert_eq!(element(&runtime, "home-welcome").text.as_deref(), Some("Your space to review what needs you."));
     assert!(text.contains("Two asks are waiting, a dispatch is running, and one run failed to start."));
     assert!(
         !drawn(&runtime, "home-root-conversation")
@@ -686,7 +687,6 @@ fn home_stays_full_width_and_inside_the_window_from_1280_to_1920() {
             "home-section-inbox",
             "home-section-landing",
             "home-landing-list",
-            "composer-field",
         ] {
             let rect = element(&runtime, key).rect;
             assert!(
@@ -698,6 +698,9 @@ fn home_stays_full_width_and_inside_the_window_from_1280_to_1920() {
                 "{key} stays inside the window at {width} (rail {rail_open}): {rect:?}"
             );
         }
+        let composer = element(&runtime, "composer-field").rect;
+        assert!((composer[2] - theme::MEASURE).abs() < 1.0);
+        assert!((composer[0] + composer[2] / 2.0 - (left + available / 2.0)).abs() < 2.0);
         for id in [
             "fixture-done-7f3a",
             "fixture-done-b2c4",
