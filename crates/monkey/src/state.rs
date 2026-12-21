@@ -9447,23 +9447,19 @@ impl State {
         if self.cleared_home_asks.contains(ask_id) {
             return None;
         }
-        if let Some((current, Some(Ok(inbox)))) = &self.bot_inbox
-            && current == bot
-            && let Some(row) = inbox.asks.iter().find(|row| row.ask.id == ask_id)
-        {
-            if row.actionable && row.ask.resolution == AskResolution::Open {
-                return Some(&row.ask);
-            }
-            return None;
-        }
-        if self.is_root(bot) {
-            return self
-                .snapshot
-                .asks
-                .iter()
-                .find(|ask| ask.id == ask_id && ask.resolution == AskResolution::Open);
-        }
-        None
+        self.bot_inbox
+            .as_ref()
+            .filter(|(current, _)| current == bot)
+            .and_then(|(_, result)| result.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|inbox| {
+                inbox.asks.iter().find(|row| {
+                    row.ask.id == ask_id
+                        && row.actionable
+                        && row.ask.resolution == AskResolution::Open
+                })
+            })
+            .map(|row| &row.ask)
     }
 
     pub fn digest_completion_revision(&self, bot: &str, dispatch_id: &str) -> Option<u64> {
