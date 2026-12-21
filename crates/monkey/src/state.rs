@@ -5980,7 +5980,10 @@ impl State {
         }
         let selected = pane.selected_path.clone();
         let tab = pane.tab;
-        self.open_dispatch_diff_request(&id, selected.as_deref(), requested, true, tab);
+        let mut pane = crate::dispatch_diff::Pane::pending(&id, &requested, selected.as_deref());
+        pane.tab = tab;
+        self.dispatch_diff = Some(pane);
+        self.link.dispatch_diff(id.clone(), requested);
         if tab == crate::dispatch_diff::DetailTab::Evidence {
             self.ensure_evidence_opened(&id);
         }

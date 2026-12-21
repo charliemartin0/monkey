@@ -602,6 +602,31 @@ fn evidence_raw_bytes_are_fetched_once_on_open_and_cached_per_dispatch() {
 }
 
 #[test]
+fn refreshing_open_evidence_from_a_bot_inbox_keeps_the_person_in_the_inbox() {
+    let snapshot = evidence_snapshot(vec![evidence_dispatch("dispatch-1")]);
+    let raws: RawFixture = [
+        (0usize, Ok(Arc::<[u8]>::from(demo::EVIDENCE_BEFORE_PNG))),
+        (1usize, Ok(Arc::<[u8]>::from(demo::EVIDENCE_AFTER_PNG))),
+    ]
+    .into_iter()
+    .collect();
+    let backend = EvidenceBackend::new(snapshot.clone(), raws);
+    let mut state = live_state(backend.clone(), snapshot);
+    state.open_dispatch_evidence("dispatch-1");
+    state.page = Page::BotInbox("quality-lead".into());
+    let mut changed = evidence_dispatch("dispatch-1");
+    changed.result.as_mut().unwrap().summary = "Revised summary.".into();
+    let revised = evidence_snapshot(vec![changed]);
+    *backend.snapshot.lock().unwrap() = revised.clone();
+    state.link.refresh();
+    wait_for(&mut state, |state| state.snapshot == revised);
+    assert!(matches!(&state.page, Page::BotInbox(id) if id == "quality-lead"));
+    let pane = state.dispatch_diff.as_ref().expect("the evidence pane stays open");
+    assert_eq!(pane.dispatch, "dispatch-1");
+    assert_eq!(pane.tab, DetailTab::Evidence);
+}
+
+#[test]
 fn a_failed_raw_read_shows_a_quiet_honest_line_for_that_item() {
     let snapshot = evidence_snapshot(vec![evidence_dispatch("dispatch-1")]);
     let raws: RawFixture = [
