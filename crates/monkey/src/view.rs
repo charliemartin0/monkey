@@ -1523,7 +1523,7 @@ fn page_with_sidebar(s: &State) -> El {
     if matches!(s.page, Page::Home | Page::Thread) && s.issues_open && s.has_issue_surface() {
         main = main.child(issues_pane(s));
     }
-    if matches!(s.page, Page::Home | Page::Thread) && !s.issues_open && s.dispatch_diff.is_some() {
+    if matches!(s.page, Page::Home | Page::Thread | Page::BotInbox(_)) && !s.issues_open && s.dispatch_diff.is_some() {
         main = main.child(crate::dispatch_diff::pane(s));
     }
     main
@@ -9143,8 +9143,52 @@ fn bot_inbox_page(s: &State, id: &str) -> El {
                     body = body.child(card);
                 }
             }
+            for item in &inbox.completions {
+                count += 1;
+                let dispatch = &item.dispatch;
+                let key = (id.to_string(), dispatch.id.clone(), item.revision);
+                let title = if dispatch.assignment.is_empty() { "Completed dispatch" } else { &dispatch.assignment };
+                let summary = dispatch.result.as_ref().map(|result| result.summary.as_str()).unwrap_or("No typed result recorded.");
+                let mut details = col().w_full().px(16.0).py(14.0).gap(6.0)
+                    .child(text("Completed work").font(theme::SMALL).color(theme::muted()))
+                    .child(text(title.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap())
+                    .child(text(summary.to_string()).font(theme::SMALL).color(theme::text()).w_full().wrap())
+                    .child(text("Acknowledging does not apply changes or resolve questions.").font(theme::SMALL).color(theme::muted()).w_full().wrap());
+                for evidence in &item.evidence {
+                    let availability = if evidence.available { "available" } else { "unavailable" };
+                    details = details.child(text(format!("Evidence: {} · {availability}", evidence.label))
+                        .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+                }
+                let mut card = home_card_shell(&format!("bot-inbox-completion-{}", dispatch.id)).child(details);
+                if dispatch.result.as_ref().is_some_and(|result| !result.evidence.is_empty()) {
+                    let dispatch_id = dispatch.id.clone();
+                    card = card.child(home_card_quiet_button(&format!("bot-inbox-evidence-{}", dispatch.id), "View evidence", move |s: &mut State| {
+                        s.open_dispatch_evidence(&dispatch_id);
+                    }));
+                }
+                if let Some(pull) = &dispatch.pull {
+                    let url = pull.url.clone();
+                    card = card.child(home_card_quiet_button(&format!("bot-inbox-pull-{}", dispatch.id), &format!("Recorded draft #{}", pull.number), move |s: &mut State| s.open_pull(&url)));
+                }
+                if s.pending_completions.contains(&key) {
+                    card = card.child(text("Acknowledging…").key(format!("bot-inbox-ack-pending-{}", dispatch.id))
+                        .font(theme::SMALL).color(theme::muted()).px(16.0).pb(12.0));
+                } else {
+                    let bot = id.to_string();
+                    let dispatch_id = dispatch.id.clone();
+                    let revision = item.revision;
+                    card = card.child(home_card_quiet_button(&format!("bot-inbox-ack-{}", dispatch.id), "Acknowledge", move |s: &mut State| {
+                        s.acknowledge_completion(&bot, &dispatch_id, revision);
+                    }));
+                }
+                if let Some(error) = s.completion_errors.get(&key) {
+                    card = card.child(text(error.clone()).key(format!("bot-inbox-ack-error-{}", dispatch.id))
+                        .font(theme::SMALL).color(theme::danger()).w_full().px(16.0).pb(12.0).wrap());
+                }
+                body = body.child(card);
+            }
             if count == 0 {
-                body = body.child(text("No open asks.").key("bot-inbox-empty").font(theme::SMALL).color(theme::muted()));
+                body = body.child(text("No open asks or unacknowledged completions.").key("bot-inbox-empty").font(theme::SMALL).color(theme::muted()));
             }
         }
     }

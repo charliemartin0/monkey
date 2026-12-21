@@ -461,6 +461,21 @@ impl Backend for UnixBackend {
         briefing_view(&self.get("/briefing")?)
     }
 
+    fn acknowledge_completion(&self, bot: &str, dispatch: &str, revision: u64) -> Result<(), String> {
+        let value = self.post(
+            &format!("/bots/{bot}/inbox/completions/{dispatch}/ack"),
+            &json!({ "revision": revision }),
+        )?;
+        if value["bot"].as_str() != Some(bot)
+            || value["dispatch"].as_str() != Some(dispatch)
+            || value["revision"].as_u64() != Some(revision)
+            || value["acknowledged_at"].as_str().is_none()
+        {
+            return Err("The daemon returned an invalid completion acknowledgment.".into());
+        }
+        Ok(())
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         let (project, _) = match self.target() {
             Ok(target) => target,
@@ -2011,13 +2026,49 @@ fn bot_inbox_view(bot: &str, value: &Value) -> Result<crate::state::BotInboxView
             ask,
         });
     }
-    Ok(crate::state::BotInboxView { bot: bot.to_string(), kind: kind.to_string(), asks })
+    let mut completions = Vec::new();
+    let rows = match value.get("completions") {
+        None => &[][..],
+        Some(Value::Array(rows)) => rows.as_slice(),
+        _ => return Err(invalid()),
+    };
+    for row in rows {
+        let raw = &row["dispatch"];
+        if row["bot"].as_str() != Some(bot)
+            || raw["bot"].as_str() != Some(bot)
+            || raw["id"].as_str().is_none_or(str::is_empty)
+            || raw["state"].as_str() != Some("settled")
+        {
+            return Err(invalid());
+        }
+        let revision = row["revision"].as_u64().ok_or_else(invalid)?;
+        let evidence = if raw["result"].is_null() {
+            Vec::new()
+        } else {
+            if raw["result"]["summary"].as_str().is_none() {
+                return Err(invalid());
+            }
+            raw["result"]["evidence"].as_array().ok_or_else(invalid)?.iter().map(|item| {
+                Ok(crate::state::BriefingEvidence {
+                    label: item["label"].as_str().filter(|label| !label.is_empty()).ok_or_else(invalid)?.to_string(),
+                    available: item["available"].as_bool().ok_or_else(invalid)?,
+                })
+            }).collect::<Result<Vec<_>, String>>()?
+        };
+        completions.push(crate::state::BotInboxCompletion {
+            revision, dispatch: conversation_dispatch(raw), evidence,
+        });
+    }
+    Ok(crate::state::BotInboxView { bot: bot.to_string(), kind: kind.to_string(), asks, completions })
 }
 
 #[cfg(test)]
 mod inbox_wire_tests {
-    use super::bot_inbox_view;
+    use super::{UnixBackend, bot_inbox_view};
+    use crate::state::Backend;
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn inbox_preserves_ownership_order_and_actionability() {
@@ -2056,6 +2107,49 @@ mod inbox_wire_tests {
         malformed["asks"][0]["ask"]["resolution"] = json!("answered");
         assert!(bot_inbox_view("child", &malformed).is_err());
         assert!(bot_inbox_view("other", &value).is_err());
+    }
+
+    #[test]
+    fn completion_rows_preserve_revision_and_reject_wrong_owner() {
+        let mut value = json!({
+            "bot": "child", "kind": "specialist", "asks": [], "completions": [{
+                "bot": "child", "revision": 0,
+                "dispatch": {"id": "work", "bot": "child", "state": "settled", "assignment": "Fix",
+                    "result": {"summary": "Fixed", "evidence": [{"label": "Log", "available": true}]}}
+            }]
+        });
+        let inbox = bot_inbox_view("child", &value).unwrap();
+        assert_eq!(inbox.completions[0].revision, 0);
+        assert_eq!(inbox.completions[0].dispatch.id, "work");
+        assert!(inbox.completions[0].evidence[0].available);
+        value["completions"][0]["dispatch"]["bot"] = json!("other");
+        assert!(bot_inbox_view("child", &value).is_err());
+    }
+
+    #[test]
+    fn acknowledgment_posts_observed_revision_and_surfaces_refusal() {
+        let path = std::env::temp_dir().join(format!("monkey-ack-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [200, 409] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                socket.read_to_string(&mut request).unwrap();
+                assert!(request.starts_with("POST /bots/b/inbox/completions/d/ack "), "{request}");
+                assert_eq!(serde_json::from_str::<serde_json::Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap(), json!({"revision":7}));
+                let body = if status == 200 {
+                    r#"{"bot":"b","dispatch":"d","revision":7,"acknowledged_at":"2026-12-21T10:00:00Z"}"#
+                } else {
+                    r#"{"error":"stale revision"}"#
+                };
+                write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let backend = UnixBackend::new(&path, None);
+        assert!(backend.acknowledge_completion("b", "d", 7).is_ok());
+        assert!(backend.acknowledge_completion("b", "d", 7).unwrap_err().contains("stale revision"));
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 }
 
