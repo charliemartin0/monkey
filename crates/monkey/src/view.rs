@@ -7385,13 +7385,16 @@ fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str
             .truncate(),
     );
     if live && running {
-        let started = s.running_turn_started_at();
-        let label = match started {
-            Some(start) => format!(
+        let root = bot_id.is_some_and(|id| s.is_root(id));
+        let label = if root {
+            "One sec, I’m on it…".to_string()
+        } else if let Some(start) = s.running_turn_started_at() {
+            format!(
                 "Working for {}",
                 crate::state::elapsed_label(crate::state::now_ms().saturating_sub(start))
-            ),
-            None => "Working".to_string(),
+            )
+        } else {
+            "Working".to_string()
         };
         line = line.child(
             text(label)
@@ -7400,15 +7403,17 @@ fn activity_line(s: &State, key: &str, author: Option<&str>, bot_id: Option<&str
                 .color(theme::text())
                 .shrink(),
         );
-        let mut dots = text("⋯")
-            .key(format!("{key}-working-dots"))
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .shrink();
-        if !s.view_reduced_motion() {
-            dots = dots.looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0));
+        if !root {
+            let mut dots = text("⋯")
+                .key(format!("{key}-working-dots"))
+                .font(theme::SMALL)
+                .color(theme::muted())
+                .shrink();
+            if !s.view_reduced_motion() {
+                dots = dots.looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0));
+            }
+            line = line.child(dots);
         }
-        line = line.child(dots);
     }
     line = line.child(el().grow(1.0).min_w(0.0));
     if live {

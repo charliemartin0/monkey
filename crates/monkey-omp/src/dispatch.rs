@@ -53,7 +53,7 @@ pub fn output_schema() -> Value {
             "questions": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Anything only a person can decide. No one is here to answer, so this becomes an ask on their return."
+                "description": "Any genuinely unresolved decision or question for your parent bot or the person. No one is present to answer mid-work: continue independent work, record these here, and finish with your normal typed result without waiting."
             },
             "report": {
                 "type": "string",
@@ -287,8 +287,10 @@ fn task_item(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>
         request.project.roots().first().cloned().unwrap_or_default()
     ));
     context.push_str(
-        "No one is present: never ask a question mid-work. Anything only a person can decide \
-         belongs in the result's `questions`.\n",
+        "No one is present to answer mid-work: never ask a question mid-work and never wait for \
+         a reply. If you hit any genuinely unresolved decision or question — for your parent bot \
+         or the person — continue independent work, record it in the result's `questions`, and \
+         yield the normal structured result without waiting.\n",
     );
     if !request.rules.rules.trim().is_empty() {
         context.push_str("\n## The rules you answer by\n\n");
@@ -305,9 +307,10 @@ fn task_item(request: &DispatchRequest<'_>, issue: Option<&monkey_domain::Issue>
         "{}\n\n# What you must yield\n\
          Call the `yield` tool once when the work is done, with an object that matches the output \
          schema: `summary` (what you did and found), `changed` (files you changed), `findings` \
-         (what the person needs to know), `questions` (what only a person can decide; empty when \
-         there is none), `report` (the path of a report you wrote, if any), and optional \
-         `evidence` (see below).\n\n{}\n\n{}",
+         (what the person needs to know), `questions` (any genuinely unresolved decision or \
+         question for your parent bot or the person; empty when there is none — continue \
+         independent work and yield the normal structured result without waiting), `report` \
+         (the path of a report you wrote, if any), and optional `evidence` (see below).\n\n{}\n\n{}",
         request.dispatch.assignment(),
         EVIDENCE_GUIDE,
         request.evidence_instruction()
@@ -1361,6 +1364,53 @@ mod tests {
         assert_eq!(result.report(), Some("reports/crates.md"));
 
         assert!(parse_result(&json!({ "changed": [] })).is_err());
+    }
+
+    #[test]
+    fn the_schema_and_assignment_ask_for_parent_answerable_questions_without_waiting() {
+        let schema = output_schema();
+        assert_eq!(schema["required"], json!(["summary"]));
+        let description = schema["properties"]["questions"]["description"]
+            .as_str()
+            .unwrap();
+        for expected in [
+            "Any genuinely unresolved decision or question",
+            "parent bot or the person",
+            "continue independent work",
+            "normal typed result without waiting",
+        ] {
+            assert!(description.contains(expected), "schema missing {expected}: {description}");
+        }
+
+        let (dispatch, bot, project) = (filed(), bot(), project());
+        let rules = BotRules::default();
+        let item = task_item(&request(&dispatch, &bot, &project, &rules), None);
+        let task = item["tasks"][0]["task"].as_str().unwrap();
+        let context = item["context"].as_str().unwrap();
+        for expected in [
+            "No one is present to answer mid-work",
+            "never ask a question mid-work and never wait for a reply",
+            "any genuinely unresolved decision or question — for your parent bot or the person",
+            "continue independent work",
+            "record it in the result's `questions`",
+            "yield the normal structured result without waiting",
+        ] {
+            assert!(context.contains(expected), "context missing {expected}: {context}");
+        }
+        let expected_yield = "\n\n# What you must yield\n\
+            Call the `yield` tool once when the work is done, with an object that matches the \
+            output schema: `summary` (what you did and found), `changed` (files you changed), \
+            `findings` (what the person needs to know), `questions` (any genuinely unresolved \
+            decision or question for your parent bot or the person; empty when there is none — \
+            continue independent work and yield the normal structured result without waiting), \
+            `report` (the path of a report you wrote, if any), and optional `evidence` (see \
+            below).";
+        assert!(
+            task.starts_with(&format!("{}{expected_yield}", dispatch.assignment())),
+            "the exact assignment and yield contract reach the task: {task}"
+        );
+        assert!(task.contains("`summary` (what you did and found)"));
+        assert_eq!(schema["required"], json!(["summary"]));
     }
 
     #[test]

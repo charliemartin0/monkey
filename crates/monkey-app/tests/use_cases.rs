@@ -5354,6 +5354,414 @@ fn a_mirrored_dispatch_question_escalates_once_when_the_parent_turn_fails() {
 }
 
 #[test]
+fn a_typed_question_on_a_linked_dispatch_reaches_the_parent_once_without_moving_the_issue() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+    let issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        root.as_str(),
+        "Decide where reports live",
+        "the docs",
+        IssueStatus::Todo,
+    )
+    .unwrap();
+    let created = use_cases::create_linked_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "inspect the repo and ask where the report belongs",
+        Some(root_thread.as_str()),
+        issue.id().as_str(),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::TextDelta {
+        id: "msg-1".into(),
+        text: "Should the report live in reports/ or docs?".into(),
+    }));
+    dispatcher.event(DispatchEvent::Spawned {
+        agent: "dispatch-1".into(),
+        session_file: None,
+    });
+    dispatcher.event(DispatchEvent::Settled {
+        result: a_settled_result(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    let ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &created.dispatch,
+        created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(ended.state(), DispatchState::Settled);
+    assert_eq!(
+        ended.result().unwrap().questions(),
+        ["Should the report live in reports/ or docs/?"]
+    );
+
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let reports: Vec<_> = parent
+        .entries()
+        .iter()
+        .filter(|entry| entry.work() == Some(ended.id()))
+        .collect();
+    assert_eq!(reports.len(), 1, "one durable terminal parent report");
+    assert_eq!(reports[0].work_state(), Some("settled"));
+    assert_eq!(
+        reports[0]
+            .dispatch_result()
+            .expect("the typed result travels with the report")
+            .questions(),
+        ["Should the report live in reports/ or docs/?"]
+    );
+    let questions = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert!(
+        use_cases::open_asks(&store).unwrap().is_empty(),
+        "a child question does not surface to the person before the parent tries"
+    );
+    let issue_row = use_cases::issue(&store, project.id().as_str(), issue.id().as_str()).unwrap();
+    assert_eq!(
+        issue_row.status(),
+        IssueStatus::InProgress,
+        "a result with questions does not move the linked issue to review"
+    );
+    assert!(
+        issue_row
+            .comments()
+            .iter()
+            .any(|comment| comment.dispatch() == Some(ended.id())),
+        "the terminal comment still lands once"
+    );
+
+    // The parent answers from its own context: one attempt, no person ask, no
+    // automatic resume of the settled dispatch.
+    let slots = use_cases::ParentSlots::new();
+    let answer_engine = ParentEngine::new(ParentMode::Answer);
+    let answered = use_cases::answer_child_question_once(
+        &store,
+        &answer_engine,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &questions[0],
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("one parent attempt");
+    assert!(matches!(answered, use_cases::ParentAnswer::Answered(_)));
+    assert_eq!(answer_engine.opens(), 1);
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    assert!(!use_cases::report_dispatch_terminal(&store, &FixedClock, &ended).unwrap());
+    assert_eq!(
+        use_cases::reconcile_parent_answers(&store, &FixedClock).unwrap(),
+        0
+    );
+    assert!(
+        use_cases::answer_child_question_once(
+            &store,
+            &answer_engine,
+            &FixedClock,
+            None,
+            None,
+            &slots,
+            &questions[0],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .is_none(),
+        "a question gets no second parent turn"
+    );
+    assert_eq!(answer_engine.opens(), 1);
+    assert_eq!(
+        store.dispatch(ended.id()).unwrap().state(),
+        DispatchState::Settled,
+        "answering does not resurrect the completed dispatch"
+    );
+    assert_eq!(
+        store.dispatch(ended.id()).unwrap().result().unwrap().summary(),
+        "Five crates, nine public modules."
+    );
+    assert_eq!(
+        use_cases::issue(&store, project.id().as_str(), issue.id().as_str())
+            .unwrap()
+            .status(),
+        IssueStatus::InProgress,
+        "answering does not move the issue as if follow-up work ran"
+    );
+
+    // A second typed question the parent cannot answer escalates once, with
+    // reconciliation and retries unable to duplicate the attempt or the ask.
+    let second_issue = use_cases::file_issue(
+        &store,
+        &FixedClock,
+        project.id().as_str(),
+        root.as_str(),
+        "Decide which branch to target",
+        "the release",
+        IssueStatus::Todo,
+    )
+    .unwrap();
+    let second = use_cases::create_linked_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "inspect the branch layout and ask",
+        Some(root_thread.as_str()),
+        second_issue.id().as_str(),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new(
+            "Inspected the branches.",
+            vec![],
+            vec![],
+            vec!["Which branch should this target?".into()],
+            None,
+        )
+        .unwrap(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    let second_ended = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &second.dispatch,
+        second.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(second_ended.state(), DispatchState::Settled);
+    let second_questions = use_cases::pending_child_questions(&store).unwrap();
+    assert_eq!(second_questions.len(), 1);
+    let failing = ParentEngine::new(ParentMode::Fail);
+    let escalated = use_cases::answer_child_question_once(
+        &store,
+        &failing,
+        &FixedClock,
+        None,
+        None,
+        &slots,
+        &second_questions[0],
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .expect("one parent attempt");
+    assert!(matches!(escalated, use_cases::ParentAnswer::Escalated { .. }));
+    assert_eq!(failing.opens(), 1);
+    assert_eq!(use_cases::open_asks(&store).unwrap().len(), 1);
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert_eq!(
+        use_cases::reconcile_parent_answers(&store, &FixedClock).unwrap(),
+        0
+    );
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    assert!(!use_cases::report_dispatch_terminal(&store, &FixedClock, &second_ended).unwrap());
+    assert!(
+        use_cases::answer_child_question_once(
+            &store,
+            &failing,
+            &FixedClock,
+            None,
+            None,
+            &slots,
+            &second_questions[0],
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(failing.opens(), 1);
+    assert_eq!(use_cases::open_asks(&store).unwrap().len(), 1);
+    let parent = store.thread(&root, &root_thread).unwrap();
+    assert_eq!(
+        parent
+            .entries()
+            .iter()
+            .filter(|entry| entry.work() == Some(second_ended.id()))
+            .count(),
+        1,
+        "neither reconciliation nor the failed attempt duplicates the report"
+    );
+    assert_eq!(
+        use_cases::issue(&store, project.id().as_str(), second_issue.id().as_str())
+            .unwrap()
+            .status(),
+        IssueStatus::InProgress,
+        "a question the parent cannot answer still leaves the issue out of review"
+    );
+}
+
+#[test]
+fn progress_failed_cancelled_and_late_frames_never_create_a_question() {
+    let store = MemoryStore::with_rules(rules());
+    let dispatcher = FakeDispatcher::new();
+    let (root, root_thread) = root_conversation(&store);
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/demo").unwrap();
+    let worker = bot_of(&project);
+
+    // A failed dispatch keeps its failure semantics: progress that mentions a
+    // question is not a typed result and does not become a child question.
+    let failed_created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "inspect and maybe ask",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::TextDelta {
+        id: "msg-1".into(),
+        text: "Should this target the release branch?".into(),
+    }));
+    dispatcher.event(DispatchEvent::Failed {
+        reason: "the agent exited with code 1".into(),
+        branch: None,
+    });
+    let failed = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &failed_created.dispatch,
+        failed_created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(failed.state(), DispatchState::Failed);
+    assert!(failed.result().is_none());
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let report = parent
+        .entries()
+        .iter()
+        .find(|entry| entry.work() == Some(failed.id()))
+        .expect("a failed dispatch still reports");
+    assert_eq!(report.work_state(), Some("failed"));
+    assert!(
+        report.dispatch_result().is_none(),
+        "a failed frame never promotes progress to a typed result"
+    );
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    // A cancellation is final even when a typed result with questions arrives
+    // late: no result, no question, no ask.
+    let cancelled_created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "write a very long report",
+        Some(root_thread.as_str()),
+    )
+    .unwrap();
+    let cancelled_id = cancelled_created.dispatch.id().to_string();
+    use_cases::cancel_dispatch(
+        &store,
+        &FixedClock,
+        &cancelled_id,
+        "the person stopped it",
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Progress(monkey_app::EngineEvent::TextDelta {
+        id: "msg-2".into(),
+        text: "Which branch should I use?".into(),
+    }));
+    dispatcher.event(DispatchEvent::Settled {
+        result: a_settled_result(),
+        branch: Some("omp/task/late".into()),
+        artifact: None,
+        cost: None,
+    });
+    let cancelled = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &cancelled_created.dispatch,
+        cancelled_created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(cancelled.state(), DispatchState::Cancelled);
+    assert_eq!(cancelled.reason(), Some("the person stopped it"));
+    assert!(cancelled.result().is_none());
+    assert!(store.dispatch(cancelled.id()).unwrap().result().is_none());
+    let parent = store.thread(&root, &root_thread).unwrap();
+    let report = parent
+        .entries()
+        .iter()
+        .find(|entry| entry.work() == Some(cancelled.id()))
+        .expect("the cancellation report");
+    assert_eq!(report.work_state(), Some("cancelled"));
+    assert!(
+        report.dispatch_result().is_none(),
+        "a late typed result cannot walk back a cancellation or invent questions"
+    );
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+
+    // A typed result with no questions and no handing thread stays quiet.
+    let clean_created = use_cases::create_dispatch(
+        &store,
+        &FixedClock,
+        &dispatcher,
+        worker.as_str(),
+        project.id().as_str(),
+        "list the crates",
+        None,
+    )
+    .unwrap();
+    dispatcher.event(DispatchEvent::Settled {
+        result: DispatchResult::new("Five crates.", vec![], vec![], vec![], None).unwrap(),
+        branch: None,
+        artifact: None,
+        cost: None,
+    });
+    let clean = use_cases::drive_dispatch(
+        &store,
+        &FixedClock,
+        &clean_created.dispatch,
+        clean_created.run.as_ref().unwrap().as_ref(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(clean.state(), DispatchState::Settled);
+    assert!(clean.result().is_some_and(|result| result.questions().is_empty()));
+    let parent = store.thread(&root, &root_thread).unwrap();
+    assert!(
+        parent
+            .entries()
+            .iter()
+            .all(|entry| entry.work() != Some(clean.id())),
+        "a question-less result without a handing thread writes no parent report"
+    );
+    use_cases::reconcile_dispatch_journals(&store, &FixedClock).unwrap();
+    assert_eq!(
+        use_cases::reconcile_parent_answers(&store, &FixedClock).unwrap(),
+        0
+    );
+    assert!(use_cases::pending_child_questions(&store).unwrap().is_empty());
+    assert!(use_cases::open_asks(&store).unwrap().is_empty());
+}
+
+#[test]
 fn a_dispatch_without_questions_or_a_handing_thread_writes_no_parent_report() {
     let store = MemoryStore::with_rules(rules());
     let dispatcher = FakeDispatcher::new();
