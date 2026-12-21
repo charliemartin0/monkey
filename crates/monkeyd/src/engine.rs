@@ -347,14 +347,24 @@ fn check_version_at(bin: &Path, timeout: Duration) -> VersionStatus {
         .stdin(Stdio::null())
         .stdout(Stdio::from(copy))
         .stderr(Stdio::null());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return VersionStatus::Missing;
-        }
-        Err(_) => return VersionStatus::Error,
-    };
     let deadline = std::time::Instant::now() + timeout;
+    // ETXTBSY clears as soon as the writer closes the binary; retry within the
+    // deadline rather than reporting a healthy engine as errored.
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return VersionStatus::Missing;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return VersionStatus::Error,
+        }
+    };
     loop {
         if !output
             .metadata()
@@ -1125,6 +1135,16 @@ mod version_tests {
         assert_eq!(check_version_at(&binary, slack), VersionStatus::Missing);
         write("#!/bin/sh\nprintf 'omp/19.6.1\\n'\n");
         assert_eq!(check_version_at(&binary, slack), VersionStatus::Ok);
+        let busy = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&binary)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(busy);
+        });
+        assert_eq!(check_version_at(&binary, slack), VersionStatus::Ok);
+        release.join().unwrap();
         write("#!/bin/sh\nprintf 'omp/99.0.0\\n'\n");
         assert_eq!(
             check_version_at(&binary, slack),
