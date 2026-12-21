@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use monkey_domain::{
-    Ask, Avatar, Bot, Dispatch, DispatchResult, Entry, Id, Issue, Plan, Project, Proposal, Routine,
-    Thread, Timestamp,
+    Ask, Avatar, Bot, Dispatch, DispatchAcknowledgement, DispatchResult, DispatchState, Entry, Id,
+    Issue, Plan, Project, Proposal, Routine, Thread, Timestamp,
 };
 
 /// Millisecond time. Tests use a clock they control.
@@ -687,6 +687,19 @@ pub enum AttachmentError {
     Store { path: String, why: String },
 }
 
+/// What recording a completion acknowledgement did to persisted state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcknowledgeOutcome {
+    /// A new acknowledgement record was written for this exact revision.
+    Recorded(DispatchAcknowledgement),
+    /// This exact revision was already acknowledged; the stored record stands.
+    AlreadyAcknowledged(DispatchAcknowledgement),
+    /// The completion content moved to another revision; nothing was written.
+    Stale { current_revision: u64 },
+    /// Only settled dispatches have a completion to acknowledge; nothing was written.
+    NotSettled { state: DispatchState },
+}
+
 /// Persistence: bots with their threads and catch-ups, projects with the bots
 /// that may act in them, plans with their markup.
 pub trait ProjectStore: Send + Sync {
@@ -839,12 +852,27 @@ pub trait ProjectStore: Send + Sync {
     /// One dispatch by id, wherever it lives in the root.
     fn dispatch(&self, id: &Id) -> Result<Dispatch, StoreError>;
     /// Writes a dispatch's whole record: filed, begun, settled, or ended early.
-    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<(), StoreError>;
+    /// Returns the stored record carrying its current content revision.
+    fn save_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError>;
     /// Writes a dispatch's progress only if the stored record is still live, and
     /// returns what the store holds. The drive and a cancel race here — a late
     /// frame must not resurrect a record the person already ended — so every
     /// write the driver makes goes through this one place.
     fn save_live_dispatch(&self, dispatch: &Dispatch) -> Result<Dispatch, StoreError>;
+    /// Every completion acknowledgement this bot holds, sorted by dispatch id.
+    fn dispatch_acknowledgements(
+        &self,
+        bot: &Id,
+    ) -> Result<Vec<DispatchAcknowledgement>, StoreError>;
+    /// Records an acknowledgement of one exact completion revision for a dispatch
+    /// this bot owns. Checked and written under the store's write lock against the
+    /// current dispatch record: a stale revision, a non-settled dispatch or a
+    /// dispatch owned by another bot never hides completion content or overwrites
+    /// a newer acknowledgement.
+    fn acknowledge_dispatch(
+        &self,
+        acknowledgement: &DispatchAcknowledgement,
+    ) -> Result<AcknowledgeOutcome, StoreError>;
     /// The bot's proposals, oldest first.
     fn proposals(&self, bot: &Id) -> Result<Vec<Proposal>, StoreError>;
     fn save_proposal(&self, bot: &Id, proposal: &Proposal) -> Result<(), StoreError>;
