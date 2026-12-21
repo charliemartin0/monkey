@@ -1954,6 +1954,23 @@ pub struct AskView {
     pub proposal: Option<ProposalView>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotInboxRow {
+    pub bot: String,
+    pub thread: String,
+    pub project: Option<String>,
+    pub audience: String,
+    pub actionable: bool,
+    pub ask: AskView,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotInboxView {
+    pub bot: String,
+    pub kind: String,
+    pub asks: Vec<BotInboxRow>,
+}
+
 impl AskView {
     /// The thing an approval is about — the word after the colon in "Allow tool: bash" —
     /// so the record can say "Approved · bash" rather than "Approved · Allow tool: bash".
@@ -2481,6 +2498,7 @@ pub enum Page {
     Pulls,
     /// One bot's own page: its conversation when it has one, its charter when it has not.
     Bot(String),
+    BotInbox(String),
 }
 
 /// One thing the palette can do. The window's own places come first, as a group, and the
@@ -3089,6 +3107,9 @@ pub trait Backend: Send + Sync {
     }
     /// Answers one ask the engine put to the person — its chosen answer, or a decline.
     fn answer_ask(&self, ask: &str, answer: Option<&str>, decline: bool) -> Result<(), String>;
+    fn bot_inbox(&self, _bot: &str) -> Result<BotInboxView, String> {
+        Err("Reading this bot's inbox is unavailable".into())
+    }
     /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
     /// through the latest entry when none is named) and answers with the daemon's cursor and
     /// unread state.
@@ -3444,6 +3465,7 @@ enum Command {
         body: String,
     },
     AnswerAsk(String, Option<String>, bool),
+    LoadBotInbox(String, u64),
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
     Seen {
@@ -3478,6 +3500,7 @@ enum Command {
 pub enum Message {
     Snapshot(Box<Snapshot>),
     AskAnswered(String),
+    BotInboxLoaded { bot: String, generation: u64, result: Result<BotInboxView, String> },
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
@@ -3807,6 +3830,10 @@ impl Link {
         let _ = self.commands.send(Command::AnswerAsk(ask, answer, decline));
     }
 
+    pub fn load_bot_inbox(&self, bot: String, generation: u64) {
+        let _ = self.commands.send(Command::LoadBotInbox(bot, generation));
+    }
+
     /// Asks the daemon to mark one thread seen through the last displayed entry. False when
     /// the worker is gone, so the window never holds an optimistic clear that cannot land.
     pub fn mark_seen(&self, bot: String, thread: String, entry: Option<String>, signature: String) -> bool {
@@ -3985,6 +4012,7 @@ impl Link {
                         | Command::RetryDispatch(..)
                         | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
+                        | Command::LoadBotInbox(..)
                         | Command::ToolOutput(_)
                         | Command::BotToolOutput(..)
                         | Command::GenerateAvatar(_)),
@@ -4521,6 +4549,10 @@ fn offload(
                     failed_ask = Some(ask.clone());
                 }
                 result.map(|()| Some(Message::AskAnswered(ask)))
+            }
+            Command::LoadBotInbox(bot, generation) => {
+                let result = backend.bot_inbox(&bot);
+                Ok(Some(Message::BotInboxLoaded { bot, generation, result }))
             }
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
@@ -5350,6 +5382,9 @@ pub struct State {
     pub ask_failures: std::collections::BTreeMap<String, String>,
     pub pending_ask_answers: std::collections::BTreeSet<String>,
     pub cleared_home_asks: std::collections::BTreeSet<String>,
+    pub bot_inbox: Option<(String, Option<Result<BotInboxView, String>>)>,
+    pub bot_inbox_tabs: Vec<String>,
+    bot_inbox_generation: u64,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
@@ -5584,6 +5619,9 @@ impl State {
             ask_failures: std::collections::BTreeMap::new(),
             pending_ask_answers: std::collections::BTreeSet::new(),
             cleared_home_asks: std::collections::BTreeSet::new(),
+            bot_inbox: None,
+            bot_inbox_tabs: Vec::new(),
+            bot_inbox_generation: 0,
             seen_in_flight: std::collections::BTreeSet::new(),
             seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
@@ -6759,6 +6797,16 @@ impl State {
         if self.pending_ask_answers.contains(id) {
             return;
         }
+        if !self.snapshot.asks.iter().any(|ask| ask.id == id) {
+            let ask = self.bot_inbox.as_ref()
+                .and_then(|(_, result)| result.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|inbox| inbox.asks.iter().find(|row| row.actionable && row.ask.id == id))
+                .map(|row| row.ask.clone());
+            if let Some(ask) = ask {
+                self.snapshot.asks.push(ask);
+            }
+        }
         self.dismiss_error();
         self.ask_failures.remove(id);
         let at = self.their_now();
@@ -7389,10 +7437,16 @@ impl State {
 
     /// Moves to a page. The window keeps no history: the rail is always one click away.
     pub fn goto(&mut self, page: Page) {
-        if self.page != page && matches!(self.page, Page::Home | Page::Thread) {
-            let key = self.conversation_key();
-            self.stash_composer(&key);
-            self.load_composer("__home");
+        if self.page != page {
+            if matches!(self.page, Page::Home | Page::Thread | Page::BotInbox(_)) {
+                let key = self.conversation_key();
+                self.stash_composer(&key);
+            }
+            let next = match &page {
+                Page::BotInbox(id) => format!("__inbox:{id}"),
+                _ => "__home".to_string(),
+            };
+            self.load_composer(&next);
         }
         self.page = page;
         self.issues_full = false;
@@ -7401,7 +7455,11 @@ impl State {
     }
 
     pub fn conversation_key(&self) -> String {
-        if self.page == Page::Thread { self.thread.clone() } else { "__home".to_string() }
+        match &self.page {
+            Page::Thread => self.thread.clone(),
+            Page::BotInbox(id) => format!("__inbox:{id}"),
+            _ => "__home".to_string(),
+        }
     }
 
     /// Whether the conversation's transcript is showing its bottom. A conversation not yet
@@ -7637,7 +7695,7 @@ impl State {
         if self.thread != id {
             self.live_chip_open = false;
         }
-        if matches!(self.page, Page::Home | Page::Thread) {
+        if matches!(self.page, Page::Home | Page::Thread | Page::BotInbox(_)) {
             let key = self.conversation_key();
             self.stash_composer(&key);
         }
@@ -8637,6 +8695,16 @@ impl State {
         self.goto(Page::Bot(id.to_string()));
     }
 
+    pub fn open_bot_inbox(&mut self, id: &str) {
+        if !self.bot_inbox_tabs.iter().any(|known| known == id) {
+            self.bot_inbox_tabs.push(id.to_string());
+        }
+        self.bot_inbox = Some((id.to_string(), None));
+        self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
+        self.goto(Page::BotInbox(id.to_string()));
+        self.link.load_bot_inbox(id.to_string(), self.bot_inbox_generation);
+    }
+
     /// One bot by id, as the rail's route gave it.
     pub fn bot(&self, id: &str) -> Option<&BotView> {
         self.snapshot.bots.iter().find(|bot| bot.id == id)
@@ -8729,7 +8797,7 @@ impl State {
     /// The bot whose page is on screen, or the one whose thread is.
     pub fn shown_bot(&self) -> Option<&BotView> {
         match &self.page {
-            Page::Bot(id) => self.bot(id),
+            Page::Bot(id) | Page::BotInbox(id) => self.bot(id),
             _ => {
                 let thread = self.shown_thread_id();
                 self.captain_of(&thread).and_then(|owner| self.bot(&owner.id))
@@ -8749,7 +8817,7 @@ impl State {
             | Page::Mark
             | Page::Settings
             | Page::Pulls => None,
-            Page::Bot(_) | Page::Thread => self
+            Page::Bot(_) | Page::BotInbox(_) | Page::Thread => self
                 .shown_bot()
                 .map(|bot| bot.name.clone())
                 .or_else(|| self.shown_captain().map(|captain| captain.name.clone()))
@@ -9309,6 +9377,14 @@ impl State {
                     self.error.take().is_some()
                 };
                 changed || noted || had_error || was_offline || expired || diff_changed
+            }
+            Some(Message::BotInboxLoaded { bot, generation, result }) => {
+                if generation == self.bot_inbox_generation && self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
+                    self.bot_inbox = Some((bot, Some(result)));
+                    true
+                } else {
+                    false
+                }
             }
             Some(Message::AskAnswered(ask)) => {
                 self.pending_ask_answers.remove(&ask);
@@ -10754,7 +10830,7 @@ impl State {
                     project,
                 })
             }
-            Page::Bot(id) => {
+            Page::Bot(id) | Page::BotInbox(id) => {
                 let bot = self.bot(id)?;
                 Some(ComposerTarget {
                     bot: bot.id.clone(),
@@ -10858,7 +10934,7 @@ impl State {
 
     /// The bot names the active `@` fragment matches, from the bots read.
     pub fn mention_suggestions(&self) -> Vec<MentionSuggestion> {
-        if !matches!(self.page, Page::Home | Page::Triage | Page::Thread | Page::Bot(_)) {
+        if !matches!(self.page, Page::Home | Page::Triage | Page::Thread | Page::Bot(_) | Page::BotInbox(_)) {
             return Vec::new();
         }
         let Some(fragment) = active_mention(&self.draft.text) else {

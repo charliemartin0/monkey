@@ -452,6 +452,11 @@ impl Backend for UnixBackend {
         UnixBackend::awaiting_dispatch(self)
     }
 
+    fn bot_inbox(&self, bot: &str) -> Result<crate::state::BotInboxView, String> {
+        let value = self.get(&format!("/bots/{bot}/inbox"))?;
+        bot_inbox_view(bot, &value)
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         let (project, _) = match self.target() {
             Ok(target) => target,
@@ -1884,6 +1889,97 @@ pub(crate) fn split_bytes_response(raw: &[u8]) -> Result<(u16, &[u8]), String> {
 /// thread, captain, question, detail, options, resolution and answer. Today's route carries
 /// no clock reading, so an answered ask's line shows how it went without a time rather than
 /// invent one — the spec flags the gap.
+fn bot_inbox_view(bot: &str, value: &Value) -> Result<crate::state::BotInboxView, String> {
+    let invalid = || "The daemon returned an invalid bot inbox.".to_string();
+    let kind = value["kind"].as_str().filter(|kind| matches!(*kind, "root" | "project" | "specialist")).ok_or_else(invalid)?;
+    if value["bot"].as_str() != Some(bot) {
+        return Err(invalid());
+    }
+    let rows = value["asks"].as_array().ok_or_else(invalid)?;
+    let mut asks = Vec::with_capacity(rows.len());
+    for row in rows {
+        let owner = row["bot"].as_str().filter(|owner| *owner == bot).ok_or_else(invalid)?;
+        let thread = row["thread"].as_str().filter(|thread| !thread.is_empty()).ok_or_else(invalid)?;
+        let project = match row.get("project") {
+            Some(Value::Null) => None,
+            Some(Value::String(project)) if !project.is_empty() => Some(project.clone()),
+            _ => return Err(invalid()),
+        };
+        let audience = row["audience"].as_str().ok_or_else(invalid)?;
+        let actionable = row["actionable"].as_bool().ok_or_else(invalid)?;
+        if !matches!((kind, audience, actionable), ("root", "person", true) | ("project" | "specialist", "parent", false)) {
+            return Err(invalid());
+        }
+        let raw_ask = &row["ask"];
+        if raw_ask["id"].as_str().is_none_or(str::is_empty)
+            || raw_ask["title"].as_str().is_none_or(str::is_empty)
+            || raw_ask["resolution"].as_str() != Some("open")
+            || raw_ask["at"].as_str().is_none()
+            || !matches!(raw_ask.get("detail"), Some(Value::Null | Value::String(_)))
+            || raw_ask["options"].as_array().is_none_or(|options| options.iter().any(|option| !option.is_string()))
+        {
+            return Err(invalid());
+        }
+        let mut ask = ask_view(raw_ask);
+        ask.captain = owner.to_string();
+        ask.thread = thread.to_string();
+        asks.push(crate::state::BotInboxRow {
+            bot: owner.to_string(),
+            thread: thread.to_string(),
+            project,
+            audience: audience.to_string(),
+            actionable,
+            ask,
+        });
+    }
+    Ok(crate::state::BotInboxView { bot: bot.to_string(), kind: kind.to_string(), asks })
+}
+
+#[cfg(test)]
+mod inbox_wire_tests {
+    use super::bot_inbox_view;
+    use serde_json::json;
+
+    #[test]
+    fn inbox_preserves_ownership_order_and_actionability() {
+        let value = json!({
+            "bot": "root", "kind": "root", "asks": [
+                {"bot": "root", "thread": "first", "project": null, "audience": "person", "actionable": true,
+                 "ask": {"id": "a", "at": "2026-12-20T12:00:00Z", "title": "Choose", "detail": null,
+                         "options": ["Yes", "No"], "resolution": "open"}},
+                {"bot": "root", "thread": "second", "project": "p", "audience": "person", "actionable": true,
+                 "ask": {"id": "b", "at": "2026-12-20T12:01:00Z", "title": "Another", "detail": "Details",
+                         "options": [], "resolution": "open"}}
+            ]
+        });
+        let inbox = bot_inbox_view("root", &value).unwrap();
+        assert_eq!(inbox.asks.iter().map(|row| row.ask.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(inbox.asks[0].ask.captain, "root");
+        assert_eq!(inbox.asks[0].ask.thread, "first");
+        assert_eq!(inbox.asks[1].project.as_deref(), Some("p"));
+        assert!(inbox.asks.iter().all(|row| row.actionable));
+    }
+
+    #[test]
+    fn child_rows_are_read_only_and_malformed_rows_are_errors() {
+        let value = json!({
+            "bot": "child", "kind": "specialist", "asks": [
+                {"bot": "child", "thread": "t", "project": null, "audience": "parent", "actionable": false,
+                 "ask": {"id": "a", "at": "2026-12-20T12:00:00Z", "title": "Question", "detail": null,
+                         "options": [], "resolution": "open"}}
+            ]
+        });
+        assert!(!bot_inbox_view("child", &value).unwrap().asks[0].actionable);
+        let mut malformed = value.clone();
+        malformed["asks"][0]["actionable"] = json!(true);
+        assert!(bot_inbox_view("child", &malformed).is_err());
+        malformed["asks"][0]["actionable"] = json!(false);
+        malformed["asks"][0]["ask"]["resolution"] = json!("answered");
+        assert!(bot_inbox_view("child", &malformed).is_err());
+        assert!(bot_inbox_view("other", &value).is_err());
+    }
+}
+
 fn ask_view(ask: &Value) -> crate::state::AskView {
     // The route's word for the question is `title` (MONK-15's ask record); `question` is
     // accepted so the shape the spec names and the shape the wire ships stay one.

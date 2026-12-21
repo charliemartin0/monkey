@@ -112,6 +112,7 @@ const SCENES: &[Scene] = &[
     ("home-work-fixture", monkey::demo::home_work_fixture_scene),
     ("home-dashboard-fixture", monkey::demo::home_dashboard_fixture_scene),
     ("home-mission-fixture", monkey::demo::home_mission_fixture_scene),
+    ("bot-inbox-fixture", monkey::demo::bot_inbox_fixture_scene),
     ("home-inbox-cards-fixture", monkey::demo::home_inbox_cards_fixture),
     ("home-mission-open-fixture", monkey::demo::home_mission_open_scene),
     ("attention-rail-fixture", monkey::demo::attention_rail_fixture_scene),

@@ -1420,6 +1420,37 @@ pub fn home_inbox_cards_fixture(state: &mut State) {
         "A proposal, an option ask and a free-text ask are open; one ask is decided.".into();
 }
 
+pub fn bot_inbox_fixture_scene(state: &mut State) {
+    home_mission_fixture_scene(state);
+    state.rail_open = false;
+    let bot = "quality-lead";
+    let ask = AskView {
+        id: "bot-inbox-fixture-ask".into(),
+        captain: bot.into(),
+        thread: "worst-thread".into(),
+        question: "Which retry cap should the redrive hold?".into(),
+        detail: Some("The parent bot will decide this question.".into()),
+        options: vec!["Three".into(), "Five".into()],
+        approval: false,
+        opened_at: "14:24".into(),
+        resolution: crate::state::AskResolution::Open,
+        proposal: None,
+    };
+    state.page = crate::state::Page::BotInbox(bot.into());
+    state.bot_inbox = Some((bot.into(), Some(Ok(crate::state::BotInboxView {
+        bot: bot.into(),
+        kind: "specialist".into(),
+        asks: vec![crate::state::BotInboxRow {
+            bot: bot.into(),
+            thread: "worst-thread".into(),
+            project: Some("project".into()),
+            audience: "parent".into(),
+            actionable: false,
+            ask,
+        }],
+    }))));
+}
+
 /// The attention fixture: the mission Home with the rail open, a bot working with unread
 /// activity, a bot waiting with unread activity, and a bot working with nothing unread. The
 /// paired render shows the old rail marks beside the new unread roll-up and both together.

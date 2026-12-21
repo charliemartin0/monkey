@@ -171,7 +171,7 @@ fn toast_layer(s: &State) -> Option<El> {
         && s.issues_full
         && s.has_issue_surface();
     let on_composer = !full_issues
-        && matches!(s.page, Page::Home | Page::Thread | Page::Triage | Page::Bot(_));
+        && matches!(s.page, Page::Home | Page::Thread | Page::Triage | Page::Bot(_) | Page::BotInbox(_));
     let dismiss = row()
         .key("toast-dismiss")
         .size(22.0, 22.0)
@@ -717,7 +717,7 @@ fn captain_row(s: &State, captain: &CaptainView) -> El {
 /// order (root, then a project's bot, then specialists) already says what a badge would.
 fn bot_row(s: &State, bot: &crate::state::BotView, turn: TurnState) -> El {
     let active = match &s.page {
-        Page::Bot(id) => id == &bot.id,
+        Page::Bot(id) | Page::BotInbox(id) => id == &bot.id,
         _ => bot
             .thread
             .as_deref()
@@ -1319,6 +1319,7 @@ fn page(s: &State) -> El {
         Page::Issue(id) => issue_page(s, id),
         Page::Thread => thread(s),
         Page::Bot(id) => bot_page(s, id),
+        Page::BotInbox(id) => bot_inbox_page(s, id),
         Page::Mark => mark_page(),
         Page::Home => home(s),
         Page::Work => work(s),
@@ -1363,6 +1364,30 @@ fn title_bar(s: &State) -> El {
         false,
         |s: &mut State| s.go_home(),
     ));
+    let mut inbox_tabs = s.bot_inbox_tabs.clone();
+    let current = match &s.page {
+        Page::Home => s.root_bot_id(),
+        Page::Thread | Page::Bot(_) | Page::BotInbox(_) => s.shown_bot().map(|bot| bot.id.clone()),
+        _ => None,
+    };
+    if let Some(id) = current
+        && !inbox_tabs.contains(&id)
+    {
+        inbox_tabs.push(id);
+    }
+    for id in inbox_tabs {
+        let name = s.bot(&id).map(|bot| bot.name.as_str()).unwrap_or("Bot");
+        let selected = matches!(&s.page, Page::BotInbox(shown) if shown == &id);
+        let open_id = id.clone();
+        tabs = tabs.child(issue_tab(
+            &format!("bot-inbox-tab-{id}"),
+            &format!("Inbox · {name}"),
+            format!("{name} inbox"),
+            selected,
+            false,
+            move |s: &mut State| s.open_bot_inbox(&open_id),
+        ));
+    }
     for id in &s.conversation_tabs {
         let name = s.captain_of(id)
             .and_then(|captain| captain.threads.iter().find(|thread| thread.id == *id)
@@ -9073,6 +9098,60 @@ fn composer(s: &State) -> El {
         .px(theme::MARGIN)
         .child(content);
     if wide { outer } else { outer.justify_center() }
+}
+
+fn bot_inbox_page(s: &State, id: &str) -> El {
+    let name = s.bot(id).map(|bot| bot.name.as_str()).unwrap_or("Bot");
+    let refresh = id.to_string();
+    let conversation = id.to_string();
+    let mut body = col().key("bot-inbox-column").w_full().px(theme::MARGIN).pt(32.0).pb(16.0).gap(16.0)
+        .child(text(format!("{name}'s inbox")).key("bot-inbox-title")
+            .font(theme::TITLE).color(theme::text()).w_full().wrap())
+        .child(row().gap(8.0)
+            .child(home_card_quiet_button("bot-inbox-refresh", "Refresh", move |s: &mut State| s.open_bot_inbox(&refresh)))
+            .child(home_card_quiet_button("bot-inbox-conversation", "Open conversation", move |s: &mut State| s.open_bot(&conversation))));
+    match s.bot_inbox.as_ref().filter(|(bot, _)| bot == id).and_then(|(_, result)| result.as_ref()) {
+        None => {
+            body = body.child(text("Loading inbox…").key("bot-inbox-loading").font(theme::SMALL).color(theme::muted()));
+        }
+        Some(Err(error)) => {
+            body = body.child(text(error.clone()).key("bot-inbox-error").font(theme::SMALL).color(theme::danger()).w_full().wrap());
+        }
+        Some(Ok(inbox)) => {
+            let mut count = 0;
+            for item in &inbox.asks {
+                if s.cleared_home_asks.contains(&item.ask.id) {
+                    continue;
+                }
+                count += 1;
+                if item.actionable {
+                    let ask = s.snapshot.asks.iter().find(|ask| ask.id == item.ask.id).unwrap_or(&item.ask);
+                    let card = match &ask.proposal {
+                        Some(proposal) => home_proposal_card(s, ask, proposal),
+                        None => home_ask_card(s, ask),
+                    };
+                    body = body.child(home_inbox_row(&ask.id, card));
+                } else {
+                    let title = item.ask.proposal.as_ref().map(|proposal| proposal.name.as_str()).unwrap_or(&item.ask.question);
+                    let mut card = home_card_shell(&format!("bot-inbox-ask-{}", item.ask.id))
+                        .child(col().w_full().px(16.0).py(14.0).gap(6.0)
+                            .child(text("For the parent bot").font(theme::SMALL).color(theme::muted()))
+                            .child(text(title.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap()));
+                    if let Some(detail) = item.ask.proposal.as_ref().map(|proposal| proposal.charter.as_str()).or(item.ask.detail.as_deref()) {
+                        card = card.child(text(detail.to_string()).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).pb(14.0).wrap());
+                    }
+                    body = body.child(card);
+                }
+            }
+            if count == 0 {
+                body = body.child(text("No open asks.").key("bot-inbox-empty").font(theme::SMALL).color(theme::muted()));
+            }
+        }
+    }
+    col().key("bot-inbox").w_full().grow(1.0).min_h(0.0).fill(theme::panel())
+        .child(col().w_full().grow(1.0).shrink().min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false }).child(body))
+        .child(composer(s))
 }
 
 /// A bot's own page: its name, the kind it is, and its charter — the one paragraph that says
