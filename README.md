@@ -664,6 +664,19 @@ that handing thread; each record contains the lifecycle state and, on settlement
 the typed `result` below. This does not change the executing bot's own dispatch
 list.
 
+The root bot's host tools also include `monkey.status_snapshot` (a bounded,
+read-only snapshot of recorded projects, issues, dispatch results/evidence,
+comments and recorded PR references, scoped to a project or an explicit issue;
+remaining work is explicitly unknown unless cited evidence supports it) and
+`monkey.pr_list` (the existing cached `GET /pulls` listing service, root-only,
+returning repo errors, counts, bounds, `cached` and `fetched_at`). Both are
+recorded/service reads, not live bot outreach; neither adds a new HTTP/MCP
+route or a PR write. The root prompt in
+`crates/monkey-app/prompts/root.md` names the registered tools, separates
+snapshots from outreach, and directs `monkey.file_issue` to check the scoped
+existing issue list before filing and report an issue raised only after the
+tool returns successfully.
+
 **The result is a record, not prose.** The engine is handed this schema and the
 dispatch stores exactly what it yields:
 

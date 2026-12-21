@@ -576,8 +576,9 @@ The 45 tools are grouped by noun:
 - **pull requests (7):** `pulls_list`, `pr_get`, `pr_checks`, `pr_comments`,
   `pr_create`, `pr_comment`, `pr_edit`. They use the machine's `gh` login;
   `pulls_list` is the cross-project open/closed list backed by `GET /pulls`, and
-  the six single-PR tools are also registered as `monkey.pr_*` omp host tools.
-  No tool merges, marks ready or approves.
+  the six single-PR tools are also registered as `monkey.pr_*` omp host tools
+  alongside the root-only `monkey.pr_list` host tool (a wrapper over the same
+  cached `/pulls` listing service). No tool merges, marks ready or approves.
 - **asks (3):** `asks_list`, `asks_answer`, `asks_decline`.
 - **routines (3):** `routines_list`, `routines_create`, `routines_get`.
 - **plans, read-only (2):** `plans_list`, `plans_get`.
@@ -749,14 +750,41 @@ they can; only what needs the person reaches Home.
 
   omp sessions are given host tools registered over the engine RPC:
   `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`,
-  `monkey.propose_bot` and `monkey.report_parent`. The handler lives in `monkeyd::engine` and calls the same
-  use cases and dispatch registry as the HTTP routes, binding the handing thread
-  from the session rather than trusting a model-supplied id. The root-only tools
-  check that the calling thread belongs to the root bot (issues are filed by the
-  root from the person's ask; proposals cite the root thread); `comment_issue`
-  comments as the bot that owns the thread. `report_parent` identifies the work
-  by dispatch id and uses the handing thread as its destination; it does not
-  accept a model-selected parent.
+  `monkey.propose_bot`, `monkey.report_parent`, `monkey.status_snapshot`,
+  `monkey.pr_list`, and the existing `monkey.pr_get`, `monkey.pr_checks`,
+  `monkey.pr_comments`, `monkey.pr_create`, `monkey.pr_comment` and
+  `monkey.pr_edit` tools. The handler lives in `monkeyd::engine` and calls the
+  same use cases and dispatch registry as the HTTP routes, binding the handing
+  thread from the session rather than trusting a model-supplied id. The
+  root-only tools check that the calling thread belongs to the root bot (issues
+  are filed by the root from the person's ask; proposals cite the root thread;
+  status snapshots and pull lists are root reads); `comment_issue` comments as
+  the bot that owns the thread. `report_parent` identifies the work by dispatch
+  id and uses the handing thread as its destination; it does not accept a
+  model-selected parent.
+
+  `monkey.status_snapshot` builds a bounded, typed, read-only projection in
+  `monkey_app::status` from persisted projects, open issues (or one explicit
+  issue), linked dispatches with typed results/findings/evidence, issue
+  comments and recorded pull request references, scoped to a project, an
+  explicit issue, or a bounded all-project overview. It returns qualified issue
+  ids, title/status/assignee, recorded dispatch state and result facts, source
+  ids and observation times, caps, omissions and per-section errors. Remaining
+  work is explicitly `unknown` and never inferred from status or dispatch state;
+  it makes no live bot query, outreach, model call, GitHub or `gh` fetch, and
+  state reads that fail stay visible as errors or unknown counts instead of
+  collapsing to `none`. `monkey.pr_list` wraps the existing
+  `monkeyd::pull_list::list` service and its shared 30-second per-repository
+  cache behind a root-only host tool: it lists every open PR in the selected
+  project origins, including unlinked PRs, and returns per-repo readable/error
+  rows, counts, bounds, `cached`, `fetched_at`, at-limit/unreadable omissions
+  and a detail-read policy. It adds no second GitHub implementation, no new
+  HTTP/MCP route and no PR write. `prompts/root.md` names every registered host
+  tool, distinguishes a recorded snapshot from bot outreach (no root-to-bot
+  status query exists here), directs `file_issue` to check the scoped existing
+  issue list first and claim success only after the tool returns, and requires
+  honest progress and partial-failure wording. Host tool names are exposed by
+  `monkey_omp::host_tools()` so prompt/registration alignment is tested.
 
   `OmpDispatcher` writes `engine/omp/monkey-dispatch.yml` with
   `task.isolation.merge: branch` and `task.isolation.apply: false`. A dispatch is

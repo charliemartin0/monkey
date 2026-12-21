@@ -14,6 +14,7 @@ pub mod prs;
 pub mod pulls;
 pub mod release;
 pub mod route;
+pub mod status;
 pub mod tail;
 pub mod use_cases;
 

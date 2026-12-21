@@ -370,20 +370,7 @@ pub fn briefing(
 
     let linked_pulls: Vec<LinkedPullRef> = urls
         .into_iter()
-        .map(|url| match monkey_domain::pull_url(&url) {
-            Ok(parsed) => LinkedPullRef {
-                url: parsed.url().to_string(),
-                repo: Some(parsed.name()),
-                number: Some(parsed.number()),
-                valid_github_url: true,
-            },
-            Err(_) => LinkedPullRef {
-                url,
-                repo: None,
-                number: None,
-                valid_github_url: false,
-            },
-        })
+        .map(|url| linked_pull_ref(&url))
         .collect();
     let addressable_refs = linked_pulls
         .iter()
@@ -431,6 +418,25 @@ pub fn briefing(
         linked_pulls,
         coverage,
     })
+}
+
+/// One recorded pull request reference: canonical when it is a valid GitHub
+/// pull URL, otherwise the raw string marked unaddressable. Never fetched.
+pub(crate) fn linked_pull_ref(url: &str) -> LinkedPullRef {
+    match monkey_domain::pull_url(url) {
+        Ok(parsed) => LinkedPullRef {
+            url: parsed.url().to_string(),
+            repo: Some(parsed.name()),
+            number: Some(parsed.number()),
+            valid_github_url: true,
+        },
+        Err(_) => LinkedPullRef {
+            url: url.to_string(),
+            repo: None,
+            number: None,
+            valid_github_url: false,
+        },
+    }
 }
 
 fn collect_pull_url(urls: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {

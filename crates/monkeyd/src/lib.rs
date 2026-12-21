@@ -27,6 +27,7 @@ pub mod quota;
 pub mod remote;
 pub mod scheduler;
 pub mod server;
+pub mod status;
 pub mod update;
 
 pub use client::{Client, ClientError};
