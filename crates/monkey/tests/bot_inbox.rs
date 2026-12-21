@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use monkey::state::{AskResolution, AskView, Backend, BotInboxRow, BotInboxView, Link, LiveReply, Page, Snapshot, State, ToolOutput};
+use monkey::state::{AskResolution, AskView, Backend, BotInboxRow, BotInboxView, BotInboxWait, BotInboxWaitError, BotInboxWaitReason, Link, LiveReply, Page, Snapshot, State, ToolOutput};
 use monkey::{demo, view::view};
 use rune::{Env, Runtime};
 
@@ -261,4 +261,114 @@ fn old_acknowledgement_does_not_hide_a_refreshed_completion_revision() {
     assert!(matches!(&runtime.state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.completions[0].revision == 8));
     assert!(has(&runtime, "bot-inbox-completion-work"));
     assert!(has(&runtime, "bot-inbox-ack-work"));
+}
+
+#[test]
+fn inbox_wait_handshakes_then_refreshes_the_authoritative_inbox_on_changed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct WatchBackend {
+        fake: Fake,
+        calls: Mutex<Vec<String>>,
+        waits: AtomicUsize,
+        inboxes: AtomicUsize,
+    }
+    impl Backend for WatchBackend {
+        fn snapshot(&self) -> Result<Snapshot, String> { self.fake.snapshot() }
+        fn poll_live(&self, live: bool) -> Result<LiveReply, String> { self.fake.poll_live(live) }
+        fn send(&self, text: &str) -> Result<(), String> { self.fake.send(text) }
+        fn set_issue_status(&self, p: &str, i: &str, s: &str) -> Result<(), String> { self.fake.set_issue_status(p, i, s) }
+        fn answer_ask(&self, a: &str, t: Option<&str>, d: bool) -> Result<(), String> { self.fake.answer_ask(a, t, d) }
+        fn tool_output(&self, id: &str) -> Result<ToolOutput, String> { self.fake.tool_output(id) }
+        fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+            self.calls.lock().unwrap().push(format!("inbox:{bot}"));
+            let mut inbox = self.fake.bot_inbox(bot)?;
+            let n = self.inboxes.fetch_add(1, Ordering::SeqCst);
+            inbox.asks[0].ask.question = format!("view {n}");
+            Ok(inbox)
+        }
+        fn wait_bot_inbox(&self, bot: &str, since: Option<&str>, timeout_ms: u64) -> Result<BotInboxWait, BotInboxWaitError> {
+            self.calls.lock().unwrap().push(format!("wait:{bot}:{}", since.unwrap_or("-")));
+            assert_eq!(timeout_ms, 8_000);
+            let n = self.waits.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => Ok(BotInboxWait { bot: bot.into(), cursor: "cur-1".into(), reason: BotInboxWaitReason::Handshake, timeout_ms }),
+                1 => Ok(BotInboxWait { bot: bot.into(), cursor: "cur-2".into(), reason: BotInboxWaitReason::Changed, timeout_ms }),
+                _ => Err(BotInboxWaitError::Unsupported),
+            }
+        }
+    }
+    let backend = Arc::new(WatchBackend {
+        fake: Fake { answers: Mutex::new(Vec::new()) },
+        calls: Mutex::new(Vec::new()),
+        waits: AtomicUsize::new(0),
+        inboxes: AtomicUsize::new(0),
+    });
+    let mut state = State::new(Link::new(backend.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.asks[0].ask.question == "view 1"));
+    let calls = backend.calls.lock().unwrap().clone();
+    assert_eq!(&calls[..4], [
+        "wait:quality-lead:-",
+        "inbox:quality-lead",
+        "wait:quality-lead:cur-1",
+        "inbox:quality-lead",
+    ]);
+}
+
+#[test]
+fn inbox_wait_backs_off_and_recovers_after_a_refusal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct RetryBackend {
+        fake: Fake,
+        calls: Mutex<Vec<Instant>>,
+        labels: Mutex<Vec<String>>,
+        inboxes: AtomicUsize,
+    }
+    impl Backend for RetryBackend {
+        fn snapshot(&self) -> Result<Snapshot, String> { self.fake.snapshot() }
+        fn poll_live(&self, live: bool) -> Result<LiveReply, String> { self.fake.poll_live(live) }
+        fn send(&self, text: &str) -> Result<(), String> { self.fake.send(text) }
+        fn set_issue_status(&self, p: &str, i: &str, s: &str) -> Result<(), String> { self.fake.set_issue_status(p, i, s) }
+        fn answer_ask(&self, a: &str, t: Option<&str>, d: bool) -> Result<(), String> { self.fake.answer_ask(a, t, d) }
+        fn tool_output(&self, id: &str) -> Result<ToolOutput, String> { self.fake.tool_output(id) }
+        fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+            let n = self.inboxes.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Err("inbox wait capacity reached; retry shortly".into());
+            }
+            let mut inbox = self.fake.bot_inbox(bot)?;
+            inbox.asks[0].ask.question = "recovered".into();
+            Ok(inbox)
+        }
+        fn wait_bot_inbox(&self, bot: &str, since: Option<&str>, timeout_ms: u64) -> Result<BotInboxWait, BotInboxWaitError> {
+            let n = self.labels.lock().unwrap().len();
+            self.labels.lock().unwrap().push(format!("wait:{}", since.unwrap_or("-")));
+            self.calls.lock().unwrap().push(Instant::now());
+            match n {
+                0 => Err(BotInboxWaitError::Refused { status: 503, message: "busy".into() }),
+                1 => Ok(BotInboxWait { bot: bot.into(), cursor: "cur-retry".into(), reason: BotInboxWaitReason::Handshake, timeout_ms }),
+                _ => Err(BotInboxWaitError::Unsupported),
+            }
+        }
+    }
+    let backend = Arc::new(RetryBackend {
+        fake: Fake { answers: Mutex::new(Vec::new()) },
+        calls: Mutex::new(Vec::new()),
+        labels: Mutex::new(Vec::new()),
+        inboxes: AtomicUsize::new(0),
+    });
+    let mut state = State::new(Link::new(backend.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Err(error)))) if error.contains("capacity")));
+    assert!(has(&runtime, "bot-inbox-error"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.asks[0].ask.question == "recovered"));
+    let times = backend.calls.lock().unwrap().clone();
+    assert!(times.len() >= 2);
+    assert!(times[1].duration_since(times[0]) >= Duration::from_millis(200), "wait retry must back off");
+    assert_eq!(&backend.labels.lock().unwrap()[..2], ["wait:-", "wait:-"]);
+    assert_eq!(backend.inboxes.load(Ordering::SeqCst), 2);
 }
