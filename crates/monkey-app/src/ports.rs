@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use monkey_domain::{
-    Ask, Avatar, Bot, Dispatch, DispatchAcknowledgement, DispatchResult, DispatchState, Entry, Id,
-    Issue, Plan, Project, Proposal, Routine, Thread, Timestamp,
+    Ask, Avatar, Bot, Digest, Dispatch, DispatchAcknowledgement, DispatchResult, DispatchState,
+    Entry, Id, Issue, Plan, Project, Proposal, Routine, Thread, Timestamp,
 };
 
 /// Millisecond time. Tests use a clock they control.
@@ -824,6 +824,20 @@ pub trait ProjectStore: Send + Sync {
     fn catch_up(&self, bot: &Id) -> Result<Option<CatchUp>, StoreError>;
     /// Rewrites a bot's catch-up from durable facts.
     fn save_catch_up(&self, bot: &Id, text: &str) -> Result<(), StoreError>;
+    /// The bot's current digest record, or nothing when none has been generated.
+    fn digest(&self, bot: &Id) -> Result<Option<Digest>, StoreError> {
+        let _ = bot;
+        Err(StoreError::Failed(
+            "this store does not persist digests".to_string(),
+        ))
+    }
+    /// Replaces the bot's current digest record: one current record per bot.
+    fn save_digest(&self, digest: &Digest) -> Result<(), StoreError> {
+        let _ = digest;
+        Err(StoreError::Failed(
+            "this store does not persist digests".to_string(),
+        ))
+    }
 
     fn plans(&self, project: &Id) -> Result<Vec<Plan>, StoreError>;
     fn plan(&self, project: &Id, plan: &Id) -> Result<Plan, StoreError>;
