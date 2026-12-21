@@ -1,0 +1,145 @@
+//! Host tool registration and unavailable-bridge behaviour for the omp adapter.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use monkey_app::{Engine, EngineEvent, Prompt, SessionRequest};
+use monkey_domain::{Bot, BotKind, Id, SessionId, Thread};
+use monkey_omp::{EngineConfig, OmpEngine};
+use tempfile::TempDir;
+
+fn engine(tmp: &TempDir) -> Arc<OmpEngine> {
+    let engine_dir = tmp.path().join("engine");
+    fs::create_dir_all(&engine_dir).unwrap();
+    fs::write(engine_dir.join("models.yml"), "apiKey: TEST_KEY\n").unwrap();
+    let key = tmp.path().join("key");
+    fs::write(&key, "local-test").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let executable = tmp.path().join("omp-double");
+    fs::write(
+        &executable,
+        include_str!("../../monkeyd/tests/fixtures/host-tool-engine.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::new(
+        OmpEngine::start(EngineConfig {
+            bin: executable,
+            model: "local/test".into(),
+            agent_dir: engine_dir,
+            key_file: key,
+            work_dir: tmp.path().to_path_buf(),
+            request_timeout: Duration::from_secs(5),
+            ready_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+}
+
+#[test]
+fn registered_host_tools_are_essential_and_include_root_pa_reads() {
+    let names = monkey_omp::host_tool_names();
+    for name in [
+        "monkey.status_snapshot",
+        "monkey.pr_list",
+        "monkey.file_issue",
+        "monkey.dispatch",
+        "monkey.pr_get",
+        "monkey.pr_checks",
+        "monkey.report_parent",
+    ] {
+        assert!(names.iter().any(|known| known == name), "{names:?}");
+    }
+    let tools = monkey_omp::host_tools();
+    let array = tools.as_array().unwrap();
+    assert_eq!(array.len(), names.len());
+    for tool in array {
+        assert_eq!(tool["loadMode"], "essential");
+        assert_eq!(tool["parameters"]["additionalProperties"], false);
+    }
+    let status = array
+        .iter()
+        .find(|tool| tool["name"] == "monkey.status_snapshot")
+        .unwrap();
+    assert!(
+        status["description"]
+            .as_str()
+            .unwrap()
+            .contains("Root turn only")
+    );
+    assert!(
+        status["description"]
+            .as_str()
+            .unwrap()
+            .contains("not a live bot query or outreach")
+    );
+    let pr_list = array
+        .iter()
+        .find(|tool| tool["name"] == "monkey.pr_list")
+        .unwrap();
+    assert!(pr_list["description"].as_str().unwrap().contains("cached"));
+    assert!(
+        pr_list["description"]
+            .as_str()
+            .unwrap()
+            .contains("never merges")
+    );
+}
+
+#[test]
+fn omp_without_host_bridge_refuses_host_tool_calls_honestly() {
+    let tmp = TempDir::new().unwrap();
+    let engine = engine(&tmp);
+    let bot = Bot::start(
+        Id::parse("root").unwrap(),
+        "Monkey",
+        BotKind::Root,
+        "holds the person's attention",
+    )
+    .unwrap();
+    let thread = Thread::start(
+        Id::parse("thread").unwrap(),
+        bot.id().clone(),
+        None,
+        SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e433").unwrap(),
+    );
+    let prompt = Prompt {
+        system: "test".into(),
+        history: Vec::new(),
+    };
+    let session = engine
+        .open(&SessionRequest {
+            bot: &bot,
+            project: None,
+            thread: &thread,
+            prompt: &prompt,
+            model: None,
+            engine: None,
+        })
+        .unwrap();
+    session
+        .prompt(r#"{"__tool":"monkey.status_snapshot"}"#)
+        .unwrap();
+    let mut tool = None;
+    for _ in 0..50 {
+        match session.next(Duration::from_secs(2)).unwrap() {
+            Some(EngineEvent::Tool {
+                name,
+                is_error,
+                output,
+                ..
+            }) => tool = Some((name, is_error, output)),
+            Some(EngineEvent::Settled) | Some(EngineEvent::Failed { .. }) => break,
+            _ => {}
+        }
+    }
+    let (name, is_error, output) =
+        tool.expect("the double called the host tool and recorded its refusal");
+    assert_eq!(name, "monkey.status_snapshot");
+    assert!(is_error, "no bridge means the tool call fails: {output}");
+    assert!(output.contains("host tool unavailable"), "{output}");
+    assert!(!output.contains("recorded_status_snapshot"), "{output}");
+}

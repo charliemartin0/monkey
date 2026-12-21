@@ -1541,7 +1541,7 @@ pub(crate) fn pull_json(pull: &PullOverview) -> Value {
     })
 }
 
-fn pull_list_json(listing: &crate::pull_list::Listing) -> Value {
+pub(crate) fn pull_list_json(listing: &crate::pull_list::Listing) -> Value {
     let pulls: Vec<Value> = listing
         .pulls
         .iter()

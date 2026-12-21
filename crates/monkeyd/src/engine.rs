@@ -225,11 +225,56 @@ impl Binding {
                 .ok_or_else(|| "dispatch service unavailable".to_string())?;
             let _guard = dispatches.drain().enter()
                 .ok_or_else(|| "daemon is restarting; retry shortly".to_string())?;
-            if tool.starts_with("monkey.pr_") {
-                let github = github
-                    .clone()
-                    .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
-                return host_pr(github.as_ref(), &**dispatches.store(), tool, args);
+            match tool {
+                "monkey.status_snapshot" => {
+                    if !host_args(args, &[], &["project", "issue"]) {
+                        return Err("unknown argument or invalid arguments".into());
+                    }
+                    let snapshot = monkey_app::status::status_snapshot_from_root(
+                        &**dispatches.store(),
+                        dispatches.clock().as_ref(),
+                        thread,
+                        arg_text(args, "project"),
+                        arg_text(args, "issue"),
+                    )
+                    .map_err(|error| error.to_string())?;
+                    return Ok(crate::status::snapshot_json(&snapshot).to_string());
+                }
+                "monkey.pr_list" => {
+                    if !host_args(args, &[], &["project"]) {
+                        return Err("unknown argument or invalid arguments".into());
+                    }
+                    let store = dispatches.store();
+                    monkey_app::use_cases::require_root_thread(&**store, thread)
+                        .map_err(|error| error.to_string())?;
+                    let github = github
+                        .clone()
+                        .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
+                    let project = arg_text(args, "project");
+                    let projects = match project {
+                        Some(project) => vec![
+                            monkey_app::use_cases::project(&**store, project)
+                                .map_err(|error| error.to_string())?,
+                        ],
+                        None => monkey_app::use_cases::projects(&**store)
+                            .map_err(|error| error.to_string())?,
+                    };
+                    let listing = crate::pull_list::list(
+                        store.root(),
+                        &projects,
+                        github.as_ref(),
+                        false,
+                        dispatches.clock().now().millis(),
+                    );
+                    return Ok(host_pr_list_json(&listing, project).to_string());
+                }
+                tool if tool.starts_with("monkey.pr_") => {
+                    let github = github
+                        .clone()
+                        .ok_or_else(|| "the GitHub service is unavailable".to_string())?;
+                    return host_pr(github.as_ref(), &**dispatches.store(), tool, args);
+                }
+                _ => {}
             }
             let field = |key: &str| {
                 args.get(key)
@@ -438,6 +483,97 @@ impl Engine for Binding {
         drop(current);
         engine.open(request)
     }
+}
+
+/// Optional string argument for the strict host tools.
+fn arg_text<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Shapes the existing `/pulls` listing for `monkey.pr_list`: the shared cache
+/// output plus read-only counts, bounds and omissions. It never adds a second
+/// GitHub implementation or a write.
+fn host_pr_list_json(
+    listing: &crate::pull_list::Listing,
+    project: Option<&str>,
+) -> serde_json::Value {
+    let mut value = crate::api::pull_list_json(listing);
+    let open_limit = monkey_app::PULL_LIST_OPEN_LIMIT;
+    let mut at_open_limit: Vec<String> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let readable_repos = listing
+        .repos
+        .iter()
+        .filter(|repo| repo.rows.is_ok())
+        .count();
+    let unreadable_repos = listing.repos.len().saturating_sub(readable_repos);
+    if let Some(repos) = value
+        .get_mut("repos")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (index, repo) in repos.iter_mut().enumerate() {
+            let source = listing.repos.get(index);
+            let readable = source.is_some_and(|row| row.rows.is_ok());
+            let listed = source.map_or(0, |row| match &row.rows {
+                Ok(rows) => rows.len(),
+                Err(_) => 0,
+            });
+            let capped = readable && listed >= open_limit;
+            if let Some(name) = source.map(|row| row.repo.clone()) {
+                if capped {
+                    at_open_limit.push(name.clone());
+                }
+                if !readable {
+                    unreadable.push(name);
+                }
+            }
+            if let Some(object) = repo.as_object_mut() {
+                object.insert("listed".to_string(), serde_json::json!(listed));
+                object.insert("at_open_limit".to_string(), serde_json::json!(capped));
+                object.insert("may_omit_additional".to_string(), serde_json::json!(capped));
+            }
+        }
+    }
+    let at_limit = at_open_limit.len();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "scope".to_string(),
+            serde_json::json!({
+                "kind": if project.is_some() { "project" } else { "all_projects" },
+                "project": project,
+            }),
+        );
+        object.insert(
+            "counts".to_string(),
+            serde_json::json!({
+                "pulls": listing.pulls.len(),
+                "repos": listing.repos.len(),
+                "readable_repos": readable_repos,
+                "unreadable_repos": unreadable_repos,
+                "repos_at_open_limit": at_limit,
+            }),
+        );
+        object.insert(
+            "omissions".to_string(),
+            serde_json::json!({
+                "at_open_limit": at_open_limit,
+                "unreadable": unreadable,
+                "note": format!(
+                    "At most {open_limit} open pull requests are listed per repository; a repository at the limit may have additional open PRs not included. Unreadable repositories are not empty: see repos[].readable and repos[].error. Closed PRs and repositories outside the selected project origins are not included."
+                ),
+            }),
+        );
+        object.insert(
+            "detail_policy".to_string(),
+            serde_json::json!(
+                "Use monkey.pr_get / monkey.pr_checks for at most a few specific PRs per turn (three or fewer); do not serially expand every listed PR. Disclose listed PRs whose details were not read and repositories that were unreadable or at the open-PR limit."
+            ),
+        );
+    }
+    value
 }
 
 /// The PR host tools. They read, open a draft, comment and edit title/body;
