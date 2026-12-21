@@ -2193,6 +2193,250 @@ fn a_project_keeps_twenty_settled_asks_and_never_cuts_an_open_one() {
     assert_eq!(asks.open.len(), 0);
 }
 
+#[test]
+fn a_bot_inbox_reads_open_asks_from_its_actual_threads_across_projects() {
+    let store = MemoryStore::default();
+    let alpha = use_cases::create_project(&store, &FixedClock, "/home/otter/alpha").unwrap();
+    let beta = use_cases::create_project(&store, &FixedClock, "/home/otter/beta").unwrap();
+    let gamma = use_cases::create_project(&store, &FixedClock, "/home/otter/gamma").unwrap();
+    let worker = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "worker",
+        BotKind::Specialist,
+        "does the work",
+    )
+    .unwrap();
+    for project in [&alpha, &beta, &gamma] {
+        let mut stored = store.project(project.id()).unwrap();
+        stored.add_bot(worker.id().clone()).unwrap();
+        store.save_project(&stored).unwrap();
+    }
+    let alpha_thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        Some(alpha.id().as_str()),
+    )
+    .unwrap();
+    let beta_thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        Some(beta.id().as_str()),
+    )
+    .unwrap();
+    let loose_thread =
+        use_cases::start_thread(&store, &FixedClock, worker.id().as_str(), None).unwrap();
+
+    let ask = |id: &str, at: u64| {
+        Ask::new(
+            Id::parse(id).unwrap(),
+            Timestamp::from_millis(at),
+            format!("Question {id}"),
+            None,
+            vec!["ok".to_string()],
+        )
+        .unwrap()
+    };
+    store
+        .save_ask(worker.id(), alpha_thread.id(), &ask("a-ask", 3_000))
+        .unwrap();
+    store
+        .save_ask(worker.id(), alpha_thread.id(), &ask("a-tie", 2_000))
+        .unwrap();
+    store
+        .save_ask(worker.id(), beta_thread.id(), &ask("b-ask", 1_000))
+        .unwrap();
+    store
+        .save_ask(worker.id(), loose_thread.id(), &ask("loose-ask", 2_000))
+        .unwrap();
+    let mut done = ask("a-done", 500);
+    done.answer("ok", FixedClock.now()).unwrap();
+    store.save_ask(worker.id(), alpha_thread.id(), &done).unwrap();
+
+    let inbox = use_cases::bot_inbox(&store, worker.id().as_str()).unwrap();
+    assert_eq!(inbox.bot.id(), worker.id());
+    assert_eq!(inbox.bot.kind(), BotKind::Specialist);
+
+    let mut same_time = vec![
+        (alpha_thread.id().as_str().to_string(), "a-tie".to_string()),
+        (loose_thread.id().as_str().to_string(), "loose-ask".to_string()),
+    ];
+    same_time.sort();
+    let mut expected = vec!["b-ask".to_string()];
+    expected.extend(same_time.into_iter().map(|(_, id)| id));
+    expected.push("a-ask".to_string());
+    assert_eq!(
+        inbox
+            .asks
+            .iter()
+            .map(|row| row.ask.id().as_str())
+            .collect::<Vec<_>>(),
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "oldest first, with stable thread and ask tie-breaks"
+    );
+
+    let beta_row = &inbox.asks[0];
+    assert_eq!(&beta_row.bot, worker.id());
+    assert_eq!(&beta_row.thread, beta_thread.id());
+    assert_eq!(beta_row.project.as_ref(), Some(beta.id()));
+    assert_eq!(beta_row.audience, use_cases::InboxAudience::Parent);
+    assert!(!beta_row.actionable);
+    let loose_row = inbox
+        .asks
+        .iter()
+        .find(|row| row.ask.id().as_str() == "loose-ask")
+        .unwrap();
+    assert_eq!(loose_row.project, None);
+    let alpha_row = inbox
+        .asks
+        .iter()
+        .find(|row| row.ask.id().as_str() == "a-ask")
+        .unwrap();
+    assert_eq!(alpha_row.project.as_ref(), Some(alpha.id()));
+    assert_eq!(
+        inbox,
+        use_cases::bot_inbox(&store, worker.id().as_str()).unwrap(),
+        "repeated reads are identical and write nothing"
+    );
+
+    let missing = use_cases::bot_inbox(&store, "missing-bot").unwrap_err();
+    assert!(
+        matches!(
+            missing,
+            monkey_app::UseCaseError::Store(StoreError::NotFound { kind: "bot", .. })
+        ),
+        "an unknown bot is an error, not an empty inbox: {missing:?}"
+    );
+}
+
+#[test]
+fn root_asks_are_person_addressed_and_child_asks_are_parent_addressed() {
+    let store = MemoryStore::default();
+    let project = use_cases::create_project(&store, &FixedClock, "/home/otter/alpha").unwrap();
+    let (root, root_thread) = root_conversation(&store);
+    let root_project_thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        root.as_str(),
+        Some(project.id().as_str()),
+    )
+    .unwrap();
+    let worker = use_cases::create_bot(
+        &store,
+        &FixedClock,
+        "worker",
+        BotKind::Specialist,
+        "does the work",
+    )
+    .unwrap();
+    let mut stored = store.project(project.id()).unwrap();
+    stored.add_bot(worker.id().clone()).unwrap();
+    store.save_project(&stored).unwrap();
+    let worker_thread = use_cases::start_thread(
+        &store,
+        &FixedClock,
+        worker.id().as_str(),
+        Some(project.id().as_str()),
+    )
+    .unwrap();
+
+    let ask = |id: &str, at: u64, title: &str| {
+        Ask::new(
+            Id::parse(id).unwrap(),
+            Timestamp::from_millis(at),
+            title,
+            None,
+            vec![],
+        )
+        .unwrap()
+    };
+    store
+        .save_ask(&root, &root_thread, &ask("root-ask", 1_000, "Ask the person"))
+        .unwrap();
+    store
+        .save_ask(
+            &root,
+            root_project_thread.id(),
+            &ask("root-project-ask", 2_000, "Ask about the project"),
+        )
+        .unwrap();
+    let child_bot = project.default_bot().clone();
+    let child_thread = thread_of(&store, &project);
+    let child_ask = ask("child-ask", 1_500, "Ask the parent");
+    store
+        .save_ask(&child_bot, &child_thread, &child_ask)
+        .unwrap();
+    store
+        .save_ask(
+            worker.id(),
+            worker_thread.id(),
+            &ask("specialist-ask", 2_500, "Ask its parent"),
+        )
+        .unwrap();
+
+    let root_inbox = use_cases::bot_inbox(&store, root.as_str()).unwrap();
+    assert_eq!(root_inbox.bot.kind(), BotKind::Root);
+    assert_eq!(
+        root_inbox
+            .asks
+            .iter()
+            .map(|row| row.ask.id().as_str())
+            .collect::<Vec<_>>(),
+        ["root-ask", "root-project-ask"]
+    );
+    assert!(root_inbox
+        .asks
+        .iter()
+        .all(|row| row.audience == use_cases::InboxAudience::Person && row.actionable));
+    assert_eq!(root_inbox.asks[0].thread, root_thread);
+    assert_eq!(root_inbox.asks[0].project, None);
+    assert_eq!(root_inbox.asks[1].thread, *root_project_thread.id());
+    assert_eq!(root_inbox.asks[1].project.as_ref(), Some(project.id()));
+
+    let child_inbox = use_cases::bot_inbox(&store, child_bot.as_str()).unwrap();
+    assert_eq!(child_inbox.asks.len(), 1);
+    let child_row = &child_inbox.asks[0];
+    assert_eq!(child_row.ask.id().as_str(), "child-ask");
+    assert_eq!(&child_row.bot, &child_bot);
+    assert_eq!(&child_row.thread, &child_thread);
+    assert_eq!(child_row.project.as_ref(), Some(project.id()));
+    assert_eq!(child_row.audience, use_cases::InboxAudience::Parent);
+    assert!(!child_row.actionable, "a child ask is not person-answerable");
+
+    let worker_inbox = use_cases::bot_inbox(&store, worker.id().as_str()).unwrap();
+    assert_eq!(worker_inbox.asks.len(), 1);
+    assert_eq!(
+        worker_inbox.asks[0].audience,
+        use_cases::InboxAudience::Parent
+    );
+    assert!(!worker_inbox.asks[0].actionable);
+
+    let person_asks = use_cases::open_asks(&store).unwrap();
+    assert_eq!(
+        person_asks
+            .iter()
+            .map(|row| row.ask.id().as_str())
+            .collect::<Vec<_>>(),
+        ["root-ask", "root-project-ask"],
+        "child asks stay out of the person-addressed list"
+    );
+
+    let mut answered = child_ask.clone();
+    answered.answer("ok", FixedClock.now()).unwrap();
+    store
+        .save_ask(&child_bot, &child_thread, &answered)
+        .unwrap();
+    assert!(
+        use_cases::bot_inbox(&store, child_bot.as_str())
+            .unwrap()
+            .asks
+            .is_empty(),
+        "a resolved ask disappears from the inbox"
+    );
+}
+
 // ---- a tool call, in the store and on the wire ----
 
 /// An engine that runs one command and then answers.
