@@ -453,9 +453,11 @@ layer on it — reaching the state root is being the machine.
 | `GET /bootstrap`; `POST /bootstrap/restart`, `/bootstrap/engine`, `/bootstrap/engine/kind`, `/bootstrap/engine/settings`, `/bootstrap/image`, `/bootstrap/engine/probe`, `/bootstrap/image/probe`, `/bootstrap/image/skip`, `/bootstrap/project` | first-run setup and settings rerun |
 | `GET /config`, `POST /config/engine`, `POST /config/engine/kind`, `POST /config/engine/settings`, `POST /config/image` | the current configuration, with keys reported as a status, never a value; the per-engine settings route saves the model, overlay and agent directory one engine kind supports |
 | `GET /home` | one read: the root bot's catch-up, what needs the person, what changed, projects with open issues, threads |
+| `GET /briefing` | grounded root briefing: person asks and child-routing count, bot/issue status, active dispatches, settled results with evidence and recorded draft links, recorded linked PR references with unknown status (current PR reads stay on `/pulls`), and explicit coverage ([docs/briefing.md](docs/briefing.md)) |
 | `GET /bots`, `POST /bots`, `GET /bots/:id` | bots, their rules and their threads |
 | `POST /bots/:id/rules`, `POST /bots/:id/agents` | the rules a turn is built from; explicit set of a bot's `AGENTS.md` |
 | `GET /bots/:id/avatar`, `POST /bots/:id/avatar`, `DELETE /bots/:id/avatar` | a bot's avatar bytes, generate one, clear it |
+| `GET /bots/:id/inbox` | open asks on the bot's own threads across projects, with ownership, linked proposal metadata, `audience` and `actionable` ([docs/inbox.md](docs/inbox.md)) |
 | `GET /bots/:id/threads`, `POST /bots/:id/threads` | a bot's threads; start one |
 | `GET /bots/:id/threads/:thread`, `GET …/live`, `POST …/messages` | the transcript; what is happening now; one turn (answers when it settles). A message body takes optional `attachments` (`[{ "path", "name"? }]`, copied into thread storage, 10 MiB per file and 50 MiB per message) and `reply_to` (an entry id in the same thread) |
 | `GET /bots/:id/threads/:thread/tools/:call_id` | one tool call's whole output while live; 410 with the stored row after it settles |

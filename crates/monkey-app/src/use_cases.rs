@@ -1242,6 +1242,82 @@ pub fn open_asks(store: &dyn ProjectStore) -> Result<Vec<OpenAsk>, UseCaseError>
     Ok(open)
 }
 
+/// Who an ask in a bot's inbox is addressed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxAudience {
+    /// A root-owned ask is addressed to the person.
+    Person,
+    /// A child-owned ask is addressed to its parent bot, not the person.
+    Parent,
+}
+
+impl InboxAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InboxAudience::Person => "person",
+            InboxAudience::Parent => "parent",
+        }
+    }
+}
+
+/// One open ask in a bot's inbox, with the thread and project that own it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxAsk {
+    pub bot: Id,
+    pub thread: Id,
+    pub project: Option<Id>,
+    pub ask: Ask,
+    pub audience: InboxAudience,
+    /// Whether the person may answer this row. Child-owned asks are not
+    /// person-answerable in this projection: they belong to the parent bot.
+    pub actionable: bool,
+}
+
+/// A bot's inbox: every open ask on the bot's own threads, across projects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotInbox {
+    pub bot: Bot,
+    pub asks: Vec<InboxAsk>,
+}
+
+/// Reads one bot's inbox from persisted asks. Only open asks are included,
+/// oldest first with stable tie-breaks; nothing is written.
+pub fn bot_inbox(store: &dyn ProjectStore, bot_id: &str) -> Result<BotInbox, UseCaseError> {
+    let bot = bot(store, bot_id)?;
+    let root = bot.is_root();
+    let mut asks = Vec::new();
+    for named in store.threads()? {
+        if &named.bot != bot.id() {
+            continue;
+        }
+        for ask in store.asks(&named.bot, &named.thread)? {
+            if !ask.resolution().is_open() {
+                continue;
+            }
+            asks.push(InboxAsk {
+                bot: named.bot.clone(),
+                thread: named.thread.clone(),
+                project: named.project.clone(),
+                ask,
+                audience: if root {
+                    InboxAudience::Person
+                } else {
+                    InboxAudience::Parent
+                },
+                actionable: root,
+            });
+        }
+    }
+    asks.sort_by(|a, b| {
+        a.ask
+            .at()
+            .cmp(&b.ask.at())
+            .then_with(|| a.thread.as_str().cmp(b.thread.as_str()))
+            .then_with(|| a.ask.id().as_str().cmp(b.ask.id().as_str()))
+    });
+    Ok(BotInbox { bot, asks })
+}
+
 /// A project's asks, ready for the person: what is blocking first, then what was
 /// recently settled.
 #[derive(Debug, Clone, Default, PartialEq)]
