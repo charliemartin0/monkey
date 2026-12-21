@@ -363,11 +363,16 @@ Reads and polling:
   `GET /bots/:id`, `GET /bots/:id/threads/:thread`); the legacy plans route is
   still read into the snapshot for compatibility but no window surface renders it.
 - `GET /bots/:id/inbox` is a read-only per-bot projection of persisted open asks
-  on that bot's actual threads across projects. Rows carry ownership
-  (`bot`/`thread`/`project`), the existing ask JSON with any linked proposal
-  metadata, and explicit `audience`/`actionable`: root-owned asks are `person`/`true`; child-owned asks
-  are `parent`/`false` and stay out of `GET /asks` until escalation. Contract:
-  `docs/inbox.md`.
+  on that bot's actual threads across projects, plus settled dispatches owned by
+  that bot that the person has not acknowledged at their current exact content
+  revision. Ask rows carry ownership (`bot`/`thread`/`project`), the existing ask
+  JSON with any linked proposal metadata, and explicit `audience`/`actionable`:
+  root-owned asks are `person`/`true`; child-owned asks are `parent`/`false` and
+  stay out of `GET /asks` until escalation. Completion rows expose the settled
+  typed result, indexed evidence and recorded draft link with no fabricated PR
+  state; `POST /bots/:id/inbox/completions/:dispatch/ack` records the person's
+  acknowledgement of one exact observed revision without touching the dispatch,
+  issue, pull request, questions or landing state. Contract: `docs/inbox.md`.
 - `GET /briefing` is an additive read-only root projection for designed UI:
   the root catch-up, person-addressed open asks (child-owned asks stay routed to
   their parent and are only counted), bot/thread status, open and recently
