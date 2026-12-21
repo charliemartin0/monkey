@@ -1213,3 +1213,225 @@ fn concurrent_acknowledgements_are_idempotent_and_stale_requests_cannot_hide_new
         .count();
     assert_eq!(copies, 1, "concurrent retries persist one acknowledgement");
 }
+
+#[test]
+fn inbox_wait_orders_handshake_before_get_and_surfaces_changed_timeout_and_reset() {
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let _ = &f.alpha_bot;
+    let _ = &f.worker_beta_thread;
+
+    let handshake = get(&f.api, &format!("/bots/{}/inbox/wait", f.root));
+    assert_eq!(handshake["bot"], f.root.as_str());
+    assert_eq!(handshake["reason"], "handshake");
+    assert_eq!(handshake["timeout_ms"], 8_000);
+    let cursor = handshake["cursor"].as_str().unwrap().to_string();
+    assert!(handshake.get("asks").is_none(), "wait is never a snapshot");
+    assert!(handshake.get("completions").is_none());
+
+    let clamped = get(
+        &f.api,
+        &format!("/bots/{}/inbox/wait?timeout_ms=999999", f.root),
+    );
+    assert_eq!(clamped["reason"], "handshake");
+    assert_eq!(clamped["timeout_ms"], 30_000);
+
+    let root_thread = Id::parse(&f.root_thread).unwrap();
+    f.api
+        .store
+        .save_ask(
+            &Id::parse(&f.root).unwrap(),
+            &root_thread,
+            &open_ask("between-cursor-and-get", 9_000, "Arrived during GET"),
+        )
+        .unwrap();
+    let changed = get(
+        &f.api,
+        &format!("/bots/{}/inbox/wait?since={cursor}&timeout_ms=1000", f.root),
+    );
+    assert_eq!(changed["reason"], "changed");
+    assert_ne!(changed["cursor"], cursor.as_str());
+    let after_get = get(&f.api, &format!("/bots/{}/inbox", f.root));
+    assert!(ids(&after_get).contains(&"between-cursor-and-get"));
+
+    let next = changed["cursor"].as_str().unwrap().to_string();
+    let started = Instant::now();
+    let timeout = get(
+        &f.api,
+        &format!("/bots/{}/inbox/wait?since={next}&timeout_ms=60", f.root),
+    );
+    assert_eq!(timeout["reason"], "timeout");
+    assert_eq!(timeout["cursor"], next.as_str());
+    assert!(started.elapsed() >= Duration::from_millis(45));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let foreign = get(
+        &f.api,
+        &format!(
+            "/bots/{}/inbox/wait?since=i1:old-epoch:{}:0&timeout_ms=0",
+            f.root, f.root
+        ),
+    );
+    assert_eq!(foreign["reason"], "reset");
+    let (epoch, rest) = next.strip_prefix("i1:").unwrap().split_once(':').unwrap();
+    let (bot, _) = rest.rsplit_once(':').unwrap();
+    let future = get(
+        &f.api,
+        &format!(
+            "/bots/{}/inbox/wait?since=i1:{epoch}:{bot}:99&timeout_ms=0",
+            f.root
+        ),
+    );
+    assert_eq!(future["reason"], "reset");
+
+    let (status, _) = call(
+        &f.api,
+        "GET",
+        &format!(
+            "/bots/{}/inbox/wait?since=not-a-cursor&timeout_ms=0",
+            f.root
+        ),
+        "",
+    );
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        &f.api,
+        "GET",
+        &format!("/bots/{}/inbox/wait?timeout_ms=-1", f.root),
+        "",
+    );
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        &f.api,
+        "GET",
+        &format!("/bots/{}/inbox/wait?timeout_ms=", f.root),
+        "",
+    );
+    assert_eq!(status, 400);
+    let (status, _) = call(&f.api, "GET", "/bots/missing-bot/inbox/wait", "");
+    assert_eq!(status, 404);
+
+    let second_handshake = get(&f.api, &format!("/bots/{}/inbox/wait", f.root));
+    let since = second_handshake["cursor"].as_str().unwrap().to_string();
+    let api = Arc::clone(&f.api);
+    let path = format!("/bots/{}/inbox/wait?since={since}&timeout_ms=5000", f.root);
+    let waiter = thread::spawn(move || {
+        let started = Instant::now();
+        let (_, outcome) = call(&api, "GET", &path, "");
+        (outcome, started.elapsed())
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while f.api.store.changes().waiters() == 0 {
+        assert!(Instant::now() < deadline, "wait never registered");
+        thread::sleep(Duration::from_millis(5));
+    }
+    f.api
+        .store
+        .save_ask(
+            &Id::parse(&f.root).unwrap(),
+            &root_thread,
+            &open_ask("wakes-blocked-wait", 9_500, "Arrived while waiting"),
+        )
+        .unwrap();
+    let (outcome, elapsed) = waiter.join().unwrap();
+    assert_eq!(outcome["reason"], "changed");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "blocked wait woke in {elapsed:?}"
+    );
+}
+
+#[test]
+fn inbox_wait_caps_waiters_and_releases_a_disconnected_wait() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let f = fixture(&tmp);
+    let _ = &f.alpha_bot;
+    let _ = &f.worker_beta_thread;
+    let root_thread = Id::parse(&f.root_thread).unwrap();
+    let cursor = get(&f.api, &format!("/bots/{}/inbox/wait", f.root))["cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut handles = Vec::new();
+    for _ in 0..monkey_app::INBOX_WAIT_MAX_WAITERS {
+        let api = Arc::clone(&f.api);
+        let path = format!(
+            "/bots/{}/inbox/wait?since={cursor}&timeout_ms=10000",
+            f.root
+        );
+        handles.push(thread::spawn(move || call(&api, "GET", &path, "")));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.api.store.changes().waiters() < monkey_app::INBOX_WAIT_MAX_WAITERS {
+        assert!(Instant::now() < deadline, "waiters never reached the cap");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (status, body) = call(
+        &f.api,
+        "GET",
+        &format!("/bots/{}/inbox/wait?since={cursor}&timeout_ms=5000", f.root),
+        "",
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("capacity"));
+
+    f.api
+        .store
+        .save_ask(
+            &Id::parse(&f.root).unwrap(),
+            &root_thread,
+            &open_ask("wake-cap", 9_700, "Wake every waiter"),
+        )
+        .unwrap();
+    for handle in handles {
+        let (status, body) = handle.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["reason"], "changed");
+    }
+    assert_eq!(f.api.store.changes().waiters(), 0);
+
+    let current = get(&f.api, &format!("/bots/{}/inbox/wait", f.root))["cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api = Arc::clone(&f.api);
+    let path = format!(
+        "/bots/{}/inbox/wait?since={current}&timeout_ms=30000",
+        f.root
+    );
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&disconnected);
+    let started = Instant::now();
+    let waiter = thread::spawn(move || {
+        let request = Request {
+            method: "GET".into(),
+            path,
+            body: String::new(),
+            authorization: None,
+        };
+        let response = api.handle_while_connected(&request, &|| flag.load(Ordering::SeqCst));
+        let value: Value = serde_json::from_str(&response.text_of()).unwrap_or(Value::Null);
+        (response.status, value)
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while f.api.store.changes().waiters() == 0 {
+        assert!(Instant::now() < deadline, "wait never registered");
+        thread::sleep(Duration::from_millis(5));
+    }
+    disconnected.store(true, Ordering::SeqCst);
+    let (status, body) = waiter.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["reason"], "timeout");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        f.api.store.changes().waiters(),
+        0,
+        "disconnect released the slot"
+    );
+}
