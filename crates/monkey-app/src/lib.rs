@@ -5,6 +5,7 @@ pub mod avatar;
 pub mod briefing;
 pub mod changes;
 pub mod data;
+pub mod digest;
 pub mod jev;
 pub mod live;
 pub mod ports;
@@ -45,7 +46,7 @@ pub use route::{
 };
 pub use ports::{
     AcknowledgeOutcome, AskDraft, AskKind, AttachmentError, AttachmentRequest, BotRules, CatchUp, ChangedPath,
-    CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead, MAX_ATTACHMENT_FILE_BYTES,
+    CheckItem, Clock, Cost, DIFF_LIMIT, DiffRead, DigestError, MAX_ATTACHMENT_FILE_BYTES,
     MAX_ATTACHMENT_TOTAL_BYTES, PULL_LIST_CLOSED_LIMIT, PULL_LIST_OPEN_LIMIT, StoredAttachment,
     DispatchEvent, DispatchProgress, DispatchRequest, DispatchRun, DispatchTool, Dispatcher,
     Engine, EngineCapabilities, EngineError, EngineEvent, EngineKind, EngineState, EngineStatus,
@@ -53,6 +54,6 @@ pub use ports::{
     OpenedPull, ProjectStore, Prompt, PromptLine, PullCheck, PullChecks, PullComment,
     PullCommentItem, PullComments, PullError, PullListItem, PullOverview, PullReader, PullSnapshot,
     PullView, Root,
-    RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, ThreadRef,
-    ThreadUnread, Tunables, UseCaseError,
+    RosterEntry, RosterThread, Session, SessionRequest, Speaker, StoreError, Subagent, Summarizer,
+    ThreadRef, ThreadUnread, Tunables, UseCaseError,
 };

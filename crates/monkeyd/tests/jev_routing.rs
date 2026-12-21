@@ -391,6 +391,7 @@ fn fixture(
     let live = Arc::new(Live::new());
     dispatches.bind_live(Arc::clone(&live));
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
@@ -975,6 +976,7 @@ fn jev_timeout_and_unreachable_degrade_without_hanging_routing() {
         let live = Arc::new(Live::new());
         dispatches.bind_live(Arc::clone(&live));
         let api = Api {
+            summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
             store,
             engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
             omp: None,

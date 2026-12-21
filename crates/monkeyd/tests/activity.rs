@@ -95,6 +95,7 @@ fn fixture(tmp: &TempDir, with_project: bool) -> Fixture {
     dispatches.bind_engines(Arc::new(registry));
     let live = Arc::new(Live::new());
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store: Arc::clone(&store),
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,

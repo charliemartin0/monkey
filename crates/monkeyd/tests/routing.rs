@@ -364,6 +364,7 @@ fn fixture_at(tmp: &TempDir, state: PathBuf) -> Fixture {
     let live = Arc::new(monkey_app::Live::new());
     dispatches.bind_live(Arc::clone(&live));
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(QuietEngine) as Arc<dyn Engine>,
         omp: None,
@@ -1094,6 +1095,7 @@ fn turn_fixture(tmp: &TempDir, quota_url: &str, enabled: bool) -> TurnFixture {
         engines: Mutex::new(Vec::new()),
     });
     let api = Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::clone(&engine) as Arc<dyn Engine>,
         omp: None,

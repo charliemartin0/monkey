@@ -197,6 +197,7 @@ fn api_for(store: Arc<FsStore>) -> Arc<Api> {
     ));
     let image = Arc::new(monkeyd::Images::new(store.root()));
     Arc::new(Api {
+        summarizer: Arc::new(monkeyd::digest::DigestChat::new(store.root())),
         store,
         engine: Arc::new(UnusedEngine),
         omp: None,
