@@ -687,7 +687,7 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
             None,
         ))],
     );
-    let mut runtime = home_runtime(fake.clone(), Some(root_inbox()));
+    let mut runtime = home_runtime(fake.clone(), Some(full_root_inbox()));
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
@@ -1131,6 +1131,68 @@ fn home_digest_loading_inbox_shows_waiting_state_not_a_stale_ack() {
     runtime.frame(0.0);
     assert!(!has(&runtime, "home-digest-raw-loading"));
     assert!(has(&runtime, "home-digest-suggestion-0-ack"));
+}
+
+#[test]
+fn home_digest_ask_actions_require_a_current_actionable_raw_ask() {
+    let suggestions = vec![
+        suggestion(
+            DigestSuggestionKind::AnswerAsk,
+            DigestSuggestionTarget::Ask("mission-check".into()),
+            "Answer the ask",
+        ),
+        suggestion(
+            DigestSuggestionKind::DeclineAsk,
+            DigestSuggestionTarget::Ask("decline-ask".into()),
+            "Decline the ask",
+        ),
+    ];
+    let mut state = State::new(Link::new(Fake::new(home_snapshot(), vec![])));
+    state.snapshot = home_snapshot();
+    state.fixture = true;
+    state.digests.insert(
+        "monkey".into(),
+        BotDigestSlot {
+            view: Some(Ok(digest_view(
+                Some(record("monkey", "root", Vec::new(), suggestions)),
+                Some(DigestStaleness::Changed),
+                true,
+                None,
+            ))),
+            ..Default::default()
+        },
+    );
+    let mut runtime = Runtime::new(state, view, (1440.0, 1400.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0-loading"));
+    assert!(has(&runtime, "home-digest-suggestion-1-loading"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
+
+    runtime.update(|state, _| {
+        state.bot_inbox = Some(("monkey".into(), Some(Err("inbox unavailable".into()))));
+    });
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0-unavailable"));
+    assert!(has(&runtime, "home-digest-suggestion-1-unavailable"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
+
+    runtime.update(|state, _| {
+        state.bot_inbox = Some(("monkey".into(), Some(Ok(root_inbox()))));
+    });
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0-unavailable"));
+    assert!(has(&runtime, "home-digest-suggestion-1-unavailable"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
+
+    runtime.update(|state, _| {
+        state.bot_inbox = Some(("monkey".into(), Some(Ok(full_root_inbox()))));
+    });
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(has(&runtime, "home-digest-suggestion-1-decline"));
 }
 
 #[test]
