@@ -28,6 +28,9 @@
 //! [digest]                               # optional: grounded assistant digest
 //! # model = "a-digest-model"            # pins a model on the [model] endpoint
 //! # timeout_ms = 20000                  # clamped to 5000-60000
+//!
+//! [root_answer]                          # optional: typed root answer cards
+//! enabled = false                        # off unless the file says true
 //! ```
 //!
 //! `[image]` is optional and additive: absent, or with an empty `base_url` or
@@ -107,6 +110,8 @@ pub enum ConfigError {
     Dispatch { path: PathBuf, message: String },
     #[error("[digest] in {path}: {message}")]
     Digest { path: PathBuf, message: String },
+    #[error("[root_answer] in {path}: {message}")]
+    RootAnswer { path: PathBuf, message: String },
 }
 
 /// What reading a key file can go wrong with, before it is told in the words of
@@ -318,6 +323,51 @@ impl DispatchConfig {
 
     pub fn hard_deadline(&self) -> Duration {
         self.budget() + DISPATCH_TIMEOUT_GRACE
+    }
+}
+
+/// The optional `[root_answer]` section: the default-off gate for the typed
+/// root answer annotation on settled root person turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootAnswerConfig {
+    pub enabled: bool,
+}
+
+impl Default for RootAnswerConfig {
+    fn default() -> Self {
+        RootAnswerConfig { enabled: false }
+    }
+}
+
+impl RootAnswerConfig {
+    pub fn load(state_root: &Path) -> Result<RootAnswerConfig, ConfigError> {
+        let path = ModelConfig::path(state_root);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RootAnswerConfig::default());
+            }
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        let file: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Toml {
+            path: path.clone(),
+            source,
+        })?;
+        let Some(section) = file.root_answer else {
+            return Ok(RootAnswerConfig::default());
+        };
+        let table = section.as_table().ok_or_else(|| ConfigError::RootAnswer {
+            path: path.clone(),
+            message: "must be a table".to_string(),
+        })?;
+        let enabled = match table.get("enabled") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| ConfigError::RootAnswer {
+                path,
+                message: "enabled must be a boolean".to_string(),
+            })?,
+        };
+        Ok(RootAnswerConfig { enabled })
     }
 }
 
@@ -1392,6 +1442,9 @@ struct ConfigFile {
     /// Kept verbatim so writing another section never drops `[digest]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<toml::Value>,
+    /// Kept verbatim so writing another section never drops `[root_answer]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_answer: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1458,6 +1511,7 @@ pub fn save_config(
     let server = existing.as_ref().and_then(|file| file.server.clone());
     let dispatch = existing.as_ref().and_then(|file| file.dispatch.clone());
     let digest = existing.as_ref().and_then(|file| file.digest.clone());
+    let root_answer = existing.as_ref().and_then(|file| file.root_answer.clone());
     let engine = existing.and_then(|file| file.engine);
     let file = ConfigFile {
         model: ModelSection {
@@ -1471,6 +1525,7 @@ pub fn save_config(
         server,
         dispatch,
         digest,
+        root_answer,
     };
     let text = toml::to_string(&file).map_err(|source| ConfigError::TomlEncode {
         path: path.clone(),
@@ -2201,4 +2256,49 @@ burn = 0.5
             );
         }
     }
+    #[test]
+    fn root_answer_gate_is_default_off_validates_and_survives_other_writes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        assert_eq!(RootAnswerConfig::load(root).unwrap(), RootAnswerConfig::default());
+        assert!(!RootAnswerConfig::load(root).unwrap().enabled);
+
+        fs::write(
+            root.join("config.toml"),
+            "[model]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"mock-model\"\n",
+        )
+        .unwrap();
+        assert!(!RootAnswerConfig::load(root).unwrap().enabled);
+
+        fs::write(root.join("config.toml"), "[root_answer]\n").unwrap();
+        assert!(!RootAnswerConfig::load(root).unwrap().enabled);
+
+        fs::write(root.join("config.toml"), "[root_answer]\nenabled = true\n").unwrap();
+        assert!(RootAnswerConfig::load(root).unwrap().enabled);
+
+        save_engine(root, "synthetic/next", None, None, None).unwrap();
+        save_config(root, "http://127.0.0.1:9/v1", "next-model", None).unwrap();
+        save_image(root, "http://127.0.0.1:9/v1", "image", None).unwrap();
+        assert!(
+            RootAnswerConfig::load(root).unwrap().enabled,
+            "[root_answer] survived other config writes"
+        );
+        assert_eq!(ModelConfig::load(root).unwrap().model, "next-model");
+
+        fs::write(root.join("config.toml"), "[root_answer]\nenabled = false\n").unwrap();
+        assert!(!RootAnswerConfig::load(root).unwrap().enabled);
+
+        for bad in [
+            "[root_answer]\nenabled = \"yes\"\n",
+            "root_answer = true\n",
+            "[root_answer]\nenabled = 1\n",
+        ] {
+            fs::write(root.join("config.toml"), bad).unwrap();
+            assert!(
+                matches!(RootAnswerConfig::load(root), Err(ConfigError::RootAnswer { .. })),
+                "accepted {bad}"
+            );
+        }
+    }
+
 }

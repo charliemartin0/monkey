@@ -378,6 +378,12 @@ pub trait Engine: Send + Sync {
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities::default()
     }
+
+    /// The host-side staging bridge for optional typed root answers, when this
+    /// engine exposes host tools through it. `None` leaves turns untouched.
+    fn root_answer_staging(&self) -> Option<Arc<crate::root_answer::RootAnswerStaging>> {
+        None
+    }
 }
 
 /// What one dispatch asks the engine to do: one `task` item run by a bot in a
@@ -502,6 +508,17 @@ pub trait Session: Send + Sync {
     fn cost(&self) -> Result<Option<Cost>, EngineError>;
     /// What the session is doing right now.
     fn state(&self) -> Result<EngineState, EngineError>;
+    /// Binds an opaque host-tool context to the prompt about to be sent, so
+    /// host callbacks from this turn can be matched to it. Adapters without
+    /// host tools ignore it.
+    fn begin_host_turn(&self, _generation: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// Clears the opaque host-tool context this generation bound, leaving a
+    /// newer generation on the same session untouched.
+    fn end_host_turn(&self, _generation: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Lets the process go; the conversation stays on disk for the next wake.
     fn park(&self);
 }

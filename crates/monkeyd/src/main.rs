@@ -288,19 +288,7 @@ fn bot(client: &Client, words: &[String]) -> Result<(), String> {
                     &json!({ "text": text }),
                 )
                 .map_err(|error| error.to_string())?;
-            for entry in answer["entries"].as_array().into_iter().flatten() {
-                if entry["role"] != "captain" {
-                    continue;
-                }
-                for part in entry["parts"].as_array().into_iter().flatten() {
-                    match part["kind"].as_str() {
-                        Some("text") => println!("{}", part["text"].as_str().unwrap_or_default()),
-                        Some("report") => println!("{}", part["body"].as_str().unwrap_or_default()),
-                        Some(other) => println!("[{other}]"),
-                        None => {}
-                    }
-                }
-            }
+            print!("{}", captain_text(&answer));
             Ok(())
         }
         Some("rules") => {
@@ -430,21 +418,39 @@ fn say(client: &Client, words: &[String]) -> Result<(), String> {
             &json!({ "text": text }),
         )
         .map_err(|error| error.to_string())?;
-    // An entry is parts, not one string: print its text parts and name the rest.
+    print!("{}", captain_text(&answer));
+    Ok(())
+}
+
+/// An entry is parts, not one string: print its text parts and name the rest.
+/// Optional newer entry fields such as `root_answer` are ignored here, so the
+/// CLI keeps showing the plain-text fallback part.
+fn captain_text(answer: &Value) -> String {
+    let mut out = String::new();
     for entry in answer["entries"].as_array().into_iter().flatten() {
         if entry["role"] != "captain" {
             continue;
         }
         for part in entry["parts"].as_array().into_iter().flatten() {
             match part["kind"].as_str() {
-                Some("text") => println!("{}", part["text"].as_str().unwrap_or_default()),
-                Some("report") => println!("{}", part["body"].as_str().unwrap_or_default()),
-                Some(other) => println!("[{other}]"),
+                Some("text") => {
+                    out.push_str(part["text"].as_str().unwrap_or_default());
+                    out.push('\n');
+                }
+                Some("report") => {
+                    out.push_str(part["body"].as_str().unwrap_or_default());
+                    out.push('\n');
+                }
+                Some(other) => {
+                    out.push('[');
+                    out.push_str(other);
+                    out.push_str("]\n");
+                }
                 None => {}
             }
         }
     }
-    Ok(())
+    out
 }
 
 fn plan(client: &Client, words: &[String]) -> Result<(), String> {
@@ -1063,4 +1069,41 @@ fn read_secret() -> Result<String, String> {
         .read_to_string(&mut text)
         .map_err(|error| format!("could not read the key: {error}"))?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::captain_text;
+    use serde_json::json;
+
+    #[test]
+    fn cli_prints_a_root_answer_entrys_plain_text_fallback_without_parsing_the_annotation() {
+        let answer = json!({
+            "entries": [
+                {"role": "person", "parts": [{"kind": "text", "text": "status?"}]},
+                {"role": "captain", "parts": [{"kind": "text", "text": "Earlier streamed line."}]},
+                {"role": "captain", "parts": [{"kind": "text", "text": "Two issues need attention."}],
+                 "root_answer": {
+                    "version": 1,
+                    "person_entry_id": "person-1",
+                    "status": "complete",
+                    "observed_at": "2026-12-21T18:00:00Z",
+                    "coverage": [],
+                    "sections": [{"kind": "status", "title": "Now", "items": [
+                        {"text": "An issue is in review.", "refs": ["issue:p1:i1"]}]}],
+                    "sources": [{"ref": "issue:p1:i1", "kind": "issue", "label": "Recorded issue",
+                        "observed_at": "2026-12-21T18:00:00Z",
+                        "target": {"kind": "issue", "project": "p1", "issue": "i1"}}],
+                    "actions": []
+                 }}
+            ]
+        });
+        let printed = captain_text(&answer);
+        assert_eq!(
+            printed,
+            "Earlier streamed line.\nTwo issues need attention.\n"
+        );
+        assert!(!printed.contains("person_entry_id"));
+        assert!(!printed.contains("root_answer"));
+    }
 }

@@ -25,6 +25,7 @@ use crate::ports::{
     RosterEntry, SessionRequest, StoreError, ThreadRef, ThreadUnread, UseCaseError,
 };
 use crate::briefing;
+use crate::root_answer::{self, RootAnswerStaging, StagedRootAnswer, SubmissionContext};
 use crate::data::snapshots;
 use crate::jev::{JevTrace, SystemOne, evaluate_with_jev};
 use crate::route::{
@@ -509,6 +510,20 @@ pub struct Turn {
     pub cost: Option<Cost>,
 }
 
+/// Per-turn feature switches read from the daemon configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnOptions {
+    /// Attach an optional validated structured root answer to a settled root
+    /// person turn on a host-tool-capable engine. Default off.
+    pub root_answer: bool,
+}
+
+impl TurnOptions {
+    pub fn root_answer_enabled() -> TurnOptions {
+        TurnOptions { root_answer: true }
+    }
+}
+
 /// One bot turn: the person's message, the rules as they are right now, and the
 /// bot's answer as the engine brings it.
 ///
@@ -535,6 +550,30 @@ pub fn take_turn_within(
     text: &str,
     timeout: Duration,
 ) -> Result<Turn, UseCaseError> {
+    take_turn_within_with_options(
+        store,
+        engine,
+        clock,
+        bot,
+        thread,
+        text,
+        timeout,
+        TurnOptions::default(),
+    )
+}
+
+/// [`take_turn_within`] with per-turn feature switches named.
+#[allow(clippy::too_many_arguments)]
+pub fn take_turn_within_with_options(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    bot: &str,
+    thread: &str,
+    text: &str,
+    timeout: Duration,
+    options: TurnOptions,
+) -> Result<Turn, UseCaseError> {
     drive_turn(
         store,
         engine,
@@ -544,6 +583,7 @@ pub fn take_turn_within(
         &MessageInput::text(text),
         timeout,
         TurnMode::Person,
+        options,
     )
 }
 
@@ -567,6 +607,7 @@ pub fn take_turn_live(
         &MessageInput::text(text),
         TURN_TIMEOUT,
         TurnMode::Live { live, routing: None },
+        TurnOptions::default(),
     )
 }
 
@@ -584,6 +625,32 @@ pub fn take_turn_live_routed(
     thread: &str,
     input: &MessageInput,
 ) -> Result<Turn, UseCaseError> {
+    take_turn_live_routed_with_options(
+        store,
+        engine,
+        clock,
+        live,
+        routing,
+        bot,
+        thread,
+        input,
+        TurnOptions::default(),
+    )
+}
+
+/// [`take_turn_live_routed`] with per-turn feature switches read from config.
+#[allow(clippy::too_many_arguments)]
+pub fn take_turn_live_routed_with_options(
+    store: &dyn ProjectStore,
+    engine: &dyn Engine,
+    clock: &dyn Clock,
+    live: &Live,
+    routing: &SessionRouting,
+    bot: &str,
+    thread: &str,
+    input: &MessageInput,
+    options: TurnOptions,
+) -> Result<Turn, UseCaseError> {
     drive_turn(
         store,
         engine,
@@ -596,6 +663,7 @@ pub fn take_turn_live_routed(
             live,
             routing: Some(routing),
         },
+        options,
     )
 }
 
@@ -673,6 +741,7 @@ fn drive_turn(
     input: &MessageInput,
     timeout: Duration,
     mode: TurnMode<'_>,
+    options: TurnOptions,
 ) -> Result<Turn, UseCaseError> {
     let bot = store.bot(&Id::parse(bot_id)?)?;
     let id = bot.id().clone();
@@ -770,16 +839,34 @@ fn drive_turn(
         )?;
     }
     let rules = turn_rules(store, &bot, project.as_ref())?;
-    let root_snapshot = (bot.is_root() && mode.role() == Role::Person).then(|| {
+    let root_turn = bot.is_root() && mode.role() == Role::Person;
+    let structured_staging = if root_turn
+        && options.root_answer
+        && engine.capabilities().host_tools
+    {
+        engine.root_answer_staging()
+    } else {
+        None
+    };
+    let structured_root = structured_staging.is_some();
+    let root_briefing = root_turn.then(|| {
         let fallback_live = Live::new();
         let live = mode.live().unwrap_or(&fallback_live);
-        match briefing::briefing(store, live, clock) {
-            Ok(seen) => briefing::prompt_snapshot(&seen),
-            Err(error) => briefing::prompt_snapshot_failure(&error, clock.now()),
+        if structured_root {
+            briefing::root_briefing_for_turn(store, live, clock)
+        } else {
+            let prompt = briefing::root_snapshot_for_turn(store, live, clock);
+            briefing::RootBriefingRender {
+                prompt,
+                registry: crate::root_answer::RootAnswerRegistry::new(),
+                read_at: clock.now(),
+                coverage: crate::root_answer::RootBriefingCoverage::default(),
+            }
         }
     });
+    let root_snapshot = root_briefing.as_ref().map(|render| render.prompt.as_str());
     let mut prompt = prompt::prompt(&rules, &thread);
-    if let Some(snapshot) = root_snapshot.as_deref() {
+    if let Some(snapshot) = root_snapshot {
         prompt = prompt::with_context(prompt, snapshot);
     }
     let thread_route_engine = stored
@@ -811,9 +898,40 @@ fn drive_turn(
         thread: thread.id().clone(),
         started: live.begin(&id, thread.id(), started),
     });
+    let mut root_answer_guard: Option<RootAnswerTurnGuard> = None;
+    if let Some(staging) = structured_staging
+        && let Some(render) = root_briefing.as_ref()
+        && render.coverage.available()
+    {
+        let context = SubmissionContext {
+            person_entry_id: message.id().clone(),
+            registry: render.registry.clone(),
+            observed_at: render.read_at,
+            coverage: render.coverage.clone(),
+        };
+        if let Some(generation) =
+            staging.begin(id.clone(), thread.id().clone(), message.id().clone(), context)
+        {
+            if session.begin_host_turn(&generation).is_ok() {
+                root_answer_guard = Some(RootAnswerTurnGuard {
+                    staging,
+                    session: Arc::clone(&session),
+                    thread: thread.id().clone(),
+                    generation,
+                    settled: false,
+                });
+            } else {
+                staging.discard(thread.id(), &generation);
+            }
+        }
+    }
+    let root_answer_guidance = root_answer_guard
+        .as_ref()
+        .map(|_| root_answer::ROOT_ANSWER_GUIDANCE);
     let reports = prompt::new_parent_reports(&thread, message.id());
-    let outgoing = prompt::session_prompt_with_snapshot(
-        root_snapshot.as_deref(),
+    let outgoing = prompt::session_prompt_with_snapshot_and_guidance(
+        root_snapshot,
+        root_answer_guidance,
         &reports,
         &message,
         reply_target.as_ref(),
@@ -957,6 +1075,27 @@ fn drive_turn(
                 // The catch-up is rewritten where the turn settles: it is the
                 // durable record of what changed, composed from facts only.
                 catch_up(store, clock, id.as_str())?;
+                if let Some(guard) = root_answer_guard.as_mut()
+                    && let Some(staged) = guard.settle()
+                {
+                    let at = clock.now();
+                    let entry_id =
+                        derived_id("root-answer", &[id.as_str(), thread.id().as_str(), message.id().as_str()])?;
+                    let entry = Entry::new(entry_id.clone(), at, Role::Captain, staged.summary)?
+                        .with_route(route.clone())
+                        .with_duration_ms(Some(at.millis().saturating_sub(started.millis())))
+                        .with_root_answer(Some(staged.answer));
+                    let stored = if store.append_entry_once(&id, thread.id(), &entry)? {
+                        entry
+                    } else {
+                        store
+                            .thread(&id, thread.id())?
+                            .entry(&entry_id)
+                            .cloned()
+                            .unwrap_or(entry)
+                    };
+                    answer = Some(stored);
+                }
                 finished = true;
             }
             EngineEvent::Interrupted { reason } => {
@@ -1040,6 +1179,38 @@ struct LiveEnd<'a> {
 impl Drop for LiveEnd<'_> {
     fn drop(&mut self) {
         self.live.end(&self.bot, &self.thread, self.started);
+    }
+}
+
+/// Holds one root person turn's staging open until settlement or any other
+/// exit. Only settlement closes and takes the candidate; every other exit
+/// discards it and parks the session so a delayed host callback cannot land in
+/// the next turn.
+struct RootAnswerTurnGuard {
+    staging: Arc<RootAnswerStaging>,
+    session: Arc<dyn crate::ports::Session>,
+    thread: Id,
+    generation: String,
+    settled: bool,
+}
+
+impl RootAnswerTurnGuard {
+    fn settle(&mut self) -> Option<StagedRootAnswer> {
+        let staged = self.staging.close(&self.thread, &self.generation);
+        self.settled = true;
+        staged
+    }
+}
+
+impl Drop for RootAnswerTurnGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.staging.discard(&self.thread, &self.generation);
+        }
+        let _ = self.session.end_host_turn(&self.generation);
+        if !self.settled {
+            self.session.park();
+        }
     }
 }
 
@@ -3413,6 +3584,7 @@ pub fn answer_child_question(
         &MessageInput::text(&text),
         timeout,
         TurnMode::ParentAnswer { live, routing },
+        TurnOptions::default(),
     );
     match outcome {
         Ok(turn) => {

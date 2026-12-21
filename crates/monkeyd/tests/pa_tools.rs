@@ -399,6 +399,7 @@ fn host_tool_registration_aligns_with_root_prompt_and_names_no_writes() {
         "monkey.pr_create",
         "monkey.pr_comment",
         "monkey.pr_edit",
+        "monkey.submit_root_answer",
     ];
     for name in expected {
         assert!(
@@ -427,6 +428,11 @@ fn host_tool_registration_aligns_with_root_prompt_and_names_no_writes() {
                 description.contains("Root turn only"),
                 "{name}: {description}"
             );
+        }
+        if name == "monkey.submit_root_answer" {
+            assert!(description.contains("Root person turns"), "{description}");
+            assert!(description.contains("at most once"), "{description}");
+            assert!(description.contains("never claims PR state"), "{description}");
         }
         if name == "monkey.pr_list" {
             assert!(

@@ -4,7 +4,7 @@
 //! report are others. The data belongs to the entry; drawing it belongs to the
 //! window.
 
-use crate::{DispatchResult, DomainError, Id, RouteRecord, SessionId, Timestamp};
+use crate::{DispatchResult, DomainError, Id, RootAnswer, RouteRecord, SessionId, Timestamp};
 
 /// Who wrote an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +239,7 @@ pub struct Entry {
     route: Option<RouteRecord>,
     reply_to: Option<Id>,
     duration_ms: Option<u64>,
+    root_answer: Option<RootAnswer>,
 }
 
 impl Entry {
@@ -276,6 +277,7 @@ impl Entry {
             route: None,
             reply_to: None,
             duration_ms: None,
+            root_answer: None,
         })
     }
 
@@ -374,6 +376,19 @@ impl Entry {
     /// work. `None` leaves it an ordinary entry.
     pub fn with_duration_ms(mut self, duration_ms: Option<u64>) -> Entry {
         self.duration_ms = duration_ms;
+        self
+    }
+
+    /// The optional typed root answer carried by a settled root person turn's
+    /// final assistant entry. `None` on ordinary entries and old rows.
+    pub fn root_answer(&self) -> Option<&RootAnswer> {
+        self.root_answer.as_ref()
+    }
+
+    /// Carries the validated root answer on the entry. `None` leaves an
+    /// ordinary entry.
+    pub fn with_root_answer(mut self, root_answer: Option<RootAnswer>) -> Entry {
+        self.root_answer = root_answer;
         self
     }
 

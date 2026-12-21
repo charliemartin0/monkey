@@ -18,6 +18,7 @@ mod project;
 mod proposal;
 mod release;
 mod route;
+mod root_answer;
 mod routine;
 mod session;
 mod thread;
@@ -46,6 +47,15 @@ pub use project::Project;
 pub use proposal::{EVIDENCE_FLOOR, Evidence, EvidenceSource, Proposal, ProposalState};
 pub use release::ReleaseVersion;
 pub use route::{JevRecord, RouteBackend, RouteRecord};
+pub use root_answer::{
+    ROOT_ANSWER_ACTION_LIMIT, ROOT_ANSWER_CANDIDATE_MAX_BYTES, ROOT_ANSWER_COVERAGE_ITEM_LIMIT,
+    ROOT_ANSWER_COVERAGE_LIMIT, ROOT_ANSWER_ITEM_LIMIT, ROOT_ANSWER_ITEM_TEXT_LIMIT,
+    ROOT_ANSWER_LABEL_LIMIT, ROOT_ANSWER_REFS_LIMIT, ROOT_ANSWER_SECTION_LIMIT,
+    ROOT_ANSWER_SOURCE_LIMIT, ROOT_ANSWER_SUMMARY_LIMIT, ROOT_ANSWER_TITLE_LIMIT,
+    ROOT_ANSWER_VERSION, RootAnswer, RootAnswerAction, RootAnswerActionKind, RootAnswerItem,
+    RootAnswerSection, RootAnswerSectionKind, RootAnswerSource, RootAnswerSourceKind,
+    RootAnswerStatus, RootAnswerTarget,
+};
 pub use routine::Routine;
 pub use session::SessionId;
 pub use thread::{Entry, Part, Point, Role, Series, Thread, ToolStatus};

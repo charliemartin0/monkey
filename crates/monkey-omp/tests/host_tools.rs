@@ -2,12 +2,13 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use monkey_app::{Engine, EngineEvent, Prompt, SessionRequest};
 use monkey_domain::{Bot, BotKind, Id, SessionId, Thread};
 use monkey_omp::{EngineConfig, OmpEngine};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn engine(tmp: &TempDir) -> Arc<OmpEngine> {
@@ -49,6 +50,7 @@ fn registered_host_tools_are_essential_and_include_root_pa_reads() {
         "monkey.dispatch",
         "monkey.pr_get",
         "monkey.pr_checks",
+        "monkey.submit_root_answer",
         "monkey.report_parent",
     ] {
         assert!(names.iter().any(|known| known == name), "{names:?}");
@@ -142,4 +144,128 @@ fn omp_without_host_bridge_refuses_host_tool_calls_honestly() {
     assert!(is_error, "no bridge means the tool call fails: {output}");
     assert!(output.contains("host tool unavailable"), "{output}");
     assert!(!output.contains("recorded_status_snapshot"), "{output}");
+}
+
+#[test]
+fn root_answer_host_tool_result_uses_the_bound_generation_and_clears_it() {
+    let tmp = TempDir::new().unwrap();
+    let engine = engine(&tmp);
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>, String, Value)>::new()));
+    let captured = Arc::clone(&seen);
+    engine.set_host_dispatch(Arc::new(move |thread, context, tool, args| {
+        captured.lock().unwrap().push((
+            thread.to_string(),
+            context.map(str::to_string),
+            tool.to_string(),
+            args.clone(),
+        ));
+        match context {
+            Some("ra-1") => Ok(json!({
+                "accepted": true,
+                "status": "partial",
+                "sections": 1,
+                "actions": 0,
+                "dropped": {"sections": 0, "items": 0, "actions": 0, "refs": 0}
+            })
+            .to_string()),
+            _ => Err("root answer turn context is missing or stale".to_string()),
+        }
+    }));
+    let bot = Bot::start(
+        Id::parse("root").unwrap(),
+        "Monkey",
+        BotKind::Root,
+        "holds the person's attention",
+    )
+    .unwrap();
+    let thread = Thread::start(
+        Id::parse("thread-root-answer").unwrap(),
+        bot.id().clone(),
+        None,
+        SessionId::parse("23557197-b940-4ce3-9c74-aa101cb9e434").unwrap(),
+    );
+    let system = Prompt {
+        system: "test".into(),
+        history: Vec::new(),
+    };
+    let session = engine
+        .open(&SessionRequest {
+            bot: &bot,
+            project: None,
+            thread: &thread,
+            prompt: &system,
+            model: None,
+            engine: None,
+        })
+        .unwrap();
+    session.begin_host_turn("ra-1").unwrap();
+    let input = json!({
+        "__tool": "monkey.submit_root_answer",
+        "summary": "Short answer.",
+        "sections": [{
+            "kind": "status",
+            "title": "Now",
+            "items": [{"text": "A recorded issue.", "refs": ["issue:p1:i1"]}]
+        }]
+    })
+    .to_string();
+    session.prompt(&input).unwrap();
+    let mut tool = None;
+    for _ in 0..50 {
+        match session.next(Duration::from_secs(2)).unwrap() {
+            Some(EngineEvent::Tool {
+                name,
+                is_error,
+                output,
+                ..
+            }) if name == "monkey.submit_root_answer" => {
+                tool = Some((is_error, output));
+            }
+            Some(EngineEvent::Settled) => break,
+            Some(EngineEvent::Failed { .. }) => break,
+            _ => {}
+        }
+    }
+    let (is_error, output) = tool.expect("the tool result is reported");
+    assert!(!is_error, "{output}");
+    assert!(output.contains("\"accepted\":true"), "{output}");
+    let seen_rows = seen.lock().unwrap().clone();
+    assert_eq!(seen_rows.len(), 1);
+    assert_eq!(seen_rows[0].0, "thread-root-answer");
+    assert_eq!(seen_rows[0].1.as_deref(), Some("ra-1"));
+    assert_eq!(seen_rows[0].2, "monkey.submit_root_answer");
+    assert_eq!(seen_rows[0].3["summary"], "Short answer.");
+    assert_eq!(seen_rows[0].3["sections"][0]["items"][0]["refs"], json!(["issue:p1:i1"]));
+    assert!(
+        !output.contains("A recorded issue."),
+        "the host result never echoes source content: {output}"
+    );
+
+    session.end_host_turn("ra-1").unwrap();
+    session.prompt(&input).unwrap();
+    let mut late = None;
+    for _ in 0..50 {
+        match session.next(Duration::from_secs(2)).unwrap() {
+            Some(EngineEvent::Tool {
+                name,
+                is_error,
+                output,
+                ..
+            }) if name == "monkey.submit_root_answer" => {
+                late = Some((is_error, output));
+            }
+            Some(EngineEvent::Settled) => break,
+            Some(EngineEvent::Failed { .. }) => break,
+            _ => {}
+        }
+    }
+    let (is_error, output) = late.expect("the cleared context refuses the tool call");
+    assert!(is_error, "{output}");
+    assert!(
+        output.contains("root answer turn context is missing or stale"),
+        "{output}"
+    );
+    let seen_rows = seen.lock().unwrap().clone();
+    assert_eq!(seen_rows.len(), 2);
+    assert_eq!(seen_rows[1].1, None);
 }

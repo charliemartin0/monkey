@@ -4831,6 +4831,42 @@ mod pull_wire_tests {
     }
 
     #[test]
+    fn thread_view_ignores_root_answer_fields_and_keeps_the_text_fallback() {
+        let thread = thread_view(&json!({"id":"t1","entries":[
+            {"id":"e1","role":"person","parts":[{"kind":"text","text":"status?"}]},
+            {"id":"e2","role":"captain","parts":[{"kind":"text","text":"Two issues need attention."}],
+             "root_answer": {
+                "version": 1,
+                "person_entry_id": "e1",
+                "status": "complete",
+                "observed_at": "2026-12-21T18:00:00Z",
+                "coverage": [],
+                "sections": [{"kind": "status", "title": "Now", "items": [
+                    {"text": "An issue is in review.", "refs": ["issue:p1:i1"]}]}],
+                "sources": [{"ref": "issue:p1:i1", "kind": "issue", "label": "Recorded issue",
+                    "observed_at": "2026-12-21T18:00:00Z",
+                    "target": {"kind": "issue", "project": "p1", "issue": "i1"}}],
+                "actions": []
+             }},
+            {"id":"e3","role":"captain","parts":[{"kind":"text","text":"Future-version fallback."}],
+             "root_answer": {"version": 99, "sections": "unknown shape"}}
+        ]}));
+        assert_eq!(thread.entries.len(), 3);
+        assert_eq!(
+            thread.entries[1].parts,
+            vec![crate::state::PartView::Text(
+                "Two issues need attention.".into()
+            )]
+        );
+        assert_eq!(
+            thread.entries[2].parts,
+            vec![crate::state::PartView::Text(
+                "Future-version fallback.".into()
+            )]
+        );
+    }
+
+    #[test]
     fn message_body_encodes_attachments_reply_and_attachment_only_messages() {
         let plain = message_body(&crate::state::OutgoingMessage {
             text: "hello".into(),

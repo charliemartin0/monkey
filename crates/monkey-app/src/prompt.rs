@@ -256,9 +256,30 @@ pub fn session_prompt_with_snapshot(
     replied: Option<&Entry>,
     text: &str,
 ) -> String {
+    session_prompt_with_snapshot_and_guidance(snapshot, None, reports, message, replied, text)
+}
+
+/// The same per-turn payload with an optional host-owned instruction block
+/// (for example the root structured-answer guidance) carried outside the
+/// untrusted snapshot fences.
+pub fn session_prompt_with_snapshot_and_guidance(
+    snapshot: Option<&str>,
+    root_guidance: Option<&str>,
+    reports: &[&Entry],
+    message: &Entry,
+    replied: Option<&Entry>,
+    text: &str,
+) -> String {
     let mut out = String::new();
     if let Some(snapshot) = snapshot.map(str::trim).filter(|snapshot| !snapshot.is_empty()) {
         out.push_str(snapshot);
+        out.push_str("\n\n");
+    }
+    if let Some(root_guidance) = root_guidance
+        .map(str::trim)
+        .filter(|guidance| !guidance.is_empty())
+    {
+        out.push_str(root_guidance);
         out.push_str("\n\n");
     }
     if !reports.is_empty() {
@@ -397,6 +418,7 @@ mod tests {
             "monkey.pr_create",
             "monkey.pr_comment",
             "monkey.pr_edit",
+            "monkey.submit_root_answer",
             "monkey.file_issue",
             "monkey.comment_issue",
             "monkey.dispatch",

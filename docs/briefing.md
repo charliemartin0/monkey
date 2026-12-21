@@ -10,7 +10,11 @@ A store read failure fails the route with the daemon's normal error response
 (for example `500 {"error":"…"}`); it never returns an empty briefing in place
 of readable state.
 
-Contract tests: `crates/monkeyd/tests/briefing.rs`.
+Contract tests: `crates/monkeyd/tests/briefing.rs`. The forked per-turn root
+snapshot used by the optional typed root answer can add opaque `refs=[...]`
+tokens on eligible host-tool turns; the `/briefing` JSON shape and the
+no-ref snapshot used by digest and ordinary turns stay unchanged. See
+`docs/root-answer.md`.
 
 ## Scope and non-fabrication
 

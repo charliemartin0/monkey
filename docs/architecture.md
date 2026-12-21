@@ -748,9 +748,9 @@ they can; only what needs the person reaches Home.
   omp sessions are given host tools registered over the engine RPC:
   `monkey.dispatch`, `monkey.file_issue`, `monkey.comment_issue`,
   `monkey.propose_bot`, `monkey.report_parent`, `monkey.status_snapshot`,
-  `monkey.pr_list`, and the existing `monkey.pr_get`, `monkey.pr_checks`,
-  `monkey.pr_comments`, `monkey.pr_create`, `monkey.pr_comment` and
-  `monkey.pr_edit` tools. The handler lives in `monkeyd::engine` and calls the
+  `monkey.pr_list`, `monkey.submit_root_answer`, and the existing
+  `monkey.pr_get`, `monkey.pr_checks`, `monkey.pr_comments`, `monkey.pr_create`,
+  `monkey.pr_comment` and `monkey.pr_edit` tools. The handler lives in `monkeyd::engine` and calls the
   same use cases and dispatch registry as the HTTP routes, binding the handing
   thread from the session rather than trusting a model-supplied id. The
   root-only tools check that the calling thread belongs to the root bot (issues
@@ -780,7 +780,11 @@ they can; only what needs the person reaches Home.
   tool, distinguishes a recorded snapshot from bot outreach (no root-to-bot
   status query exists here), directs `file_issue` to check the scoped existing
   issue list first and claim success only after the tool returns, and requires
-  honest progress and partial-failure wording. Host tool names are exposed by
+  honest progress and partial-failure wording. `monkey.submit_root_answer` is
+  the optional default-off structured annotation path for a settled root person
+  turn: it validates presented briefing refs and navigation-only actions in the
+  app, stages one candidate per turn generation, and appends it only on
+  settlement (see `docs/root-answer.md`). Host tool names are exposed by
   `monkey_omp::host_tools()` so prompt/registration alignment is tested.
 
   `OmpDispatcher` writes `engine/omp/monkey-dispatch.yml` with
