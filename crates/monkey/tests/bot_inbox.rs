@@ -203,3 +203,62 @@ fn completion_acknowledgement_waits_for_success_and_keeps_refusals() {
     pump(&mut runtime, |state| backend.acknowledged.load(Ordering::SeqCst) && state.pending_completions.is_empty());
     assert!(!has(&runtime, "bot-inbox-completion-work"));
 }
+
+#[test]
+fn old_acknowledgement_does_not_hide_a_refreshed_completion_revision() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use monkey::state::{BotInboxCompletion, ConversationDispatch, ConversationResult};
+    struct RacingAck {
+        fake: Fake,
+        revision: AtomicU64,
+        started: AtomicBool,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Backend for RacingAck {
+        fn snapshot(&self) -> Result<Snapshot, String> { self.fake.snapshot() }
+        fn poll_live(&self, live: bool) -> Result<LiveReply, String> { self.fake.poll_live(live) }
+        fn send(&self, text: &str) -> Result<(), String> { self.fake.send(text) }
+        fn set_issue_status(&self, p: &str, i: &str, s: &str) -> Result<(), String> { self.fake.set_issue_status(p, i, s) }
+        fn answer_ask(&self, a: &str, t: Option<&str>, d: bool) -> Result<(), String> { self.fake.answer_ask(a, t, d) }
+        fn tool_output(&self, id: &str) -> Result<ToolOutput, String> { self.fake.tool_output(id) }
+        fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+            let mut inbox = self.fake.bot_inbox(bot)?;
+            inbox.completions.push(BotInboxCompletion {
+                revision: self.revision.load(Ordering::SeqCst),
+                dispatch: ConversationDispatch {
+                    id: "work".into(), bot: bot.into(), state: "settled".into(), assignment: "Repair".into(),
+                    result: Some(ConversationResult { summary: "Fixed.".into(), ..Default::default() }),
+                    ..Default::default()
+                },
+                evidence: Vec::new(),
+            });
+            Ok(inbox)
+        }
+        fn acknowledge_completion(&self, _: &str, _: &str, revision: u64) -> Result<(), String> {
+            assert_eq!(revision, 7);
+            self.started.store(true, Ordering::SeqCst);
+            self.release.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(())
+        }
+    }
+    let (release, wait) = std::sync::mpsc::channel();
+    let backend = Arc::new(RacingAck {
+        fake: Fake { answers: Mutex::new(Vec::new()) },
+        revision: AtomicU64::new(7), started: AtomicBool::new(false), release: Mutex::new(wait),
+    });
+    let mut state = State::new(Link::new(backend.clone()));
+    state.snapshot = demo::snapshot();
+    let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
+    runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.completions[0].revision == 7));
+    runtime.click("bot-inbox-ack-work");
+    pump(&mut runtime, |_| backend.started.load(Ordering::SeqCst));
+    backend.revision.store(8, Ordering::SeqCst);
+    runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
+    pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.completions[0].revision == 8));
+    release.send(()).unwrap();
+    pump(&mut runtime, |state| state.pending_completions.is_empty());
+    assert!(matches!(&runtime.state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.completions[0].revision == 8));
+    assert!(has(&runtime, "bot-inbox-completion-work"));
+    assert!(has(&runtime, "bot-inbox-ack-work"));
+}
