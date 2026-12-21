@@ -53,7 +53,7 @@ fn accept(listener: TcpListener, api: Arc<Api>, token: String) {
         let token = token.clone();
         let api = Arc::clone(&api);
         thread::spawn(move || {
-            let Some(_guard) = api.dispatches.drain().enter() else {
+            let Some(guard) = api.dispatches.drain().enter() else {
                 let _ = http::write_response(&mut stream, &Response::error(503, "daemon is restarting; retry shortly"));
                 return;
             };
@@ -68,7 +68,12 @@ fn accept(listener: TcpListener, api: Arc<Api>, token: String) {
                         .and_then(http::bearer_token);
                     match sent {
                         Some(sent) if constant_time_eq(sent.as_bytes(), token.as_bytes()) => {
-                            api.handle(&request)
+                            if Api::is_inbox_wait(&request) {
+                                drop(guard);
+                            }
+                            api.handle_while_connected(&request, &|| {
+                                http::tcp_peer_disconnected(&stream)
+                            })
                         }
                         _ => Response::error(401, "unauthorized"),
                     }

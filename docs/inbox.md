@@ -86,6 +86,74 @@ remain untouched. It answers:
 
 The existing `GET /asks` and answer/decline routes are unchanged.
 
+## Wait for a change
+
+`GET /bots/{id}/inbox/wait` is a bounded, loss-tolerant change hint. It returns
+only a cursor, a reason and the effective timeout — never asks, completions or
+other authoritative rows. `GET /bots/{id}/inbox` remains the sole truth; every
+wait response is a reason to read it again.
+
+Query parameters:
+
+| parameter | meaning |
+|---|---|
+| `since` | optional opaque cursor from an earlier wait response. Omitted: return immediately with reason `handshake` and a fresh cursor. Malformed or empty: `400`. |
+| `timeout_ms` | optional non-negative integer; default `8000`, clamped to `30000`. `0` checks once and returns. Empty or non-integer: `400`. |
+
+A known bot answers `200` with:
+
+```json
+{"bot": "01m...", "cursor": "i1:...", "reason": "changed", "timeout_ms": 8000}
+```
+
+| reason | when |
+|---|---|
+| `handshake` | no `since`; establishes a cursor before the first inbox read |
+| `changed` | this bot's generation advanced after `since` |
+| `timeout` | the deadline elapsed without an observed advance; read the inbox anyway |
+| `reset` | the cursor names another epoch, bot or an impossible future generation, including after a daemon restart |
+
+An unknown bot is `404`. The route admits at most 128 concurrent waiting
+requests; another wait that would actually block fails fast with `503` and a
+retryable error instead of exhausting daemon threads.
+
+### Client ordering
+
+1. Call `GET /bots/{id}/inbox/wait` without `since` and keep the returned
+   cursor `C`.
+2. Read `GET /bots/{id}/inbox` for the authoritative snapshot.
+3. Call `/inbox/wait?since=C` (a bounded socket read timeout must exceed
+   `timeout_ms`). Replace `C` with the returned cursor, then read `/inbox` again
+   after **every** response: `changed`, `reset`, `timeout` or `handshake`.
+
+Acquiring the handshake cursor before the first inbox GET closes the race: a
+write that lands between the handshake and the GET causes the next wait to
+return `changed` (or `reset`), never to absorb the event silently. A client that
+takes its cursor after reading the inbox can miss a write between the two.
+
+### What wakes it and what does not
+
+The store advances a bot's in-memory generation after the durable commit of a
+relevant write: bot creation/update, thread creation/update for that bot, open
+or resolved asks, proposal metadata, settled dispatch writes (including late
+revision bumps), and a newly recorded completion acknowledgement. Queued,
+running or failed dispatch writes, transcript appends, seen cursors, cost,
+issues, projects, avatars, plans and routines do not wake it. Parent-addressed
+child asks remain on the child bot's inbox and do not become root wakes; only
+the existing parent routing and escalation writes touch another bot's inbox.
+
+Generations and the per-process epoch are hints, not persisted state. A daemon
+restart changes the epoch, so an old cursor returns `reset`; the persisted
+inbox records are still read from `GET /inbox`. Direct out-of-band edits to the
+state directory bypass these in-process marks and are observed only through a
+`timeout` response followed by an authoritative GET. There is no reliable push
+guarantee and no replay queue. A disconnected waiter is released early when the
+transport detects the peer is gone; transport-level failure still requires the
+client to reconnect, handshake again and re-read.
+
+The current window does not yet call this route; Frontend integration is a
+separate change. The existing window `/live` poll cadence is unchanged.
+
 ## Shape
 
 ```json

@@ -3,6 +3,7 @@
 
 pub mod avatar;
 pub mod briefing;
+pub mod changes;
 pub mod data;
 pub mod jev;
 pub mod live;
@@ -16,6 +17,10 @@ pub mod tail;
 pub mod use_cases;
 
 pub use avatar::{AVATAR_BRIEF, AvatarGeneration, avatar_prompt, generate_avatar};
+pub use changes::{
+    INBOX_WAIT_DEFAULT_TIMEOUT_MS, INBOX_WAIT_MAX_TIMEOUT_MS, INBOX_WAIT_MAX_WAITERS, InboxWait,
+    InboxWaitError, InboxWaitReason, StoreChanges,
+};
 pub use live::{Activity, Live, LiveThinking, LiveTool, LiveTurn, LiveView};
 pub use monkey_domain::{JevRecord, RouteBackend, RouteRecord};
 pub use data::{
