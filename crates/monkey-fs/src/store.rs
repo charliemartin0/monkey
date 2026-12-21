@@ -44,7 +44,7 @@ use std::time::SystemTime;
 use monkey_app::{
     AcknowledgeOutcome, AttachmentError, AttachmentRequest, BotRules, CatchUp, Cost,
     MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, ProjectStore, Root, RosterThread,
-    StoreError, StoredAttachment, ThreadRef, ThreadUnread, Tunables,
+    StoreChanges, StoreError, StoredAttachment, ThreadRef, ThreadUnread, Tunables,
 };
 use monkey_domain::{
     Ask, Avatar, Bot, BotKind, Dispatch, DispatchAcknowledgement, DispatchState, Entry, Id, Issue,
@@ -61,6 +61,7 @@ pub struct FsStore {
     root: PathBuf,
     /// Serialises appends, so two writers never interleave a line.
     write_lock: Mutex<()>,
+    changes: StoreChanges,
 }
 
 impl FsStore {
@@ -80,6 +81,9 @@ impl FsStore {
             .with_revision(next_dispatch_revision(previous.as_ref(), dispatch)?);
         fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
         write_toml(&path, &dispatch_to_dto(&saved))?;
+        if saved.state() == DispatchState::Settled {
+            self.changes.mark(saved.bot().as_str());
+        }
         Ok(saved)
     }
 
@@ -100,6 +104,7 @@ impl FsStore {
         let store = FsStore {
             root,
             write_lock: Mutex::new(()),
+            changes: StoreChanges::new(),
         };
         store.upgrade_projects()?;
         store.ensure_root_bot()?;
@@ -114,6 +119,10 @@ impl FsStore {
     /// The daemon's socket, inside the state root.
     pub fn socket_path(&self) -> PathBuf {
         self.root.join("monkey.sock")
+    }
+
+    pub fn changes(&self) -> &StoreChanges {
+        &self.changes
     }
 
     fn bots_dir(&self) -> PathBuf {
@@ -239,6 +248,7 @@ impl FsStore {
         if !agents.exists() {
             write(&agents, "")?;
         }
+        self.changes.mark(bot.id().as_str());
         Ok(())
     }
 
@@ -752,6 +762,7 @@ impl ProjectStore for FsStore {
                 seen: thread.seen(),
             },
         )?;
+        self.changes.mark(thread.bot().as_str());
         let transcript = dir.join("transcript.jsonl");
         OpenOptions::new()
             .create(true)
@@ -797,6 +808,7 @@ impl ProjectStore for FsStore {
                 seen: thread.seen(),
             },
         )?;
+        self.changes.mark(thread.bot().as_str());
         let transcript = dir.join("transcript.jsonl");
         OpenOptions::new()
             .create(true)
@@ -1009,7 +1021,9 @@ impl ProjectStore for FsStore {
         write_toml(
             &dir.join(format!("{}.toml", ask.id())),
             &AskDto::from_domain(thread, ask),
-        )
+        )?;
+        self.changes.mark(bot.as_str());
+        Ok(())
     }
 
     fn ask(&self, bot: &Id, thread: &Id, ask: &Id) -> Result<Ask, StoreError> {
@@ -1419,6 +1433,7 @@ impl ProjectStore for FsStore {
             &path,
             &DispatchAcknowledgementDto::from_domain(acknowledgement),
         )?;
+        self.changes.mark(acknowledgement.bot().as_str());
         Ok(AcknowledgeOutcome::Recorded(acknowledgement.clone()))
     }
 
@@ -1449,7 +1464,9 @@ impl ProjectStore for FsStore {
         write_toml(
             &dir.join(format!("{}.toml", proposal.id())),
             &ProposalDto::from_domain(proposal),
-        )
+        )?;
+        self.changes.mark(bot.as_str());
+        Ok(())
     }
 }
 

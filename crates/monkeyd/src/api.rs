@@ -13,8 +13,9 @@ use base64::Engine as _;
 
 use monkey_app::ports::{AttachmentError, EngineError, ImageError, ModelError, StoreError};
 use monkey_app::{
-    AttachmentRequest, BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image, Live,
-    ProjectStore, PullChecks, PullComments, PullOverview, UseCaseError, avatar, prs, use_cases,
+    AttachmentRequest, BotRules, CheckItem, Clock, Engine, GitHub, GitHubError, Image,
+    InboxWaitError, Live, ProjectStore, PullChecks, PullComments, PullOverview, UseCaseError,
+    avatar, prs, use_cases,
 };
 use monkey_domain::{
     Annotation, AnnotationKind, Ask, Bot, BotKind, DispatchAcknowledgement, Entry, Id, Issue,
@@ -115,10 +116,34 @@ impl Api {
         &*self.store
     }
 
+    pub fn is_inbox_wait(request: &Request) -> bool {
+        if request.method != "GET" {
+            return false;
+        }
+        let path = request
+            .path
+            .split_once('?')
+            .map(|(path, _)| path)
+            .unwrap_or(request.path.as_str());
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        matches!(segments.as_slice(), ["bots", _, "inbox", "wait"])
+    }
+
     pub fn handle(&self, request: &Request) -> Response {
-        let Some(_guard) = self.dispatches.drain().enter() else {
+        self.handle_while_connected(request, &|| false)
+    }
+
+    pub fn handle_while_connected(
+        &self,
+        request: &Request,
+        disconnected: &dyn Fn() -> bool,
+    ) -> Response {
+        let Some(guard) = self.dispatches.drain().enter() else {
             return Response::error(503, "daemon is restarting; retry shortly");
         };
+        if Self::is_inbox_wait(request) {
+            drop(guard);
+        }
         let (path, query) = match request.path.split_once('?') {
             Some((path, query)) => (path, Some(query)),
             None => (request.path.as_str(), None),
@@ -138,7 +163,7 @@ impl Api {
         } else {
             None
         };
-        match self.route(request, &segments, query) {
+        match self.route(request, &segments, query, disconnected) {
             Ok(response) => response,
             Err(error) => failure(error),
         }
@@ -156,6 +181,7 @@ impl Api {
         request: &Request,
         segments: &[&str],
         query: Option<&str>,
+        disconnected: &dyn Fn() -> bool,
     ) -> Result<Response, UseCaseError> {
         let method = request.method.as_str();
         match (method, segments) {
@@ -405,6 +431,34 @@ impl Api {
                     &proposals,
                     self.store.root(),
                 )))
+            }
+            ("GET", ["bots", bot, "inbox", "wait"]) => {
+                let found = use_cases::bot(self.store(), bot)?;
+                let timeout_ms = inbox_wait_timeout(query)?;
+                let since = query_param(query, "since");
+                let outcome = match self.store.changes().wait(
+                    found.id().as_str(),
+                    since.as_deref(),
+                    timeout_ms,
+                    disconnected,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(InboxWaitError::MalformedCursor) => {
+                        return Err(invalid("\"since\" must be an inbox cursor"));
+                    }
+                    Err(InboxWaitError::Capacity) => {
+                        return Ok(Response::error(
+                            503,
+                            "inbox wait capacity reached; retry shortly",
+                        ));
+                    }
+                };
+                Ok(Response::ok(&json!({
+                    "bot": found.id().as_str(),
+                    "cursor": outcome.cursor,
+                    "reason": outcome.reason.as_str(),
+                    "timeout_ms": outcome.timeout_ms,
+                })))
             }
             ("POST", ["bots", bot, "inbox", "completions", dispatch, "ack"]) => {
                 let revision = ack_revision(&request.body)?;
@@ -1529,6 +1583,16 @@ fn pull_list_json(listing: &crate::pull_list::Listing) -> Value {
             "closed_per_repo": monkey_app::PULL_LIST_CLOSED_LIMIT,
         },
     })
+}
+
+fn inbox_wait_timeout(query: Option<&str>) -> Result<u64, UseCaseError> {
+    match query_param(query, "timeout_ms") {
+        None => Ok(monkey_app::INBOX_WAIT_DEFAULT_TIMEOUT_MS),
+        Some(value) => value
+            .parse::<u64>()
+            .map(|value| value.min(monkey_app::INBOX_WAIT_MAX_TIMEOUT_MS))
+            .map_err(|_| invalid("\"timeout_ms\" must be a non-negative integer")),
+    }
 }
 
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {

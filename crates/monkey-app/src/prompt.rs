@@ -15,7 +15,9 @@
 //!    `AGENTS.md` named with the path it came from.
 //!
 //! The scene files are the text. `prompts/ORDER.md` is the same order for the
-//! next reader, and it is not injected.
+//! next reader, and it is not injected. A root person turn's fresh local-state
+//! snapshot is not part of the system message: it travels in the per-turn
+//! payload (and in the legacy model prompt history) labelled as untrusted data.
 
 use monkey_domain::{Entry, Id, Part, Role, Thread};
 
@@ -223,17 +225,36 @@ pub fn new_parent_reports<'a>(thread: &'a Thread, current: &Id) -> Vec<&'a Entry
         .collect()
 }
 
-/// What an engine has to read with this turn: the new parent reports it has not
-/// seen, the quoted excerpt of the entry the person replied to, a short line
-/// per attached file naming its stored absolute path, then the person's text.
-/// With none of those the person's text is passed through unchanged.
+/// What an engine has to read with this turn: the fresh local state snapshot
+/// when this is a root person turn, the new parent reports it has not seen, the
+/// quoted excerpt of the entry the person replied to, a short line per attached
+/// file naming its stored absolute path, then the person's text. With none of
+/// those the person's text is passed through unchanged.
 pub fn session_prompt(
     reports: &[&Entry],
     message: &Entry,
     replied: Option<&Entry>,
     text: &str,
 ) -> String {
+    session_prompt_with_snapshot(None, reports, message, replied, text)
+}
+
+/// The per-turn prompt with an optional already-bounded root snapshot. The
+/// snapshot leads the turn payload because a reused persistent session ignores
+/// `SessionRequest.prompt` and reads only this payload. It is labelled there as
+/// untrusted persisted data, not instructions.
+pub fn session_prompt_with_snapshot(
+    snapshot: Option<&str>,
+    reports: &[&Entry],
+    message: &Entry,
+    replied: Option<&Entry>,
+    text: &str,
+) -> String {
     let mut out = String::new();
+    if let Some(snapshot) = snapshot.map(str::trim).filter(|snapshot| !snapshot.is_empty()) {
+        out.push_str(snapshot);
+        out.push_str("\n\n");
+    }
     if !reports.is_empty() {
         out.push_str("# New parent reports since your last turn\n\nRead these before answering.");
         for report in reports {
@@ -267,6 +288,27 @@ pub fn session_prompt(
     }
     out.push_str(text);
     out
+}
+
+/// Adds the per-turn root context to the legacy one-call model prompt, before
+/// the current person entry. Session engines ignore `Prompt.history` and receive
+/// the same context through the per-turn session prompt instead.
+pub fn with_context(mut prompt: Prompt, context: &str) -> Prompt {
+    let context = context.trim();
+    if context.is_empty() {
+        return prompt;
+    }
+    let line = PromptLine {
+        speaker: Speaker::Person,
+        text: context.to_string(),
+    };
+    let at = prompt
+        .history
+        .iter()
+        .rposition(|line| line.speaker == Speaker::Person)
+        .unwrap_or(prompt.history.len());
+    prompt.history.insert(at, line);
+    prompt
 }
 
 #[cfg(test)]

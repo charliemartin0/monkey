@@ -4,6 +4,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -96,6 +97,33 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Whether a connected stream has lost its peer outright. A client that
+/// half-closes its write side after sending a request is still waiting for the
+/// response, so only a full hangup or socket error counts here.
+pub fn peer_disconnected(stream: &impl AsRawFd) -> bool {
+    socket_hangup(stream, libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+}
+
+/// The same check for the TCP listener, whose HTTP clients keep the write side
+/// open while waiting for the response: a read-side hangup there means the
+/// client is gone.
+pub fn tcp_peer_disconnected(stream: &impl AsRawFd) -> bool {
+    socket_hangup(
+        stream,
+        libc::POLLHUP | libc::POLLERR | libc::POLLNVAL | libc::POLLRDHUP,
+    )
+}
+
+fn socket_hangup(stream: &impl AsRawFd, mask: i16) -> bool {
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: mask,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & mask != 0
 }
 
 /// Reads one request. `Ok(None)` when the peer sent nothing at all.
@@ -287,6 +315,7 @@ mod tests {
     use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn a_post_round_trips_with_its_body() {
@@ -358,5 +387,47 @@ mod tests {
 
         let refused = Response::error(401, "unauthorized");
         assert_eq!(refused.reason(), "Unauthorized");
+    }
+
+    #[test]
+    fn a_dropped_tcp_client_is_detected_before_any_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client
+            .write_all(b"GET /bots/root/inbox/wait HTTP/1.1\r\nHost: monkeyd\r\n\r\n")
+            .unwrap();
+        let request = read_request(&mut server).unwrap().unwrap();
+        assert_eq!(request.path, "/bots/root/inbox/wait");
+        assert!(!tcp_peer_disconnected(&server));
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !tcp_peer_disconnected(&server) {
+            assert!(std::time::Instant::now() < deadline, "drop was not detected");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_half_closed_client_is_still_connected_until_it_drops() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client
+            .write_all(b"GET /bots/root/inbox/wait HTTP/1.1\r\n\r\n")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let request = read_request(&mut server).unwrap().unwrap();
+        assert_eq!(request.path, "/bots/root/inbox/wait");
+        assert!(!peer_disconnected(&server), "half-closing write is not disconnect");
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !peer_disconnected(&server) {
+            assert!(std::time::Instant::now() < deadline, "drop was not detected");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

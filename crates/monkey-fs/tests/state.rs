@@ -2042,3 +2042,205 @@ fn attachments_resolve_copy_cap_and_clean_up() {
         .discard_attachments(&made.bot, &made.thread, &id("e1"))
         .unwrap();
 }
+
+
+#[test]
+fn inbox_change_cursors_advance_only_on_relevant_durable_writes() {
+    use monkey_app::{InboxWaitReason, StoreChanges};
+    use monkey_domain::{DispatchAcknowledgement, Proposal};
+
+    let tmp = TempDir::new().unwrap();
+    let root_path = tmp.path().join("state");
+    let store = FsStore::open(&root_path).unwrap();
+    let root = store
+        .bots()
+        .unwrap()
+        .into_iter()
+        .find(|bot| bot.is_root())
+        .unwrap();
+    let root_thread = store
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|named| &named.bot == root.id() && named.project.is_none())
+        .unwrap()
+        .thread;
+    let made = created(&store, &tmp, "inbox-marks");
+
+    let cursor = |bot: &str| {
+        store
+            .changes()
+            .wait(bot, None, 0, &|| false)
+            .unwrap()
+            .cursor
+    };
+    let wait = |bot: &str, since: &str| {
+        store
+            .changes()
+            .wait(bot, Some(since), 0, &|| false)
+            .unwrap()
+    };
+    let root_cursor = cursor(root.id().as_str());
+    let worker_cursor = cursor(made.bot.as_str());
+
+    let ask = Ask::new(
+        id("inbox-mark-ask"),
+        Timestamp::from_millis(1_700_000_000_001),
+        "Which branch?",
+        None,
+        vec!["main".into(), "release".into()],
+    )
+    .unwrap();
+    store.save_ask(root.id(), &root_thread, &ask).unwrap();
+    let root_changed = wait(root.id().as_str(), &root_cursor);
+    assert_eq!(root_changed.reason, InboxWaitReason::Changed);
+    assert_eq!(
+        wait(made.bot.as_str(), &worker_cursor).reason,
+        InboxWaitReason::Timeout,
+        "another bot's ask is not a change for this bot"
+    );
+
+    let proposed = Proposal::start(
+        id("inbox-mark-proposal"),
+        "release notes",
+        vec![
+            monkey_domain::Evidence::new(
+                monkey_domain::EvidenceSource::Dispatch(id("evidence-a")),
+                Timestamp::from_millis(1_700_000_000_002),
+                "first",
+            )
+            .unwrap(),
+            monkey_domain::Evidence::new(
+                monkey_domain::EvidenceSource::Dispatch(id("evidence-b")),
+                Timestamp::from_millis(1_700_000_000_003),
+                "second",
+            )
+            .unwrap(),
+        ],
+        "Draft release notes.",
+        id("inbox-mark-proposal-ask"),
+    )
+    .unwrap();
+    let proposal_cursor = cursor(root.id().as_str());
+    store.save_proposal(root.id(), &proposed).unwrap();
+    assert_eq!(
+        wait(root.id().as_str(), &proposal_cursor).reason,
+        InboxWaitReason::Changed
+    );
+
+    let thread = monkey_domain::Thread::start(
+        id("inbox-mark-thread"),
+        made.bot.clone(),
+        None,
+        session('9'),
+    );
+    let thread_cursor = cursor(made.bot.as_str());
+    store.create_thread_if_missing(&thread).unwrap();
+    assert_eq!(
+        wait(made.bot.as_str(), &thread_cursor).reason,
+        InboxWaitReason::Changed
+    );
+    let untouched_cursor = cursor(root.id().as_str());
+    assert_eq!(
+        wait(root.id().as_str(), &untouched_cursor).reason,
+        InboxWaitReason::Timeout,
+        "creating a child thread does not wake the root inbox"
+    );
+
+    let dispatch_id = id("inbox-mark-dispatch");
+    let mut dispatch = Dispatch::start(
+        dispatch_id.clone(),
+        made.bot.clone(),
+        Some(made.thread.clone()),
+        Some(made.project.clone()),
+        "check the inbox",
+        Timestamp::from_millis(1_700_000_000_004),
+    )
+    .unwrap();
+    let dispatch_cursor = cursor(made.bot.as_str());
+    store.save_dispatch(&dispatch).unwrap();
+    assert_eq!(
+        wait(made.bot.as_str(), &dispatch_cursor).reason,
+        InboxWaitReason::Timeout,
+        "queued work is not a completion"
+    );
+    dispatch
+        .begin(DispatchEngine::new("6f0c8f1e-4a6e-4b7a-9f4b-8f1c0a3c1d23").unwrap())
+        .unwrap();
+    store.save_dispatch(&dispatch).unwrap();
+    assert_eq!(
+        wait(made.bot.as_str(), &dispatch_cursor).reason,
+        InboxWaitReason::Timeout,
+        "running work is not a completion"
+    );
+    dispatch
+        .settle(
+            DispatchResult::new("Done", Vec::new(), Vec::new(), Vec::new(), None).unwrap(),
+            None,
+            Some("omp/task/inbox-mark".to_string()),
+            None,
+        )
+        .unwrap();
+    let settled = store.save_dispatch(&dispatch).unwrap();
+    let completion_cursor = cursor(made.bot.as_str());
+    assert_ne!(completion_cursor, dispatch_cursor);
+    let ack = DispatchAcknowledgement::new(
+        made.bot.clone(),
+        dispatch_id.clone(),
+        settled.revision(),
+        Timestamp::from_millis(1_700_000_000_005),
+    );
+    let recorded = store.acknowledge_dispatch(&ack).unwrap();
+    assert!(matches!(
+        recorded,
+        monkey_app::AcknowledgeOutcome::Recorded(_)
+    ));
+    let acked_cursor = cursor(made.bot.as_str());
+    assert_ne!(acked_cursor, completion_cursor);
+    let again = store.acknowledge_dispatch(&ack).unwrap();
+    assert!(matches!(
+        again,
+        monkey_app::AcknowledgeOutcome::AlreadyAcknowledged(_)
+    ));
+    assert_eq!(
+        wait(made.bot.as_str(), &acked_cursor).reason,
+        InboxWaitReason::Timeout,
+        "an idempotent acknowledgement replay writes nothing"
+    );
+
+    let before_irrelevant = cursor(made.bot.as_str());
+    let mut transcript = store.thread(&made.bot, &made.thread).unwrap();
+    let entry = Entry::new(
+        id("inbox-mark-entry"),
+        Timestamp::from_millis(1_700_000_000_006),
+        Role::Captain,
+        "streaming updates",
+    )
+    .unwrap();
+    transcript.record(entry.clone());
+    store.save_thread(&transcript).unwrap();
+    let after_thread = cursor(made.bot.as_str());
+    assert_ne!(
+        after_thread, before_irrelevant,
+        "save_thread writes the thread manifest"
+    );
+    store.append_entry(&made.bot, &made.thread, &entry).unwrap();
+    store.save_thread_seen(&made.bot, &made.thread, 99).unwrap();
+    assert_eq!(
+        cursor(made.bot.as_str()),
+        after_thread,
+        "transcript and seen writes do not wake inbox waits"
+    );
+
+    let reopened = FsStore::open(&root_path).unwrap();
+    let old = reopened
+        .changes()
+        .wait(made.bot.as_str(), Some(&after_thread), 0, &|| false)
+        .unwrap();
+    assert_eq!(
+        old.reason,
+        InboxWaitReason::Reset,
+        "a new daemon epoch resets old cursors"
+    );
+    let _: &StoreChanges = reopened.changes();
+}
