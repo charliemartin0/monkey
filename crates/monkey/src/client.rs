@@ -457,6 +457,10 @@ impl Backend for UnixBackend {
         bot_inbox_view(bot, &value)
     }
 
+    fn briefing(&self) -> Result<crate::state::GroundedBriefing, String> {
+        briefing_view(&self.get("/briefing")?)
+    }
+
     fn snapshot(&self) -> Result<Snapshot, String> {
         let (project, _) = match self.target() {
             Ok(target) => target,
@@ -1483,6 +1487,81 @@ fn thread_view(thread: &Value) -> crate::state::ThreadView {
             ..Default::default()
         },
     }
+}
+
+#[cfg(test)]
+mod briefing_wire_tests {
+    use super::briefing_view;
+    use serde_json::json;
+
+    #[test]
+    fn briefing_keeps_recorded_results_and_evidence_availability() {
+        let mut value = json!({
+            "briefing_version": 1, "generated_at": "2026-12-21T10:00:00Z",
+            "active_dispatches": [{"id": "running", "state": "running", "assignment": "Investigate"}],
+            "completed": [{"dispatch": {
+                "id": "settled", "state": "settled", "assignment": "Fix",
+                "result": {"summary": "Fixed", "evidence": [
+                    {"label": "Log", "available": true}, {"label": "Screenshot", "available": false}
+                ]},
+                "pull": {"url": "https://github.com/a/b/pull/1", "number": 1}
+            }, "issue": {"title": "Repair"}}]
+        });
+        let briefing = briefing_view(&value).unwrap();
+        assert_eq!(briefing.active[0].state, "running");
+        assert_eq!(briefing.completed[0].issue_title.as_deref(), Some("Repair"));
+        assert_eq!(briefing.completed[0].evidence.iter().map(|item| item.available).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(briefing.completed[0].dispatch.pull.as_ref().unwrap().number, 1);
+        value["completed"][0]["dispatch"]["result"] = serde_json::Value::Null;
+        assert!(briefing_view(&value).unwrap().completed[0].dispatch.result.is_none());
+        value["active_dispatches"][0]["state"] = json!("mystery");
+        assert!(briefing_view(&value).is_err());
+    }
+}
+
+fn briefing_view(value: &Value) -> Result<crate::state::GroundedBriefing, String> {
+    use crate::state::{BriefingCompletion, BriefingEvidence, GroundedBriefing};
+    let invalid = || "The daemon returned an invalid briefing.".to_string();
+    if value["briefing_version"].as_u64() != Some(1) {
+        return Err(invalid());
+    }
+    let generated_at = value["generated_at"].as_str().filter(|value| !value.is_empty()).ok_or_else(invalid)?.to_string();
+    let active = value["active_dispatches"].as_array().ok_or_else(invalid)?.iter().map(|row| {
+        if row["id"].as_str().is_none_or(str::is_empty)
+            || !matches!(row["state"].as_str(), Some("queued" | "running"))
+            || row["assignment"].as_str().is_none()
+        {
+            return Err(invalid());
+        }
+        Ok(conversation_dispatch(row))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let completed = value["completed"].as_array().ok_or_else(invalid)?.iter().map(|row| {
+        let dispatch = &row["dispatch"];
+        if dispatch["id"].as_str().is_none_or(str::is_empty)
+            || dispatch["state"].as_str() != Some("settled")
+        {
+            return Err(invalid());
+        }
+        let evidence = if dispatch["result"].is_null() {
+            Vec::new()
+        } else {
+            if dispatch["result"]["summary"].as_str().is_none() {
+                return Err(invalid());
+            }
+            dispatch["result"]["evidence"].as_array().ok_or_else(invalid)?.iter().map(|item| {
+                Ok(BriefingEvidence {
+                    label: item["label"].as_str().filter(|label| !label.is_empty()).ok_or_else(invalid)?.to_string(),
+                    available: item["available"].as_bool().ok_or_else(invalid)?,
+                })
+            }).collect::<Result<Vec<_>, String>>()?
+        };
+        let issue_title = match &row["issue"] {
+            Value::Null => None,
+            issue => Some(issue["title"].as_str().ok_or_else(invalid)?.to_string()),
+        };
+        Ok(BriefingCompletion { dispatch: conversation_dispatch(dispatch), issue_title, evidence })
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok(GroundedBriefing { generated_at, active, completed })
 }
 
 fn conversation_dispatch(value: &Value) -> crate::state::ConversationDispatch {

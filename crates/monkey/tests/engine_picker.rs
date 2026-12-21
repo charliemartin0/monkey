@@ -749,7 +749,10 @@ fn recorded_ask_remains_answerable_when_engine_lacks_ask_person() {
     assert_eq!(fake.sent.lock().unwrap().as_slice(), ["Approve"]);
 
     click(&mut rt, "ask-a1-opt-0");
-    wait_for(&mut rt.state, |_| !fake.answers.lock().unwrap().is_empty());
+    wait_for(&mut rt.state, |state| {
+        !fake.answers.lock().unwrap().is_empty()
+            && state.snapshot.asks[0].resolution != AskResolution::Open
+    });
     assert_eq!(
         fake.answers.lock().unwrap().as_slice(),
         [("a1".to_string(), Some("Approve".to_string()), false)]

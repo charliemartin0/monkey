@@ -2258,6 +2258,26 @@ pub struct HomeView {
     pub suggestions: Vec<HomeSuggestion>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundedBriefing {
+    pub generated_at: String,
+    pub active: Vec<ConversationDispatch>,
+    pub completed: Vec<BriefingCompletion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BriefingCompletion {
+    pub dispatch: ConversationDispatch,
+    pub issue_title: Option<String>,
+    pub evidence: Vec<BriefingEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BriefingEvidence {
+    pub label: String,
+    pub available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeProject {
     pub id: String,
@@ -3110,6 +3130,9 @@ pub trait Backend: Send + Sync {
     fn bot_inbox(&self, _bot: &str) -> Result<BotInboxView, String> {
         Err("Reading this bot's inbox is unavailable".into())
     }
+    fn briefing(&self) -> Result<GroundedBriefing, String> {
+        Err("Reading the briefing is unavailable".into())
+    }
     /// `POST /bots/{bot}/threads/{thread}/seen`: marks the thread seen through `entry` (or
     /// through the latest entry when none is named) and answers with the daemon's cursor and
     /// unread state.
@@ -3466,6 +3489,7 @@ enum Command {
     },
     AnswerAsk(String, Option<String>, bool),
     LoadBotInbox(String, u64),
+    LoadBriefing(u64),
     /// Marks one thread seen through the entry the window displayed, for the revision named
     /// by `signature`; the answer replaces the optimistic clear with the daemon's numbers.
     Seen {
@@ -3501,6 +3525,7 @@ pub enum Message {
     Snapshot(Box<Snapshot>),
     AskAnswered(String),
     BotInboxLoaded { bot: String, generation: u64, result: Result<BotInboxView, String> },
+    BriefingLoaded { generation: u64, result: Result<GroundedBriefing, String> },
     /// What the daemon said no to: an answer, a send or a status of the person's — which the
     /// window keeps until they dismiss it or act again — or a read, which the next read that
     /// works clears. `ask` names the ask whose answer was refused, when one was.
@@ -3834,6 +3859,10 @@ impl Link {
         let _ = self.commands.send(Command::LoadBotInbox(bot, generation));
     }
 
+    pub fn load_briefing(&self, generation: u64) {
+        let _ = self.commands.send(Command::LoadBriefing(generation));
+    }
+
     /// Asks the daemon to mark one thread seen through the last displayed entry. False when
     /// the worker is gone, so the window never holds an optimistic clear that cannot land.
     pub fn mark_seen(&self, bot: String, thread: String, entry: Option<String>, signature: String) -> bool {
@@ -4013,6 +4042,7 @@ impl Link {
                         | Command::FileIssue { .. }
                         | Command::AnswerAsk(..)
                         | Command::LoadBotInbox(..)
+                        | Command::LoadBriefing(..)
                         | Command::ToolOutput(_)
                         | Command::BotToolOutput(..)
                         | Command::GenerateAvatar(_)),
@@ -4553,6 +4583,10 @@ fn offload(
             Command::LoadBotInbox(bot, generation) => {
                 let result = backend.bot_inbox(&bot);
                 Ok(Some(Message::BotInboxLoaded { bot, generation, result }))
+            }
+            Command::LoadBriefing(generation) => {
+                let result = backend.briefing();
+                Ok(Some(Message::BriefingLoaded { generation, result }))
             }
             Command::ToolOutput(call) => backend
                 .tool_output(&call)
@@ -5385,6 +5419,8 @@ pub struct State {
     pub bot_inbox: Option<(String, Option<Result<BotInboxView, String>>)>,
     pub bot_inbox_tabs: Vec<String>,
     bot_inbox_generation: u64,
+    pub briefing: Option<Result<GroundedBriefing, String>>,
+    briefing_generation: u64,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
@@ -5518,6 +5554,7 @@ impl State {
     }
 
     pub fn new(link: Link) -> State {
+        link.load_briefing(1);
         let wake = Arc::clone(&link.wake);
         let avatar_cache = rune::ImageCache::new(Arc::new(move || {
             if let Some(waker) = wake.lock().expect("wake lock").as_ref() {
@@ -5622,6 +5659,8 @@ impl State {
             bot_inbox: None,
             bot_inbox_tabs: Vec::new(),
             bot_inbox_generation: 0,
+            briefing: None,
+            briefing_generation: 1,
             seen_in_flight: std::collections::BTreeSet::new(),
             seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
@@ -6081,6 +6120,9 @@ impl State {
                     .iter()
                     .find(|dispatch| dispatch.id == id)
             })
+            .or_else(|| self.briefing.as_ref().and_then(|result| result.as_ref().ok())
+                .and_then(|briefing| briefing.completed.iter().find(|row| row.dispatch.id == id))
+                .map(|row| &row.dispatch))
     }
 
     fn dispatch_of(&self, id: &str) -> Option<ConversationDispatch> {
@@ -8705,6 +8747,12 @@ impl State {
         self.link.load_bot_inbox(id.to_string(), self.bot_inbox_generation);
     }
 
+    pub fn refresh_briefing(&mut self) {
+        self.briefing_generation = self.briefing_generation.wrapping_add(1);
+        self.briefing = None;
+        self.link.load_briefing(self.briefing_generation);
+    }
+
     /// One bot by id, as the rail's route gave it.
     pub fn bot(&self, id: &str) -> Option<&BotView> {
         self.snapshot.bots.iter().find(|bot| bot.id == id)
@@ -9381,6 +9429,14 @@ impl State {
             Some(Message::BotInboxLoaded { bot, generation, result }) => {
                 if generation == self.bot_inbox_generation && self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
                     self.bot_inbox = Some((bot, Some(result)));
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(Message::BriefingLoaded { generation, result }) => {
+                if generation == self.briefing_generation {
+                    self.briefing = Some(result);
                     true
                 } else {
                     false
