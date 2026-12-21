@@ -24,7 +24,9 @@ struct Fake {
     generate_results: Mutex<Vec<Result<BotDigestGenerateOutcome, BotDigestGenerateError>>>,
     digest_gets: AtomicUsize,
     digest_posts: AtomicUsize,
+    inbox_gets: AtomicUsize,
     inboxes: Mutex<BTreeMap<String, BotInboxView>>,
+    inbox_error: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -46,7 +48,9 @@ impl Fake {
             generate_results: Mutex::new(Vec::new()),
             digest_gets: AtomicUsize::new(0),
             digest_posts: AtomicUsize::new(0),
+            inbox_gets: AtomicUsize::new(0),
             inboxes: Mutex::new(BTreeMap::new()),
+            inbox_error: Mutex::new(None),
         })
     }
 
@@ -60,6 +64,11 @@ impl Fake {
         result: Result<BotDigestGenerateOutcome, BotDigestGenerateError>,
     ) -> Arc<Self> {
         self.generate_results.lock().unwrap().push(result);
+        Arc::clone(self)
+    }
+
+    fn with_inbox_error(self: &Arc<Self>, error: &str) -> Arc<Self> {
+        *self.inbox_error.lock().unwrap() = Some(error.to_string());
         Arc::clone(self)
     }
 }
@@ -102,6 +111,10 @@ impl Backend for Fake {
     }
 
     fn bot_inbox(&self, bot: &str) -> Result<BotInboxView, String> {
+        self.inbox_gets.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.inbox_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         Ok(self
             .inboxes
             .lock()
@@ -240,6 +253,37 @@ fn root_inbox() -> BotInboxView {
     }
 }
 
+fn full_root_inbox() -> BotInboxView {
+    let mut inbox = root_inbox();
+    inbox.asks = vec![
+        BotInboxRow {
+            bot: "monkey".into(),
+            thread: "monkey-thread".into(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask: root_ask(
+                "mission-check",
+                "The linked check failed. Investigate it?",
+                &["Investigate", "Leave it"],
+            ),
+        },
+        BotInboxRow {
+            bot: "monkey".into(),
+            thread: "monkey-thread".into(),
+            project: None,
+            audience: "person".into(),
+            actionable: true,
+            ask: root_ask(
+                "decline-ask",
+                "Should this follow-up be filed?",
+                &["Accept", "Decline"],
+            ),
+        },
+    ];
+    inbox
+}
+
 fn child_inbox() -> BotInboxView {
     BotInboxView {
         bot: "quality-lead".into(),
@@ -361,6 +405,15 @@ fn has(runtime: &Runtime<State>, key: &str) -> bool {
         .any(|element| !element.exiting && element.key.as_deref() == Some(key))
 }
 
+fn text_of(runtime: &Runtime<State>, key: &str) -> String {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .and_then(|element| element.text)
+        .unwrap_or_default()
+}
+
 fn shown(runtime: &Runtime<State>) -> String {
     runtime
         .elements()
@@ -443,16 +496,30 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     let words = shown(&runtime);
     for expected in [
         "What needs you",
-        "Generated 2026-12-21T09:00:00Z",
+        "Generated 09:00",
+        "Snapshot 08:59",
         "Model test-model · 4210 ms",
         "Pull status: cache_only · 2 cached · 1 unknown",
-        "Attention · Sources: ask:mission-check",
+        "Sources: ask:mission-check",
+        "Next steps",
         "Decide the failed release check",
         "Recorded pull status is cache-only.",
         "Input unchanged",
     ] {
         assert!(words.contains(expected), "missing {expected}: {words}");
     }
+    assert!(has(&runtime, "home-digest-stat-attention"));
+    assert!(has(&runtime, "home-digest-stat-facts"));
+    assert!(has(&runtime, "home-digest-stat-steps"));
+    assert!(has(&runtime, "home-digest-stat-input"));
+    assert_eq!(text_of(&runtime, "home-digest-stat-attention-value"), "1");
+    assert_eq!(text_of(&runtime, "home-digest-stat-facts-value"), "1");
+    assert_eq!(text_of(&runtime, "home-digest-stat-steps-value"), "1");
+    assert_eq!(text_of(&runtime, "home-digest-stat-input-value"), "Unchanged");
+    assert!(has(&runtime, "home-digest-group-attention"));
+    assert!(has(&runtime, "home-digest-group-fact"));
+    assert!(has(&runtime, "home-digest-suggestions-list"));
+    assert!(!words.contains("Answer ask"), "suggestion rows stay concise: {words}");
     assert!(fake.answers.lock().unwrap().is_empty());
 }
 
@@ -695,6 +762,7 @@ fn digest_suggestions_open_recorded_pull_and_owned_thread() {
     let mut runtime = home_runtime(fake, None);
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
     assert!(has(&runtime, "home-digest-suggestion-0-pull"));
     assert!(has(&runtime, "home-digest-suggestion-1-thread"));
@@ -741,6 +809,7 @@ fn digest_actions_are_absent_for_unresolved_targets_and_child_asks() {
     let mut runtime = home_runtime(fake, None);
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
     for index in 0..3 {
         assert!(
@@ -881,6 +950,187 @@ fn child_digest_never_exposes_answer_actions_even_if_a_row_claims_one() {
     assert!(has(&runtime, "bot-inbox-digest-suggestion-1-unavailable"));
     assert!(!has(&runtime, "bot-inbox-digest-suggestion-0-opt-0"));
     assert!(!has(&runtime, "bot-inbox-digest-suggestion-1-decline"));
+}
+
+#[test]
+fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
+    let suggestions = vec![
+        suggestion(
+            DigestSuggestionKind::AnswerAsk,
+            DigestSuggestionTarget::Ask("mission-check".into()),
+            "Decide the failed release check",
+        ),
+        suggestion(
+            DigestSuggestionKind::DeclineAsk,
+            DigestSuggestionTarget::Ask("decline-ask".into()),
+            "Decline the follow-up",
+        ),
+        suggestion(
+            DigestSuggestionKind::AckCompletion,
+            DigestSuggestionTarget::Dispatch("done-work".into()),
+            "Acknowledge the settled review",
+        ),
+        suggestion(
+            DigestSuggestionKind::ReadResult,
+            DigestSuggestionTarget::Dispatch("done-work".into()),
+            "Read the review result",
+        ),
+        DigestSuggestion {
+            kind: DigestSuggestionKind::CheckPull,
+            target: DigestSuggestionTarget::Pull("https://github.com/example/monkey/pull/9".into()),
+            title: "Open recorded draft #9".into(),
+            detail: None,
+            refs: vec!["pull:https://github.com/example/monkey/pull/9".into()],
+        },
+        DigestSuggestion {
+            kind: DigestSuggestionKind::OpenThread,
+            target: DigestSuggestionTarget::Thread("monkey-thread".into()),
+            title: "Open the root conversation".into(),
+            detail: None,
+            refs: vec!["thread:monkey-thread".into()],
+        },
+    ];
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![Ok(digest_view(
+            Some(record("monkey", "root", Vec::new(), suggestions)),
+            Some(DigestStaleness::Unchanged),
+            true,
+            None,
+        ))],
+    )
+    .with_inbox(full_root_inbox());
+    let mut runtime = home_runtime(fake.clone(), None);
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
+    });
+    assert_eq!(fake.digest_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.inbox_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
+    for key in [
+        "home-digest-suggestion-0-opt-0",
+        "home-digest-suggestion-0-opt-1",
+        "home-digest-suggestion-1-decline",
+        "home-digest-suggestion-2-ack",
+        "home-digest-suggestion-3-evidence",
+        "home-digest-suggestion-4-pull",
+        "home-digest-suggestion-5-thread",
+    ] {
+        assert!(has(&runtime, key), "missing {key}");
+    }
+    assert!(!has(&runtime, "home-digest-raw-loading"));
+
+    runtime.click("home-digest-suggestion-0-opt-0");
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-check"));
+    assert_eq!(
+        fake.answers.lock().unwrap().as_slice(),
+        &[("mission-check".into(), Some("Investigate".into()), false)]
+    );
+    runtime.click("home-digest-suggestion-1-decline");
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("decline-ask"));
+    runtime.click("home-digest-suggestion-2-ack");
+    pump(&mut runtime, |state| !state.pending_completions.iter().any(|(_, d, _)| d == "done-work"));
+    assert_eq!(
+        fake.acknowledgements.lock().unwrap().as_slice(),
+        &[("monkey".into(), "done-work".into(), 7)]
+    );
+    runtime.click("home-digest-suggestion-3-evidence");
+    runtime.frame(0.0);
+    assert!(runtime.state.dispatch_diff.is_some());
+    runtime.click("home-digest-suggestion-4-pull");
+    runtime.frame(0.0);
+    assert_eq!(
+        runtime.state.active_pull.as_deref(),
+        Some("https://github.com/example/monkey/pull/9")
+    );
+    runtime.update(|state, _| state.go_home());
+    runtime.frame(0.0);
+    // The digest is still present after returning Home; reopen from the slot fixture fallback
+    // by pumping until the fresh root inbox arrives.
+    pump(&mut runtime, |state| {
+        matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
+            && state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+    });
+    runtime.click("home-digest-suggestion-5-thread");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Thread);
+    assert_eq!(runtime.state.thread, "monkey-thread");
+}
+
+#[test]
+fn home_digest_shows_why_actions_wait_and_recovers_with_retry() {
+    let suggestions = vec![suggestion(
+        DigestSuggestionKind::AckCompletion,
+        DigestSuggestionTarget::Dispatch("done-work".into()),
+        "Acknowledge the settled review",
+    )];
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![Ok(digest_view(
+            Some(record("monkey", "root", Vec::new(), suggestions)),
+            Some(DigestStaleness::Unchanged),
+            true,
+            None,
+        ))],
+    )
+    .with_inbox(full_root_inbox())
+    .with_inbox_error("raw inbox is temporarily unavailable");
+    let mut runtime = home_runtime(fake.clone(), None);
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && state.digest_inbox_error("monkey").is_some()
+    });
+    assert!(has(&runtime, "home-digest-raw-error"));
+    assert!(has(&runtime, "home-digest-raw-retry"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-ack"));
+    assert!(has(&runtime, "home-digest-suggestion-0-unavailable"));
+    assert!(shown(&runtime).contains("raw inbox is temporarily unavailable"));
+
+    *fake.inbox_error.lock().unwrap() = None;
+    runtime.click("home-digest-raw-retry");
+    pump(&mut runtime, |state| {
+        matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
+    });
+    assert!(has(&runtime, "home-digest-suggestion-0-ack"));
+    assert!(!has(&runtime, "home-digest-raw-error"));
+    assert!(fake.inbox_gets.load(Ordering::SeqCst) >= 2);
+    assert_eq!(fake.acknowledgements.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn home_digest_loading_inbox_shows_waiting_state_not_a_stale_ack() {
+    let suggestions = vec![suggestion(
+        DigestSuggestionKind::AckCompletion,
+        DigestSuggestionTarget::Dispatch("done-work".into()),
+        "Acknowledge the settled review",
+    )];
+    let mut state = State::new(Link::new(Fake::new(home_snapshot(), vec![])));
+    state.snapshot = home_snapshot();
+    state.fixture = true;
+    state.digests.insert(
+        "monkey".into(),
+        BotDigestSlot {
+            view: Some(Ok(digest_view(
+                Some(record("monkey", "root", Vec::new(), suggestions)),
+                Some(DigestStaleness::Unchanged),
+                true,
+                None,
+            ))),
+            ..Default::default()
+        },
+    );
+    let mut runtime = Runtime::new(state, view, (1440.0, 1400.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-raw-loading"));
+    assert!(has(&runtime, "home-digest-suggestion-0-loading"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-ack"));
+    runtime.update(|state, _| {
+        state.bot_inbox = Some(("monkey".into(), Some(Ok(full_root_inbox()))));
+    });
+    runtime.frame(0.0);
+    assert!(!has(&runtime, "home-digest-raw-loading"));
+    assert!(has(&runtime, "home-digest-suggestion-0-ack"));
 }
 
 #[test]

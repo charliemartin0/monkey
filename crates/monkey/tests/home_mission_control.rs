@@ -105,8 +105,11 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
 
     assert_eq!(element(&runtime, "home-title").text.as_deref(), Some("Monkey"));
     assert_eq!(element(&runtime, "home-title").text_color, Some(theme::text()));
-    assert_eq!(element(&runtime, "home-welcome").text.as_deref(), Some("Your space to review what needs you."));
-    assert!(text.contains("Two asks are waiting, a dispatch is running, and one run failed to start."));
+    assert_eq!(
+        element(&runtime, "home-welcome").text.as_deref(),
+        Some("Two asks are waiting, a dispatch is running, and one run failed to start.")
+    );
+    assert!(!text.contains("Your space to review what needs you."));
     assert!(
         !drawn(&runtime, "home-root-conversation")
             && !text.contains("Open root conversation"),

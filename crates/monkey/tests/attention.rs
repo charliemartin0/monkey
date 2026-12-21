@@ -709,6 +709,7 @@ fn new_activity_after_seen_goes_unread_again_and_a_later_open_marks_the_new_revi
     }
     runtime.state.link.refresh();
     pump(&mut runtime, |state| state.thread_unread("worst-thread").is_unread());
+    click(&mut runtime, "titlebar-bots");
     runtime.frame(1.0 / 60.0);
     assert_eq!(
         element(&runtime, "bot-quality-lead-unread-count").text.as_deref(),

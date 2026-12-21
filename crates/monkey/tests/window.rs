@@ -2602,8 +2602,10 @@ fn home_control_and_palette_keep_the_root_conversation_reachable() {
     run_command(&mut runtime, "Talk to monkey");
     assert_eq!(runtime.state.page, Page::Thread);
     assert_eq!(runtime.state.thread, "t1");
+    click(&mut runtime, "titlebar-bots");
     click(&mut runtime, "home-link");
     assert_eq!(runtime.state.page, Page::Home);
+    assert!(!runtime.state.rail_open, "Home opens with the rail closed");
     run_command(&mut runtime, "Talk to monkey");
     assert_eq!(runtime.state.page, Page::Thread);
     assert_eq!(runtime.state.thread, "t1");

@@ -58,6 +58,24 @@ fn titlebar_controls_are_named_and_toggle_independently_on_home_and_thread() {
 }
 
 #[test]
+fn returning_home_closes_both_sidebars_and_full_issues_surface() {
+    let mut runtime = scene();
+    runtime.click("titlebar-bots");
+    runtime.frame(0.0);
+    runtime.click("titlebar-issues");
+    runtime.frame(0.0);
+    assert!(runtime.state.rail_open && runtime.state.issues_open);
+    runtime.update(|state, _| state.issues_full = true);
+    runtime.frame(0.0);
+    runtime.click("home-tab");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.page, Page::Home);
+    assert!(!runtime.state.rail_open);
+    assert!(!runtime.state.issues_open);
+    assert!(!runtime.state.issues_full);
+}
+
+#[test]
 fn plan_gates_are_not_visible_even_when_they_have_owners() {
     let mut runtime = scene();
     runtime.update(|state, tx| {
