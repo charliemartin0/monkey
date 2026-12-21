@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """A stand-in for omp, enough to drive both a root turn and a dispatch.
 
-- A conversation prompt that is JSON with a "__tool" key runs that host tool, as
-  a real harness would when the model asks for one.
+- A conversation prompt that is JSON with a "__tool" key — optionally after the
+  root turn's local-state snapshot prelude and blank line — runs that host tool,
+  as a real harness would when the model asks for one.
 - A dispatch harness prompt (one that carries the task batch) emits the task
   spawn, some progress, and settles only when it is steered, so a test can read
   the dispatch while it is genuinely running.
@@ -24,6 +25,21 @@ def respond(command, data=None):
         "success": True,
         "data": data if data is not None else {},
     })
+
+
+def tool_directive(message):
+    """The host-tool directive sent as the person's current message, if any."""
+    candidates = [message]
+    if "\n\n" in message:
+        candidates.append(message.rsplit("\n\n", 1)[-1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "__tool" in parsed:
+            return parsed
+    return None
 
 
 def task_item(message):
@@ -98,12 +114,9 @@ for line in sys.stdin:
             pending_dispatch = None
     elif kind == "prompt":
         message = command.get("message", "")
-        try:
-            parsed = json.loads(message)
-        except ValueError:
-            parsed = None
+        parsed = tool_directive(message)
         item = task_item(message)
-        if isinstance(parsed, dict) and "__tool" in parsed:
+        if parsed is not None:
             arguments = dict(parsed)
             host_tool = arguments.pop("__tool", "monkey.dispatch")
             respond(command)
