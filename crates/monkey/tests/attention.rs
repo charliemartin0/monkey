@@ -392,7 +392,13 @@ fn thread_rows_show_unread_and_collapse_the_slot_when_read() {
 
 #[test]
 fn decided_ask_cards_show_their_decision_time_with_a_full_label_and_open_cards_stay_unchanged() {
-    let runtime = scene((1440.0, 1200.0), demo::attention_ask_fixture_scene);
+    let mut runtime = scene((1440.0, 1200.0), |state| {
+        demo::attention_ask_fixture_scene(state);
+        let ask = state.snapshot.asks.iter().find(|ask| ask.id == "mission-check").unwrap().clone();
+        seed_root_inbox(state, ask);
+        state.home_history_open = true;
+    });
+    runtime.frame(0.0);
 
     let answered = element(&runtime, "ask-mission-decided-resolution");
     assert_eq!(answered.text.as_deref(), Some("“Leave it” · 14:14"));
@@ -435,7 +441,10 @@ fn decided_ask_cards_show_their_decision_time_with_a_full_label_and_open_cards_s
 
 #[test]
 fn a_home_proposal_row_shows_the_proposing_bot_and_creation_time() {
-    let runtime = scene((1440.0, 1000.0), demo::attention_proposal_fixture_scene);
+    let runtime = scene((1440.0, 1000.0), |state| {
+        demo::attention_proposal_fixture_scene(state);
+        seed_detached_proposal(state);
+    });
     assert_eq!(
         element(&runtime, "proposal-prop-home-row-bot").text.as_deref(),
         Some("Jo"),
@@ -465,6 +474,7 @@ fn a_home_proposal_row_without_wire_metadata_does_not_invent_any() {
         let proposal = &mut state.snapshot.home.proposals[0];
         proposal.bot = None;
         proposal.created_at.clear();
+        seed_detached_proposal(state);
     });
     assert_eq!(
         element(&runtime, "proposal-prop-home-row-bot").text.as_deref(),
@@ -472,6 +482,34 @@ fn a_home_proposal_row_without_wire_metadata_does_not_invent_any() {
         "the root fallback remains when the row names no bot"
     );
     assert!(!drawn(&runtime, "proposal-prop-home-row-time"));
+}
+
+fn seed_detached_proposal(state: &mut State) {
+    let mut ask = state.snapshot.asks.first().cloned().unwrap_or_else(|| {
+        let mut fixture = State::new(Link::new(Arc::new(demo::DemoBackend::new())));
+        fixture.snapshot = demo::snapshot();
+        demo::home_mission_fixture_scene(&mut fixture);
+        fixture.snapshot.asks[0].clone()
+    });
+    ask.id = "ask-detached".into();
+    ask.captain = "monkey".into();
+    ask.proposal = None;
+    seed_root_inbox(state, ask);
+}
+
+fn seed_root_inbox(state: &mut State, ask: monkey::state::AskView) {
+    let id = ask.id.clone();
+    state.bot_inbox = Some(("monkey".into(), Some(Ok(monkey::state::BotInboxView {
+        bot: "monkey".into(),
+        kind: "root".into(),
+        asks: vec![monkey::state::BotInboxRow {
+            bot: "monkey".into(), thread: ask.thread.clone(), project: None,
+            audience: "person".into(), actionable: true, ask,
+        }],
+        completions: Vec::new(),
+    }))));
+    state.home_decision_initialized = true;
+    state.home_decision = Some(("monkey".into(), id));
 }
 
 struct SeenFake {

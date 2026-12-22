@@ -5913,8 +5913,15 @@ pub struct State {
     pub ask_failures: std::collections::BTreeMap<String, String>,
     pub pending_ask_answers: std::collections::BTreeSet<String>,
     pub cleared_home_asks: std::collections::BTreeSet<String>,
+    pub home_briefing_open: bool,
+    pub home_history_open: bool,
+    pub bot_briefings_open: std::collections::BTreeSet<String>,
+    pub home_decision: Option<(String, String)>,
+    pub home_decision_initialized: bool,
     pub bot_inbox: Option<(String, Option<Result<BotInboxView, String>>)>,
+    pub bot_inbox_refresh_errors: std::collections::BTreeMap<String, String>,
     pub bot_inbox_tabs: Vec<String>,
+    pub bot_inbox_expanded: std::collections::BTreeMap<String, Option<String>>,
     bot_inbox_generation: u64,
     watched_bot_inbox: Option<(String, u64)>,
     pub briefing: Option<Result<GroundedBriefing, String>>,
@@ -6157,8 +6164,15 @@ impl State {
             ask_failures: std::collections::BTreeMap::new(),
             pending_ask_answers: std::collections::BTreeSet::new(),
             cleared_home_asks: std::collections::BTreeSet::new(),
+            home_briefing_open: false,
+            home_history_open: false,
+            bot_briefings_open: std::collections::BTreeSet::new(),
+            home_decision: None,
+            home_decision_initialized: false,
             bot_inbox: None,
+            bot_inbox_refresh_errors: std::collections::BTreeMap::new(),
             bot_inbox_tabs: Vec::new(),
+            bot_inbox_expanded: std::collections::BTreeMap::new(),
             bot_inbox_generation: 0,
             watched_bot_inbox: None,
             briefing: None,
@@ -9278,7 +9292,9 @@ impl State {
             self.bot_inbox_tabs.push(id.to_string());
         }
         let already_open = matches!(&self.page, Page::BotInbox(current) if current == id);
-        self.bot_inbox = Some((id.to_string(), None));
+        if !already_open {
+            self.bot_inbox = Some((id.to_string(), None));
+        }
         self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
         self.goto(Page::BotInbox(id.to_string()));
         if already_open {
@@ -9355,7 +9371,9 @@ impl State {
         if matches!(&self.page, Page::BotInbox(current) if current == bot) {
             return;
         }
-        self.bot_inbox = Some((bot.to_string(), None));
+        if self.bot_inbox.as_ref().is_none_or(|(current, _)| current != bot) {
+            self.bot_inbox = Some((bot.to_string(), None));
+        }
         self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
         self.link.load_bot_inbox(bot.to_string(), self.bot_inbox_generation);
     }
@@ -10212,6 +10230,27 @@ impl State {
             }
             Some(Message::BotInboxLoaded { bot, generation, result }) => {
                 if generation == self.bot_inbox_generation && self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
+                    if let Err(error) = &result
+                        && self.bot_inbox.as_ref().is_some_and(|(_, current)| matches!(current, Some(Ok(_))))
+                    {
+                        self.bot_inbox_refresh_errors.insert(bot, error.clone());
+                        return true;
+                    }
+                    self.bot_inbox_refresh_errors.remove(&bot);
+                    if let Ok(inbox) = &result {
+                        self.bot_inbox_expanded.entry(bot.clone()).or_insert_with(|| {
+                            inbox.asks.iter().find(|item| item.actionable && !self.cleared_home_asks.contains(&item.ask.id))
+                                .map(|item| item.ask.id.clone())
+                        });
+                    }
+                    if self.page == Page::Home && !self.home_decision_initialized
+                        && let Ok(inbox) = &result
+                    {
+                        self.home_decision_initialized = true;
+                        self.home_decision = inbox.asks.iter()
+                            .find(|item| item.actionable && matches!(item.ask.resolution, AskResolution::Open))
+                            .map(|item| (item.bot.clone(), item.ask.id.clone()));
+                    }
                     let next = (bot, Some(result));
                     if self.bot_inbox.as_ref() == Some(&next) {
                         false

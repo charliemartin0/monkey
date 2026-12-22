@@ -1603,7 +1603,7 @@ fn root_digest_inbox_fixture(state: &mut State) {
         .snapshot
         .asks
         .iter()
-        .filter(|ask| ask.id == "mission-check" && ask.resolution == crate::state::AskResolution::Open)
+        .filter(|ask| ask.captain == "monkey" && ask.resolution == crate::state::AskResolution::Open)
         .cloned()
         .map(|ask| BotInboxRow {
             bot: "monkey".into(),
@@ -1637,6 +1637,8 @@ fn root_digest_inbox_fixture(state: &mut State) {
             }],
         })),
     ));
+    state.home_decision_initialized = true;
+    state.home_decision = Some(("monkey".into(), "mission-check".into()));
 }
 
 pub fn home_digest_fixture_scene(state: &mut State) {
@@ -1677,6 +1679,7 @@ pub fn home_digest_stale_fixture_scene(state: &mut State) {
 pub fn home_digest_unavailable_fixture_scene(state: &mut State) {
     use crate::state::{BotDigestView, DigestGeneration};
     home_mission_fixture_scene(state);
+    root_digest_inbox_fixture(state);
     state.digests.insert(
         "monkey".into(),
         digest_fixture_slot(BotDigestView {

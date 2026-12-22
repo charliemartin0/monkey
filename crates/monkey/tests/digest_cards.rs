@@ -468,6 +468,11 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
                         "A dispatch settled with a recorded result.",
                         &["dispatch:done-work"],
                     ),
+                    line(
+                        DigestLineKind::Attention,
+                        "Another recorded result needs a look.",
+                        &["dispatch:done-work"],
+                    ),
                 ],
                 vec![suggestion(
                     DigestSuggestionKind::AnswerAsk,
@@ -480,14 +485,21 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
             None,
         ))],
     );
+    let fake = fake.with_inbox(full_root_inbox());
     let mut runtime = home_runtime(fake.clone(), None);
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
     assert_eq!(fake.digest_gets.load(Ordering::SeqCst), 1);
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
+    assert!(!has(&runtime, "home-digest-card"));
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-card"));
-    assert!(has(&runtime, "home-digest-line-0"));
+    assert!(!has(&runtime, "home-digest-line-0"));
+    assert!(has(&runtime, "home-digest-line-1"));
+    assert!(has(&runtime, "home-digest-line-2"));
     assert!(has(&runtime, "home-digest-suggestion-0"));
     assert!(has(&runtime, "home-digest-stale"));
     assert!(has(&runtime, "home-inbox-list"));
@@ -495,12 +507,11 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     assert!(has(&runtime, "home-briefing"));
     let words = shown(&runtime);
     for expected in [
-        "What needs you",
         "Generated 09:00",
         "Snapshot 08:59",
         "Model test-model · 4210 ms",
         "Pull status: cache_only · 2 cached · 1 unknown",
-        "Sources: ask:mission-check",
+        "Sources: dispatch:done-work",
         "Next steps",
         "Decide the failed release check",
         "Recorded pull status is cache-only.",
@@ -512,7 +523,7 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     assert!(has(&runtime, "home-digest-stat-facts"));
     assert!(has(&runtime, "home-digest-stat-steps"));
     assert!(has(&runtime, "home-digest-stat-input"));
-    assert_eq!(text_of(&runtime, "home-digest-stat-attention-value"), "1");
+    assert_eq!(text_of(&runtime, "home-digest-stat-attention-value"), "2");
     assert_eq!(text_of(&runtime, "home-digest-stat-facts-value"), "1");
     assert_eq!(text_of(&runtime, "home-digest-stat-steps-value"), "1");
     assert_eq!(text_of(&runtime, "home-digest-stat-input-value"), "Unchanged");
@@ -520,7 +531,14 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     assert!(has(&runtime, "home-digest-group-fact"));
     assert!(has(&runtime, "home-digest-suggestions-list"));
     assert!(!words.contains("Answer ask"), "suggestion rows stay concise: {words}");
+    assert_eq!(runtime.elements().iter().filter(|element|
+        !element.exiting && element.key.as_deref() == Some("ask-mission-check-opt-0")
+    ).count(), 1);
     assert!(fake.answers.lock().unwrap().is_empty());
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
+    assert!(!has(&runtime, "home-digest-card"));
+    assert!(has(&runtime, "ask-mission-check-opt-0"));
 }
 
 #[test]
@@ -559,6 +577,8 @@ fn digest_generate_is_explicit_and_keeps_the_record_on_failure() {
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
     assert!(has(&runtime, "home-digest-generate"));
     assert!(!has(&runtime, "home-digest-partial"));
@@ -601,6 +621,8 @@ fn digest_failure_preserves_the_stored_record_and_errors_are_honest() {
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     runtime.click("home-digest-generate");
     pump(&mut runtime, |state| {
         state
@@ -622,6 +644,8 @@ fn digest_failure_preserves_the_stored_record_and_errors_are_honest() {
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-unavailable"));
     assert!(!has(&runtime, "home-digest-generate"));
     assert!(has(&runtime, "home-inbox-list"));
@@ -651,7 +675,8 @@ fn unsupported_digest_route_hides_the_band_and_keeps_raw_home() {
     });
     assert!(!has(&runtime, "home-digest-section"));
     assert!(has(&runtime, "home-inbox-list"));
-    assert!(has(&runtime, "ask-mission-check"));
+    assert!(has(&runtime, "home-unverified-mission-check"));
+    assert!(!has(&runtime, "ask-mission-check-opt-0"));
 }
 
 #[test]
@@ -687,25 +712,37 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
             None,
         ))],
     );
+    let fake = fake.with_inbox(full_root_inbox());
     let mut runtime = home_runtime(fake.clone(), Some(full_root_inbox()));
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
-    assert!(has(&runtime, "home-digest-suggestion-0-opt-0"));
-    assert!(has(&runtime, "home-digest-suggestion-0-opt-1"));
-    assert!(has(&runtime, "home-digest-suggestion-1-decline"));
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0"));
+    assert!(has(&runtime, "home-digest-suggestion-1"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
     assert!(has(&runtime, "home-digest-suggestion-2-ack"));
     assert!(has(&runtime, "home-digest-suggestion-3-evidence"));
     assert!(!has(&runtime, "home-digest-suggestion-0-freeform"));
 
-    runtime.click("home-digest-suggestion-0-opt-0");
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "mission-check".into())));
+    assert!(has(&runtime, "ask-mission-check-opt-0"));
+    runtime.click("ask-mission-check-opt-0");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-check"));
     assert_eq!(
         fake.answers.lock().unwrap().as_slice(),
         &[("mission-check".into(), Some("Investigate".into()), false)]
     );
 
-    runtime.click("home-digest-suggestion-1-decline");
+    runtime.click("home-digest-suggestion-1");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "decline-ask".into())));
+    assert!(has(&runtime, "ask-decline-ask-opt-1"));
+    runtime.click("ask-decline-ask-opt-1");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("decline-ask"));
     assert_eq!(
         fake.answers.lock().unwrap().as_slice()[1],
@@ -764,6 +801,8 @@ fn digest_suggestions_open_recorded_pull_and_owned_thread() {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
             && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-suggestion-0-pull"));
     assert!(has(&runtime, "home-digest-suggestion-1-thread"));
     runtime.click("home-digest-suggestion-0-pull");
@@ -811,6 +850,8 @@ fn digest_actions_are_absent_for_unresolved_targets_and_child_asks() {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
             && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     for index in 0..3 {
         assert!(
             has(&runtime, &format!("home-digest-suggestion-{index}-unavailable")),
@@ -883,6 +924,9 @@ fn bot_inbox_digest_uses_fresh_ack_revision_and_shows_stale_after_action() {
                 .is_some()
     });
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
+    assert!(!has(&runtime, "bot-inbox-digest-card"));
+    runtime.click("bot-inbox-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "bot-inbox-digest-card"));
     assert!(has(&runtime, "bot-inbox-completion-child-work"));
     assert!(has(&runtime, "bot-inbox-ask-child-ask"));
@@ -946,6 +990,8 @@ fn child_digest_never_exposes_answer_actions_even_if_a_row_claims_one() {
             .is_some()
             && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "quality-lead")
     });
+    runtime.click("bot-inbox-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "bot-inbox-digest-suggestion-0-unavailable"));
     assert!(has(&runtime, "bot-inbox-digest-suggestion-1-unavailable"));
     assert!(!has(&runtime, "bot-inbox-digest-suggestion-0-opt-0"));
@@ -1005,13 +1051,14 @@ fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
             && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert_eq!(fake.digest_gets.load(Ordering::SeqCst), 1);
     assert_eq!(fake.inbox_gets.load(Ordering::SeqCst), 1);
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
     for key in [
-        "home-digest-suggestion-0-opt-0",
-        "home-digest-suggestion-0-opt-1",
-        "home-digest-suggestion-1-decline",
+        "home-digest-suggestion-0",
+        "home-digest-suggestion-1",
         "home-digest-suggestion-2-ack",
         "home-digest-suggestion-3-evidence",
         "home-digest-suggestion-4-pull",
@@ -1021,13 +1068,21 @@ fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
     }
     assert!(!has(&runtime, "home-digest-raw-loading"));
 
-    runtime.click("home-digest-suggestion-0-opt-0");
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "mission-check".into())));
+    assert!(has(&runtime, "ask-mission-check-opt-0"));
+    runtime.click("ask-mission-check-opt-0");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-check"));
     assert_eq!(
         fake.answers.lock().unwrap().as_slice(),
         &[("mission-check".into(), Some("Investigate".into()), false)]
     );
-    runtime.click("home-digest-suggestion-1-decline");
+    runtime.click("home-digest-suggestion-1");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "decline-ask".into())));
+    assert!(has(&runtime, "ask-decline-ask-opt-1"));
+    runtime.click("ask-decline-ask-opt-1");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("decline-ask"));
     runtime.click("home-digest-suggestion-2-ack");
     pump(&mut runtime, |state| !state.pending_completions.iter().any(|(_, d, _)| d == "done-work"));
@@ -1081,6 +1136,8 @@ fn home_digest_shows_why_actions_wait_and_recovers_with_retry() {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
             && state.digest_inbox_error("monkey").is_some()
     });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-raw-error"));
     assert!(has(&runtime, "home-digest-raw-retry"));
     assert!(!has(&runtime, "home-digest-suggestion-0-ack"));
@@ -1121,6 +1178,8 @@ fn home_digest_loading_inbox_shows_waiting_state_not_a_stale_ack() {
         },
     );
     let mut runtime = Runtime::new(state, view, (1440.0, 1400.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.click("home-digest-toggle");
     runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-raw-loading"));
     assert!(has(&runtime, "home-digest-suggestion-0-loading"));
@@ -1164,6 +1223,8 @@ fn home_digest_ask_actions_require_a_current_actionable_raw_ask() {
     );
     let mut runtime = Runtime::new(state, view, (1440.0, 1400.0), Env::new(true, 1.0));
     runtime.frame(0.0);
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-suggestion-0-loading"));
     assert!(has(&runtime, "home-digest-suggestion-1-loading"));
     assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
@@ -1188,11 +1249,33 @@ fn home_digest_ask_actions_require_a_current_actionable_raw_ask() {
     assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
 
     runtime.update(|state, _| {
+        let mut inbox = full_root_inbox();
+        inbox.bot = "quality-lead".into();
+        state.bot_inbox = Some(("quality-lead".into(), Some(Ok(inbox))));
+    });
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0-loading"));
+    assert!(has(&runtime, "home-digest-suggestion-1-loading"));
+    assert!(!has(&runtime, "ask-mission-check-opt-0"));
+
+    runtime.update(|state, _| {
         state.bot_inbox = Some(("monkey".into(), Some(Ok(full_root_inbox()))));
     });
     runtime.frame(0.0);
-    assert!(has(&runtime, "home-digest-suggestion-0-opt-0"));
-    assert!(has(&runtime, "home-digest-suggestion-1-decline"));
+    assert!(has(&runtime, "home-digest-suggestion-0"));
+    assert!(has(&runtime, "home-digest-suggestion-1"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "mission-check".into())));
+    assert!(has(&runtime, "ask-mission-check-opt-0"));
+    assert!(!has(&runtime, "ask-decline-ask-opt-0"));
+    runtime.click("home-digest-suggestion-1");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "decline-ask".into())));
+    assert!(has(&runtime, "ask-decline-ask-opt-1"));
+    assert!(!has(&runtime, "ask-mission-check-opt-0"));
 }
 
 #[test]
@@ -1211,5 +1294,5 @@ fn digest_loading_state_still_renders_raw_cards() {
     runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-loading"));
     assert!(has(&runtime, "home-inbox-list"));
-    assert!(shown(&runtime).contains("Loading digest"));
+    assert!(shown(&runtime).contains("Loading summary"));
 }
