@@ -5915,6 +5915,10 @@ pub struct State {
     pub cleared_home_asks: std::collections::BTreeSet<String>,
     pub home_briefing_open: bool,
     pub home_history_open: bool,
+    pub result_expanded: std::collections::BTreeSet<(String, String)>,
+    pub results_show_all: std::collections::BTreeSet<String>,
+    pub result_history_open: bool,
+    pub landing_history_open: bool,
     pub bot_briefings_open: std::collections::BTreeSet<String>,
     pub home_decision: Option<(String, String)>,
     pub home_decision_initialized: bool,
@@ -5929,6 +5933,7 @@ pub struct State {
     pub digests: std::collections::BTreeMap<String, BotDigestSlot>,
     pub pending_completions: std::collections::BTreeSet<(String, String, u64)>,
     pub completion_errors: std::collections::BTreeMap<(String, String, u64), String>,
+    pub acknowledged_results: std::collections::BTreeSet<(String, String)>,
     /// Seen marks in flight, as (thread, unread revision). The badge is cleared optimistically
     /// only for the exact revision that was sent; a new reading shows the new activity again,
     /// and the daemon's reply replaces the clear with its own numbers.
@@ -6166,6 +6171,10 @@ impl State {
             cleared_home_asks: std::collections::BTreeSet::new(),
             home_briefing_open: false,
             home_history_open: false,
+            result_expanded: Default::default(),
+            results_show_all: Default::default(),
+            result_history_open: false,
+            landing_history_open: false,
             bot_briefings_open: std::collections::BTreeSet::new(),
             home_decision: None,
             home_decision_initialized: false,
@@ -6180,6 +6189,7 @@ impl State {
             digests: Default::default(),
             pending_completions: Default::default(),
             completion_errors: Default::default(),
+            acknowledged_results: Default::default(),
             seen_in_flight: std::collections::BTreeSet::new(),
             seen_refused: std::collections::BTreeSet::new(),
             landing_busy: std::collections::BTreeSet::new(),
@@ -8531,14 +8541,18 @@ impl State {
     /// already cached — loaded, loading or refused — is never asked again here, and nothing
     /// starts a timer. Runs beside the ordinary poll like any other pull read.
     pub fn ensure_home_pulls(&mut self) {
-        if self.page != Page::Home || self.fixture || self.daemon_offline {
+        if !matches!(self.page, Page::Home | Page::BotInbox(_)) || self.fixture || self.daemon_offline {
             return;
         }
-        let urls: Vec<String> = self
-            .completed_issues()
-            .into_iter()
-            .filter_map(|issue| issue.pull_request)
-            .collect();
+        let mut urls: Vec<String> = if self.page == Page::Home {
+            self.completed_issues().into_iter().filter_map(|issue| issue.pull_request).collect()
+        } else { Vec::new() };
+        if self.page == Page::Home && let Some(Ok(briefing)) = &self.briefing {
+            urls.extend(briefing.completed.iter().filter_map(|item| item.dispatch.pull.as_ref().map(|pull| pull.url.clone())));
+        }
+        if let Some((_, Some(Ok(inbox)))) = &self.bot_inbox {
+            urls.extend(inbox.completions.iter().filter_map(|item| item.dispatch.pull.as_ref().map(|pull| pull.url.clone())));
+        }
         for url in urls {
             if url.trim().is_empty() || self.home_pulls.contains_key(&url) {
                 continue;
@@ -10325,6 +10339,7 @@ impl State {
                 self.pending_completions.remove(&key);
                 match result {
                     Ok(()) => {
+                        self.acknowledged_results.insert((bot.clone(), dispatch.clone()));
                         if self.bot_inbox.as_ref().is_some_and(|(current, _)| *current == bot) {
                             self.bot_inbox_generation = self.bot_inbox_generation.wrapping_add(1);
                             if let Some((_, Some(Ok(inbox)))) = &mut self.bot_inbox {

@@ -768,6 +768,7 @@ fn palette_command_and_home_expand_open_the_list_and_back_returns() {
     // The Home Landing expand control opens the same full-width list and returns.
     let fake = Arc::new(Fake::loaded());
     let mut runtime = runtime_with(Arc::clone(&fake), (1440.0, 900.0));
+    click(&mut runtime, "home-landing-history-toggle");
     assert!(has(&runtime, "home-pulls-expand"));
     let expand = element(&runtime, "home-pulls-expand");
     assert_eq!(expand.role, "button");

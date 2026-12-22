@@ -9252,49 +9252,19 @@ fn bot_inbox_page(s: &State, id: &str) -> El {
                 }
                 parent_group = parent_group.child(card);
             }
-            for item in &inbox.completions {
-                count += 1;
-                let dispatch = &item.dispatch;
-                let key = (id.to_string(), dispatch.id.clone(), item.revision);
-                let title = if dispatch.assignment.is_empty() { "Completed dispatch" } else { &dispatch.assignment };
-                let summary = dispatch.result.as_ref().map(|result| result.summary.as_str()).unwrap_or("No typed result recorded.");
-                let mut details = col().w_full().px(16.0).py(14.0).gap(6.0)
-                    .child(text("Completed work").font(theme::SMALL).color(theme::muted()))
-                    .child(text(title.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap())
-                    .child(text(summary.to_string()).font(theme::SMALL).color(theme::text()).w_full().wrap())
-                    .child(text("Acknowledging does not apply changes or resolve questions.").font(theme::SMALL).color(theme::muted()).w_full().wrap());
-                for evidence in &item.evidence {
-                    let availability = if evidence.available { "available" } else { "unavailable" };
-                    details = details.child(text(format!("Evidence: {} · {availability}", evidence.label))
-                        .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            count += inbox.completions.len();
+            if !inbox.completions.is_empty() {
+                let scope = format!("bot-inbox:{id}");
+                let all = s.results_show_all.contains(&scope);
+                let mut results = home_card_shell("bot-inbox-results");
+                for item in inbox.completions.iter().take(if all { usize::MAX } else { 3 }) {
+                    results = results.child(completion_row(s, &scope, "bot-inbox", &item.dispatch,
+                        &item.dispatch.assignment, &item.evidence, Some((id, item.revision))));
                 }
-                let mut card = home_card_shell(&format!("bot-inbox-completion-{}", dispatch.id)).child(details);
-                if dispatch.result.as_ref().is_some_and(|result| !result.evidence.is_empty()) {
-                    let dispatch_id = dispatch.id.clone();
-                    card = card.child(home_card_quiet_button(&format!("bot-inbox-evidence-{}", dispatch.id), "View evidence", move |s: &mut State| {
-                        s.open_dispatch_evidence(&dispatch_id);
-                    }));
+                if inbox.completions.len() > 3 {
+                    results = results.child(results_toggle(&scope, all));
                 }
-                if let Some(pull) = &dispatch.pull {
-                    let url = pull.url.clone();
-                    card = card.child(home_card_quiet_button(&format!("bot-inbox-pull-{}", dispatch.id), &format!("Recorded draft #{}", pull.number), move |s: &mut State| s.open_pull(&url)));
-                }
-                if s.pending_completions.contains(&key) {
-                    card = card.child(text("Acknowledging…").key(format!("bot-inbox-ack-pending-{}", dispatch.id))
-                        .font(theme::SMALL).color(theme::muted()).px(16.0).pb(12.0));
-                } else {
-                    let bot = id.to_string();
-                    let dispatch_id = dispatch.id.clone();
-                    let revision = item.revision;
-                    card = card.child(home_card_quiet_button(&format!("bot-inbox-ack-{}", dispatch.id), "Acknowledge", move |s: &mut State| {
-                        s.acknowledge_completion(&bot, &dispatch_id, revision);
-                    }));
-                }
-                if let Some(error) = s.completion_errors.get(&key) {
-                    card = card.child(text(error.clone()).key(format!("bot-inbox-ack-error-{}", dispatch.id))
-                        .font(theme::SMALL).color(theme::danger()).w_full().px(16.0).pb(12.0).wrap());
-                }
-                body = body.child(card);
+                body = body.child(text("Results").font(theme::HEADING).color(theme::text())).child(results);
             }
             body = body.child(parent_group);
             if let Some(error) = s.bot_inbox_refresh_errors.get(id) {
@@ -9452,12 +9422,7 @@ fn home_dashboard(s: &State, wide: bool) -> El {
         "Work & results",
         Some(home_card_quiet_button("briefing-refresh", "Refresh", |s: &mut State| s.refresh_briefing())),
         home_briefing(s),
-    )).child(home_section(
-        "landing",
-        "Landing",
-        Some(home_pulls_expand()),
-        home_landing_section(s),
-    ));
+    )).child(home_landing_history(s));
     let has_questions = count.is_none_or(|count| count > 0);
     let columns = if !has_questions {
         col().key("home-columns").w_full().child(results).child(decisions)
@@ -10195,6 +10160,55 @@ fn digest_suggestion_row(
 ) -> El {
     use crate::state::DigestSuggestionKind;
     let key = format!("{prefix}-suggestion-{index}");
+    let is_home = prefix == "home-digest";
+    let inbox = s.bot_inbox.as_ref().filter(|(id, _)| id == bot)
+        .and_then(|(_, result)| result.as_ref()).and_then(|result| result.as_ref().ok());
+    let candidates: Vec<_> = if is_home {
+        match &s.briefing {
+            Some(Ok(briefing)) => briefing.completed.iter()
+                .filter(|item| !inbox.is_some_and(|inbox| (item.dispatch.bot == bot
+                    || s.acknowledged_results.contains(&(bot.to_string(), item.dispatch.id.clone())))
+                    && !inbox.completions.iter().any(|row| row.dispatch.id == item.dispatch.id)))
+                .map(|item| &item.dispatch)
+                .chain(inbox.into_iter().flat_map(|inbox| inbox.completions.iter().map(|item| &item.dispatch))).collect(),
+            _ => inbox.into_iter().flat_map(|inbox| inbox.completions.iter().map(|item| &item.dispatch)).collect(),
+        }
+    } else {
+        inbox.into_iter().flat_map(|inbox| inbox.completions.iter().map(|item| &item.dispatch)).collect()
+    };
+    let result = candidates.into_iter().find(|dispatch| match &suggestion.target {
+        crate::state::DigestSuggestionTarget::Dispatch(id) => &dispatch.id == id,
+        crate::state::DigestSuggestionTarget::Pull(url) => dispatch.pull.as_ref().is_some_and(|pull| &pull.url == url),
+        _ => false,
+    });
+    if let Some(dispatch) = result {
+        let result_scope = if is_home { "home".to_string() } else { format!("bot-inbox:{bot}") };
+        let identity = (result_scope.clone(), dispatch.id.clone());
+        let press_identity = identity.clone();
+        let key_identity = identity;
+        let item_key = format!("{}-completion-{}", if is_home { "home-result" } else { "bot-inbox" }, dispatch.id);
+        let key_item = item_key.clone();
+        let scroll = if is_home { "mission-home-scroll" } else { "bot-inbox-scroll" };
+        return row().key(key).w_full().px(12.0).py(10.0).gap(8.0)
+            .role("button").label(format!("View result: {}", suggestion.title))
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press_tx(move |s: &mut State, tx| {
+                s.results_show_all.insert(press_identity.0.clone());
+                s.result_expanded.insert(press_identity.clone());
+                tx.scroll_into_view_in(scroll, item_key.clone());
+            })
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    s.results_show_all.insert(key_identity.0.clone());
+                    s.result_expanded.insert(key_identity.clone());
+                    tx.scroll_into_view_in(scroll, key_item.clone());
+                    true
+                } else { false }
+            })
+            .child(text(suggestion.title.clone()).font(theme::SMALL).color(theme::text())
+                .grow(1.0).min_w(0.0).wrap())
+            .child(text("View result").font(theme::SMALL).color(theme::link()).shrink());
+    }
     if let crate::state::DigestSuggestionTarget::Ask(id) = &suggestion.target
         && s.digest_ask(bot, id).is_some()
     {
@@ -10495,18 +10509,133 @@ fn digest_suggestion_actions(
     }
 }
 
+fn results_toggle(scope: &str, all: bool) -> El {
+    let scope = scope.to_string();
+    home_card_quiet_button("results-view-all", if all { "Show fewer" } else { "View all" }, move |s: &mut State| {
+        if all { s.results_show_all.remove(&scope); } else { s.results_show_all.insert(scope.clone()); }
+    })
+}
+
+fn completion_row(
+    s: &State,
+    scope: &str,
+    prefix: &str,
+    dispatch: &crate::state::ConversationDispatch,
+    title: &str,
+    evidence: &[crate::state::BriefingEvidence],
+    ack: Option<(&str, u64)>,
+) -> El {
+    let identity = (scope.to_string(), dispatch.id.clone());
+    let expanded = s.result_expanded.contains(&identity);
+    let press = identity.clone();
+    let keyboard = identity.clone();
+    let title = if title.trim().is_empty() { "Completed dispatch" } else { title };
+    let bot = s.bot(&dispatch.bot).map(|bot| bot.name.clone()).unwrap_or_else(|| "Bot unavailable".to_string());
+    let meta = if dispatch.project.is_empty() { bot } else { format!("{bot} · {}", s.project_name(&dispatch.project)) };
+    let key = format!("{prefix}-completion-{}", dispatch.id);
+    let mut body = col().key(key.clone()).w_full()
+        .child(row().key(format!("{key}-toggle")).w_full().px(16.0).pt(12.0).gap(8.0)
+            .role("button").label(format!("{} result: {title}", if expanded { "Collapse" } else { "Expand" }))
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| {
+                if !s.result_expanded.remove(&press) { s.result_expanded.insert(press.clone()); }
+            })
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    if !s.result_expanded.remove(&keyboard) { s.result_expanded.insert(keyboard.clone()); }
+                    true
+                } else { false }
+            })
+            .child(text(title.to_string()).font(theme::LABEL_STRONG).color(theme::text()).grow(1.0).min_w(0.0).wrap())
+            .child(text(if expanded { "⌃" } else { "›" }).font(theme::SMALL).color(theme::muted()).shrink()))
+        .child(text(meta).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+    if !dispatch.state.is_empty() && dispatch.state != "completed" && dispatch.state != "settled" {
+        body = body.child(text(format!("Dispatch: {}", dispatch.state))
+            .font(theme::SMALL).color(theme::danger()).w_full().px(16.0).wrap());
+    }
+    if let Some(pull) = &dispatch.pull {
+        let check = match s.home_pull(&pull.url) {
+            Some(status) if status.checks_error.is_some() || status.overview_error.is_some() => "Checks unavailable",
+            Some(status) if status.checks.is_some() => match status.checks.as_ref().unwrap().verdict {
+                PullVerdict::Passing => "Checks passed",
+                PullVerdict::Failing => "Checks failed",
+                PullVerdict::Pending => "Checks pending",
+                PullVerdict::None => "No checks reported",
+            },
+            Some(status) if status.loading => "Checking checks…",
+            _ => "Checks unknown",
+        };
+        let ink = s.home_pull(&pull.url).and_then(|status| status.checks.as_ref())
+            .map(|checks| pull_verdict_ink(checks.verdict)).unwrap_or_else(theme::muted);
+        body = body.child(text(format!("Recorded draft #{} · {check}", pull.number))
+            .font(theme::SMALL).color(ink).w_full().px(16.0).wrap());
+    } else {
+        body = body.child(text("No draft recorded").font(theme::SMALL).color(theme::muted()).px(16.0));
+    }
+    if expanded {
+        let summary = dispatch.result.as_ref().map(|result| result.summary.as_str()).unwrap_or("No typed result recorded.");
+        body = body.child(text(summary.to_string()).font(theme::SMALL).color(theme::text()).w_full().px(16.0).wrap());
+        body = body.child(text(format!("Dispatch ID: {}", dispatch.id)).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+        if let Some(reason) = &dispatch.reason {
+            body = body.child(text(reason.clone()).font(theme::SMALL).color(theme::danger()).w_full().px(16.0).wrap());
+        }
+        if let Some(error) = dispatch.pull.as_ref().and_then(|pull| s.home_pull(&pull.url)).and_then(|status| status.checks_error.as_ref()) {
+            body = body.child(text(error.clone()).font(theme::SMALL).color(theme::danger()).w_full().px(16.0).wrap());
+        }
+        for item in evidence {
+            body = body.child(text(format!("Evidence: {} · {}", item.label, if item.available { "available" } else { "unavailable" }))
+                .font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+        }
+        let mut actions = row().w_full().px(6.0).gap(4.0).flex_wrap();
+        if dispatch.result.is_some() {
+            let id = dispatch.id.clone();
+            actions = actions.child(home_card_quiet_button(&format!("{prefix}-evidence-{}", dispatch.id), "View evidence", move |s: &mut State| { s.open_dispatch_evidence(&id); }));
+        }
+        if let Some(pull) = &dispatch.pull {
+            let url = pull.url.clone();
+            actions = actions.child(home_card_quiet_button(&format!("{prefix}-pull-{}", dispatch.id), &format!("Recorded draft #{}", pull.number), move |s: &mut State| s.open_pull(&url)));
+        }
+        if let Some(thread) = dispatch.thread.as_ref().filter(|thread| s.captain_of(thread).is_some()).cloned() {
+            actions = actions.child(home_card_quiet_button(&format!("{prefix}-open-{}", dispatch.id), "Open conversation", move |s: &mut State| s.open_thread(&thread)));
+        }
+        if let Some((bot, revision)) = ack {
+            let pending = (bot.to_string(), dispatch.id.clone(), revision);
+            if s.pending_completions.contains(&pending) {
+                actions = actions.child(text("Acknowledging…").font(theme::SMALL).color(theme::muted()));
+            } else {
+                let bot = bot.to_string();
+                let id = dispatch.id.clone();
+                actions = actions.child(home_card_quiet_button(&format!("{prefix}-ack-{}", dispatch.id), "Acknowledge", move |s: &mut State| s.acknowledge_completion(&bot, &id, revision)));
+            }
+            body = body.child(text("Acknowledging clears this item; it does not apply changes or resolve questions.")
+                .font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+            if let Some(error) = s.completion_errors.get(&pending) {
+                body = body.child(text(error.clone()).key(format!("{prefix}-ack-error-{}", dispatch.id))
+                    .font(theme::SMALL).color(theme::danger()).w_full().px(16.0).wrap());
+            }
+        }
+        body = body.child(actions);
+    }
+    body.pb(12.0).border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+}
+
 fn home_briefing(s: &State) -> El {
     let mut body = col().key("home-briefing").w_full().gap(10.0);
+    let empty = crate::state::GroundedBriefing { generated_at: String::new(), active: Vec::new(), completed: Vec::new() };
     let briefing = match &s.briefing {
-        None => return body.child(text("Loading work update…").key("briefing-loading").font(theme::SMALL).color(theme::muted())),
-        Some(Err(error)) => return body.child(text(error.clone()).key("briefing-error").font(theme::SMALL).color(theme::danger()).w_full().wrap()),
+        None => {
+            body = body.child(text("Loading work update…").key("briefing-loading").font(theme::SMALL).color(theme::muted()));
+            &empty
+        }
+        Some(Err(error)) => {
+            body = body.child(text(error.clone()).key("briefing-error").font(theme::SMALL).color(theme::danger()).w_full().wrap());
+            &empty
+        }
         Some(Ok(briefing)) => briefing,
     };
-    body = body.child(text(format!("Snapshot: {}", briefing.generated_at))
-        .key("briefing-time").font(theme::SMALL).color(theme::muted()).w_full().wrap());
-    if briefing.active.is_empty() && briefing.completed.is_empty() {
-        return body.child(text("No active or settled dispatches in this snapshot.")
-            .key("briefing-empty").font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    if !briefing.generated_at.is_empty() {
+        body = body.child(text(format!("Snapshot: {}", briefing.generated_at))
+            .key("briefing-time").font(theme::SMALL).color(theme::muted()).w_full().wrap());
     }
     for dispatch in &briefing.active {
         let label = if dispatch.state == "queued" { "Queued" } else { "Running" };
@@ -10519,34 +10648,60 @@ fn home_briefing(s: &State) -> El {
         }
         body = body.child(card);
     }
-    for completion in &briefing.completed {
-        let dispatch = &completion.dispatch;
-        let heading = completion.issue_title.as_deref().unwrap_or(&dispatch.assignment);
-        let mut details = col().w_full().px(16.0).py(14.0).gap(6.0)
-            .child(text("Settled dispatch").font(theme::SMALL).color(theme::muted()))
-            .child(text(heading.to_string()).font(theme::HEADING).color(theme::text()).w_full().wrap())
-            .child(text(dispatch.result.as_ref().map(|result| result.summary.as_str()).unwrap_or("No typed result recorded.").to_string())
-                .font(theme::SMALL).color(theme::text()).w_full().wrap());
-        for item in &completion.evidence {
-            let availability = if item.available { "available" } else { "unavailable" };
-            details = details.child(text(format!("Evidence: {} · {availability}", item.label))
-                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+    let root = home_root_bot_id(s);
+    let inbox = s.bot_inbox.as_ref().filter(|(bot, _)| bot == &root)
+        .and_then(|(_, result)| result.as_ref()).and_then(|result| result.as_ref().ok());
+    let mut entries = Vec::new();
+    if let Some(inbox) = inbox {
+        for item in &inbox.completions {
+            let title = briefing.completed.iter().find(|row| row.dispatch.id == item.dispatch.id)
+                .and_then(|row| row.issue_title.as_deref()).unwrap_or(&item.dispatch.assignment);
+            entries.push((&item.dispatch, title, item.evidence.as_slice(), Some((root.as_str(), item.revision))));
         }
-        let mut card = home_card_shell(&format!("briefing-completed-{}", dispatch.id)).child(details);
-        if dispatch.result.as_ref().is_some_and(|result| !result.evidence.is_empty()) {
-            let id = dispatch.id.clone();
-            card = card.child(home_card_quiet_button(&format!("briefing-evidence-{}", dispatch.id), "View evidence", move |s: &mut State| {
-                s.open_dispatch_evidence(&id);
-            }));
+    }
+    for item in &briefing.completed {
+        if inbox.is_some_and(|inbox| inbox.completions.iter().any(|row| row.dispatch.id == item.dispatch.id))
+            || (inbox.is_some() && (item.dispatch.bot == root
+                || s.acknowledged_results.contains(&(root.clone(), item.dispatch.id.clone())))) {
+            continue;
         }
-        if let Some(thread) = dispatch.thread.as_ref().filter(|thread| s.captain_of(thread).is_some()).cloned() {
-            card = card.child(home_card_quiet_button(&format!("briefing-open-{}", dispatch.id), "Open conversation", move |s: &mut State| s.open_thread(&thread)));
+        entries.push((&item.dispatch, item.issue_title.as_deref().unwrap_or(&item.dispatch.assignment), item.evidence.as_slice(), None));
+    }
+    let completed = s.completed_issues();
+    let issues: Vec<_> = completed.iter().filter(|issue| !entries.iter().any(|(dispatch, _, _, _)|
+        dispatch.issue.as_deref() == Some(issue.id.as_str())
+            && s.project_name(&dispatch.project) == issue.project)).collect();
+    let total = entries.len() + issues.len();
+    if total > 0 {
+        let scope = "home";
+        let all = s.results_show_all.contains(scope);
+        let mut card = home_card_shell("home-results-card");
+        for (dispatch, title, evidence, ack) in entries.iter().take(if all { usize::MAX } else { 3 }) {
+            card = card.child(completion_row(s, scope, "home-result", dispatch, title, evidence, *ack));
         }
-        if let Some(pull) = &dispatch.pull {
-            let url = pull.url.clone();
-            card = card.child(home_card_quiet_button(&format!("briefing-pull-{}", dispatch.id), &format!("Recorded draft #{}", pull.number), move |s: &mut State| s.open_pull(&url)));
+        for issue in issues.iter().take(if all { usize::MAX } else { 3usize.saturating_sub(entries.len()) }) {
+            card = card.child(completed_issue_compact(s, issue));
         }
+        if total > 3 { card = card.child(results_toggle(scope, all)); }
         body = body.child(card);
+    }
+    let history: Vec<_> = briefing.completed.iter().filter(|item| inbox.is_some_and(|inbox|
+        (item.dispatch.bot == root || s.acknowledged_results.contains(&(root.clone(), item.dispatch.id.clone())))
+            && !inbox.completions.iter().any(|row| row.dispatch.id == item.dispatch.id))).collect();
+    if !history.is_empty() {
+        body = body.child(home_card_quiet_button("result-history-toggle", if s.result_history_open { "Hide result history" } else { "Result history" }, |s: &mut State| s.result_history_open = !s.result_history_open));
+        if s.result_history_open {
+            let mut card = home_card_shell("result-history");
+            for item in history {
+                card = card.child(completion_row(s, "home-history", "home-history", &item.dispatch,
+                    item.issue_title.as_deref().unwrap_or(&item.dispatch.assignment), &item.evidence, None));
+            }
+            body = body.child(card);
+        }
+    }
+    if matches!(&s.briefing, Some(Ok(_))) && briefing.active.is_empty() && briefing.completed.is_empty() && total == 0 {
+        body = body.child(text("No active or settled dispatches in this snapshot.")
+            .key("briefing-empty").font(theme::SMALL).color(theme::muted()).w_full().wrap());
     }
     body
 }
@@ -11457,10 +11612,71 @@ fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> 
     card
 }
 
-/// Landing: the daemon's recently completed issues in its own order, one quiet typographic
-/// row each — done glyph, short id, title, project and bot — and at the right either the
-/// linked pull request's repo#number and status from the cached `/pulls` reads, or the
-/// honest landed state the record carries (Applied / Done).
+fn home_landing_history(s: &State) -> El {
+    let mut details = col().key("home-landing-history").w_full()
+        .child(home_card_quiet_button("home-landing-history-toggle",
+            if s.landing_history_open { "Hide completed issue history" } else { "Completed issue history" },
+            |s: &mut State| s.landing_history_open = !s.landing_history_open));
+    if s.landing_history_open {
+        details = details.child(home_section("landing", "Landing", Some(home_pulls_expand()), home_landing_section(s)));
+    }
+    details
+}
+
+fn completed_issue_compact(s: &State, issue: &CompletedIssue) -> El {
+    let identity = ("home-issue".to_string(), issue.id.clone());
+    let expanded = s.result_expanded.contains(&identity);
+    let press = identity.clone();
+    let keyboard = identity;
+    let key = format!("home-issue-{}", issue.id);
+    let bot = issue.assignee.as_deref().and_then(|id| s.bot(id)).map(|bot| bot.name.as_str()).unwrap_or("Unassigned");
+    let mut body = col().key(key.clone()).w_full()
+        .child(row().key(format!("{key}-toggle")).w_full().px(16.0).pt(12.0).gap(8.0)
+            .role("button").label(format!("{} result: {}", if expanded { "Collapse" } else { "Expand" }, issue.title))
+            .focusable(true).tab_always(true).focus_ring(1.0, 2.0, theme::accent())
+            .on_press(move |s: &mut State| { if !s.result_expanded.remove(&press) { s.result_expanded.insert(press.clone()); } })
+            .on_key(move |s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx| {
+                if matches!(event.key, rune::Key::Enter) || matches!(&event.key, rune::Key::Text(value) if value == " ") {
+                    if !s.result_expanded.remove(&keyboard) { s.result_expanded.insert(keyboard.clone()); }
+                    true
+                } else { false }
+            })
+            .child(text(issue.title.clone()).font(theme::LABEL_STRONG).color(theme::text()).grow(1.0).min_w(0.0).wrap())
+            .child(text(if expanded { "⌃" } else { "›" }).font(theme::SMALL).color(theme::muted()).shrink()))
+        .child(text(format!("{} · {bot}", issue.project)).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+    if let Some(url) = issue.pull_request.as_deref().filter(|url| !url.trim().is_empty()) {
+        let status = s.home_pull(url);
+        let checks = match status {
+            Some(status) if status.overview_error.is_some() || status.checks_error.is_some() => "Checks unavailable",
+            Some(status) if status.checks.is_some() => match status.checks.as_ref().unwrap().verdict {
+                PullVerdict::Passing => "Checks passed",
+                PullVerdict::Failing => "Checks failed",
+                PullVerdict::Pending => "Checks pending",
+                PullVerdict::None => "No checks reported",
+            },
+            Some(status) if status.loading => "Checking checks…",
+            _ => "Checks unknown",
+        };
+        let ink = status.and_then(|status| status.checks.as_ref())
+            .map(|checks| pull_verdict_ink(checks.verdict)).unwrap_or_else(theme::muted);
+        let state = status.and_then(|status| status.overview.as_ref()).map(|overview| overview.state_label());
+        body = body.child(row().w_full().px(16.0).gap(8.0).flex_wrap()
+            .child(home_pr_line(s, &key, url))
+            .children(state.map(|state| text(state).font(theme::SMALL).color(theme::muted())))
+            .child(text(checks).font(theme::SMALL).color(ink)));
+        if expanded {
+            body = body.child(home_pr_status(&key, status));
+        }
+    } else {
+        body = body.child(text(if issue.applied { "Applied" } else { "Done" }).font(theme::SMALL).color(theme::muted()).px(16.0));
+    }
+    if expanded {
+        body = body.child(text(format!("Issue ID: {}", issue.id)).font(theme::SMALL).color(theme::muted()).w_full().px(16.0).wrap());
+    }
+    body.pb(12.0).border_sides([0.0, 0.0, 1.0, 0.0], theme::line())
+}
+
+/// Historical completed issues in the daemon's own order.
 fn home_landing_section(s: &State) -> El {
     let completed = s.completed_issues();
     if completed.is_empty() {

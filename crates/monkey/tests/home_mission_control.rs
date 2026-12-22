@@ -34,6 +34,7 @@ fn scene(size: (f32, f32), setup: fn(&mut State), rail_open: bool) -> Runtime<St
     state.home_decision_initialized = true;
     state.home_decision = Some(("monkey".into(), "mission-check".into()));
     state.rail_open = rail_open;
+    state.landing_history_open = true;
     let mut runtime = Runtime::new(state, monkey::view::view, size, Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime.frame(0.0);
