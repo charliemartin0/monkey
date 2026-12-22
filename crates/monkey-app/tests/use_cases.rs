@@ -1320,6 +1320,8 @@ impl Session for FakeTurn {
             return Ok(None);
         }
         let mut step = self.script.step.lock().unwrap();
+        // Clone the answer before matching so its lock is not held across a wait.
+        let answered = self.script.answered.lock().unwrap().clone();
         let event = match *step {
             0 if self.script.plain => {
                 *step = 2;
@@ -1344,7 +1346,7 @@ impl Session for FakeTurn {
                     options: vec!["main".into(), "release".into()],
                 })
             }
-            1 => match self.script.answered.lock().unwrap().clone() {
+            1 => match answered {
                 Some(answer) => {
                     *step = 2;
                     EngineEvent::Text {

@@ -49,6 +49,8 @@ impl Session for AskingTurn {
 
     fn next(&self, wait: Duration) -> Result<Option<EngineEvent>, EngineError> {
         let mut step = self.script.step.lock().unwrap();
+        // Clone the answer before matching so its lock is not held across a wait.
+        let answered = self.script.answered.lock().unwrap().clone();
         match *step {
             0 => {
                 *step = 1;
@@ -60,7 +62,7 @@ impl Session for AskingTurn {
                     options: vec!["main".into(), "release".into()],
                 })))
             }
-            1 => match self.script.answered.lock().unwrap().clone() {
+            1 => match answered {
                 Some(answer) => {
                     *step = 2;
                     Ok(Some(EngineEvent::Text {
