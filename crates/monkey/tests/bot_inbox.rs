@@ -279,6 +279,8 @@ fn completion_acknowledgement_waits_for_success_and_keeps_refusals() {
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
     runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
     pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if !inbox.completions.is_empty()));
+    runtime.click("bot-inbox-completion-work-toggle");
+    runtime.frame(0.0);
     assert!(has(&runtime, "bot-inbox-ack-work"));
     runtime.click("bot-inbox-ack-work");
     pump(&mut runtime, |state| !state.completion_errors.is_empty());
@@ -337,6 +339,8 @@ fn old_acknowledgement_does_not_hide_a_refreshed_completion_revision() {
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
     runtime.update(|state, _| state.open_bot_inbox("quality-lead"));
     pump(&mut runtime, |state| matches!(&state.bot_inbox, Some((_, Some(Ok(inbox)))) if inbox.completions[0].revision == 7));
+    runtime.click("bot-inbox-completion-work-toggle");
+    runtime.frame(0.0);
     runtime.click("bot-inbox-ack-work");
     pump(&mut runtime, |_| backend.started.load(Ordering::SeqCst));
     backend.revision.store(8, Ordering::SeqCst);

@@ -12,6 +12,7 @@ fn scene(size: (f32, f32), setup: fn(&mut State)) -> Runtime<State> {
     state.snapshot = demo::snapshot();
     state.fixture = true;
     setup(&mut state);
+    state.landing_history_open = true;
     let mut runtime = Runtime::new(state, view, size, Env::new(true, 1.0));
     runtime.frame(0.0);
     settle(&mut runtime);

@@ -450,6 +450,43 @@ fn home_runtime(fake: Arc<Fake>, inbox: Option<BotInboxView>) -> Runtime<State> 
 }
 
 #[test]
+fn acknowledging_a_child_result_moves_the_old_home_snapshot_to_history() {
+    let fake = Fake::new(home_snapshot(), vec![]).with_inbox(full_root_inbox());
+    let dispatch = full_root_inbox().completions[0].dispatch.clone();
+    let mut state = State::new(Link::new(fake.clone()));
+    state.snapshot = home_snapshot();
+    state.fixture = true;
+    state.bot_inbox = Some(("monkey".into(), Some(Ok(full_root_inbox()))));
+    state.briefing = Some(Ok(GroundedBriefing {
+        generated_at: "snapshot".into(),
+        active: Vec::new(),
+        completed: vec![monkey::state::BriefingCompletion {
+            dispatch: dispatch.clone(), issue_title: None, evidence: Vec::new(),
+        }],
+    }));
+    let mut runtime = Runtime::new(state, view, (1440.0, 1800.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    runtime.update(|state, _| state.fixture = false);
+    runtime.click("home-result-completion-done-work-toggle");
+    runtime.frame(0.0);
+    runtime.click("home-result-ack-done-work");
+    pump(&mut runtime, |state| fake.acknowledgements.lock().unwrap().len() == 1
+        && state.pending_completions.is_empty());
+    runtime.update(|state, _| state.briefing = Some(Ok(GroundedBriefing {
+        generated_at: "snapshot".into(), active: Vec::new(),
+        completed: vec![monkey::state::BriefingCompletion {
+            dispatch, issue_title: None, evidence: Vec::new(),
+        }],
+    })));
+    runtime.frame(0.0);
+    assert!(!has(&runtime, "home-result-completion-done-work"));
+    assert!(has(&runtime, "result-history-toggle"));
+    runtime.click("result-history-toggle");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-history-completion-done-work"));
+}
+
+#[test]
 fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     let fake = Fake::new(
         home_snapshot(),
@@ -723,8 +760,8 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
     assert!(has(&runtime, "home-digest-suggestion-1"));
     assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"));
     assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
-    assert!(has(&runtime, "home-digest-suggestion-2-ack"));
-    assert!(has(&runtime, "home-digest-suggestion-3-evidence"));
+    assert!(has(&runtime, "home-digest-suggestion-2"));
+    assert!(has(&runtime, "home-digest-suggestion-3"));
     assert!(!has(&runtime, "home-digest-suggestion-0-freeform"));
 
     runtime.click("home-digest-suggestion-0");
@@ -749,7 +786,13 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
         ("decline-ask".into(), None, true)
     );
 
-    runtime.click("home-digest-suggestion-2-ack");
+    runtime.click("home-digest-suggestion-3");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-result-evidence-done-work"));
+    runtime.click("home-result-evidence-done-work");
+    runtime.frame(0.0);
+    assert!(runtime.state.dispatch_diff.is_some());
+    runtime.click("home-result-ack-done-work");
     pump(&mut runtime, |state| {
         fake.acknowledgements.lock().unwrap().len() == 1
             && !state
@@ -764,9 +807,6 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
         &[("monkey".into(), "done-work".into(), 7)]
     );
 
-    runtime.click("home-digest-suggestion-3-evidence");
-    runtime.frame(0.0);
-    assert!(runtime.state.dispatch_diff.is_some());
 }
 
 #[test]
@@ -931,11 +971,14 @@ fn bot_inbox_digest_uses_fresh_ack_revision_and_shows_stale_after_action() {
     assert!(has(&runtime, "bot-inbox-completion-child-work"));
     assert!(has(&runtime, "bot-inbox-ask-child-ask"));
     assert!(!has(&runtime, "ask-child-ask-opt-0"));
-    assert!(has(&runtime, "bot-inbox-digest-suggestion-0-ack"));
-    assert!(has(&runtime, "bot-inbox-digest-suggestion-1-evidence"));
+    assert!(has(&runtime, "bot-inbox-digest-suggestion-0"));
+    assert!(has(&runtime, "bot-inbox-digest-suggestion-1"));
     assert!(has(&runtime, "bot-inbox-digest-suggestion-2-thread"));
 
-    runtime.click("bot-inbox-digest-suggestion-0-ack");
+    runtime.click("bot-inbox-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "bot-inbox-evidence-child-work"));
+    runtime.click("bot-inbox-ack-child-work");
     pump(&mut runtime, |state| {
         fake.acknowledgements.lock().unwrap().len() == 1
             && state
@@ -1059,8 +1102,8 @@ fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
     for key in [
         "home-digest-suggestion-0",
         "home-digest-suggestion-1",
-        "home-digest-suggestion-2-ack",
-        "home-digest-suggestion-3-evidence",
+        "home-digest-suggestion-2",
+        "home-digest-suggestion-3",
         "home-digest-suggestion-4-pull",
         "home-digest-suggestion-5-thread",
     ] {
@@ -1084,13 +1127,9 @@ fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
     assert!(has(&runtime, "ask-decline-ask-opt-1"));
     runtime.click("ask-decline-ask-opt-1");
     pump(&mut runtime, |state| state.cleared_home_asks.contains("decline-ask"));
-    runtime.click("home-digest-suggestion-2-ack");
-    pump(&mut runtime, |state| !state.pending_completions.iter().any(|(_, d, _)| d == "done-work"));
-    assert_eq!(
-        fake.acknowledgements.lock().unwrap().as_slice(),
-        &[("monkey".into(), "done-work".into(), 7)]
-    );
-    runtime.click("home-digest-suggestion-3-evidence");
+    runtime.click("home-digest-suggestion-3");
+    runtime.frame(0.0);
+    runtime.click("home-result-evidence-done-work");
     runtime.frame(0.0);
     assert!(runtime.state.dispatch_diff.is_some());
     runtime.click("home-digest-suggestion-4-pull");
@@ -1098,6 +1137,12 @@ fn home_digest_loads_root_inbox_on_demand_for_all_actions() {
     assert_eq!(
         runtime.state.active_pull.as_deref(),
         Some("https://github.com/example/monkey/pull/9")
+    );
+    runtime.click("home-result-ack-done-work");
+    pump(&mut runtime, |state| !state.pending_completions.iter().any(|(_, d, _)| d == "done-work"));
+    assert_eq!(
+        fake.acknowledgements.lock().unwrap().as_slice(),
+        &[("monkey".into(), "done-work".into(), 7)]
     );
     runtime.update(|state, _| state.go_home());
     runtime.frame(0.0);
@@ -1149,7 +1194,10 @@ fn home_digest_shows_why_actions_wait_and_recovers_with_retry() {
     pump(&mut runtime, |state| {
         matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
     });
-    assert!(has(&runtime, "home-digest-suggestion-0-ack"));
+    assert!(has(&runtime, "home-digest-suggestion-0"));
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-result-ack-done-work"));
     assert!(!has(&runtime, "home-digest-raw-error"));
     assert!(fake.inbox_gets.load(Ordering::SeqCst) >= 2);
     assert_eq!(fake.acknowledgements.lock().unwrap().len(), 0);
@@ -1189,7 +1237,10 @@ fn home_digest_loading_inbox_shows_waiting_state_not_a_stale_ack() {
     });
     runtime.frame(0.0);
     assert!(!has(&runtime, "home-digest-raw-loading"));
-    assert!(has(&runtime, "home-digest-suggestion-0-ack"));
+    assert!(has(&runtime, "home-digest-suggestion-0"));
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-result-ack-done-work"));
 }
 
 #[test]

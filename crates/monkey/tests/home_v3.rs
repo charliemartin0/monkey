@@ -265,6 +265,7 @@ fn fixture_scene(
     state.fixture = true;
     state.scripted = true;
     state.rail_open = rail_open;
+    state.landing_history_open = true;
     let mut runtime = Runtime::new(state, view, size, Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime
@@ -368,6 +369,7 @@ fn home_reads_each_visible_linked_pr_once_and_caches_it() {
     assert_eq!(fake.overview_calls.lock().unwrap().len(), 2);
     assert_eq!(fake.checks_calls.lock().unwrap().len(), 2);
 
+    state.landing_history_open = true;
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     assert_eq!(
@@ -500,6 +502,7 @@ fn pull_refusals_keep_the_daemons_words_and_never_loop() {
     }
     assert_eq!(fake.overview_calls.lock().unwrap().len(), 2, "a refusal is cached, not polled");
 
+    state.landing_history_open = true;
     let mut runtime = Runtime::new(state, view, (1440.0, 900.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     let error = element(&runtime, "home-completed-done-0001-pr-error");
@@ -671,6 +674,7 @@ fn the_rail_draws_the_working_mark_for_live_work_and_keeps_inbox_cards_intact() 
     state.snapshot = demo::snapshot();
     state.fixture = true;
     demo::home_mission_fixture_scene(&mut state);
+    state.landing_history_open = true;
     let asks = state.snapshot.asks.iter()
         .filter(|ask| matches!(ask.resolution, monkey::state::AskResolution::Open))
         .map(|ask| monkey::state::BotInboxRow {
@@ -715,7 +719,7 @@ fn a_completed_rows_linked_pr_is_keyboard_reachable_and_opens_the_pane() {
     demo::home_mission_fixture_scene(&mut state);
     let mut runtime = Runtime::new(state, view, (1440.0, 1000.0), Env::new(true, 1.0));
     runtime.frame(0.0);
-    let key = "home-completed-fixture-done-7f3a-pr";
+    let key = "home-issue-fixture-done-7f3a-pr";
     let target = element(&runtime, key);
     assert_eq!(target.role, "button");
     assert!(target.focusable);
