@@ -13,7 +13,7 @@ use monkey::state::{
     ThreadView, ToolOutput, TurnState,
 };
 use monkey::{demo, view::view};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 struct Fake {
     snapshot: Snapshot,
@@ -424,6 +424,23 @@ fn shown(runtime: &Runtime<State>) -> String {
         .join("\n")
 }
 
+fn element(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is drawn"))
+}
+
+fn label_of(runtime: &Runtime<State>, key: &str) -> String {
+    element(runtime, key).label.unwrap_or_default()
+}
+
+fn press(runtime: &mut Runtime<State>, key: Key) {
+    runtime.key(KeyEvent { key, mods: Mods::default() });
+    runtime.frame(0.0);
+}
+
 fn pump(runtime: &mut Runtime<State>, ready: impl Fn(&State) -> bool) {
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
@@ -530,7 +547,16 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     });
     assert_eq!(fake.digest_gets.load(Ordering::SeqCst), 1);
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
+    let summary = shown(&runtime);
+    assert!(summary.contains("A dispatch settled with a recorded result."), "{summary}");
+    assert!(summary.contains("Summary up to date"), "{summary}");
+    assert!(!summary.contains("2026-12-21T09:00:00Z"), "{summary}");
+    assert!(!summary.contains("Model test-model"), "{summary}");
+    assert!(!summary.contains("dispatch:done-work"), "{summary}");
+    assert_eq!(label_of(&runtime, "home-digest-generate"), "Refresh summary");
     assert!(!has(&runtime, "home-digest-card"));
+    assert!(has(&runtime, "home-inbox-list"));
+    assert!(has(&runtime, "ask-mission-check"));
     runtime.click("home-digest-toggle");
     runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-card"));
@@ -538,35 +564,63 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     assert!(has(&runtime, "home-digest-line-1"));
     assert!(has(&runtime, "home-digest-line-2"));
     assert!(has(&runtime, "home-digest-suggestion-0"));
-    assert!(has(&runtime, "home-digest-stale"));
-    assert!(has(&runtime, "home-inbox-list"));
-    assert!(has(&runtime, "ask-mission-check"));
-    assert!(has(&runtime, "home-briefing"));
+    assert!(!has(&runtime, "home-digest-stale"), "stale is surfaced once inline");
+    assert!(!has(&runtime, "home-digest-stat-attention"));
+    assert!(!has(&runtime, "home-digest-stat-facts"));
+    assert!(!has(&runtime, "home-digest-stat-steps"));
+    assert!(!has(&runtime, "home-digest-stat-input"));
+    assert!(!has(&runtime, "home-digest-details"));
+    assert_eq!(label_of(&runtime, "home-digest-details-toggle"), "Sources & details");
     let words = shown(&runtime);
     for expected in [
-        "Generated 09:00",
-        "Snapshot 08:59",
-        "Model test-model · 4210 ms",
-        "Pull status: cache_only · 2 cached · 1 unknown",
-        "Sources: dispatch:done-work",
+        "Summary up to date",
         "Next steps",
         "Decide the failed release check",
         "Recorded pull status is cache-only.",
-        "Input unchanged",
     ] {
         assert!(words.contains(expected), "missing {expected}: {words}");
     }
-    assert!(has(&runtime, "home-digest-stat-attention"));
-    assert!(has(&runtime, "home-digest-stat-facts"));
-    assert!(has(&runtime, "home-digest-stat-steps"));
-    assert!(has(&runtime, "home-digest-stat-input"));
-    assert_eq!(text_of(&runtime, "home-digest-stat-attention-value"), "2");
-    assert_eq!(text_of(&runtime, "home-digest-stat-facts-value"), "1");
-    assert_eq!(text_of(&runtime, "home-digest-stat-steps-value"), "1");
-    assert_eq!(text_of(&runtime, "home-digest-stat-input-value"), "Unchanged");
-    assert!(has(&runtime, "home-digest-group-attention"));
-    assert!(has(&runtime, "home-digest-group-fact"));
-    assert!(has(&runtime, "home-digest-suggestions-list"));
+    for hidden in [
+        "Input unchanged",
+        "Generated 09:00",
+        "Snapshot 08:59",
+        "2026-12-21T09:00:00Z",
+        "2026-12-21T08:59:57Z",
+        "sha256-test",
+        "Model test-model",
+        "4210 ms",
+        "Pull status:",
+        "Sources: dispatch:done-work",
+        "dispatch:done-work",
+        "ask:mission-check",
+    ] {
+        assert!(!words.contains(hidden), "diagnostics should stay in details: {hidden}: {words}");
+    }
+    assert_eq!(words.matches("Recorded pull status is cache-only.").count(), 1);
+    runtime.click("home-digest-details-toggle");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-details"));
+    let details = shown(&runtime);
+    for expected in [
+        "Generated: 2026-12-21T09:00:00Z",
+        "Snapshot: 2026-12-21T08:59:57Z",
+        "Input fingerprint: sha256-test",
+        "State status: ok · read at 2026-12-21T08:59:57Z",
+        "Model test-model · 4210 ms",
+        "Pull status: cache_only · 2 cached · 1 unknown",
+        "Line 1 sources: ask:mission-check",
+        "Line 2 sources: dispatch:done-work",
+        "Line 3 sources: dispatch:done-work",
+        "Decide the failed release check sources: ask:mission-check",
+        "Recorded pull status is cache-only.",
+    ] {
+        assert!(details.contains(expected), "missing {expected}: {details}");
+    }
+    assert_eq!(details.matches("Recorded pull status is cache-only.").count(), 1);
+    runtime.click("home-digest-details-toggle");
+    runtime.frame(0.0);
+    assert!(!has(&runtime, "home-digest-details"));
+    assert!(!shown(&runtime).contains("dispatch:done-work"));
     assert!(!words.contains("Answer ask"), "suggestion rows stay concise: {words}");
     assert_eq!(runtime.elements().iter().filter(|element|
         !element.exiting && element.key.as_deref() == Some("ask-mission-check-opt-0")
@@ -576,6 +630,159 @@ fn home_digest_loads_read_only_and_keeps_raw_cards_below() {
     runtime.frame(0.0);
     assert!(!has(&runtime, "home-digest-card"));
     assert!(has(&runtime, "ask-mission-check-opt-0"));
+}
+
+#[test]
+fn digest_sources_details_is_keyboard_reachable_and_collapses_again() {
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![Ok(digest_view(
+            Some(record(
+                "monkey",
+                "root",
+                vec![line(DigestLineKind::Fact, "A recorded result.", &["dispatch:done-work"])],
+                Vec::new(),
+            )),
+            Some(DigestStaleness::Unchanged),
+            true,
+            None,
+        ))],
+    );
+    let mut runtime = home_runtime(fake, None);
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+    });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
+    let toggle = element(&runtime, "home-digest-details-toggle");
+    assert_eq!(toggle.role, "button");
+    assert!(toggle.focusable);
+    assert_eq!(toggle.label.as_deref(), Some("Sources & details"));
+    assert_eq!(toggle.expanded, Some(false));
+    assert!(!has(&runtime, "home-digest-details"));
+    runtime.update(|_, tx| tx.focus("home-digest-details-toggle".to_string(), true));
+    runtime.frame(0.0);
+    press(&mut runtime, Key::Enter);
+    assert!(has(&runtime, "home-digest-details"));
+    assert_eq!(label_of(&runtime, "home-digest-details-toggle"), "Hide sources & details");
+    assert_eq!(element(&runtime, "home-digest-details-toggle").expanded, Some(true));
+    let shown_open = shown(&runtime);
+    assert!(shown_open.contains("Model test-model · 4210 ms"), "{shown_open}");
+    assert!(shown_open.contains("Generated: 2026-12-21T09:00:00Z"), "{shown_open}");
+    assert!(shown_open.contains("Line 1 sources: dispatch:done-work"), "{shown_open}");
+    press(&mut runtime, Key::Text(" ".into()));
+    assert!(!has(&runtime, "home-digest-details"));
+    assert_eq!(label_of(&runtime, "home-digest-details-toggle"), "Sources & details");
+    assert_eq!(element(&runtime, "home-digest-details-toggle").expanded, Some(false));
+    assert!(!shown(&runtime).contains("4210 ms"));
+}
+
+#[test]
+fn partial_digest_is_surfaced_once_and_limitations_stay_readable() {
+    let mut rec = record(
+        "monkey",
+        "root",
+        vec![line(
+            DigestLineKind::Fact,
+            "A recorded result.",
+            &["dispatch:done-work"],
+        )],
+        Vec::new(),
+    );
+    rec.coverage.dropped = DigestDropped {
+        lines: 1,
+        suggestions: 2,
+        unresolved_refs: 3,
+        kinds: vec!["fact".into()],
+    };
+    rec.coverage.limitations = vec!["Recorded pull status is cache-only.".into()];
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![Ok(digest_view(
+            Some(rec),
+            Some(DigestStaleness::Changed),
+            true,
+            None,
+        ))],
+    );
+    let mut runtime = home_runtime(fake, None);
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+    });
+    let summary = shown(&runtime);
+    assert!(has(&runtime, "home-digest-partial"));
+    assert_eq!(summary.matches("Partial digest").count(), 1, "{summary}");
+    assert!(!summary.contains("Recorded pull status is cache-only."), "{summary}");
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
+    let words = shown(&runtime);
+    assert_eq!(words.matches("Partial digest").count(), 1, "{words}");
+    assert_eq!(words.matches("Recorded pull status is cache-only.").count(), 1, "{words}");
+    assert_eq!(element(&runtime, "home-digest-partial").text_color, Some(monkey::theme::warning()));
+    assert_eq!(
+        element(&runtime, "home-digest-limitation-0").text_color,
+        Some(monkey::theme::text())
+    );
+}
+
+#[test]
+fn missing_summary_generates_from_the_inline_band_without_an_empty_card() {
+    let mut generated = record(
+        "monkey",
+        "root",
+        vec![line(
+            DigestLineKind::Fact,
+            "New summary fact.",
+            &["dispatch:done-work"],
+        )],
+        Vec::new(),
+    );
+    generated.generated_at = "2026-12-21T09:10:00Z".into();
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![
+            Ok(digest_view(None, None, true, None)),
+            Ok(digest_view(
+                Some(generated.clone()),
+                Some(DigestStaleness::Unchanged),
+                true,
+                None,
+            )),
+        ],
+    )
+    .with_generate(Ok(BotDigestGenerateOutcome::Stored {
+        digest: Box::new(generated),
+        regenerated: true,
+    }));
+    let mut runtime = home_runtime(fake.clone(), None);
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+    });
+    assert_eq!(text_of(&runtime, "home-digest-freshness"), "No summary yet");
+    assert_eq!(label_of(&runtime, "home-digest-generate"), "Generate summary");
+    assert!(!has(&runtime, "home-digest-toggle"));
+    assert!(!has(&runtime, "home-digest-card"));
+    assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
+    runtime.click("home-digest-generate");
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").is_some_and(|slot| {
+            !slot.generating
+                && slot.view().is_some_and(|view| {
+                    view.digest.as_ref().is_some_and(|record| {
+                        record.generated_at == "2026-12-21T09:10:00Z"
+                    })
+                })
+        })
+    });
+    assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(text_of(&runtime, "home-digest-freshness"), "Summary up to date");
+    assert_eq!(label_of(&runtime, "home-digest-generate"), "Refresh summary");
+    assert!(has(&runtime, "home-digest-toggle"));
+    assert!(!has(&runtime, "home-digest-card"));
+    let words = shown(&runtime);
+    assert!(words.contains("Digest updated."), "{words}");
+    assert!(words.contains("New summary fact."), "{words}");
+    assert_eq!(words.matches("New summary fact.").count(), 1, "{words}");
 }
 
 #[test]
@@ -614,11 +821,18 @@ fn digest_generate_is_explicit_and_keeps_the_record_on_failure() {
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
+    let summary = shown(&runtime);
+    assert_eq!(text_of(&runtime, "home-digest-freshness"), "Summary out of date");
+    assert_eq!(summary.matches("Summary out of date").count(), 1, "{summary}");
+    assert_eq!(label_of(&runtime, "home-digest-generate"), "Refresh summary");
+    assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
     runtime.click("home-digest-toggle");
     runtime.frame(0.0);
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
     assert!(has(&runtime, "home-digest-generate"));
     assert!(!has(&runtime, "home-digest-partial"));
+    assert!(!has(&runtime, "home-digest-stale"));
+    assert_eq!(shown(&runtime).matches("Summary out of date").count(), 1);
     runtime.click("home-digest-generate");
     pump(&mut runtime, |state| {
         state
@@ -630,7 +844,9 @@ fn digest_generate_is_explicit_and_keeps_the_record_on_failure() {
     let words = shown(&runtime);
     assert!(words.contains("Digest updated."), "{words}");
     assert!(words.contains("Updated digest line."), "{words}");
-    assert!(words.contains("Input unchanged"), "{words}");
+    assert!(words.contains("Summary up to date"), "{words}");
+    assert!(!words.contains("Input unchanged"), "{words}");
+    assert!(!words.contains("Summary out of date"), "{words}");
 }
 
 #[test]
@@ -672,6 +888,7 @@ fn digest_failure_preserves_the_stored_record_and_errors_are_honest() {
     let words = shown(&runtime);
     assert!(words.contains("model call failed"), "{words}");
     assert!(words.contains("Stored digest line."), "{words}");
+    assert_eq!(words.matches("model call failed").count(), 1, "{words}");
 
     let unavailable = Fake::new(
         home_snapshot(),
@@ -681,14 +898,16 @@ fn digest_failure_preserves_the_stored_record_and_errors_are_honest() {
     pump(&mut runtime, |state| {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
-    runtime.click("home-digest-toggle");
-    runtime.frame(0.0);
-    assert!(has(&runtime, "home-digest-unavailable"));
+    assert!(!has(&runtime, "home-digest-toggle"));
+    assert!(!has(&runtime, "home-digest-card"));
     assert!(!has(&runtime, "home-digest-generate"));
     assert!(has(&runtime, "home-inbox-list"));
     let words = shown(&runtime);
-    assert!(words.contains("no model endpoint configured"), "{words}");
-    assert!(words.contains("No digest yet"), "{words}");
+    assert_eq!(text_of(&runtime, "home-digest-freshness"), "Summary unavailable — no model endpoint configured");
+    assert_eq!(words.matches("Summary unavailable").count(), 1, "{words}");
+    assert_eq!(words.matches("no model endpoint configured").count(), 1, "{words}");
+    assert!(!words.contains("No digest yet"), "{words}");
+    assert!(!words.contains("Full briefing"), "{words}");
 
     let broken = Fake::new(
         home_snapshot(),
@@ -699,6 +918,8 @@ fn digest_failure_preserves_the_stored_record_and_errors_are_honest() {
         state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
     });
     assert!(has(&runtime, "home-digest-error"));
+    assert!(!has(&runtime, "home-digest-toggle"));
+    assert!(!has(&runtime, "home-digest-card"));
     assert!(has(&runtime, "home-inbox-list"));
     assert!(shown(&runtime).contains("invalid digest"));
 }
@@ -991,8 +1212,12 @@ fn bot_inbox_digest_uses_fresh_ack_revision_and_shows_stale_after_action() {
         fake.acknowledgements.lock().unwrap().as_slice(),
         &[("quality-lead".into(), "child-work".into(), 3)]
     );
-    assert!(has(&runtime, "bot-inbox-digest-stale"));
-    assert!(shown(&runtime).contains("Input changed"));
+    assert!(!has(&runtime, "bot-inbox-digest-stale"));
+    assert_eq!(text_of(&runtime, "bot-inbox-digest-freshness"), "Summary out of date");
+    let words = shown(&runtime);
+    assert_eq!(words.matches("Summary out of date").count(), 1, "{words}");
+    assert!(!words.contains("Input changed"), "{words}");
+    assert_eq!(label_of(&runtime, "bot-inbox-digest-generate"), "Refresh summary");
     assert_eq!(fake.digest_posts.load(Ordering::SeqCst), 0);
 }
 
@@ -1185,6 +1410,8 @@ fn home_digest_shows_why_actions_wait_and_recovers_with_retry() {
     runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-raw-error"));
     assert!(has(&runtime, "home-digest-raw-retry"));
+    assert_eq!(label_of(&runtime, "home-digest-raw-retry"), "Refresh live records");
+    assert_eq!(label_of(&runtime, "home-digest-generate"), "Refresh summary");
     assert!(!has(&runtime, "home-digest-suggestion-0-ack"));
     assert!(has(&runtime, "home-digest-suggestion-0-unavailable"));
     assert!(shown(&runtime).contains("raw inbox is temporarily unavailable"));
@@ -1345,5 +1572,7 @@ fn digest_loading_state_still_renders_raw_cards() {
     runtime.frame(0.0);
     assert!(has(&runtime, "home-digest-loading"));
     assert!(has(&runtime, "home-inbox-list"));
-    assert!(shown(&runtime).contains("Loading summary"));
+    assert!(shown(&runtime).contains("Loading stored summary"));
+    assert!(!has(&runtime, "home-digest-toggle"));
+    assert!(!has(&runtime, "home-digest-card"));
 }
