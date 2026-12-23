@@ -78,7 +78,7 @@ test "cancellable sleep exits promptly when its task is cancelled" {
 /// real command worker, inbox watcher and Model together, then consumes the
 /// seed asks, completion and composer turn. Runs only when
 /// MONKEYD_RUNTIME_SOCKET, MONKEYD_RUNTIME_BOT and MONKEYD_RUNTIME_THREAD are set.
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "live seeded runtime harness wires worker, watcher, model and actions" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -99,6 +99,7 @@ test "live seeded runtime harness wires worker, watcher, model and actions" {
         let events: std.sync.Channel<WorkerEvent> = std.sync.Channel.unbounded<WorkerEvent>()
         let watches: std.sync.Channel<WatchInput> = std.sync.Channel.unbounded<WatchInput>()
         let harness_ok: bool = false
+        let transcript_ok: bool = true
         scope {
             let command_task = fork { command_loop(client, requests, events) }
             let watch_task = fork { watcher_manager(client, watches, events) }
@@ -196,8 +197,35 @@ test "live seeded runtime harness wires worker, watcher, model and actions" {
             assert model.digest_notice == ""
             assert model.digest is .Some(_)
 
-            // Composer turn send success/error is covered by the fake-socket
-            // runtime test below without depending on an engine start.
+            // An engine-backed live run can drive the composer turn through the
+            // same worker and model. Unset on fixtures without an engine so the
+            // harness never blocks on an engine start.
+            let expected_reply: str = match std.sys.Env.var("MONKEYD_RUNTIME_EXPECT_REPLY") {
+                .Some(value) => value.trim().clone(),
+                .None => "",
+            }
+            if !expected_reply.is_empty() {
+                let live_text: str = "Blood runtime live probe"
+                let _ = model.handle_msg(Msg.Draft(live_text.clone()))
+                let send_fx: Vec<Effect> = model.handle_msg(Msg.Send)
+                assert model.sending
+                assert apply_and_wait(mut model, move send_fx, events, requests, watches)
+                assert !model.sending
+                assert model.send_error == ""
+                assert model.sent_notice == "Sent to Monkey"
+                assert model.draft == ""
+                let transcript_result: Result<std.json.Value, DaemonError> = try { .Ok(client.get_json("/bots/${root_bot}/threads/${root_thread}")?) } catch { e => .Err(e) }
+                match transcript_result {
+                    .Ok(transcript) => {
+                        let transcript_text: str = transcript.encode()
+                        if !transcript_text.contains(live_text) || !transcript_text.contains(expected_reply) {
+                            transcript_ok = false
+                        }
+                    }
+                    .Err(_) => transcript_ok = false,
+                }
+            }
+
             assert model.selected_thread == .Some(root_thread.clone())
             assert model.watch_status == "live"
             assert model.current_asks().len() == 0u64
@@ -211,6 +239,7 @@ test "live seeded runtime harness wires worker, watcher, model and actions" {
             std.sync.Channel.release<WatchInput>(move watches)
         }
         assert harness_ok
+        assert transcript_ok
     }
 }
 

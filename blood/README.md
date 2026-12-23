@@ -198,8 +198,9 @@ and encoding, wait error classification, inbox/briefing parsing (including
 refusals, the watcher happy path/backoff/single-read fallback, and a stalled
 server read timeout. `live_tests.blood` adds one opt-in probe that runs only
 when `MONKEYD_SOCKET`, `MONKEYD_BOT` and `MONKEYD_THREAD` are set. The probe
-accepts either a successful composer thread or the daemon's honest engine-start
-refusal while still asserting the person entry was persisted.
+requires a successful composer turn and the persisted person entry; when
+`MONKEYD_EXPECT_REPLY` is set, the persisted transcript must also carry that
+assistant reply.
 
 ## Live seeded monkeyd verification
 
@@ -295,11 +296,67 @@ Verified result with the seeded fixture:
 ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
 ```
 
-For the composer step the probe run used `engine.kind = "claude-code"` (no
-`claude` binary installed) so the seeded daemon saved the person entry and
-returned a fast refused turn (`503 claude-code is unavailable (missing_binary)`)
-instead of waiting on an `omp` session start. The composer success path (201)
-is covered by the fake-socket client and runtime tests.
+The live composer step requires a successful turn: the probe calls
+`send_person_turn`, requires the returned target thread, and checks the thread
+transcript. When `MONKEYD_EXPECT_REPLY` is set, the persisted transcript must
+also contain that assistant reply. A deterministic loopback
+OpenAI-compatible endpoint (`blood/mock_openai.py`) exercises the real `omp`
+engine without a model credential:
+
+```sh
+# 1. Start the loopback model double; it prints its 127.0.0.1 port.
+python3 blood/mock_openai.py \
+  --reply "Live composer reply from mock model" \
+  --log ~/.capy/work/MONK-154/mock-openai.log
+```
+
+Seed a fresh state as above, then point `[engine]` at `omp` and the loopback
+provider. Leave `[model]` empty for this layer so the digest stays honest
+(`no model endpoint configured`) while the engine uses its own provider:
+
+```toml
+[model]
+base_url = ""
+model = ""
+
+[engine]
+kind = "omp"
+model = "local/test"
+key_file = "fixture.key"
+agent_dir = "engine/omp"
+```
+
+Write `<state>/engine/omp/models.yml` with provider `local`, model id `test`,
+`baseUrl = "http://127.0.0.1:<port>/v1"`, and `apiKey: MOCK_API_KEY`; the
+daemon exports the 0600 `fixture.key` bytes under that environment name.
+`blood/mock_openai.py` answers streaming chat completions with SSE and
+non-streaming ones with one JSON completion; it logs only the path, model,
+stream flag, tool names, the last user text tail and reply (never headers or
+keys).
+
+Run the probe with the mock reply pinned:
+
+```sh
+MONKEYD_SOCKET=$S/monkey.sock \
+MONKEYD_BOT=47578ec678ad41abb362cc9648d64db6 \
+MONKEYD_THREAD=4bb6151bbb6b457b83f9d02c5a1f7509 \
+MONKEYD_EXPECT_REPLY="Live composer reply from mock model" \
+  blood test
+```
+
+Observed on otter-server with real `omp 19.6.1` and the loopback endpoint:
+`POST /bots/{root}/threads/{thread}/messages` returned `201` in about one
+second with a person entry `Blood live wire probe` and a captain entry
+`Live composer reply from mock model`; the mock recorded
+`POST /v1/chat/completions` with model `test`, `stream: true`, the Monkey
+host tools and the person text last. otter-server's pids cgroup sits near its
+limit, so the run used a local `MONKEY_OMP` wrapper that prepends
+`~/.bun/bin` to `PATH` and sets `RAYON_NUM_THREADS=1`,
+`TOKIO_WORKER_THREADS=1` and `UV_THREADPOOL_SIZE=1` before `exec omp "$@"`;
+without that, omp-natives fails its rayon thread pool with `Resource
+temporarily unavailable` (`EAGAIN`). A normal host with thread headroom needs
+no wrapper. This verifies the real omp engine path through a loopback
+OpenAI-compatible endpoint; a remote/paid model endpoint was not used.
 
 The live probe exercised and observed against this daemon:
 
@@ -312,11 +369,12 @@ The live probe exercised and observed against this daemon:
 - `GET /bots/{root}/digest`: `digest: null`, `generated.available: false`,
   note `no model endpoint configured`; `POST` returned `409 no model endpoint
   configured` (mapped to `DaemonError.Refused`).
-- Composer: `POST /bots/{root}/threads/{thread}/messages` persisted the person
-  entry `Blood live wire probe`; with the engine binary unavailable the route
-  answered `503` naming the missing binary (the client maps it to
-  `DaemonError.Refused`, and the thread read still contains the entry). The
-  runtime fake-socket test covers the 201 turn-success path and a 502 refusal.
+- Composer: `POST /bots/{root}/threads/{thread}/messages` returned `201`,
+  persisted the person entry `Blood live wire probe`, ran a real omp turn
+  against the loopback model double and stored the captain reply
+  `Live composer reply from mock model`; the probe asserted the transcript
+  contains both. Fake-socket tests still cover fast 201 success and 502
+  refusal.
 - Actions: answering `home-issue-seed-ask` saved `resolution = "answered"` /
   `answer = "main"`; a second answer returned `400`; declining
   `home-issue-seed-ask-decline` saved `resolution = "declined"`; inbox asks
@@ -327,10 +385,12 @@ The live probe exercised and observed against this daemon:
   `{"asks":[],"completions":[],"kind":"root",...}`.
 
 With `MONKEYD_*` unset, the live probe returns early and all package tests still
-pass. Digest record parsing, empty-generation and unsupported-route responses,
-pull URLs in completions, bot-switch generations and composer success/refusal
-are verified by the fake-socket, model and runtime tests; the live fixture had
-no digest record or model endpoint.
+pass. The composer success path is verified live above through real omp and the
+loopback model double. Digest record parsing, live stale/empty generation and
+unsupported-route responses, pull URLs in completions and bot-switch
+generations are still verified by the fake-socket, model and runtime tests; the
+live fixture for this layer leaves `[model]` empty, so live digest GET/POST
+only exercise the honest unavailable/`409` path.
 
 ## Runtime harness and wired UI
 
@@ -362,6 +422,7 @@ against a freshly seeded daemon:
 MONKEYD_RUNTIME_SOCKET=$S/monkey.sock \
 MONKEYD_RUNTIME_BOT=47578ec678ad41abb362cc9648d64db6 \
 MONKEYD_RUNTIME_THREAD=4bb6151bbb6b457b83f9d02c5a1f7509 \
+MONKEYD_RUNTIME_EXPECT_REPLY="Live composer reply from mock model" \
   blood test
 ```
 
@@ -375,10 +436,14 @@ The harness waits for briefing, root bot/thread selection, digest GET and a
 live watcher; switches to the project bot inbox and back Home (new watcher
 generations load the new inbox and digest); answers the first ask, declines the
 second, acknowledges the seeded completion, triggers the explicit digest POST
-(`409 no model endpoint configured` shown raw), reloads digest GET, and leaves
-the composer turn success/refusal to the fake-socket test (so it does not block
-on engine startup). It is opt-in because it consumes the seeded asks and
-completion.
+(`409 no model endpoint configured` shown raw), and reloads digest GET. When
+`MONKEYD_RUNTIME_EXPECT_REPLY` is set it then drafts `Blood runtime live
+probe`, sends it through `Msg.Send` and the real command worker, waits for
+`Sent to Monkey` with the draft cleared, and verifies the persisted transcript
+contains the probe text and the expected assistant reply (observed with real
+omp and `blood/mock_openai.py`, 24/24). With the variable unset the harness
+skips the composer step so a fixture without an engine cannot block. It is
+opt-in because it consumes the seeded asks and completion.
 
 ## What the prototype shows
 
@@ -443,15 +508,18 @@ Current prototype limits:
   or check verdict is shown.
 - Composer POST can wait while the daemon starts the configured engine; the
   window stays in its `Sending…` state and the worker has no client timeout for
-  that route (matching the Rust client). The fake-socket runtime test covers
-  fast 201 success and 502 refusal; a live seeded daemon with a real engine can
-  take longer than the live harness budget, so the harness leaves the composer
-  step to that deterministic test and the separate live client probe accepts an
-  honest engine-start refusal.
-- Digest record rendering, stale states, empty generation and unsupported
-  routes are verified by fake-socket, model and runtime tests; the live fixture
-  has no model endpoint, so live digest GET/POST only exercise the honest
-  unavailable/`409` path.
+  that route (matching the Rust client). The live client probe and live runtime
+  harness now verify the 201 turn-success path end to end through real `omp`
+  and the loopback `blood/mock_openai.py` endpoint (person entry plus captain
+  reply persisted). A remote/paid model endpoint was not used, and the host's
+  pids pressure required the thread-limited `MONKEY_OMP` wrapper described
+  above. Fake-socket tests still cover 201 success and 502 refusal without an
+  engine.
+- Digest record rendering, live stale states, empty generation and unsupported
+  routes are still verified by fake-socket, model and runtime tests; the live
+  fixture for this layer leaves `[model]` empty, so live digest GET/POST only
+  exercise the honest unavailable/`409` path. A live digest record through an
+  explicit Generate call is the next layer.
 - Attachments are not wired (`Attach` only states that honestly); no file
   picker or image upload yet. The mascot monogram remains until the separate
   `ui.Window.upload_image` layer.

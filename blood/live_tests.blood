@@ -2,7 +2,8 @@ namespace monkey
 
 /// Opt-in wire probe against a real seeded monkeyd. Runs only when
 /// MONKEYD_SOCKET, MONKEYD_BOT and MONKEYD_THREAD are set; the seed asks and
-/// completion are consumed by the run.
+/// completion are consumed by the run. The composer turn must succeed; when
+/// MONKEYD_EXPECT_REPLY is set, the persisted transcript must carry it.
 @timeout(ms: 30000)
 test "live seeded monkeyd probe covers inbox, wait, briefing, digest, composer and actions" {
     if !(std.os.target() is .Linux | .MacOs) { return }
@@ -93,17 +94,16 @@ test "live seeded monkeyd probe covers inbox, wait, briefing, digest, composer a
         assert generate_message == "no model endpoint configured"
 
         let target_result: Result<str, DaemonError> = try { .Ok(client.send_person_turn(bot.clone(), .Some(thread.clone()), "Blood live wire probe")?) } catch { e => .Err(e) }
-        match target_result {
-            .Ok(target) => assert target == thread,
-            .Err(DaemonError.Refused { status, message }) => {
-                assert status == 502u16 || status == 503u16
-                assert message.contains("engine") || message.contains("unavailable")
-            }
-            .Err(_) => assert false,
-        }
+        let target: str = target_result?
+        assert target == thread
         let turn_result: Result<std.json.Value, DaemonError> = try { .Ok(client.get_json("/bots/${bot}/threads/${thread}")?) } catch { e => .Err(e) }
         let turn: std.json.Value = turn_result?
-        assert turn.encode().contains("Blood live wire probe")
+        let turn_text: str = turn.encode()
+        assert turn_text.contains("Blood live wire probe")
+        match std.sys.Env.var("MONKEYD_EXPECT_REPLY") {
+            .Some(expected) if !expected.trim().is_empty() => assert turn_text.contains(expected.trim()),
+            _ => (),
+        }
 
         let answer_result: Result<(), DaemonError> = try { .Ok(client.answer_ask("home-issue-seed-ask", .Some("main"), false)?) } catch { e => .Err(e) }
         let _ = answer_result?
