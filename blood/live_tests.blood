@@ -1,0 +1,113 @@
+namespace monkey
+
+/// Opt-in wire probe against a real seeded monkeyd. Runs only when
+/// MONKEYD_SOCKET, MONKEYD_BOT and MONKEYD_THREAD are set; the seed asks and
+/// completion are consumed by the run.
+@timeout(ms: 30000)
+test "live seeded monkeyd probe covers inbox, wait, briefing, digest, composer and actions" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let socket: str = match std.sys.Env.var("MONKEYD_SOCKET") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let bot: str = match std.sys.Env.var("MONKEYD_BOT") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let thread: str = match std.sys.Env.var("MONKEYD_THREAD") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let client: DaemonClient = DaemonClient.new(socket)
+
+        let inbox1_result: Result<BotInbox, DaemonError> = try { .Ok(client.inbox(bot.clone())?) } catch { e => .Err(e) }
+        let inbox1: BotInbox = inbox1_result?
+        assert inbox1.bot == bot
+        assert inbox1.kind == "root"
+        assert inbox1.asks.len() == 2u64
+        assert inbox1.completions.len() == 1u64
+        assert inbox1.completions[0].dispatch == "seed-dispatch"
+        assert inbox1.completions[0].revision == 0u64
+        assert inbox1.completions[0].summary == "Blood client probe finished"
+
+        let watch_state: InboxWatchState = InboxWatchState { bot: bot.clone(), timeout_ms: 50u64 }
+        let step1: InboxWatchStep = inbox_watch_step(client, watch_state)
+        assert step1.state.loaded
+        assert step1.state.cursor is .Some(_)
+        let cursor1: Option<str> = step1.state.cursor.clone()
+        match step1.snapshot {
+            .Some(result) => match result {
+                .Ok(snapshot) => assert snapshot.bot == bot,
+                .Err(_) => assert false,
+            },
+            .None => assert false,
+        }
+        let step2: InboxWatchStep = inbox_watch_step(client, step1.state)
+        match step2.snapshot {
+            .Some(result) => match result {
+                .Ok(snapshot) => assert snapshot.bot == bot,
+                .Err(_) => assert false,
+            },
+            .None => assert false,
+        }
+        assert step2.state.cursor == cursor1
+
+        let briefing_result: Result<Briefing, DaemonError> = try { .Ok(client.briefing()?) } catch { e => .Err(e) }
+        let briefing: Briefing = briefing_result?
+        assert briefing.version == 1u64
+        assert briefing.asks.len() == 2u64
+        assert briefing.completed.len() == 1u64
+        assert briefing.completed[0].id == "seed-dispatch"
+        assert briefing.completed[0].state == "settled"
+        assert briefing.completed[0].summary == "Blood client probe finished"
+        match briefing.root {
+            .Some(root) => assert root.bot == bot,
+            .None => assert false,
+        }
+
+        let digest_result: Result<DigestRead, DaemonError> = try { .Ok(client.digest(bot.clone())?) } catch { e => .Err(e) }
+        let read: DigestRead = digest_result?
+        assert read.digest is .None
+        assert read.generated_available == false
+        assert read.generated_note == .Some("no model endpoint configured")
+
+        let generate_result: Result<DigestGenerated, DaemonError> = try { .Ok(client.generate_digest(bot.clone())?) } catch { e => .Err(e) }
+        let generate_message: str = match generate_result {
+            .Err(DaemonError.Refused { status, message }) => {
+                assert status == 409u16
+                message
+            },
+            _ => "",
+        }
+        assert generate_message == "no model endpoint configured"
+
+        let target_result: Result<str, DaemonError> = try { .Ok(client.send_person_turn(bot.clone(), .Some(thread.clone()), "Blood live wire probe")?) } catch { e => .Err(e) }
+        assert target_result? == thread
+        let turn_result: Result<std.json.Value, DaemonError> = try { .Ok(client.get_json("/bots/${bot}/threads/${thread}")?) } catch { e => .Err(e) }
+        let turn: std.json.Value = turn_result?
+        assert turn.encode().contains("Blood live wire probe")
+
+        let answer_result: Result<(), DaemonError> = try { .Ok(client.answer_ask("home-issue-seed-ask", .Some("main"), false)?) } catch { e => .Err(e) }
+        let _ = answer_result?
+        let stale_answer: Result<(), DaemonError> = try { .Ok(client.answer_ask("home-issue-seed-ask", .Some("release"), false)?) } catch { e => .Err(e) }
+        let stale_status: u16 = match stale_answer {
+            .Err(DaemonError.Refused { status, .. }) => status,
+            _ => 0u16,
+        }
+        assert stale_status == 400u16
+        let decline_result: Result<(), DaemonError> = try { .Ok(client.decline_ask("home-issue-seed-ask-decline")?) } catch { e => .Err(e) }
+        let _ = decline_result?
+        let inbox2_result: Result<BotInbox, DaemonError> = try { .Ok(client.inbox(bot.clone())?) } catch { e => .Err(e) }
+        let inbox2: BotInbox = inbox2_result?
+        assert inbox2.asks.len() == 0u64
+        assert inbox2.completions.len() == 1u64
+
+        let ack_result: Result<(), DaemonError> = try { .Ok(client.acknowledge_completion(bot.clone(), "seed-dispatch", 0u64)?) } catch { e => .Err(e) }
+        let _ = ack_result?
+        let inbox3_result: Result<BotInbox, DaemonError> = try { .Ok(client.inbox(bot.clone())?) } catch { e => .Err(e) }
+        let inbox3: BotInbox = inbox3_result?
+        assert inbox3.asks.len() == 0u64
+        assert inbox3.completions.len() == 0u64
+    }
+}

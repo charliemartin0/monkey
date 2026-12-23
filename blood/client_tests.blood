@@ -1,0 +1,457 @@
+namespace monkey
+
+priv fn http_reply(status: u16, body: str) -> str {
+    "HTTP/1.1 ${status} Test\r\nContent-Length: ${body.len}\r\n\r\n${body}"
+}
+
+priv fn serve_fake(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = Vec.with_capacity<str>(replies.len())
+    for i in 0..replies.len() {
+        let fd: std.os.Fd = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        loop {
+            let n: u64 = std.sys.Net.recv(fd, mut rx)?
+            if n == 0u64 { break }
+        }
+        requests.push(std.text.from_utf8_lossy(rx.view_of()))
+        let reply: str = match replies.get_cloned(i) {
+            .Some(text) => text,
+            .None => "",
+        }
+        let tx: Vec<u8> = std.bytes.of_str(reply)
+        std.sys.Net.send(fd, tx.view_of())?
+    }
+    requests
+}
+
+priv fn wait_result(c: DaemonClient, bot: str, since: Option<str>, timeout_ms: u64) -> Result<WaitReply, WaitError> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        .Ok(c.wait_bot_inbox(bot, since, timeout_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+
+@timeout(ms: 5000)
+test "wait_bot_inbox encodes handshake and cursor requests and parses replies" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-wait-wire")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:1\",\"reason\":\"handshake\",\"timeout_ms\":8000}"),
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:3\",\"reason\":\"changed\",\"timeout_ms\":50}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let r1: Result<WaitReply, WaitError> = wait_result(client, "b", .None, 8000u64)
+            let r2: Result<WaitReply, WaitError> = wait_result(client, "b", .Some("i1:epoch:b:2"), 50u64)
+            let requests: Vec<str> = server.join()?
+            let reply1: WaitReply = r1?
+            let reply2: WaitReply = r2?
+            assert reply1.reason == WaitReason.Handshake
+            assert reply1.cursor == "i1:epoch:b:1"
+            assert reply1.timeout_ms == 8000u64
+            assert requests[0] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert reply2.reason == WaitReason.Changed
+            assert reply2.cursor == "i1:epoch:b:3"
+            assert reply2.timeout_ms == 50u64
+            assert requests[1] == "GET /bots/b/inbox/wait?timeout_ms=50&since=i1%3Aepoch%3Ab%3A2 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "wait_bot_inbox classifies refusal, unsupported route and malformed replies" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-wait-errors")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(503u16, "{\"error\":\"inbox wait capacity reached; retry shortly\"}"),
+                http_reply(404u16, "{\"error\":\"GET /bots/b/inbox/wait is not a route\"}"),
+                http_reply(200u16, "{\"bot\":\"other\",\"cursor\":\"i1:epoch:b:3\",\"reason\":\"changed\",\"timeout_ms\":0}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let r1: Result<WaitReply, WaitError> = wait_result(client, "b", .None, 0u64)
+            let r2: Result<WaitReply, WaitError> = wait_result(client, "b", .None, 0u64)
+            let r3: Result<WaitReply, WaitError> = wait_result(client, "b", .None, 0u64)
+            let requests: Vec<str> = server.join()?
+            assert requests.len() == 3u64
+            let message1: str = match r1 {
+                .Err(WaitError.Refused { status, message }) => {
+                    assert status == 503u16
+                    message
+                },
+                _ => "",
+            }
+            assert message1 == "inbox wait capacity reached; retry shortly"
+            assert r2 is .Err(WaitError.Unsupported)
+            assert r3 is .Err(WaitError.Failed { .. })
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "inbox and briefing GET match Rust client requests and parse wire fields" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-read-wire")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(200u16, "{\"bot\":\"root\",\"kind\":\"root\",\"completions\":[{\"bot\":\"root\",\"revision\":7,\"dispatch\":{\"id\":\"d1\",\"bot\":\"root\",\"state\":\"settled\",\"pull\":{\"url\":\"https://github.com/acme/demo/pull/12\",\"number\":12,\"repo\":\"acme/demo\"},\"result\":{\"summary\":\"Fixed the bug\"}}}],\"asks\":[{\"bot\":\"root\",\"thread\":\"t1\",\"project\":null,\"audience\":\"person\",\"actionable\":true,\"ask\":{\"id\":\"a1\",\"title\":\"Which branch?\",\"detail\":null,\"options\":[\"main\",\"release\"],\"resolution\":\"open\",\"answer\":null}}]}"),
+                http_reply(200u16, "{\"briefing_version\":1,\"generated_at\":\"2026-12-21T10:00:00Z\",\"root\":{\"bot\":\"root\",\"name\":\"Monkey\",\"catch_up\":\"Two asks are waiting.\"},\"needs\":{\"asks\":[{\"id\":\"a1\",\"bot\":\"root\",\"thread\":\"t1\",\"project\":null,\"title\":\"Which branch?\",\"detail\":null,\"options\":[\"main\"],\"resolution\":\"open\",\"answer\":null}]},\"active_dispatches\":[],\"completed\":[{\"dispatch\":{\"id\":\"d1\",\"bot\":\"root\",\"state\":\"settled\",\"summary\":\"Fixed\",\"applied\":false,\"pull\":{\"url\":\"https://github.com/acme/demo/pull/12\",\"number\":12,\"repo\":\"acme/demo\"},\"result\":{\"summary\":\"Fixed the bug\"}}}]}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let inbox_result: Result<BotInbox, DaemonError> = try { .Ok(client.inbox("root")?) } catch { e => .Err(e) }
+            let briefing_result: Result<Briefing, DaemonError> = try { .Ok(client.briefing()?) } catch { e => .Err(e) }
+            let requests: Vec<str> = server.join()?
+            assert requests[0] == "GET /bots/root/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[1] == "GET /briefing HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let inbox: BotInbox = inbox_result?
+            assert inbox.bot == "root"
+            assert inbox.kind == "root"
+            assert inbox.asks.len() == 1u64
+            assert inbox.asks[0].id == "a1"
+            assert inbox.asks[0].thread == "t1"
+            assert inbox.asks[0].project is .None
+            assert inbox.asks[0].actionable
+            assert inbox.asks[0].title == "Which branch?"
+            assert inbox.asks[0].options.len() == 2u64
+            assert inbox.completions.len() == 1u64
+            assert inbox.completions[0].revision == 7u64
+            assert inbox.completions[0].dispatch == "d1"
+            assert inbox.completions[0].summary == "Fixed the bug"
+            assert inbox.completions[0].pull_url == .Some("https://github.com/acme/demo/pull/12")
+            let briefing: Briefing = briefing_result?
+            assert briefing.version == 1u64
+            assert briefing.generated_at == "2026-12-21T10:00:00Z"
+            assert briefing.root is .Some(_)
+            assert briefing.asks.len() == 1u64
+            assert briefing.asks[0].id == "a1"
+            match briefing.root {
+                .Some(root) => assert root.catch_up == "Two asks are waiting.",
+                .None => assert false,
+            }
+            assert briefing.active_count == 0u64
+            assert briefing.completed.len() == 1u64
+            assert briefing.completed[0].summary == "Fixed the bug"
+            assert briefing.completed[0].pull_url == .Some("https://github.com/acme/demo/pull/12")
+            assert briefing.completed[0].pull_number == 12u64
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "digest GET and POST match Rust client requests and parse records and empty state" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-digest-wire")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(200u16, "{\"digest\":{\"digest_version\":1,\"bot\":\"root\",\"kind\":\"root\",\"scope\":\"root\",\"generated_at\":\"2026-12-21T09:00:00Z\",\"input_at\":\"2026-12-21T08:59:57Z\",\"input_fingerprint\":\"abc\",\"regenerated\":null,\"lines\":[{\"kind\":\"attention\",\"text\":\"One ask\",\"refs\":[\"ask:a1\"]}],\"suggestions\":[{\"kind\":\"answer_ask\",\"title\":\"Answer\",\"detail\":null,\"refs\":[\"ask:a1\"]}]},\"stale\":\"unchanged\",\"generated\":{\"available\":false,\"note\":\"no model endpoint configured\"}}"),
+                http_reply(200u16, "{\"digest_version\":1,\"bot\":\"root\",\"kind\":\"root\",\"scope\":\"root\",\"generated_at\":\"2026-12-21T09:00:00Z\",\"input_at\":\"2026-12-21T08:59:57Z\",\"input_fingerprint\":\"abc\",\"regenerated\":true,\"lines\":[{\"kind\":\"fact\",\"text\":\"One ask\",\"refs\":[\"ask:a1\"]}],\"suggestions\":[]}"),
+                http_reply(200u16, "{\"status\":\"empty\"}"),
+                http_reply(404u16, "{\"error\":\"POST /bots/root/digest is not a route\"}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let r_get: Result<DigestRead, DaemonError> = try { .Ok(client.digest("root")?) } catch { e => .Err(e) }
+            let r_post: Result<DigestGenerated, DaemonError> = try { .Ok(client.generate_digest("root")?) } catch { e => .Err(e) }
+            let r_empty: Result<DigestGenerated, DaemonError> = try { .Ok(client.generate_digest("root")?) } catch { e => .Err(e) }
+            let r_old: Result<DigestGenerated, DaemonError> = try { .Ok(client.generate_digest("root")?) } catch { e => .Err(e) }
+            let requests: Vec<str> = server.join()?
+            assert requests[0] == "GET /bots/root/digest HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[1] == "POST /bots/root/digest HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            let read: DigestRead = r_get?
+            assert read.generated_available == false
+            assert read.generated_note == .Some("no model endpoint configured")
+            assert read.stale == .Some("unchanged")
+            let record: DigestRecord = match read.digest {
+                .Some(value) => value,
+                .None => DigestRecord {
+                    version: 0u64,
+                    bot: "",
+                    kind: "",
+                    scope: "",
+                    generated_at: "",
+                    input_at: "",
+                    input_fingerprint: "",
+                    regenerated: .None,
+                    lines: [],
+                    suggestions: [],
+                },
+            }
+            assert record.bot == "root"
+            assert record.lines.len() == 1u64
+            assert record.lines[0].kind == "attention"
+            assert record.lines[0].refs.len() == 1u64
+            assert record.suggestions.len() == 1u64
+            assert record.suggestions[0].kind == "answer_ask"
+            let generated: DigestGenerated = r_post?
+            match generated {
+                .Record { digest, regenerated } => {
+                    assert regenerated
+                    assert digest.bot == "root"
+                    assert digest.lines[0].kind == "fact"
+                },
+                .Unsupported | .Empty => assert false,
+            }
+            assert r_empty? is .Empty
+            assert r_old? is .Unsupported
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "composer person turn reuses bot thread messages route and payload" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-send-wire")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{\"threads\":[{\"id\":\"t1\"}]}"),
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{\"threads\":[]}"),
+                http_reply(201u16, "{\"id\":\"new1\"}"),
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let r1: Result<str, DaemonError> = try { .Ok(client.send_person_turn("root", .Some("t1"), "hello \"world\"")?) } catch { e => .Err(e) }
+            let r2: Result<str, DaemonError> = try { .Ok(client.send_person_turn("root", .None, "hi")?) } catch { e => .Err(e) }
+            let r3: Result<str, DaemonError> = try { .Ok(client.send_person_turn("root", .None, "fresh")?) } catch { e => .Err(e) }
+            let files: Vec<PendingAttachment> = [
+                PendingAttachment { path: "/tmp/a.txt", name: "a.txt" },
+                PendingAttachment { path: "/tmp/b.txt", name: "" },
+            ]
+            let message: OutgoingMessage = OutgoingMessage { text: "   ", attachments: files, reply_to: .Some("e9") }
+            let r4: Result<str, DaemonError> = try { .Ok(client.send_message_to_bot("root", .Some("t1"), message)?) } catch { e => .Err(e) }
+            let requests: Vec<str> = server.join()?
+            let body1: str = "{\"text\":\"hello \\\"world\\\"\"}"
+            assert requests[0] == "POST /bots/root/threads/t1/messages HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body1.len}\r\nConnection: close\r\n\r\n${body1}"
+            assert requests[1] == "GET /bots/root HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let body2: str = "{\"text\":\"hi\"}"
+            assert requests[2] == "POST /bots/root/threads/t1/messages HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body2.len}\r\nConnection: close\r\n\r\n${body2}"
+            assert requests[3] == requests[1]
+            assert requests[4] == "POST /bots/root/threads HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            let body3: str = "{\"text\":\"fresh\"}"
+            assert requests[5] == "POST /bots/root/threads/new1/messages HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body3.len}\r\nConnection: close\r\n\r\n${body3}"
+            let body4: str = "{\"attachments\":[{\"path\":\"/tmp/a.txt\",\"name\":\"a.txt\"},{\"path\":\"/tmp/b.txt\"}],\"reply_to\":\"e9\"}"
+            assert requests[6] == "POST /bots/root/threads/t1/messages HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body4.len}\r\nConnection: close\r\n\r\n${body4}"
+            assert r1? == "t1"
+            assert r2? == "t1"
+            assert r3? == "new1"
+            assert r4? == "t1"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "ask answers, decline and completion ack reuse Rust actions routes and bodies" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-actions-wire")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{}"),
+                http_reply(200u16, "{\"bot\":\"root\",\"dispatch\":\"d1\",\"revision\":7,\"acknowledged_at\":\"2026-12-21T10:00:00Z\"}"),
+                http_reply(409u16, "{\"error\":\"stale revision\"}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let r1: Result<(), DaemonError> = try { .Ok(client.answer_ask("a1", .Some("release"), false)?) } catch { e => .Err(e) }
+            let r2: Result<(), DaemonError> = try { .Ok(client.answer_ask("a1", .Some("ignored"), true)?) } catch { e => .Err(e) }
+            let r3: Result<(), DaemonError> = try { .Ok(client.decline_ask("a2")?) } catch { e => .Err(e) }
+            let r4: Result<(), DaemonError> = try { .Ok(client.acknowledge_completion("root", "d1", 7u64)?) } catch { e => .Err(e) }
+            let r5: Result<(), DaemonError> = try { .Ok(client.acknowledge_completion("root", "d1", 7u64)?) } catch { e => .Err(e) }
+            let requests: Vec<str> = server.join()?
+            let body1: str = "{\"answer\":\"release\"}"
+            assert requests[0] == "POST /asks/a1/answer HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body1.len}\r\nConnection: close\r\n\r\n${body1}"
+            let body2: str = "{\"decline\":true}"
+            assert requests[1] == "POST /asks/a1/answer HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body2.len}\r\nConnection: close\r\n\r\n${body2}"
+            assert requests[2] == "POST /asks/a2/answer HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body2.len}\r\nConnection: close\r\n\r\n${body2}"
+            let body4: str = "{\"revision\":7}"
+            assert requests[3] == "POST /bots/root/inbox/completions/d1/ack HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${body4.len}\r\nConnection: close\r\n\r\n${body4}"
+            let _ = r1?
+            let _ = r4?
+            let message5: str = match r5 {
+                .Err(DaemonError.Refused { status, message }) => {
+                    assert status == 409u16
+                    message
+                },
+                _ => "",
+            }
+            assert message5 == "stale revision"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "inbox watcher handshakes, rereads after changed/timeout/reset and stops on unsupported" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-watch-loop")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let inbox_reply: str = http_reply(200u16, "{\"bot\":\"b\",\"kind\":\"root\",\"completions\":[],\"asks\":[]}")
+            let replies: Vec<str> = [
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:1\",\"reason\":\"handshake\",\"timeout_ms\":8000}"),
+                inbox_reply.clone(),
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:2\",\"reason\":\"changed\",\"timeout_ms\":50}"),
+                inbox_reply.clone(),
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:3\",\"reason\":\"timeout\",\"timeout_ms\":50}"),
+                inbox_reply.clone(),
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:4\",\"reason\":\"reset\",\"timeout_ms\":50}"),
+                inbox_reply.clone(),
+                http_reply(404u16, "{\"error\":\"GET /bots/b/inbox/wait is not a route\"}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let st0: InboxWatchState = InboxWatchState { bot: "b" }
+            let step1: InboxWatchStep = inbox_watch_step(client, st0)
+            assert step1.snapshot is .Some(.Ok(_))
+            assert step1.wait_for_ms == 0u64
+            let st1: InboxWatchState = step1.state
+            let step2: InboxWatchStep = inbox_watch_step(client, st1)
+            assert step2.snapshot is .Some(.Ok(_))
+            let st2: InboxWatchState = step2.state
+            let step3: InboxWatchStep = inbox_watch_step(client, st2)
+            assert step3.snapshot is .Some(.Ok(_))
+            let st3: InboxWatchState = step3.state
+            let step4: InboxWatchStep = inbox_watch_step(client, st3)
+            assert step4.snapshot is .Some(.Ok(_))
+            let st4: InboxWatchState = step4.state
+            let step5: InboxWatchStep = inbox_watch_step(client, st4)
+            assert step5.snapshot is .None
+            assert step5.state.finished
+            let requests: Vec<str> = server.join()?
+            assert requests.len() == 9u64
+            assert requests[0] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[1] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[2] == "GET /bots/b/inbox/wait?timeout_ms=8000&since=i1%3Aepoch%3Ab%3A1 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[3] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[4] == "GET /bots/b/inbox/wait?timeout_ms=8000&since=i1%3Aepoch%3Ab%3A2 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[5] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[6] == "GET /bots/b/inbox/wait?timeout_ms=8000&since=i1%3Aepoch%3Ab%3A3 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[7] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[8] == "GET /bots/b/inbox/wait?timeout_ms=8000&since=i1%3Aepoch%3Ab%3A4 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert step4.state.cursor == .Some("i1:epoch:b:4")
+            assert step5.state.cursor == .Some("i1:epoch:b:4")
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "inbox watcher backs off 250 to 4000 on failures, re-handshakes and falls back once" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-watch-backoff")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 16)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let inbox_reply: str = http_reply(200u16, "{\"bot\":\"b\",\"kind\":\"root\",\"completions\":[],\"asks\":[]}")
+            let error_reply: str = http_reply(503u16, "{\"error\":\"inbox wait capacity reached; retry shortly\"}")
+            let replies: Vec<str> = [
+                error_reply.clone(),
+                inbox_reply.clone(),
+                error_reply.clone(),
+                http_reply(200u16, "{\"bot\":\"b\",\"cursor\":\"i1:epoch:b:1\",\"reason\":\"handshake\",\"timeout_ms\":8000}"),
+                inbox_reply.clone(),
+                http_reply(404u16, "{\"error\":\"GET /bots/b/inbox/wait is not a route\"}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let step1: InboxWatchStep = inbox_watch_step(client, InboxWatchState { bot: "b" })
+            assert step1.snapshot is .Some(.Ok(_))
+            assert step1.wait_for_ms == 250u64
+            assert step1.state.retry_ms == 500u64
+            assert step1.state.cursor is .None
+            let step2: InboxWatchStep = inbox_watch_step(client, step1.state)
+            assert step2.snapshot is .None
+            assert step2.wait_for_ms == 500u64
+            assert step2.state.retry_ms == 1000u64
+            assert step2.state.cursor is .None
+            let step3: InboxWatchStep = inbox_watch_step(client, step2.state)
+            assert step3.snapshot is .Some(.Ok(_))
+            assert step3.wait_for_ms == 0u64
+            assert step3.state.retry_ms == 250u64
+            assert step3.state.cursor == .Some("i1:epoch:b:1")
+            let step4: InboxWatchStep = inbox_watch_step(client, step3.state)
+            assert step4.snapshot is .None
+            assert step4.state.finished
+            let requests: Vec<str> = server.join()?
+            assert requests.len() == 6u64
+            assert requests[0] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[1] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[2] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[3] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[4] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            assert requests[5] == "GET /bots/b/inbox/wait?timeout_ms=8000&since=i1%3Aepoch%3Ab%3A1 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "inbox watcher single-read fallback when wait route is unsupported" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-watch-fallback")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let replies: Vec<str> = [
+                http_reply(404u16, "{\"error\":\"GET /bots/b/inbox/wait is not a route\"}"),
+                http_reply(200u16, "{\"bot\":\"b\",\"kind\":\"root\",\"completions\":[],\"asks\":[]}"),
+            ]
+            let server = fork { serve_fake(listener, replies)? }
+            let client: DaemonClient = DaemonClient.new(path)
+            let step: InboxWatchStep = inbox_watch_step(client, InboxWatchState { bot: "b" })
+            assert step.snapshot is .Some(.Ok(_))
+            assert step.state.finished
+            let requests: Vec<str> = server.join()?
+            assert requests.len() == 2u64
+            assert requests[0] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
+            assert requests[1] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    }
+}

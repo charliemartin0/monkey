@@ -1,0 +1,1018 @@
+namespace monkey
+
+/// Constants mirrored from the merged Rust window's inbox watcher record (#157).
+pub const INBOX_WAIT_TIMEOUT_MS: u64 = 8000u64
+pub const INBOX_WAIT_MAX_TIMEOUT_MS: u64 = 30000u64
+pub const INBOX_WAIT_RETRY_START_MS: u64 = 250u64
+pub const INBOX_WAIT_RETRY_MAX_MS: u64 = 4000u64
+pub const INBOX_WAIT_SOCKET_BUFFER_MS: u64 = 5000u64
+
+@derive(Eq, Show)
+pub enum DaemonError {
+    Unavailable { message: str },
+    Transport { message: str },
+    Malformed { message: str },
+    Refused { status: u16, message: str },
+}
+
+@derive(Eq, Show)
+pub enum WaitError {
+    Unsupported,
+    Refused { status: u16, message: str },
+    Failed { message: str },
+}
+
+@derive(Eq, Show, Copy)
+pub enum WaitReason {
+    Handshake,
+    Changed,
+    Timeout,
+    Reset,
+}
+
+@derive(Eq, Show)
+pub struct WaitReply {
+    pub bot: str,
+    pub cursor: str,
+    pub reason: WaitReason,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json)
+struct WaitWire {
+    bot: str,
+    cursor: str,
+    reason: str,
+    timeout_ms: u64,
+}
+
+@derive(std.Json)
+struct ErrorWire {
+    error: str = "",
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub struct DaemonClient {
+    pub socket: str,
+    pub wait_timeout_ms: u64 = INBOX_WAIT_TIMEOUT_MS,
+}
+
+pub fn DaemonClient.new(socket: str) -> DaemonClient {
+    DaemonClient { socket: socket.clone() }
+}
+
+pub fn DaemonClient.with_wait_timeout(socket: str, wait_timeout_ms: u64) -> DaemonClient {
+    let capped: u64 = std.num.min<u64>(wait_timeout_ms, INBOX_WAIT_MAX_TIMEOUT_MS)
+    DaemonClient { socket: socket.clone(), wait_timeout_ms: capped }
+}
+
+fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len < 4u64 { return .None }
+    let last: u64 = raw.len - 4u64
+    for i in 0..=last {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn parse_response(raw: [u8]) -> HttpResponse fails { DaemonError } {
+    let end: u64 = match find_header_end(raw) {
+        .Some(at) => at,
+        .None => fail .Malformed { message: "monkeyd answered without headers" },
+    }
+    let head: str = try {
+        std.text.from_utf8_slice(raw[0..end])?
+    } catch {
+        _ => fail .Malformed { message: "monkeyd answered with a non-UTF-8 header" },
+    }
+    let parts: Vec<str> = head.split(" ")
+    let status_text: str = match parts.get_cloned(1u64) {
+        .Some(text) => text,
+        .None => fail .Malformed { message: "monkeyd answered without a status" },
+    }
+    let status64: u64 = try {
+        std.num.parse_u64(status_text)?
+    } catch {
+        _ => fail .Malformed { message: "monkeyd answered without a status" },
+    }
+    let body: str = std.text.from_utf8_lossy(raw[(end + 4u64)..])
+    HttpResponse { status: status64.to_u16(), body }
+}
+
+pub fn unix_http_request(socket: str, request: str) -> HttpResponse needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let fd: std.os.Fd = try {
+        std.sys.Unix.connect(socket)?
+    } catch {
+        _ => fail .Unavailable { message: "monkeyd is not running at $socket: start it with `monkeyd serve`" },
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let tx: Vec<u8> = std.bytes.of_str(request)
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        _ => fail .Transport { message: "could not talk to monkeyd" },
+    }
+    try {
+        std.sys.Net.shutdown_write(fd)?
+    } catch {
+        _ => fail .Transport { message: "could not talk to monkeyd" },
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            _ => fail .Transport { message: "could not read monkeyd's answer" },
+        }
+        if n == 0u64 { break }
+    }
+    parse_response(rx.view_of())?
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn query_value(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len + 16u64)
+    for i in 0..value.len {
+        let byte: u8 = value.byte(i)
+        let plain: bool = (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || (byte >= 48u8 && byte <= 57u8)
+            || byte == 45u8
+            || byte == 95u8
+            || byte == 46u8
+            || byte == 126u8
+        if plain {
+            out.push_byte(byte)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_digit(byte >> 4u8))
+            out.push_byte(hex_digit(byte & 15u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn error_message(body: str) -> str {
+    let parsed: ErrorWire = try {
+        std.json.decode<ErrorWire>(body)?
+    } catch {
+        _ => return "no reason given",
+    }
+    if parsed.error.trim().is_empty() { "no reason given" } else { parsed.error }
+}
+
+fn value_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        NotFound {} => .None,
+    }
+}
+
+fn value_str(v: std.json.Value, key: str) -> Option<str> {
+    match value_field(v, key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+fn value_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match value_field(v, key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+fn perform(
+    c: DaemonClient,
+    method: str,
+    path: str,
+    body: Option<str>,
+) -> HttpResponse needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let payload: str = match body {
+        .Some(text) => text,
+        .None => "",
+    }
+    let request: str = "${method} ${path} HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${payload.len}\r\nConnection: close\r\n\r\n${payload}"
+    unix_http_request(c.socket, request)?
+}
+
+fn decode_value(body: str) -> std.json.Value fails { DaemonError } {
+    try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        _ => fail .Malformed { message: "monkeyd answered with something odd" },
+    }
+}
+
+fn require_ok(reply: HttpResponse) -> std.json.Value fails { DaemonError } {
+    let value: std.json.Value = decode_value(reply.body)?
+    if reply.status != 200u64 && reply.status != 201u64 {
+        let message: str = match value_str(value, "error") {
+            .Some(text) => text,
+            .None => "no reason given",
+        }
+        fail .Refused { status: reply.status, message }
+    }
+    value
+}
+
+fn parse_wait_reply(bot: str, body: str) -> WaitReply fails { WaitError } {
+    let wire: WaitWire = try {
+        std.json.decode<WaitWire>(body)?
+    } catch {
+        _ => fail WaitError.Failed { message: "The daemon returned an invalid inbox wait response." },
+    }
+    if wire.bot != bot || wire.cursor.len == 0u64 {
+        fail WaitError.Failed { message: "The daemon returned an invalid inbox wait response." }
+    }
+    let reason: WaitReason = match wire.reason {
+        "handshake" => .Handshake,
+        "changed" => .Changed,
+        "timeout" => .Timeout,
+        "reset" => .Reset,
+        _ => fail WaitError.Failed { message: "The daemon returned an invalid inbox wait response." },
+    }
+    WaitReply { bot: wire.bot, cursor: wire.cursor, reason, timeout_ms: wire.timeout_ms }
+}
+
+pub fn DaemonClient.wait_bot_inbox(
+    c: DaemonClient,
+    bot: str,
+    since: Option<str>,
+    timeout_ms: u64,
+) -> WaitReply needs { std.sys.Unix, std.sys.Net } fails { WaitError } {
+    let query: str = "timeout_ms=${timeout_ms}"
+    let request: str = match since {
+        .Some(cursor) => "GET /bots/${bot}/inbox/wait?${query}&since=${query_value(cursor)} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n",
+        .None => "GET /bots/${bot}/inbox/wait?${query} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n",
+    }
+    let reply: HttpResponse = try {
+        unix_http_request(c.socket, request)?
+    } catch {
+        DaemonError.Unavailable { message } => fail WaitError.Failed { message },
+        DaemonError.Transport { message } => fail WaitError.Failed { message },
+        DaemonError.Malformed { message } => fail WaitError.Failed { message },
+        DaemonError.Refused { message, .. } => fail WaitError.Failed { message },
+    }
+    if reply.status == 200u64 {
+        return parse_wait_reply(bot, reply.body)?
+    }
+    let message: str = error_message(reply.body)
+    if reply.status == 404u64 && message.contains("is not a route") {
+        fail WaitError.Unsupported
+    }
+    fail WaitError.Refused { status: reply.status, message }
+}
+
+@derive(std.Json)
+struct PullWire {
+    url: str = "",
+    number: u64 = 0u64,
+    repo: str = "",
+}
+
+@derive(std.Json)
+struct ResultWire {
+    summary: str = "",
+}
+
+@derive(std.Json)
+struct DispatchWire {
+    id: str,
+    bot: str = "",
+    state: str = "",
+    summary: Option<str> = .None,
+    applied: bool = false,
+    pull: Option<PullWire> = .None,
+    result: Option<ResultWire> = .None,
+}
+
+@derive(std.Json)
+struct AskWire {
+    id: str,
+    at: str = "",
+    title: str = "",
+    detail: Option<str> = .None,
+    options: Vec<str> = [],
+    resolution: str = "open",
+    answer: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct InboxAskWire {
+    bot: str,
+    thread: str,
+    project: Option<str> = .None,
+    audience: str,
+    actionable: bool,
+    ask: AskWire,
+}
+
+@derive(std.Json)
+struct InboxCompletionWire {
+    bot: str,
+    revision: u64,
+    dispatch: DispatchWire,
+}
+
+@derive(std.Json)
+struct InboxWire {
+    bot: str,
+    kind: str,
+    completions: Vec<InboxCompletionWire> = [],
+    asks: Vec<InboxAskWire> = [],
+}
+
+pub struct InboxAsk {
+    pub id: str,
+    pub thread: str,
+    pub project: Option<str>,
+    pub audience: str,
+    pub actionable: bool,
+    pub title: str,
+    pub detail: Option<str>,
+    pub options: Vec<str>,
+    pub resolution: str,
+    pub answer: Option<str>,
+}
+
+pub struct InboxCompletion {
+    pub revision: u64,
+    pub dispatch: str,
+    pub summary: str,
+    pub pull_url: Option<str>,
+}
+
+pub struct BotInbox {
+    pub bot: str,
+    pub kind: str,
+    pub asks: Vec<InboxAsk>,
+    pub completions: Vec<InboxCompletion>,
+}
+
+fn valid_bot_kind(kind: str) -> bool {
+    kind == "root" || kind == "project" || kind == "specialist"
+}
+
+fn valid_audience_row(kind: str, audience: str, actionable: bool) -> bool {
+    if kind == "root" { audience == "person" && actionable }
+    else { audience == "parent" && !actionable }
+}
+
+pub fn DaemonClient.inbox(
+    c: DaemonClient,
+    bot: str,
+) -> BotInbox needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let reply: HttpResponse = perform(c, "GET", "/bots/${bot}/inbox", .None)?
+    if reply.status != 200u64 {
+        let _ = require_ok(reply)?
+    }
+    let wire: InboxWire = try {
+        std.json.decode<InboxWire>(reply.body)?
+    } catch {
+        _ => fail .Malformed { message: "The daemon returned an invalid bot inbox." },
+    }
+    if wire.bot != bot || !valid_bot_kind(wire.kind) {
+        fail .Malformed { message: "The daemon returned an invalid bot inbox." }
+    }
+    let asks: Vec<InboxAsk> = Vec.with_capacity<InboxAsk>(wire.asks.len())
+    for row in wire.asks {
+        if row.bot != bot || row.thread.len == 0u64 || !valid_audience_row(wire.kind, row.audience, row.actionable) {
+            fail .Malformed { message: "The daemon returned an invalid bot inbox." }
+        }
+        asks.push(InboxAsk {
+            id: row.ask.id.clone(),
+            thread: row.thread.clone(),
+            project: row.project.clone(),
+            audience: row.audience.clone(),
+            actionable: row.actionable,
+            title: row.ask.title.clone(),
+            detail: row.ask.detail.clone(),
+            options: row.ask.options.clone(),
+            resolution: row.ask.resolution.clone(),
+            answer: row.ask.answer.clone(),
+        })
+    }
+    let completions: Vec<InboxCompletion> = Vec.with_capacity<InboxCompletion>(wire.completions.len())
+    for row in wire.completions {
+        if row.bot != bot || row.dispatch.bot != bot {
+            fail .Malformed { message: "The daemon returned an invalid bot inbox." }
+        }
+        let summary: str = match row.dispatch.result {
+            .Some(result) if !result.summary.trim().is_empty() => result.summary.clone(),
+            _ => match row.dispatch.summary {
+                .Some(summary) => summary.clone(),
+                .None => "",
+            },
+        }
+        let pull_url: Option<str> = match row.dispatch.pull {
+            .Some(pull) => .Some(pull.url.clone()),
+            .None => .None,
+        }
+        completions.push(InboxCompletion { revision: row.revision, dispatch: row.dispatch.id.clone(), summary, pull_url })
+    }
+    BotInbox { bot: wire.bot, kind: wire.kind, asks, completions }
+}
+
+@derive(std.Json)
+struct RootWire {
+    bot: str,
+    name: str = "Monkey",
+    catch_up: str = "",
+    updated_at: str = "",
+}
+
+@derive(std.Json)
+struct BriefingAskWire {
+    id: str,
+    bot: str = "",
+    thread: str = "",
+    project: Option<str> = .None,
+    title: str = "",
+    detail: Option<str> = .None,
+    options: Vec<str> = [],
+    resolution: str = "open",
+    answer: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct NeedsWire {
+    asks: Vec<BriefingAskWire> = [],
+}
+
+@derive(std.Json)
+struct CompletedWire {
+    dispatch: DispatchWire,
+}
+
+@derive(std.Json)
+struct BriefingWire {
+    briefing_version: u64,
+    generated_at: str,
+    root: Option<RootWire> = .None,
+    needs: NeedsWire,
+    active_dispatches: Vec<DispatchWire> = [],
+    completed: Vec<CompletedWire> = [],
+}
+
+pub struct BriefingRoot {
+    pub bot: str,
+    pub name: str,
+    pub catch_up: str,
+}
+
+pub struct CompletedRow {
+    pub id: str,
+    pub bot: str,
+    pub state: str,
+    pub summary: str,
+    pub applied: bool,
+    pub pull_url: Option<str>,
+    pub pull_number: u64,
+    pub pull_repo: str,
+}
+
+pub struct Briefing {
+    pub version: u64,
+    pub generated_at: str,
+    pub root: Option<BriefingRoot>,
+    pub asks: Vec<InboxAsk>,
+    pub active_count: u64,
+    pub completed: Vec<CompletedRow>,
+}
+
+pub fn DaemonClient.briefing(
+    c: DaemonClient,
+) -> Briefing needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let reply: HttpResponse = perform(c, "GET", "/briefing", .None)?
+    if reply.status != 200u64 {
+        let _ = require_ok(reply)?
+    }
+    let wire: BriefingWire = try {
+        std.json.decode<BriefingWire>(reply.body)?
+    } catch {
+        _ => fail .Malformed { message: "The daemon returned an invalid briefing." },
+    }
+    if wire.briefing_version != 1u64 || wire.generated_at.len == 0u64 {
+        fail .Malformed { message: "The daemon returned an invalid briefing." }
+    }
+    let root: Option<BriefingRoot> = match wire.root {
+        .Some(root) if root.bot.len > 0u64 => .Some(BriefingRoot { bot: root.bot, name: root.name, catch_up: root.catch_up }),
+        _ => .None,
+    }
+    let asks: Vec<InboxAsk> = Vec.with_capacity<InboxAsk>(wire.needs.asks.len())
+    for row in wire.needs.asks {
+        if row.id.len == 0u64 || row.thread.len == 0u64 {
+            fail .Malformed { message: "The daemon returned an invalid briefing." }
+        }
+        asks.push(InboxAsk {
+            id: row.id.clone(),
+            thread: row.thread.clone(),
+            project: row.project.clone(),
+            audience: "person",
+            actionable: true,
+            title: row.title.clone(),
+            detail: row.detail.clone(),
+            options: row.options.clone(),
+            resolution: row.resolution.clone(),
+            answer: row.answer.clone(),
+        })
+    }
+    let completed: Vec<CompletedRow> = Vec.with_capacity<CompletedRow>(wire.completed.len())
+    for row in wire.completed {
+        let d: DispatchWire = row.dispatch
+        if d.id.len == 0u64 || d.state.len == 0u64 {
+            fail .Malformed { message: "The daemon returned an invalid briefing." }
+        }
+        let summary: str = match d.result {
+            .Some(result) if !result.summary.trim().is_empty() => result.summary.clone(),
+            _ => match d.summary {
+                .Some(summary) => summary.clone(),
+                .None => "",
+            },
+        }
+        let (pull_url, pull_number, pull_repo): (Option<str>, u64, str) = match d.pull {
+            .Some(pull) => (.Some(pull.url.clone()), pull.number, pull.repo.clone()),
+            .None => (.None, 0u64, ""),
+        }
+        completed.push(CompletedRow {
+            id: d.id.clone(),
+            bot: d.bot.clone(),
+            state: d.state.clone(),
+            summary,
+            applied: d.applied,
+            pull_url,
+            pull_number,
+            pull_repo,
+        })
+    }
+    Briefing {
+        version: wire.briefing_version,
+        generated_at: wire.generated_at,
+        root,
+        asks,
+        active_count: wire.active_dispatches.len(),
+        completed,
+    }
+}
+
+@derive(std.Json)
+struct GeneratedWire {
+    available: bool = false,
+    note: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct DigestLineWire {
+    kind: str,
+    text: str,
+    refs: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct DigestSuggestionWire {
+    kind: str,
+    title: str = "",
+    detail: Option<str> = .None,
+    refs: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct DigestRecordWire {
+    digest_version: u64,
+    bot: str,
+    kind: str = "",
+    scope: str = "",
+    generated_at: str,
+    input_at: str = "",
+    input_fingerprint: str = "",
+    regenerated: Option<bool> = .None,
+    lines: Vec<DigestLineWire> = [],
+    suggestions: Vec<DigestSuggestionWire> = [],
+}
+
+@derive(std.Json)
+struct DigestReadWire {
+    digest: Option<DigestRecordWire> = .None,
+    stale: Option<str> = .None,
+    generated: GeneratedWire,
+}
+
+pub struct DigestLine {
+    pub kind: str,
+    pub text: str,
+    pub refs: Vec<str>,
+}
+
+pub struct DigestSuggestion {
+    pub kind: str,
+    pub title: str,
+    pub detail: Option<str>,
+    pub refs: Vec<str>,
+}
+
+pub struct DigestRecord {
+    pub version: u64,
+    pub bot: str,
+    pub kind: str,
+    pub scope: str,
+    pub generated_at: str,
+    pub input_at: str,
+    pub input_fingerprint: str,
+    pub regenerated: Option<bool>,
+    pub lines: Vec<DigestLine>,
+    pub suggestions: Vec<DigestSuggestion>,
+}
+
+pub struct DigestRead {
+    pub digest: Option<DigestRecord>,
+    pub stale: Option<str>,
+    pub generated_available: bool,
+    pub generated_note: Option<str>,
+}
+
+pub enum DigestGenerated {
+    Unsupported,
+    Empty,
+    Record { digest: DigestRecord, regenerated: bool },
+}
+
+fn digest_record(move wire: DigestRecordWire, bot: str, expected_version: u64) -> DigestRecord fails { DaemonError } {
+    if wire.digest_version != expected_version || wire.bot != bot {
+        fail .Malformed { message: "The daemon returned an invalid digest." }
+    }
+    let lines: Vec<DigestLine> = Vec.with_capacity<DigestLine>(wire.lines.len())
+    for line in wire.lines {
+        if line.kind != "attention" && line.kind != "fact" {
+            fail .Malformed { message: "The daemon returned an invalid digest." }
+        }
+        if line.refs.len() == 0u64 {
+            fail .Malformed { message: "The daemon returned an invalid digest." }
+        }
+        lines.push(DigestLine { kind: line.kind.clone(), text: line.text.clone(), refs: line.refs.clone() })
+    }
+    let suggestions: Vec<DigestSuggestion> = Vec.with_capacity<DigestSuggestion>(wire.suggestions.len())
+    for item in wire.suggestions {
+        if !valid_suggestion_kind(item.kind) {
+            fail .Malformed { message: "The daemon returned an invalid digest." }
+        }
+        if item.refs.len() == 0u64 {
+            fail .Malformed { message: "The daemon returned an invalid digest." }
+        }
+        suggestions.push(DigestSuggestion { kind: item.kind.clone(), title: item.title.clone(), detail: item.detail.clone(), refs: item.refs.clone() })
+    }
+    DigestRecord {
+        version: wire.digest_version,
+        bot: wire.bot,
+        kind: wire.kind,
+        scope: wire.scope,
+        generated_at: wire.generated_at,
+        input_at: wire.input_at,
+        input_fingerprint: wire.input_fingerprint,
+        regenerated: wire.regenerated,
+        lines,
+        suggestions,
+    }
+}
+
+fn valid_suggestion_kind(kind: str) -> bool {
+    kind == "answer_ask"
+        || kind == "decline_ask"
+        || kind == "ack_completion"
+        || kind == "read_result"
+        || kind == "check_pull"
+        || kind == "open_thread"
+}
+
+pub fn DaemonClient.digest(
+    c: DaemonClient,
+    bot: str,
+) -> DigestRead needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let reply: HttpResponse = perform(c, "GET", "/bots/${bot}/digest", .None)?
+    if reply.status != 200u64 {
+        let _ = require_ok(reply)?
+    }
+    let wire: DigestReadWire = try {
+        std.json.decode<DigestReadWire>(reply.body)?
+    } catch {
+        _ => fail .Malformed { message: "The daemon returned an invalid digest." },
+    }
+    match wire.stale {
+        .Some(stale) if stale != "unchanged" && stale != "changed" => fail .Malformed { message: "The daemon returned an invalid digest." },
+        _ => (),
+    }
+    let digest: Option<DigestRecord> = match wire.digest {
+        .Some(record) => .Some(digest_record(move record, bot, 1u64)?),
+        .None => .None,
+    }
+    DigestRead {
+        digest,
+        stale: wire.stale,
+        generated_available: wire.generated.available,
+        generated_note: wire.generated.note,
+    }
+}
+
+pub fn DaemonClient.generate_digest(
+    c: DaemonClient,
+    bot: str,
+) -> DigestGenerated needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let reply: HttpResponse = perform(c, "POST", "/bots/${bot}/digest", .Some("{}"))?
+    if reply.status == 200u64 {
+        let value: std.json.Value = decode_value(reply.body)?
+        let status: Option<str> = value_str(value, "status")
+        if status == .Some("empty") {
+            return .Empty
+        }
+        let wire: DigestRecordWire = try {
+            std.json.decode<DigestRecordWire>(reply.body)?
+        } catch {
+            _ => fail .Malformed { message: "The daemon returned an invalid digest." },
+        }
+        let regenerated: bool = wire.regenerated ?? false
+        return .Record { digest: digest_record(move wire, bot, 1u64)?, regenerated }
+    }
+    let value: std.json.Value = decode_value(reply.body)?
+    let message: str = value_str(value, "error") ?? "no reason given"
+    if reply.status == 404u64 && message.contains("is not a route") {
+        return .Unsupported
+    }
+    fail .Refused { status: reply.status, message }
+}
+
+@derive(std.Json)
+struct AckBody {
+    revision: u64,
+}
+
+@derive(std.Json)
+struct CreatedThreadWire {
+    id: str = "",
+}
+
+@derive(std.Json)
+struct BotThreadWire {
+    id: str,
+}
+
+@derive(std.Json)
+struct BotDetailWire {
+    threads: Vec<BotThreadWire> = [],
+}
+
+pub struct PendingAttachment {
+    pub path: str,
+    pub name: str = "",
+}
+
+pub struct OutgoingMessage {
+    pub text: str = "",
+    pub attachments: Vec<PendingAttachment> = [],
+    pub reply_to: Option<str> = .None,
+}
+
+pub fn OutgoingMessage.text_only(text: str) -> OutgoingMessage {
+    OutgoingMessage { text: text.clone() }
+}
+
+fn encode_message_body(message: OutgoingMessage) -> str {
+    let body: std.json.ObjectBuilder = std.json.object()
+    if !message.text.trim().is_empty() || message.attachments.is_empty() {
+        body.push("text", std.json.Value.Str { value: message.text.clone() })
+    }
+    if !message.attachments.is_empty() {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for file in message.attachments {
+            let item: std.json.ObjectBuilder = std.json.object()
+            item.push("path", std.json.Value.Str { value: file.path.clone() })
+            if !file.name.trim().is_empty() {
+                item.push("name", std.json.Value.Str { value: file.name.clone() })
+            }
+            items.push(item.finish())
+        }
+        body.push("attachments", std.json.Value.List { items })
+    }
+    match message.reply_to {
+        .Some(reply) if !reply.trim().is_empty() => body.push("reply_to", std.json.Value.Str { value: reply.clone() }),
+        _ => (),
+    }
+    body.finish().encode()
+}
+
+pub fn DaemonClient.send_message_to_bot(
+    c: DaemonClient,
+    bot: str,
+    thread: Option<str>,
+    message: OutgoingMessage,
+) -> str needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let target_thread: str = match thread {
+        .Some(known) if known.len > 0u64 => known.clone(),
+        _ => {
+            let detail_value: std.json.Value = c.get_json("/bots/${bot}")?
+            let detail: BotDetailWire = try {
+                std.json.decode<BotDetailWire>(detail_value.encode())?
+            } catch {
+                _ => fail .Malformed { message: "The daemon returned an invalid bot detail." },
+            }
+            if detail.threads.len() > 0u64 {
+                match detail.threads.get_cloned(0u64) {
+                    .Some(first) => first.id.clone(),
+                    .None => fail .Malformed { message: "daemon did not return a thread id" },
+                }
+            } else {
+                let created: std.json.Value = c.post_json("/bots/${bot}/threads", "{}")?
+                let thread_value: CreatedThreadWire = try {
+                    std.json.decode<CreatedThreadWire>(created.encode())?
+                } catch {
+                    _ => fail .Malformed { message: "daemon did not return a thread id" },
+                }
+                if thread_value.id.len == 0u64 {
+                    fail .Malformed { message: "daemon did not return a thread id" }
+                }
+                thread_value.id.clone()
+            }
+        },
+    }
+    let payload: str = encode_message_body(message)
+    let _ = c.post_json("/bots/${bot}/threads/${target_thread}/messages", payload)?
+    target_thread
+}
+
+pub fn DaemonClient.send_person_turn(
+    c: DaemonClient,
+    bot: str,
+    thread: Option<str>,
+    text: str,
+) -> str needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    c.send_message_to_bot(bot, thread, OutgoingMessage.text_only(text))?
+}
+
+pub fn DaemonClient.answer_ask(
+    c: DaemonClient,
+    ask: str,
+    answer: Option<str>,
+    decline: bool,
+) -> () needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let body: std.json.ObjectBuilder = std.json.object()
+    match (answer, decline) {
+        (.Some(text), false) => body.push("answer", std.json.Value.Str { value: text.clone() }),
+        _ => body.push("decline", std.json.Value.Bool { value: true }),
+    }
+    let _ = c.post_json("/asks/${ask}/answer", body.finish().encode())?
+    ()
+}
+
+pub fn DaemonClient.decline_ask(
+    c: DaemonClient,
+    ask: str,
+) -> () needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    c.answer_ask(ask, .None, true)?
+    ()
+}
+
+pub fn DaemonClient.acknowledge_completion(
+    c: DaemonClient,
+    bot: str,
+    dispatch: str,
+    revision: u64,
+) -> () needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let payload: str = std.json.encode<AckBody>(AckBody { revision })
+    let value: std.json.Value = c.post_json("/bots/${bot}/inbox/completions/${dispatch}/ack", payload)?
+    let ack_bot: Option<str> = value_str(value, "bot")
+    let ack_dispatch: Option<str> = value_str(value, "dispatch")
+    let ack_revision: Option<u64> = value_u64(value, "revision")
+    let ack_at: Option<str> = value_str(value, "acknowledged_at")
+    let matches: bool = match (ack_bot, ack_dispatch, ack_revision, ack_at) {
+        (.Some(got_bot), .Some(got_dispatch), .Some(got_revision), .Some(at)) => got_bot == bot && got_dispatch == dispatch && got_revision == revision && at.len > 0u64,
+        _ => false,
+    }
+    if !matches {
+        fail .Malformed { message: "The daemon returned an invalid completion acknowledgment." }
+    }
+    ()
+}
+
+pub fn DaemonClient.get_json(
+    c: DaemonClient,
+    path: str,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    require_ok(perform(c, "GET", path, .None)?)?
+}
+
+pub fn DaemonClient.post_json(
+    c: DaemonClient,
+    path: str,
+    body: str,
+) -> std.json.Value needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    require_ok(perform(c, "POST", path, .Some(body.clone()))?)?
+}
+
+pub struct InboxWatchState {
+    pub bot: str,
+    pub cursor: Option<str> = .None,
+    pub loaded: bool = false,
+    pub finished: bool = false,
+    pub retry_ms: u64 = INBOX_WAIT_RETRY_START_MS,
+    pub retry_max_ms: u64 = INBOX_WAIT_RETRY_MAX_MS,
+    pub timeout_ms: u64 = INBOX_WAIT_TIMEOUT_MS,
+}
+
+pub struct InboxWatchStep {
+    pub state: InboxWatchState,
+    pub snapshot: Option<Result<BotInbox, DaemonError>>,
+    pub wait_for_ms: u64,
+}
+
+fn watch_snapshot(c: DaemonClient, bot: str) -> Result<BotInbox, DaemonError> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        .Ok(c.inbox(bot)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// One bounded wait-hint cycle: wait, then read the authoritative inbox after every wait reply.
+/// The caller sleeps `wait_for_ms` on transport or refusal failures before calling again.
+pub fn inbox_watch_step(
+    c: DaemonClient,
+    state: InboxWatchState,
+) -> InboxWatchStep needs { std.sys.Unix, std.sys.Net } {
+    if state.finished {
+        return InboxWatchStep { state: state.clone(), snapshot: .None, wait_for_ms: 0u64 }
+    }
+    let wait_result: Result<WaitReply, WaitError> = try {
+        .Ok(c.wait_bot_inbox(state.bot, state.cursor.clone(), state.timeout_ms)?)
+    } catch {
+        e => .Err(e),
+    }
+    match wait_result {
+        .Ok(reply) => {
+            let snapshot: Result<BotInbox, DaemonError> = watch_snapshot(c, state.bot)
+            InboxWatchStep {
+                state: InboxWatchState {
+                    bot: state.bot.clone(),
+                    cursor: .Some(reply.cursor.clone()),
+                    loaded: true,
+                    finished: state.finished,
+                    retry_ms: INBOX_WAIT_RETRY_START_MS,
+                    retry_max_ms: state.retry_max_ms,
+                    timeout_ms: state.timeout_ms,
+                },
+                snapshot: .Some(snapshot),
+                wait_for_ms: 0u64,
+            }
+        }
+        .Err(WaitError.Unsupported) => {
+            let snapshot: Option<Result<BotInbox, DaemonError>> = if state.loaded {
+                .None
+            } else {
+                .Some(watch_snapshot(c, state.bot))
+            }
+            InboxWatchStep {
+                state: InboxWatchState {
+                    bot: state.bot.clone(),
+                    cursor: state.cursor.clone(),
+                    loaded: state.loaded || (snapshot is .Some),
+                    finished: true,
+                    retry_ms: state.retry_ms,
+                    retry_max_ms: state.retry_max_ms,
+                    timeout_ms: state.timeout_ms,
+                },
+                snapshot,
+                wait_for_ms: 0u64,
+            }
+        }
+        .Err(_) => {
+            let snapshot: Option<Result<BotInbox, DaemonError>> = if state.loaded {
+                .None
+            } else {
+                .Some(watch_snapshot(c, state.bot))
+            }
+            let delay: u64 = state.retry_ms
+            let next_retry: u64 = std.num.min<u64>(delay * 2u64, state.retry_max_ms)
+            InboxWatchStep {
+                state: InboxWatchState {
+                    bot: state.bot.clone(),
+                    cursor: .None,
+                    loaded: state.loaded || (snapshot is .Some),
+                    finished: false,
+                    retry_ms: next_retry,
+                    retry_max_ms: state.retry_max_ms,
+                    timeout_ms: state.timeout_ms,
+                },
+                snapshot,
+                wait_for_ms: delay,
+            }
+        }
+    }
+}
