@@ -1031,6 +1031,111 @@ fn digest_suggestions_use_existing_ask_ack_and_evidence_flows() {
 }
 
 #[test]
+fn digest_suggestions_drop_redundant_dots_and_keep_peer_choices_neutral() {
+    let suggestions = vec![
+        suggestion(
+            DigestSuggestionKind::AnswerAsk,
+            DigestSuggestionTarget::Ask("mission-check".into()),
+            "Decide the failed release check",
+        ),
+        suggestion(
+            DigestSuggestionKind::DeclineAsk,
+            DigestSuggestionTarget::Ask("decline-ask".into()),
+            "Decline the follow-up",
+        ),
+    ];
+    let lines = vec![
+        line(
+            DigestLineKind::Attention,
+            "A release check failed and asks for a decision.",
+            &["ask:mission-check"],
+        ),
+        line(
+            DigestLineKind::Fact,
+            "A dispatch settled with a recorded result.",
+            &["dispatch:done-work"],
+        ),
+    ];
+    let fake = Fake::new(
+        home_snapshot(),
+        vec![Ok(digest_view(
+            Some(record("monkey", "root", lines, suggestions)),
+            Some(DigestStaleness::Unchanged),
+            true,
+            None,
+        ))],
+    );
+    let fake = fake.with_inbox(full_root_inbox());
+    let mut runtime = home_runtime(fake.clone(), Some(full_root_inbox()));
+    pump(&mut runtime, |state| {
+        state.digest_slot("monkey").and_then(|slot| slot.view.as_ref()).is_some()
+            && matches!(&state.bot_inbox, Some((bot, Some(Ok(_)))) if bot == "monkey")
+    });
+    runtime.click("home-digest-toggle");
+    runtime.frame(0.0);
+    assert!(has(&runtime, "home-digest-suggestion-0"));
+    for key in [
+        "home-digest-suggestion-0-dot",
+        "home-digest-suggestion-0-gutter",
+        "home-digest-suggestion-1-dot",
+        "home-digest-line-dot-shape-0",
+        "home-digest-line-dot-shape-1",
+        "home-digest-line-gutter-0",
+        "home-digest-line-gutter-1",
+    ] {
+        assert!(!has(&runtime, key), "{key} is not drawn when group/action text already says it");
+    }
+    let first_suggestion = element(&runtime, "home-digest-suggestion-0");
+    assert_eq!(first_suggestion.role, "button");
+    assert_eq!(first_suggestion.label.as_deref(), Some("View decision: Decide the failed release check"));
+    assert_eq!(first_suggestion.fill.a, 0.0, "the digest suggestion stays a quiet link row");
+    assert_eq!(text_of(&runtime, "home-digest-suggestion-0"), "");
+    assert!(shown(&runtime).contains("View decision"));
+    assert!(!has(&runtime, "home-digest-suggestion-0-opt-0"),
+        "live asks are answered on their one card, not duplicated in the digest");
+    assert!(!has(&runtime, "home-digest-suggestion-1-decline"));
+    assert!(!has(&runtime, "home-digest-line-gutter-0"));
+    let primaries = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting && element.key.as_deref().is_some_and(|key| key.starts_with("home-digest-suggestion-")) && element.role == "button" && element.fill == monkey::theme::accent())
+        .count();
+    assert_eq!(primaries, 0, "no suggestion row claims the accent fill");
+
+    runtime.click("home-digest-suggestion-0");
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.home_decision.as_ref(), Some(&("monkey".into(), "mission-check".into())));
+    let first = element(&runtime, "ask-mission-check-opt-0");
+    let second = element(&runtime, "ask-mission-check-opt-1");
+    assert_eq!(first.label.as_deref(), Some("Investigate"));
+    assert_eq!(second.label.as_deref(), Some("Leave it"));
+    assert_eq!(first.fill, monkey::theme::raised(), "first position no longer earns the accent");
+    assert_eq!(second.fill, first.fill, "peer choices share one neutral treatment");
+    assert_eq!(first.inset, second.inset, "peer choices share one padding");
+    assert_eq!(element(&runtime, "ask-mission-check-opt-0-label").text_color,
+        Some(monkey::theme::text()));
+    let decline = element(&runtime, "ask-mission-check-decline");
+    assert_eq!(decline.role, "button");
+    assert_eq!(decline.fill.a, 0.0, "Decline stays a distinct quiet path");
+    assert_eq!(element(&runtime, "ask-mission-check-decline-label").text_color,
+        Some(monkey::theme::muted()));
+    let accents = runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting && element.role == "button" && element.fill == monkey::theme::accent())
+        .count();
+    assert_eq!(accents, 0, "peer choices claim no accent fill");
+    assert!(first.focusable && second.focusable && decline.focusable,
+        "digest-adjacent choices stay keyboard reachable");
+    runtime.click("ask-mission-check-opt-1");
+    pump(&mut runtime, |state| state.cleared_home_asks.contains("mission-check"));
+    assert_eq!(
+        fake.answers.lock().unwrap().as_slice(),
+        &[("mission-check".into(), Some("Leave it".into()), false)]
+    );
+}
+
+#[test]
 fn digest_suggestions_open_recorded_pull_and_owned_thread() {
     let suggestions = vec![
         DigestSuggestion {
