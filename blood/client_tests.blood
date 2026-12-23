@@ -25,7 +25,7 @@ priv fn serve_fake(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { s
     requests
 }
 
-priv fn wait_result(c: DaemonClient, bot: str, since: Option<str>, timeout_ms: u64) -> Result<WaitReply, WaitError> needs { std.sys.Unix, std.sys.Net } {
+priv fn wait_result(c: DaemonClient, bot: str, since: Option<str>, timeout_ms: u64) -> Result<WaitReply, WaitError> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         .Ok(c.wait_bot_inbox(bot, since, timeout_ms)?)
     } catch {
@@ -115,7 +115,7 @@ test "inbox and briefing GET match Rust client requests and parse wire fields" {
         scope {
             let replies: Vec<str> = [
                 http_reply(200u16, "{\"bot\":\"root\",\"kind\":\"root\",\"completions\":[{\"bot\":\"root\",\"revision\":7,\"dispatch\":{\"id\":\"d1\",\"bot\":\"root\",\"state\":\"settled\",\"pull\":{\"url\":\"https://github.com/acme/demo/pull/12\",\"number\":12,\"repo\":\"acme/demo\"},\"result\":{\"summary\":\"Fixed the bug\"}}}],\"asks\":[{\"bot\":\"root\",\"thread\":\"t1\",\"project\":null,\"audience\":\"person\",\"actionable\":true,\"ask\":{\"id\":\"a1\",\"title\":\"Which branch?\",\"detail\":null,\"options\":[\"main\",\"release\"],\"resolution\":\"open\",\"answer\":null}}]}"),
-                http_reply(200u16, "{\"briefing_version\":1,\"generated_at\":\"2026-12-21T10:00:00Z\",\"root\":{\"bot\":\"root\",\"name\":\"Monkey\",\"catch_up\":\"Two asks are waiting.\"},\"needs\":{\"asks\":[{\"id\":\"a1\",\"bot\":\"root\",\"thread\":\"t1\",\"project\":null,\"title\":\"Which branch?\",\"detail\":null,\"options\":[\"main\"],\"resolution\":\"open\",\"answer\":null}]},\"active_dispatches\":[],\"completed\":[{\"dispatch\":{\"id\":\"d1\",\"bot\":\"root\",\"state\":\"settled\",\"summary\":\"Fixed\",\"applied\":false,\"pull\":{\"url\":\"https://github.com/acme/demo/pull/12\",\"number\":12,\"repo\":\"acme/demo\"},\"result\":{\"summary\":\"Fixed the bug\"}}}]}"),
+                http_reply(200u16, "{\"briefing_version\":1,\"generated_at\":\"2026-12-21T10:00:00Z\",\"root\":{\"bot\":\"root\",\"name\":\"Monkey\",\"catch_up\":\"Two asks are waiting.\"},\"needs\":{\"asks\":[{\"id\":\"a1\",\"bot\":\"root\",\"thread\":\"t1\",\"project\":null,\"title\":\"Which branch?\",\"detail\":null,\"options\":[\"main\"],\"resolution\":\"open\",\"answer\":null}]},\"active_dispatches\":[],\"completed\":[{\"dispatch\":{\"id\":\"d1\",\"bot\":\"root\",\"state\":\"settled\",\"summary\":\"Fixed\",\"applied\":false,\"pull\":{\"url\":\"https://github.com/acme/demo/pull/12\",\"number\":12,\"repo\":\"acme/demo\"},\"result\":{\"summary\":\"Fixed the bug\"}}}],\"bots\":[{\"id\":\"root\",\"name\":\"Monkey\",\"kind\":\"root\",\"is_root\":true,\"catch_up\":\"Two asks are waiting.\",\"updated_at\":\"2026-12-21T10:00:00Z\",\"threads\":[{\"id\":\"t1\",\"project\":null,\"status\":\"active\",\"open_asks\":1,\"unread\":true,\"unread_count\":2}]},{\"id\":\"proj-bot\",\"name\":\"Monkey project\",\"kind\":\"project\",\"is_root\":false,\"catch_up\":\"\",\"updated_at\":null,\"threads\":[{\"id\":\"t2\",\"project\":\"p1\",\"status\":\"idle\",\"open_asks\":0,\"unread\":false,\"unread_count\":0}]}]}"),
             ]
             let server = fork { serve_fake(listener, replies)? }
             let client: DaemonClient = DaemonClient.new(path)
@@ -154,6 +154,20 @@ test "inbox and briefing GET match Rust client requests and parse wire fields" {
             assert briefing.completed[0].summary == "Fixed the bug"
             assert briefing.completed[0].pull_url == .Some("https://github.com/acme/demo/pull/12")
             assert briefing.completed[0].pull_number == 12u64
+            assert briefing.bots.len() == 2u64
+            assert briefing.bots[0].id == "root"
+            assert briefing.bots[0].is_root
+            assert briefing.bots[0].name == "Monkey"
+            assert briefing.bots[0].catch_up == "Two asks are waiting."
+            assert briefing.bots[0].threads.len() == 1u64
+            assert briefing.bots[0].threads[0].id == "t1"
+            assert briefing.bots[0].threads[0].project is .None
+            assert briefing.bots[0].threads[0].open_asks == 1u64
+            assert briefing.bots[0].threads[0].unread
+            assert briefing.bots[0].threads[0].unread_count == 2u64
+            assert briefing.bots[1].id == "proj-bot"
+            assert briefing.bots[1].kind == "project"
+            assert briefing.bots[1].threads[0].project == .Some("p1")
         }
     }
 }
@@ -452,6 +466,48 @@ test "inbox watcher single-read fallback when wait route is unsupported" {
             assert requests.len() == 2u64
             assert requests[0] == "GET /bots/b/inbox/wait?timeout_ms=8000 HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n"
             assert requests[1] == "GET /bots/b/inbox HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "unix_http_request_with_timeout fails promptly when the daemon stalls" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-request-timeout")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        scope {
+            let server = fork {
+                let fd: std.os.Fd = std.sys.Unix.accept(listener)?
+                defer { std.sys.Net.close_quiet(move fd) }
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                loop {
+                    let n: u64 = std.sys.Net.recv(fd, mut rx)?
+                    if n == 0u64 { break }
+                }
+                std.sys.Clock.sleep(std.time.millis(800))
+                let tx: Vec<u8> = std.bytes.of_str(http_reply(200u16, "{}"))
+                let _ = try { let _ = std.sys.Net.send(fd, tx.view_of())?; () } catch { _ => () }
+                ()
+            }
+            let started: u64 = std.sys.Clock.now()
+            let result: Result<HttpResponse, DaemonError> = try {
+                .Ok(unix_http_request_with_timeout(path, "GET /slow HTTP/1.1\r\nHost: monkeyd\r\n\r\n", 100u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+            let message: str = match result {
+                .Err(DaemonError.Transport { message }) => message,
+                _ => "",
+            }
+            assert message.contains("timed out")
+            assert elapsed_ms >= 90u64 && elapsed_ms < 700u64
+            let _ = server.join()?
+            ()
         }
     }
 }

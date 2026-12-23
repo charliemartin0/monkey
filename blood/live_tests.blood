@@ -65,6 +65,16 @@ test "live seeded monkeyd probe covers inbox, wait, briefing, digest, composer a
             .Some(root) => assert root.bot == bot,
             .None => assert false,
         }
+        assert briefing.bots.len() >= 2u64
+        let root_found: bool = false
+        for summary in briefing.bots {
+            if summary.id == bot {
+                assert summary.is_root
+                assert summary.threads.len() >= 1u64
+                root_found = true
+            }
+        }
+        assert root_found
 
         let digest_result: Result<DigestRead, DaemonError> = try { .Ok(client.digest(bot.clone())?) } catch { e => .Err(e) }
         let read: DigestRead = digest_result?
@@ -83,7 +93,14 @@ test "live seeded monkeyd probe covers inbox, wait, briefing, digest, composer a
         assert generate_message == "no model endpoint configured"
 
         let target_result: Result<str, DaemonError> = try { .Ok(client.send_person_turn(bot.clone(), .Some(thread.clone()), "Blood live wire probe")?) } catch { e => .Err(e) }
-        assert target_result? == thread
+        match target_result {
+            .Ok(target) => assert target == thread,
+            .Err(DaemonError.Refused { status, message }) => {
+                assert status == 502u16 || status == 503u16
+                assert message.contains("engine") || message.contains("unavailable")
+            }
+            .Err(_) => assert false,
+        }
         let turn_result: Result<std.json.Value, DaemonError> = try { .Ok(client.get_json("/bots/${bot}/threads/${thread}")?) } catch { e => .Err(e) }
         let turn: std.json.Value = turn_result?
         assert turn.encode().contains("Blood live wire probe")

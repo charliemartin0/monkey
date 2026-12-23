@@ -1,0 +1,380 @@
+namespace monkey
+
+priv fn pump_events(
+    mut model: Model,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+    watches: std.sync.Channel<WatchInput>,
+) -> u64 {
+    let more: bool = true
+    let seen: u64 = 0u64
+    while more && seen < 128u64 {
+        match events.try_recv() {
+            .Ok(event) => {
+                let fx: Vec<Effect> = model.apply_event(move event)
+                apply_effects(move fx, requests, watches)
+                seen += 1u64
+            }
+            .Err(_) => more = false,
+        }
+    }
+    seen
+}
+
+priv fn wait_ready(
+    mut model: Model,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+    watches: std.sync.Channel<WatchInput>,
+) -> bool needs { std.sys.Clock } {
+    let attempts: u64 = 0u64
+    while attempts < 1000u64 {
+        let _ = pump_events(mut model, events, requests, watches)
+        let ready: bool = !model.briefing_loading
+            && model.briefing_error.is_empty()
+            && model.briefing is .Some(_)
+            && !model.inbox_loading
+            && model.inbox is .Some(_)
+            && model.inbox_bot == model.selected_bot
+            && !model.digest_loading
+            && model.digest is .Some(_)
+            && model.pending_action_key.is_empty()
+            && !model.sending
+            && !model.digest_generating
+            && model.watch_status == "live"
+        if ready { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        attempts += 1u64
+    }
+    false
+}
+
+priv fn apply_and_wait(
+    mut model: Model,
+    move fx: Vec<Effect>,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+    watches: std.sync.Channel<WatchInput>,
+) -> bool needs { std.sys.Clock } {
+    apply_effects(move fx, requests, watches)
+    wait_ready(mut model, events, requests, watches)
+}
+
+@timeout(ms: 5000)
+test "cancellable sleep exits promptly when its task is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started: u64 = std.sys.Clock.now()
+        scope {
+            let task = fork { cancellable_sleep(2000u64) }
+            std.sys.Clock.sleep(std.time.millis(30))
+            std.tasks.Task.cancel(move task)
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert elapsed_ms < 500u64
+    }
+}
+
+/// Opt-in live runtime harness against a freshly seeded monkeyd. It drives the
+/// real command worker, inbox watcher and Model together, then consumes the
+/// seed asks, completion and composer turn. Runs only when
+/// MONKEYD_RUNTIME_SOCKET, MONKEYD_RUNTIME_BOT and MONKEYD_RUNTIME_THREAD are set.
+@timeout(ms: 30000)
+test "live seeded runtime harness wires worker, watcher, model and actions" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let socket: str = match std.sys.Env.var("MONKEYD_RUNTIME_SOCKET") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let root_bot: str = match std.sys.Env.var("MONKEYD_RUNTIME_BOT") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let root_thread: str = match std.sys.Env.var("MONKEYD_RUNTIME_THREAD") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let client: DaemonClient = DaemonClient.new(socket)
+        let requests: std.sync.Channel<DaemonRequest> = std.sync.Channel.unbounded<DaemonRequest>()
+        let events: std.sync.Channel<WorkerEvent> = std.sync.Channel.unbounded<WorkerEvent>()
+        let watches: std.sync.Channel<WatchInput> = std.sync.Channel.unbounded<WatchInput>()
+        let harness_ok: bool = false
+        scope {
+            let command_task = fork { command_loop(client, requests, events) }
+            let watch_task = fork { watcher_manager(client, watches, events) }
+            let model: Model = Model.new()
+            let boot: Vec<Effect> = model.start()
+            apply_effects(move boot, requests, watches)
+            assert wait_ready(mut model, events, requests, watches)
+            assert model.briefing_error == ""
+            assert model.on_home
+            assert model.selected_bot == root_bot
+            assert model.selected_thread == .Some(root_thread.clone())
+            assert model.watch_status == "live"
+            assert model.digest_generating == false
+            assert model.digest_available() == false
+            assert model.digest_generated_note() == "no model endpoint configured"
+            assert model.current_asks().len() == 2u64
+            assert model.current_completions().len() == 1u64
+            let completion: InboxCompletion = model.current_completions()[0].clone()
+            assert completion.dispatch == "seed-dispatch"
+            assert completion.revision == 0u64
+            let bots: Vec<BriefingBot> = model.bot_rows()
+            assert bots.len() >= 2u64
+            let project_bot: str = ""
+            let project_thread: str = ""
+            for bot in bots {
+                if !bot.is_root {
+                    if project_bot.is_empty() { project_bot = bot.id.clone() }
+                    if project_thread.is_empty() && bot.threads.len() > 0u64 {
+                        project_thread = bot.threads[0].id.clone()
+                    }
+                }
+            }
+            assert !project_bot.is_empty()
+            assert !project_thread.is_empty()
+
+            // Bot and thread selection drives the real watcher and digest.
+            let switch_fx: Vec<Effect> = model.handle_msg(Msg.BotInbox(project_bot.clone()))
+            assert apply_and_wait(mut model, move switch_fx, events, requests, watches)
+            assert !model.on_home
+            assert model.selected_bot == project_bot
+            assert model.selected_thread == .Some(project_thread.clone())
+            assert model.inbox_bot == project_bot
+            assert model.watch_status == "live"
+            assert model.digest_bot == project_bot
+
+            let home_fx: Vec<Effect> = model.handle_msg(Msg.Home)
+            assert apply_and_wait(mut model, move home_fx, events, requests, watches)
+            assert model.on_home
+            assert model.selected_bot == root_bot
+            assert model.selected_thread == .Some(root_thread.clone())
+            assert model.watch_status == "live"
+            assert model.current_asks().len() == 2u64
+            let _ = model.handle_msg(Msg.Thread(root_thread.clone()))
+            assert model.selected_thread == .Some(root_thread.clone())
+
+            // Answer one ask and decline the other through published actions.
+            let asks: Vec<InboxAsk> = model.current_asks()
+            assert asks.len() == 2u64
+            let first: InboxAsk = asks[0].clone()
+            let second: InboxAsk = asks[1].clone()
+            assert first.options.len() > 0u64
+            let choice: str = first.options[0].clone()
+            let answer_fx: Vec<Effect> = model.handle_msg(Msg.Answer { ask: first.id.clone(), option: choice.clone() })
+            assert apply_and_wait(mut model, move answer_fx, events, requests, watches)
+            assert model.action_error == ""
+            assert model.notice == "Decision recorded: ${choice}"
+            assert model.current_asks().len() == 1u64
+            let decline_fx: Vec<Effect> = model.handle_msg(Msg.Decline { ask: second.id.clone() })
+            assert apply_and_wait(mut model, move decline_fx, events, requests, watches)
+            assert model.action_error == ""
+            assert model.notice == "Decision declined"
+            assert model.current_asks().len() == 0u64
+
+            // Acknowledge the seeded completion.
+            let ack_fx: Vec<Effect> = model.handle_msg(Msg.AckCompletion {
+                bot: root_bot.clone()
+                dispatch: completion.dispatch.clone()
+                revision: completion.revision
+            })
+            assert apply_and_wait(mut model, move ack_fx, events, requests, watches)
+            assert model.action_error == ""
+            assert model.notice == "Completion acknowledged"
+            assert model.current_completions().len() == 0u64
+
+            // Digest POST is explicit and its refusal is shown raw; GET reload stays honest.
+            let generate_fx: Vec<Effect> = model.handle_msg(Msg.GenerateDigest)
+            assert apply_and_wait(mut model, move generate_fx, events, requests, watches)
+            assert !model.digest_generating
+            assert model.digest_notice_error
+            assert model.digest_notice.contains("no model endpoint configured")
+            assert model.digest_notice.contains("HTTP 409")
+            let reload_fx: Vec<Effect> = model.handle_msg(Msg.ReloadDigest)
+            assert apply_and_wait(mut model, move reload_fx, events, requests, watches)
+            assert model.digest_error == ""
+            assert model.digest_notice == ""
+            assert model.digest is .Some(_)
+
+            // Composer turn send success/error is covered by the fake-socket
+            // runtime test below without depending on an engine start.
+            assert model.selected_thread == .Some(root_thread.clone())
+            assert model.watch_status == "live"
+            assert model.current_asks().len() == 0u64
+            harness_ok = true
+            requests.close()
+            watches.close()
+            let _ = std.tasks.Task.join(move command_task)
+            let _ = std.tasks.Task.join(move watch_task)
+            std.sync.Channel.release<DaemonRequest>(move requests)
+            std.sync.Channel.release<WorkerEvent>(move events)
+            std.sync.Channel.release<WatchInput>(move watches)
+        }
+        assert harness_ok
+    }
+}
+
+priv fn runtime_http_reply(status: u16, body: str) -> str {
+    "HTTP/1.1 ${status} Test\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+priv fn runtime_serve_fake(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = Vec.with_capacity<str>(replies.len())
+    for i in 0..replies.len() {
+        let fd: std.os.Fd = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        loop {
+            let n: u64 = std.sys.Net.recv(fd, mut rx)?
+            if n == 0u64 { break }
+        }
+        requests.push(std.text.from_utf8_lossy(rx.view_of()))
+        let reply: str = match replies.get_cloned(i) {
+            .Some(text) => text,
+            .None => "",
+        }
+        let tx: Vec<u8> = std.bytes.of_str(reply)
+        std.sys.Net.send(fd, tx.view_of())?
+    }
+    requests
+}
+
+priv fn apply_requests(move fx: Vec<Effect>, requests: std.sync.Channel<DaemonRequest>) {
+    for effect in fx {
+        match effect {
+            .Request(request) => {
+                let _ = requests.try_send(request.clone())
+            }
+            .Watch(_) => (),
+        }
+    }
+}
+
+priv fn pump_requests(
+    mut model: Model,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+) -> u64 {
+    let more: bool = true
+    let seen: u64 = 0u64
+    while more && seen < 128u64 {
+        match events.try_recv() {
+            .Ok(event) => {
+                let fx: Vec<Effect> = model.apply_event(move event)
+                apply_requests(move fx, requests)
+                seen += 1u64
+            }
+            .Err(_) => more = false,
+        }
+    }
+    seen
+}
+
+priv fn wait_requests_idle(
+    mut model: Model,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+) -> bool needs { std.sys.Clock } {
+    let attempts: u64 = 0u64
+    let ready: bool = false
+    while attempts < 500u64 && !ready {
+        let _ = pump_requests(mut model, events, requests)
+        if !model.briefing_loading && model.briefing is .Some(_) && !model.digest_loading && model.digest is .Some(_) && !model.sending {
+            ready = true
+        } else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            attempts += 1u64
+        }
+    }
+    ready
+}
+
+@timeout(ms: 5000)
+test "runtime worker drives composer turn success and refusal through model" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("monkey-runtime-composer")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "monkey.sock")
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let briefing: str = "{\"briefing_version\":1,\"generated_at\":\"2026-12-23T10:00:00Z\",\"root\":{\"bot\":\"rootbot\",\"name\":\"Monkey\",\"catch_up\":\"Ready.\"},\"needs\":{\"asks\":[]},\"active_dispatches\":[],\"completed\":[],\"bots\":[{\"id\":\"rootbot\",\"name\":\"Monkey\",\"kind\":\"root\",\"is_root\":true,\"catch_up\":\"Ready.\",\"updated_at\":null,\"threads\":[{\"id\":\"root-thread\",\"project\":null,\"status\":\"active\",\"open_asks\":0,\"unread\":false,\"unread_count\":0}]}]}"
+        let digest: str = "{\"digest\":null,\"stale\":null,\"generated\":{\"available\":false,\"note\":\"no model endpoint configured\"}}"
+        let refusal: str = "{\"error\":\"could not start the engine: the engine exited before saying ready\"}"
+        let replies: Vec<str> = [
+            runtime_http_reply(200u16, briefing.clone()),
+            runtime_http_reply(200u16, digest.clone()),
+            runtime_http_reply(201u16, "{}"),
+            runtime_http_reply(200u16, briefing.clone()),
+            runtime_http_reply(502u16, refusal.clone()),
+        ]
+        let completed: bool = false
+        let server_requests: Vec<str> = []
+        scope {
+            let server = fork { runtime_serve_fake(listener, replies)? }
+            let requests: std.sync.Channel<DaemonRequest> = std.sync.Channel.unbounded<DaemonRequest>()
+            let events: std.sync.Channel<WorkerEvent> = std.sync.Channel.unbounded<WorkerEvent>()
+            let command_task = fork { command_loop(DaemonClient.new(path), requests, events) }
+            let model: Model = Model.new()
+            let boot: Vec<Effect> = model.start()
+            apply_requests(move boot, requests)
+            assert wait_requests_idle(mut model, events, requests)
+            assert model.selected_bot == "rootbot"
+            assert model.selected_thread == .Some("root-thread".clone())
+            assert model.digest is .Some(_)
+
+            let _ = model.handle_msg(Msg.Draft("hello fake".clone()))
+            let send_ok_fx: Vec<Effect> = model.handle_msg(Msg.Send)
+            assert model.sending
+            apply_requests(move send_ok_fx, requests)
+            let ok_tries: u64 = 0u64
+            while ok_tries < 300u64 && model.sending {
+                let _ = pump_requests(mut model, events, requests)
+                std.sys.Clock.sleep(std.time.millis(10))
+                ok_tries += 1u64
+            }
+            assert !model.sending
+            assert model.send_error == ""
+            assert model.sent_notice == "Sent to Monkey"
+            assert model.draft == ""
+            assert model.selected_thread == .Some("root-thread".clone())
+
+            let _ = model.handle_msg(Msg.Draft("please retry".clone()))
+            let send_err_fx: Vec<Effect> = model.handle_msg(Msg.Send)
+            assert model.sending
+            apply_requests(move send_err_fx, requests)
+            let err_tries: u64 = 0u64
+            while err_tries < 300u64 && model.sending {
+                let _ = pump_requests(mut model, events, requests)
+                std.sys.Clock.sleep(std.time.millis(10))
+                err_tries += 1u64
+            }
+            assert !model.sending
+            assert model.sent_notice == ""
+            assert model.send_error.contains("could not start the engine")
+            assert model.send_error.contains("HTTP 502")
+            assert model.draft == "please retry"
+            assert model.selected_thread == .Some("root-thread".clone())
+
+            requests.close()
+            let _ = std.tasks.Task.join(move command_task)
+            let server_result: std.Result<Vec<str>, std.sys.IoError> = std.tasks.Task.join(move server)
+            server_requests = match server_result {
+                .Ok(value) => value
+                .Err(_) => [],
+            }
+            std.sync.Channel.release<DaemonRequest>(move requests)
+            std.sync.Channel.release<WorkerEvent>(move events)
+            completed = true
+        }
+        assert completed
+        assert server_requests.len() == 5u64
+        assert server_requests[0].starts_with("GET /briefing HTTP/1.1")
+        assert server_requests[1].starts_with("GET /bots/rootbot/digest HTTP/1.1")
+        assert server_requests[2].starts_with("POST /bots/rootbot/threads/root-thread/messages HTTP/1.1")
+        assert server_requests[2].contains("\"text\":\"hello fake\"")
+        assert server_requests[3].starts_with("GET /briefing HTTP/1.1")
+        assert server_requests[4].starts_with("POST /bots/rootbot/threads/root-thread/messages HTTP/1.1")
+        assert server_requests[4].contains("\"text\":\"please retry\"")
+    }
+}

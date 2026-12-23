@@ -1,0 +1,504 @@
+namespace monkey
+
+priv fn ask(id: str, title: str, actionable: bool) -> InboxAsk {
+    InboxAsk {
+        id: id.clone()
+        thread: "root-thread".clone()
+        project: .None
+        audience: if actionable { "person".clone() } else { "parent".clone() }
+        actionable
+        title: title.clone()
+        detail: .None
+        options: ["main", "release"]
+        resolution: "open".clone()
+        answer: .None
+    }
+}
+
+priv fn completion(dispatch: str, revision: u64, summary: str, pull: Option<str>) -> InboxCompletion {
+    InboxCompletion { revision, dispatch: dispatch.clone(), summary: summary.clone(), pull_url: pull.clone() }
+}
+
+priv fn sample_inbox(bot: str, kind: str) -> BotInbox {
+    BotInbox {
+        bot: bot.clone()
+        kind: kind.clone()
+        asks: [ask("a1", "Which branch?", true), ask("a2", "Decline this?", true)]
+        completions: [completion("d1", 7u64, "Fixed the bug", .Some("https://github.com/acme/demo/pull/12"))]
+    }
+}
+
+priv fn proj_inbox() -> BotInbox {
+    BotInbox {
+        bot: "projbot".clone()
+        kind: "project".clone()
+        asks: [ask("child-ask", "Parent question?", false)]
+        completions: []
+    }
+}
+
+priv fn sample_briefing() -> Briefing {
+    Briefing {
+        version: 1u64
+        generated_at: "2026-12-23T10:00:00Z".clone()
+        root: .Some(BriefingRoot { bot: "rootbot".clone(), name: "Monkey".clone(), catch_up: "Two asks are waiting.".clone() })
+        asks: [ask("a1", "Which branch?", true), ask("a2", "Decline this?", true)]
+        active_count: 1u64
+        completed: [
+            CompletedRow {
+                id: "d1".clone()
+                bot: "rootbot".clone()
+                state: "settled".clone()
+                summary: "Fixed the bug".clone()
+                applied: false
+                pull_url: .Some("https://github.com/acme/demo/pull/12".clone())
+                pull_number: 12u64
+                pull_repo: "acme/demo".clone()
+            },
+            CompletedRow {
+                id: "d2".clone()
+                bot: "projbot".clone()
+                state: "settled".clone()
+                summary: "Project work".clone()
+                applied: true
+                pull_url: .None
+                pull_number: 0u64
+                pull_repo: "".clone()
+            },
+        ]
+        bots: [
+            BriefingBot {
+                id: "rootbot".clone()
+                name: "Monkey".clone()
+                kind: "root".clone()
+                is_root: true
+                catch_up: "Two asks are waiting.".clone()
+                updated_at: .Some("2026-12-23T10:00:00Z".clone())
+                threads: [
+                    BriefingThread { id: "root-thread".clone(), project: .None, status: "active".clone(), open_asks: 2u64, unread: true, unread_count: 2u64 },
+                    BriefingThread { id: "root-thread-2".clone(), project: .None, status: "idle".clone(), open_asks: 0u64, unread: false, unread_count: 0u64 },
+                ]
+            },
+            BriefingBot {
+                id: "projbot".clone()
+                name: "Project Bot".clone()
+                kind: "project".clone()
+                is_root: false
+                catch_up: "Project catch-up.".clone()
+                updated_at: .None
+                threads: [
+                    BriefingThread { id: "proj-thread".clone(), project: .Some("p1".clone()), status: "active".clone(), open_asks: 1u64, unread: false, unread_count: 0u64 },
+                ]
+            },
+        ]
+    }
+}
+
+priv fn sample_digest() -> DigestRead {
+    DigestRead {
+        digest: .Some(DigestRecord {
+            version: 1u64
+            bot: "rootbot".clone()
+            kind: "root".clone()
+            scope: "root".clone()
+            generated_at: "2026-12-23T09:00:00Z".clone()
+            input_at: "2026-12-23T08:59:57Z".clone()
+            input_fingerprint: "abc".clone()
+            regenerated: .None
+            lines: [DigestLine { kind: "attention".clone(), text: "One ask needs you.".clone(), refs: ["ask:a1".clone()] }]
+            suggestions: [DigestSuggestion { kind: "answer_ask".clone(), title: "Answer the branch question".clone(), detail: .Some("Pick main or release.".clone()), refs: ["ask:a1".clone()] }]
+        })
+        stale: .Some("unchanged".clone())
+        generated_available: false
+        generated_note: .Some("no model endpoint configured".clone())
+    }
+}
+
+priv fn loaded_model() -> Model {
+    let m: Model = Model.new()
+    let _ = m.start()
+    let _ = m.apply_event(WorkerEvent.Briefing { result: .Ok(sample_briefing()) })
+    let _ = m.apply_event(WorkerEvent.Digest { bot: "rootbot".clone(), result: .Ok(sample_digest()) })
+    let _ = m.apply_event(WorkerEvent.Inbox { bot: "rootbot".clone(), generation: m.watch_generation, result: .Ok(sample_inbox("rootbot", "root")) })
+    m
+}
+
+priv fn has_load_briefing(fx: Vec<Effect>) -> bool {
+    let found: bool = false
+    for effect in fx {
+        match effect {
+            .Request(.LoadBriefing) => found = true,
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn has_digest_get(fx: Vec<Effect>, bot: str) -> bool {
+    let found: bool = false
+    for effect in fx {
+        match effect {
+            .Request(.LoadDigest { bot: target }) => if target == bot { found = true },
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn has_digest_post(fx: Vec<Effect>, bot: str) -> bool {
+    let found: bool = false
+    for effect in fx {
+        match effect {
+            .Request(.GenerateDigest { bot: target }) => if target == bot { found = true },
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn has_watch(fx: Vec<Effect>, bot: str, generation: u64) -> bool {
+    let found: bool = false
+    for effect in fx {
+        match effect {
+            .Watch(.Target { bot: target, generation: got }) => if target == bot && got == generation { found = true },
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn answer_request(fx: Vec<Effect>) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for effect in fx {
+        match effect {
+            .Request(.AnswerAsk { ask: ask_id, option }) => found = .Some((ask_id.clone(), option.clone())),
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn decline_request(fx: Vec<Effect>) -> Option<str> {
+    let found: Option<str> = .None
+    for effect in fx {
+        match effect {
+            .Request(.DeclineAsk { ask: ask_id }) => found = .Some(ask_id.clone()),
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn ack_request(fx: Vec<Effect>) -> Option<(str, str, u64)> {
+    let found: Option<(str, str, u64)> = .None
+    for effect in fx {
+        match effect {
+            .Request(.AckCompletion { bot, dispatch, revision }) => found = .Some((bot.clone(), dispatch.clone(), revision)),
+            _ => (),
+        }
+    }
+    found
+}
+
+priv fn turn_request(fx: Vec<Effect>) -> Option<(str, Option<str>, str)> {
+    let found: Option<(str, Option<str>, str)> = .None
+    for effect in fx {
+        match effect {
+            .Request(.SendTurn { bot, thread, text }) => found = .Some((bot.clone(), thread.clone(), text.clone())),
+            _ => (),
+        }
+    }
+    found
+}
+
+test "briefing load selects the root bot, first thread, digest GET and inbox watch" {
+    let m: Model = Model.new()
+    let boot: Vec<Effect> = m.start()
+    assert m.briefing_loading
+    assert has_load_briefing(boot)
+    let fx: Vec<Effect> = m.apply_event(WorkerEvent.Briefing { result: .Ok(sample_briefing()) })
+    assert !m.briefing_loading
+    assert m.on_home
+    assert m.selected_bot == "rootbot"
+    assert m.selected_thread == .Some("root-thread")
+    let bots: Vec<BriefingBot> = m.bot_rows()
+    assert bots.len() == 2u64
+    assert m.bot_name("projbot") == "Project Bot"
+    assert m.bot_badge("rootbot") == "2"
+    assert m.bot_badge("projbot") == "1"
+    assert has_watch(fx, "rootbot", 1u64)
+    assert has_digest_get(fx, "rootbot")
+    assert !has_digest_post(fx, "rootbot")
+    assert m.watch_status == "connecting"
+    assert m.inbox_loading
+}
+
+test "briefing failures are raw and retry restarts loading" {
+    let m: Model = Model.new()
+    let _ = m.start()
+    let fx: Vec<Effect> = m.apply_event(WorkerEvent.Briefing { result: .Err(DaemonError.Unavailable { message: "monkeyd is not running".clone() }) })
+    assert !m.briefing_loading
+    assert m.briefing_error == "monkeyd is not running"
+    assert fx.len() == 0u64
+    assert m.bot_rows().len() == 0u64
+    let retry: Vec<Effect> = m.handle_msg(Msg.RefreshAll)
+    assert m.briefing_loading
+    assert m.briefing_error == ""
+    assert has_load_briefing(retry)
+}
+
+test "bot and home selection switch watch generation, digest, thread and filtered results" {
+    let m: Model = loaded_model()
+    assert m.current_asks().len() == 2u64
+    assert m.current_completions().len() == 1u64
+    assert m.current_results().len() == 2u64
+    let fx: Vec<Effect> = m.handle_msg(Msg.BotInbox("projbot".clone()))
+    assert !m.on_home
+    assert m.selected_bot == "projbot"
+    assert m.selected_thread == .Some("proj-thread")
+    assert m.inbox is .None
+    assert m.inbox_bot == ""
+    assert has_watch(fx, "projbot", 2u64)
+    assert has_digest_get(fx, "projbot")
+    let stale: Vec<Effect> = m.apply_event(WorkerEvent.Inbox { bot: "projbot".clone(), generation: 1u64, result: .Ok(proj_inbox()) })
+    assert stale.len() == 0u64
+    assert m.inbox is .None
+    let live: Vec<Effect> = m.apply_event(WorkerEvent.Inbox { bot: "projbot".clone(), generation: 2u64, result: .Ok(proj_inbox()) })
+    assert live.len() == 0u64
+    assert m.current_asks().len() == 1u64
+    assert m.current_asks()[0].actionable == false
+    assert m.current_results().len() == 1u64
+    assert m.current_results()[0].id == "d2"
+    let fx_home: Vec<Effect> = m.handle_msg(Msg.Home)
+    assert m.on_home
+    assert m.selected_bot == "rootbot"
+    assert m.selected_thread == .Some("root-thread")
+    assert has_watch(fx_home, "rootbot", 3u64)
+    assert has_digest_get(fx_home, "rootbot")
+    let _ = m.handle_msg(Msg.Thread("root-thread-2".clone()))
+    assert m.selected_thread == .Some("root-thread-2")
+    let _ = m.handle_msg(Msg.Thread("missing-thread".clone()))
+    assert m.selected_thread == .Some("root-thread-2")
+}
+
+test "watch inbox snapshots and status update only for the active generation" {
+    let m: Model = loaded_model()
+    let _ = m.apply_event(WorkerEvent.Inbox { bot: "rootbot".clone(), generation: 1u64, result: .Ok(sample_inbox("rootbot", "root")) })
+    let _ = m.apply_event(WorkerEvent.Watch { bot: "rootbot".clone(), generation: 1u64, status: "live".clone(), message: "".clone(), retry_ms: 0u64 })
+    assert m.watch_status == "live"
+    assert m.watch_label() == "Live"
+    let _ = m.apply_event(WorkerEvent.Inbox { bot: "rootbot".clone(), generation: 1u64, result: .Err(DaemonError.Transport { message: "timed out reading monkeyd's answer".clone() }) })
+    assert m.inbox_error == "timed out reading monkeyd's answer"
+    assert m.inbox is .Some(_)
+    let _ = m.apply_event(WorkerEvent.Watch { bot: "rootbot".clone(), generation: 1u64, status: "retrying".clone(), message: "timed out reading monkeyd's answer".clone(), retry_ms: 250u64 })
+    assert m.watch_status == "retrying"
+    assert m.watch_label() == "Reconnecting"
+    assert m.watch_retry_ms == 250u64
+    let _ = m.apply_event(WorkerEvent.Watch { bot: "rootbot".clone(), generation: 3u64, status: "unsupported".clone(), message: "no wait route".clone(), retry_ms: 0u64 })
+    assert m.watch_status == "retrying"
+    let _ = m.apply_event(WorkerEvent.Watch { bot: "rootbot".clone(), generation: 1u64, status: "unsupported".clone(), message: "This daemon has no inbox wait route; inbox loaded once.".clone(), retry_ms: 0u64 })
+    assert m.watch_status == "unsupported"
+    assert m.watch_label() == "Single read"
+}
+
+test "answer and decline emit exact requests, block duplicates, refresh on success and keep raw failures" {
+    let m: Model = loaded_model()
+    let fx: Vec<Effect> = m.handle_msg(Msg.Answer { ask: "a1".clone(), option: "main".clone() })
+    let req: (str, str) = match answer_request(fx) {
+        .Some(value) => value,
+        .None => ("", ""),
+    }
+    assert req.0 == "a1" && req.1 == "main"
+    assert m.pending_action_key == "ask:a1"
+    let blocked: Vec<Effect> = m.handle_msg(Msg.Decline { ask: "a2".clone() })
+    assert blocked.len() == 0u64
+    let fx_ok: Vec<Effect> = m.apply_event(WorkerEvent.Answer { ask: "a1".clone(), option: "main".clone(), result: .Ok(()) })
+    assert m.pending_action_key == ""
+    assert m.notice == "Decision recorded: main"
+    assert has_load_briefing(fx_ok)
+    assert has_digest_get(fx_ok, "rootbot")
+    assert has_watch(fx_ok, "rootbot", 2u64)
+    let fx_decline: Vec<Effect> = m.handle_msg(Msg.Decline { ask: "a2".clone() })
+    assert decline_request(fx_decline) == .Some("a2")
+    let fx_err: Vec<Effect> = m.apply_event(WorkerEvent.Decline {
+        ask: "a2".clone()
+        result: .Err(DaemonError.Refused { status: 409u16, message: "ask was already resolved".clone() })
+    })
+    assert fx_err.len() == 0u64
+    assert m.pending_action_key == ""
+    assert m.action_error == "ask was already resolved (HTTP 409)"
+    assert m.notice == ""
+    let fx_blocked: Vec<Effect> = m.handle_msg(Msg.Answer { ask: "".clone(), option: "main".clone() })
+    assert fx_blocked.len() == 0u64
+}
+
+test "completion ack emits revision request and refreshes or reports refusal" {
+    let m: Model = loaded_model()
+    let fx: Vec<Effect> = m.handle_msg(Msg.AckCompletion { bot: "rootbot".clone(), dispatch: "d1".clone(), revision: 7u64 })
+    assert ack_request(fx) == .Some(("rootbot", "d1", 7u64))
+    assert m.pending_action_key == "ack:rootbot:d1:7"
+    let fx_ok: Vec<Effect> = m.apply_event(WorkerEvent.Ack { bot: "rootbot".clone(), dispatch: "d1".clone(), revision: 7u64, result: .Ok(()) })
+    assert m.pending_action_key == ""
+    assert m.notice == "Completion acknowledged"
+    assert has_load_briefing(fx_ok)
+    assert has_watch(fx_ok, "rootbot", 2u64)
+    let fx2: Vec<Effect> = m.handle_msg(Msg.AckCompletion { bot: "rootbot".clone(), dispatch: "d1".clone(), revision: 7u64 })
+    assert ack_request(fx2) is .Some(_)
+    let _ = m.apply_event(WorkerEvent.Ack {
+        bot: "rootbot".clone()
+        dispatch: "d1".clone()
+        revision: 7u64
+        result: .Err(DaemonError.Refused { status: 409u16, message: "stale revision".clone() })
+    })
+    assert m.action_error == "stale revision (HTTP 409)"
+    assert m.notice == ""
+}
+
+test "digest GET is honest and POST is explicit with empty, unsupported and refused outcomes" {
+    let m: Model = Model.new()
+    let _ = m.start()
+    let fx: Vec<Effect> = m.apply_event(WorkerEvent.Briefing { result: .Ok(sample_briefing()) })
+    assert has_digest_get(fx, "rootbot") && !has_digest_post(fx, "rootbot")
+    let empty_read: DigestRead = DigestRead { digest: .None, stale: .None, generated_available: false, generated_note: .Some("no model endpoint configured".clone()) }
+    let _ = m.apply_event(WorkerEvent.Digest { bot: "rootbot".clone(), result: .Ok(empty_read) })
+    assert m.summary_status() == "No digest yet · no model endpoint configured"
+    assert m.summary_fact() == "No digest recorded yet."
+    let post: Vec<Effect> = m.handle_msg(Msg.GenerateDigest)
+    assert has_digest_post(post, "rootbot")
+    assert m.digest_generating
+    let dup: Vec<Effect> = m.handle_msg(Msg.GenerateDigest)
+    assert dup.len() == 0u64
+    let _ = m.apply_event(WorkerEvent.DigestGenerated {
+        bot: "rootbot".clone()
+        result: .Err(DaemonError.Refused { status: 409u16, message: "no model endpoint configured".clone() })
+    })
+    assert !m.digest_generating
+    assert m.digest_notice_error
+    assert m.digest_notice == "no model endpoint configured (HTTP 409)"
+    let post2: Vec<Effect> = m.handle_msg(Msg.GenerateDigest)
+    assert has_digest_post(post2, "rootbot")
+    let _ = m.apply_event(WorkerEvent.DigestGenerated { bot: "rootbot".clone(), result: .Ok(DigestGenerated.Unsupported) })
+    assert !m.digest_generating
+    assert m.digest_notice_error
+    assert m.digest_notice == "Summary generation is not supported by this daemon."
+    let post3: Vec<Effect> = m.handle_msg(Msg.GenerateDigest)
+    assert has_digest_post(post3, "rootbot")
+    let _ = m.apply_event(WorkerEvent.DigestGenerated { bot: "rootbot".clone(), result: .Ok(DigestGenerated.Empty) })
+    assert !m.digest_generating
+    assert !m.digest_notice_error
+    assert m.digest_notice == "No new material for a summary."
+    let post4: Vec<Effect> = m.handle_msg(Msg.GenerateDigest)
+    assert has_digest_post(post4, "rootbot")
+    let record: DigestRecord = match sample_digest().digest {
+        .Some(value) => value,
+        .None => DigestRecord {
+            version: 0u64
+            bot: ""
+            kind: ""
+            scope: ""
+            generated_at: ""
+            input_at: ""
+            input_fingerprint: ""
+            regenerated: .None
+            lines: []
+            suggestions: []
+        },
+    }
+    let fx_record: Vec<Effect> = m.apply_event(WorkerEvent.DigestGenerated {
+        bot: "rootbot".clone()
+        result: .Ok(DigestGenerated.Record { digest: record.clone(), regenerated: true })
+    })
+    assert !m.digest_generating
+    assert !m.digest_notice_error
+    assert m.digest_notice == "Summary regenerated."
+    assert has_digest_get(fx_record, "rootbot")
+    assert m.digest_record() is .Some(_)
+    assert m.summary_fact() == "One ask needs you."
+    assert m.summary_status() == "Summary recorded · 2026-12-23T09:00:00Z"
+    let stale_read: DigestRead = DigestRead {
+        digest: .Some(record)
+        stale: .Some("changed".clone())
+        generated_available: true
+        generated_note: .None
+    }
+    let _ = m.apply_event(WorkerEvent.Digest { bot: "rootbot".clone(), result: .Ok(stale_read) })
+    assert m.summary_status() == "Summary stale · sources changed"
+    let _ = m.apply_event(WorkerEvent.Digest { bot: "rootbot".clone(), result: .Err(DaemonError.Transport { message: "daemon closed".clone() }) })
+    assert m.digest_error == "daemon closed"
+    assert m.summary_fact() == "Summary unavailable: daemon closed"
+}
+
+test "composer send targets the selected bot and thread, keeps failures, and clears on success" {
+    let m: Model = loaded_model()
+    let _ = m.handle_msg(Msg.Thread("root-thread-2".clone()))
+    let empty: Vec<Effect> = m.handle_msg(Msg.Draft("   ".clone()))
+    assert empty.len() == 0u64
+    let empty_send: Vec<Effect> = m.handle_msg(Msg.Send)
+    assert empty_send.len() == 0u64
+    let draft_fx: Vec<Effect> = m.handle_msg(Msg.Draft("  hello wire  ".clone()))
+    assert draft_fx.len() == 0u64
+    let fx: Vec<Effect> = m.handle_msg(Msg.Send)
+    let req: (str, Option<str>, str) = match turn_request(fx) {
+        .Some(value) => value,
+        .None => ("", .None, ""),
+    }
+    assert req.0 == "rootbot"
+    assert req.1 == .Some("root-thread-2")
+    assert req.2 == "hello wire"
+    assert m.sending
+    let dup: Vec<Effect> = m.handle_msg(Msg.Send)
+    assert dup.len() == 0u64
+    let fail_fx: Vec<Effect> = m.apply_event(WorkerEvent.Turn {
+        bot: "rootbot".clone()
+        thread: .None
+        text: "hello wire".clone()
+        result: .Err(DaemonError.Transport { message: "timed out reading monkeyd's answer".clone() })
+    })
+    assert fail_fx.len() == 0u64
+    assert !m.sending
+    assert m.send_error == "timed out reading monkeyd's answer"
+    assert m.draft == "  hello wire  "
+    assert m.sent_notice == ""
+    let fx2: Vec<Effect> = m.handle_msg(Msg.Send)
+    assert turn_request(fx2) is .Some(_)
+    let ok_fx: Vec<Effect> = m.apply_event(WorkerEvent.Turn {
+        bot: "rootbot".clone()
+        thread: .Some("new-thread".clone())
+        text: "hello wire".clone()
+        result: .Ok("new-thread".clone())
+    })
+    assert !m.sending
+    assert m.selected_thread == .Some("new-thread")
+    assert m.draft == ""
+    assert m.send_error == ""
+    assert m.sent_notice == "Sent to Monkey"
+    assert has_load_briefing(ok_fx)
+}
+
+test "send switches target with selected bot and thread changes" {
+    let m: Model = loaded_model()
+    let _ = m.handle_msg(Msg.BotInbox("projbot".clone()))
+    let _ = m.apply_event(WorkerEvent.Digest { bot: "projbot".clone(), result: .Ok(DigestRead { digest: .None, stale: .None, generated_available: false, generated_note: .None }) })
+    let _ = m.apply_event(WorkerEvent.Inbox { bot: "projbot".clone(), generation: 2u64, result: .Ok(proj_inbox()) })
+    let _ = m.handle_msg(Msg.Draft("hi project".clone()))
+    let fx: Vec<Effect> = m.handle_msg(Msg.Send)
+    let req: (str, Option<str>, str) = match turn_request(fx) {
+        .Some(value) => value,
+        .None => ("", .None, ""),
+    }
+    assert req.0 == "projbot"
+    assert req.1 == .Some("proj-thread")
+    assert req.2 == "hi project"
+    assert m.current_asks().len() == 1u64
+    assert m.current_asks()[0].actionable == false
+}
+
+test "attach hint is honest and does not send or mutate the draft" {
+    let m: Model = loaded_model()
+    let _ = m.handle_msg(Msg.Draft("keep".clone()))
+    let fx: Vec<Effect> = m.handle_msg(Msg.Attach)
+    assert fx.len() == 0u64
+    assert m.draft == "keep"
+    assert m.composer_hint == "Attachments are not wired in this prototype yet."
+    assert !m.sending
+}
