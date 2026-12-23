@@ -1,0 +1,683 @@
+namespace monkey
+
+const RAIL_W: f32 = 208.0
+const CONTENT_W: f32 = 1120.0
+const DECISIONS_W: f32 = 730.0
+const RESULTS_W: f32 = 366.0
+const COMPOSER_W: f32 = 600.0
+
+fn ground() -> ui.Color { ui.Color.from_rgb(0x09090au32, 1.0) }
+fn panel() -> ui.Color { ui.Color.from_rgb(0x121213u32, 1.0) }
+fn raised() -> ui.Color { ui.Color.from_rgb(0x1a1a1bu32, 1.0) }
+fn popover() -> ui.Color { ui.Color.from_rgb(0x222223u32, 1.0) }
+fn ink() -> ui.Color { ui.Color.from_rgb(0xebebecu32, 1.0) }
+fn muted() -> ui.Color { ui.Color.from_rgb(0xa3a3a6u32, 1.0) }
+fn muted_2() -> ui.Color { ui.Color.from_rgb(0x8e8e93u32, 1.0) }
+fn muted_3() -> ui.Color { ui.Color.from_rgb(0x5d5d60u32, 1.0) }
+fn accent() -> ui.Color { ui.Color.from_rgb(0x456af6u32, 1.0) }
+fn accent_hover() -> ui.Color { ui.Color.from_rgb(0x5578f8u32, 1.0) }
+fn accent_press() -> ui.Color { ui.Color.from_rgb(0x3c5de2u32, 1.0) }
+fn on_accent() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
+fn link() -> ui.Color { ui.Color.from_rgb(0x7699fbu32, 1.0) }
+fn success() -> ui.Color { ui.Color.from_rgb(0x3fb950u32, 1.0) }
+fn warning() -> ui.Color { ui.Color.from_rgb(0xe8c547u32, 1.0) }
+fn danger() -> ui.Color { ui.Color.from_rgb(0xe5534bu32, 1.0) }
+fn line() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.09) }
+fn border() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.14) }
+fn border_strong() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 0.20) }
+fn selected_fill() -> ui.Color { ui.Color.from_rgb(0x456af6u32, 0.18) }
+fn clear() -> ui.Color { ui.Color.clear() }
+
+fn title_font() -> ui.Font { ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }
+fn section_font() -> ui.Font { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }
+fn question_font() -> ui.Font { ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }
+fn heading_font() -> ui.Font { ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }
+fn lead_font() -> ui.Font { ui.Font.sized(15.0, ui.FACE_REGULAR) }
+fn body_font() -> ui.Font { ui.Font.sized(14.0, ui.FACE_REGULAR) }
+fn label_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+fn label_center_font() -> ui.Font { ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center) }
+fn small_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+fn caption_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+fn mono_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MONO) }
+
+enum Msg {
+    Tab(u64)
+    Bot(u64)
+    Decision(u64)
+    Answer(u64)
+    Leave(u64)
+    Decline(u64)
+    ToggleBriefing
+    RefreshSummary
+    ToggleResults
+    OpenResult(u64)
+    Draft(str)
+    Send
+}
+
+struct State {
+    tab: u64 = 0
+    bot: u64 = 0
+    active_decision: u64 = 0
+    answered: u64 = 99
+    recipient: str = "Monkey"
+    briefing_open: bool = false
+    summary_refreshed: bool = false
+    results_all: bool = false
+    draft: str = ""
+    sent: bool = false
+    last_choice: str = ""
+}
+
+fn bot_name(i: u64) -> str {
+    match i {
+        0 => "Monkey"
+        1 => "Performance"
+        2 => "PyLines"
+        3 => "Release notes"
+        _ => "Jo"
+    }
+}
+
+fn bot_initial(i: u64) -> str {
+    match i {
+        0 => "M"
+        1 => "P"
+        2 => "P"
+        3 => "R"
+        _ => "J"
+    }
+}
+
+fn bot_count(i: u64) -> str {
+    match i {
+        0 => "2"
+        1 => "1"
+        _ => ""
+    }
+}
+
+fn tab_count() -> u64 { 4u64 }
+
+fn tab_label(i: u64) -> str {
+    match i {
+        0 => "Home"
+        1 => "Inbox · Monkey"
+        2 => "Inbox · PyLines"
+        _ => "Inbox · Release notes"
+    }
+}
+
+fn decision_count() -> u64 { 2u64 }
+
+fn decision_question(i: u64) -> str {
+    match i {
+        0 => "The linked check failed on the release branch. Investigate it?"
+        _ => "Create a bot for release checks?"
+    }
+}
+
+fn decision_context(i: u64) -> str {
+    match i {
+        0 => "checks / release · pnpm test"
+        _ => "proposal · Release helper · charter waiting"
+    }
+}
+
+fn decision_primary(i: u64) -> str {
+    match i {
+        0 => "Investigate"
+        _ => "Create bot"
+    }
+}
+
+fn decision_peer(i: u64) -> str {
+    match i {
+        0 => "Leave it"
+        _ => "Not now"
+    }
+}
+
+fn decision_bot(i: u64) -> str {
+    match i {
+        0 => "Monkey"
+        _ => "Monkey"
+    }
+}
+
+fn decision_time(i: u64) -> str {
+    match i {
+        0 => "14:28"
+        _ => "13:52"
+    }
+}
+
+fn answer_word(i: u64) -> str {
+    match i {
+        0 => "Investigate"
+        _ => "Leave it"
+    }
+}
+
+fn result_count() -> u64 { 4u64 }
+
+fn result_title(i: u64) -> str {
+    match i {
+        0 => "Bound the retry backoff and document the cap"
+        1 => "Summarize the weekly soak run for the release note"
+        2 => "Retire the old queue flag"
+        _ => "Keep the nightly sweep under its lease"
+    }
+}
+
+fn result_meta(i: u64) -> str {
+    match i {
+        0 => "monkey · Performance Reviews Quarterly Insights"
+        1 => "monkey · PyLines"
+        2 => "monkey · Jo"
+        _ => "monkey · Performance Reviews Quarterly Insights"
+    }
+}
+
+fn result_ref(i: u64) -> str {
+    match i {
+        0 => "charliermartin0/monkey#84"
+        3 => "charliermartin0/monkey#81"
+        _ => ""
+    }
+}
+
+fn result_phase(i: u64) -> str {
+    match i {
+        0 => "Draft"
+        3 => "Open"
+        _ => ""
+    }
+}
+
+fn result_state(i: u64) -> str {
+    match i {
+        0 => "Checks failed"
+        1 => "Applied"
+        2 => "Done"
+        _ => "Passing · 4 checks"
+    }
+}
+
+fn result_state_color(i: u64) -> ui.Color {
+    match i {
+        0 => danger()
+        3 => success()
+        _ => muted_2()
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let st_root = v.style(ui.Style { bg: .Some(ground()) })
+    let st_panel = v.style(ui.Style { bg: .Some(panel()) })
+    let st_hairline = v.style(ui.Style { bg: .Some(line()) })
+    let st_mark = v.style(ui.Style { bg: .Some(raised()), radius: 6.0 })
+    let st_card = v.style(ui.Style {
+        bg: .Some(panel())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 10.0
+    })
+    let st_row = v.style(ui.Style {
+        bg: .Some(panel())
+        hover_bg: .Some(raised())
+        border_w: 1.0
+        border: .Some(line())
+        radius: 10.0
+    })
+    let st_wordmark = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
+    let st_title = v.style(ui.Style { font: title_font(), color: .Some(ink()) })
+    let st_lead = v.style(ui.Style { font: lead_font(), color: .Some(muted()) })
+    let st_fact = v.style(ui.Style { font: body_font(), color: .Some(muted_2()) })
+    let st_body = v.style(ui.Style { font: body_font(), color: .Some(ink()) })
+    let st_body_muted = v.style(ui.Style { font: body_font(), color: .Some(muted()) })
+    let st_question = v.style(ui.Style { font: question_font(), color: .Some(ink()) })
+    let st_heading = v.style(ui.Style { font: heading_font(), color: .Some(ink()) })
+    let st_label = v.style(ui.Style { font: label_font(), color: .Some(ink()) })
+    let st_label_muted = v.style(ui.Style { font: label_font(), color: .Some(muted()) })
+    let st_caption = v.style(ui.Style { font: caption_font(), color: .Some(muted()) })
+    let st_small = v.style(ui.Style { font: small_font(), color: .Some(muted()) })
+    let st_small_quiet = v.style(ui.Style { font: small_font(), color: .Some(muted_3()) })
+    let st_small_danger = v.style(ui.Style { font: small_font(), color: .Some(danger()) })
+    let st_small_success = v.style(ui.Style { font: small_font(), color: .Some(success()) })
+    let st_small_ok = v.style(ui.Style { font: small_font(), color: .Some(muted_2()) })
+    let st_bot_sel = v.style(ui.Style {
+        bg: .Some(selected_fill())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let st_bot_idle = v.style(ui.Style {
+        hover_bg: .Some(raised())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let st_tab_sel = v.style(ui.Style {
+        bg: .Some(raised())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: label_font()
+        color: .Some(ink())
+    })
+    let st_tab_idle = v.style(ui.Style {
+        hover_bg: .Some(raised())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: label_font()
+        color: .Some(muted())
+    })
+    let st_primary = v.style(ui.Style {
+        bg: .Some(accent())
+        hover_bg: .Some(accent_hover())
+        pressed_bg: .Some(accent_press())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: label_center_font()
+        color: .Some(on_accent())
+    })
+    let st_neutral = v.style(ui.Style {
+        bg: .Some(raised())
+        hover_bg: .Some(popover())
+        pressed_bg: .Some(popover())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: label_center_font()
+        color: .Some(ink())
+    })
+    let st_quiet = v.style(ui.Style {
+        hover_bg: .Some(raised())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        font: label_center_font()
+        color: .Some(muted())
+    })
+    let st_quiet_link = v.style(ui.Style {
+        hover_bg: .Some(raised())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        font: label_font()
+        color: .Some(link())
+    })
+    let st_composer = v.style(ui.Style {
+        bg: .Some(raised())
+        border_w: 1.0
+        border: .Some(border())
+        radius: 12.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let st_field = v.style(ui.Style {
+        bg: .Some(raised())
+        hover_bg: .Some(raised())
+        pressed_bg: .Some(raised())
+        radius: 6.0
+        font: body_font()
+        color: .Some(ink())
+        caret_ink: .Some(accent())
+    })
+    let st_send_ready = v.style(ui.Style {
+        bg: .Some(accent())
+        hover_bg: .Some(accent_hover())
+        pressed_bg: .Some(accent_press())
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: label_center_font()
+        color: .Some(on_accent())
+    })
+    let st_send_idle = v.style(ui.Style {
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: label_center_font()
+        color: .Some(muted())
+    })
+
+    v.row("app", ui.Box { style: st_root, w: .Fill, h: .Fill }) { mut v =>
+        v.col("rail", ui.Box {
+            w: .Fixed { pt: RAIL_W }
+            h: .Fill
+            gap: 2.0
+            pad: ui.Insets.xy(12.0, 14.0)
+            style: st_root
+        }) { mut v =>
+            v.row("brand", ui.Box { h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.col("brand-mark", ui.Box {
+                    w: .Fixed { pt: 24.0 }
+                    h: .Fixed { pt: 24.0 }
+                    style: st_mark
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    let st_mark_text = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink()) })
+                    v.text("mark", "M", st_mark_text)
+                }
+                v.text("wordmark", "monkey", st_wordmark)
+            }
+            v.spacer("brand-gap", .Fill, .Fixed { pt: 14.0 })
+            for i in 0..5u64 {
+                let selected = i == s.bot
+                let st_item = if selected { st_bot_sel } else { st_bot_idle }
+                v.row_ix(i, ui.Box {
+                    style: st_item
+                    h: .Fixed { pt: 32.0 }
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(Msg.Bot(i))
+                    v.col("avatar", ui.Box {
+                        w: .Fixed { pt: 22.0 }
+                        h: .Fixed { pt: 22.0 }
+                        style: st_mark
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        let st_avatar_text = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(if selected { ink() } else { muted() }) })
+                        v.text("initial", bot_initial(i), st_avatar_text)
+                    }
+                    v.text("name", bot_name(i), if selected { st_label } else { st_label_muted })
+                    let count = bot_count(i)
+                    if !count.is_empty() {
+                        v.space()
+                        let st_count = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if selected { ink() } else { muted() }) })
+                        v.text("count", count, st_count)
+                    }
+                }
+            }
+            v.spacer("rail-grow", .Fill, .Fill)
+            v.rect("rail-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+            v.spacer("rail-line-gap", .Fill, .Fixed { pt: 8.0 })
+            v.row("add-project", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(Msg.Tab(0))
+                v.text("add", "Add a project", st_small)
+            }
+        }
+        v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st_hairline })
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st_panel }) { mut v =>
+            v.col("tabs-wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                v.row("tabs", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 42.0 }
+                    gap: 4.0
+                    align: .Center
+                    pad: ui.Insets.xy(12.0, 0.0)
+                }) { mut v =>
+                    for i in 0..tab_count() {
+                        let st_tab = if i == s.tab { st_tab_sel } else { st_tab_idle }
+                        v.button_box("tab-${i}", tab_label(i), .Hug, .Hug, st_tab, Msg.Tab(i))
+                    }
+                }
+                v.rect("tabs-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+            }
+            v.col("body", ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 0.0
+                align: .Center
+                justify: .Start
+                pad: ui.Insets.xy(28.0, 12.0)
+            }) { mut v =>
+                v.col("content", ui.Box { w: .Fixed { pt: CONTENT_W }, h: .Hug, gap: 0.0 }) { mut v =>
+                    v.row("lead-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
+                        v.col("lead-avatar", ui.Box {
+                            w: .Fixed { pt: 36.0 }
+                            h: .Fixed { pt: 36.0 }
+                            style: st_mark
+                            align: .Center
+                            justify: .Center
+                        }) { mut v =>
+                            let st_lead_initial = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink()) })
+                            v.text("initial", "M", st_lead_initial)
+                        }
+                        v.col("lead-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("title", "Monkey", st_title)
+                            v.text_box(
+                                "briefing-catch-up",
+                                "Two asks are waiting, a dispatch is running, and one run failed to start.",
+                                .Fill,
+                                .Hug,
+                                st_lead,
+                            )
+                            v.text_box(
+                                "briefing-fact",
+                                "The queue-worker review settled with a recorded result.",
+                                .Fill,
+                                .Hug,
+                                st_fact,
+                            )
+                            v.row("summary-band", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                let status = if s.summary_refreshed { "Summary up to date · refreshed just now" } else { "Summary up to date" }
+                                v.text("summary-status", status, st_small_quiet)
+                                v.button_box(
+                                    "briefing-toggle",
+                                    if s.briefing_open { "Hide briefing" } else { "Full briefing" },
+                                    .Hug,
+                                    .Hug,
+                                    st_quiet_link,
+                                    Msg.ToggleBriefing,
+                                )
+                                v.button_box("summary-refresh", "Refresh summary", .Hug, .Hug, st_quiet, Msg.RefreshSummary)
+                            }
+                            if s.briefing_open {
+                                v.col("briefing-detail", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 6.0
+                                    pad: ui.Insets.all(12.0)
+                                    style: st_card
+                                }) { mut v =>
+                                    v.text("briefing-detail-title", "Full briefing", st_label)
+                                    v.text_box(
+                                        "briefing-detail-body",
+                                        "Recorded snapshot: two open asks on the root inbox, one running dispatch, and one run that failed to start. GitHub pulls are read through the daemon's pull routes; no external tracker or communications are connected.",
+                                        .Fill,
+                                        .Hug,
+                                        st_small,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                        v.col("decisions", ui.Box { w: .Fixed { pt: DECISIONS_W }, h: .Hug, gap: 10.0 }) { mut v =>
+                            v.row("decisions-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("needs-you", "Needs you · 2", st_caption)
+                                v.space()
+                                v.text("needs-you-mode", "Decision inbox", st_small_quiet)
+                            }
+                            for i in 0..decision_count() {
+                                let open = i == s.active_decision
+                                if open {
+                                    v.col("decision-card-${i}", ui.Box {
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 12.0
+                                        pad: ui.Insets.all(16.0)
+                                        style: st_card
+                                    }) { mut v =>
+                                        v.row("decision-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.col("decision-avatar", ui.Box {
+                                                w: .Fixed { pt: 22.0 }
+                                                h: .Fixed { pt: 22.0 }
+                                                style: st_mark
+                                                align: .Center
+                                                justify: .Center
+                                            }) { mut v =>
+                                                let st_av = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(muted()) })
+                                                v.text("initial", "M", st_av)
+                                            }
+                                            v.text("bot", decision_bot(i), st_small)
+                                            v.space()
+                                            v.text("at", decision_time(i), st_small_quiet)
+                                        }
+                                        v.text_box("question", decision_question(i), .Fill, .Hug, st_question)
+                                        v.text_box("context", decision_context(i), .Fill, .Hug, st_body_muted)
+                                        v.row("choices", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.button_box("answer", decision_primary(i), .Hug, .Hug, st_primary, Msg.Answer(i))
+                                            v.button_box("peer", decision_peer(i), .Hug, .Hug, st_neutral, Msg.Leave(i))
+                                            v.button_box("decline", "Decline", .Hug, .Hug, st_quiet, Msg.Decline(i))
+                                        }
+                                        if s.answered == i {
+                                            let st_recorded = v.style(ui.Style { font: small_font(), color: .Some(success()) })
+                                            v.text("answer-recorded", "Decision recorded — ${s.last_choice}", st_recorded)
+                                        }
+                                    }
+                                } else {
+                                    v.row("decision-row-${i}", ui.Box {
+                                        w: .Fill
+                                        h: .Fixed { pt: 40.0 }
+                                        gap: 8.0
+                                        align: .Center
+                                        pad: ui.Insets.xy(16.0, 0.0)
+                                        style: st_row
+                                    }) { mut v =>
+                                        v.on_click(Msg.Decision(i))
+                                        v.text_box("question", decision_question(i), .Fill, .Hug, st_body)
+                                        v.text("expand", "Expand", st_small)
+                                    }
+                                }
+                            }
+                            if s.answered < decision_count() {
+                                let st_resolved = v.style(ui.Style { font: small_font(), color: .Some(success()) })
+                                v.text("resolved", "Latest decision: ${answer_word(s.answered)}", st_resolved)
+                            }
+                            v.button_box("history", "History", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
+                        }
+                        v.col("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Hug, gap: 10.0 }) { mut v =>
+                            v.row("results-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("work-results", "Work & results", st_caption)
+                                v.space()
+                                v.button_box("results-refresh", "Refresh", .Hug, .Hug, st_quiet, Msg.RefreshSummary)
+                            }
+                            v.col("results-card", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                gap: 0.0
+                                style: st_card
+                            }) { mut v =>
+                                let shown = if s.results_all { result_count() } else { 3u64 }
+                                for i in 0..shown {
+                                    if i > 0 {
+                                        v.rect("result-rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                    }
+                                    v.col("result-${i}", ui.Box {
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 4.0
+                                        pad: ui.Insets.xy(16.0, 12.0)
+                                    }) { mut v =>
+                                        v.on_click(Msg.OpenResult(i))
+                                        v.text_box("title", result_title(i), .Fill, .Hug, st_heading)
+                                        v.text_box("meta", result_meta(i), .Fill, .Hug, st_small)
+                                        v.row("status-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            let ref = result_ref(i)
+                                            if !ref.is_empty() {
+                                                v.text("ref", ref, st_small_quiet)
+                                            }
+                                            let phase = result_phase(i)
+                                            if !phase.is_empty() {
+                                                v.text("phase", phase, st_small_quiet)
+                                            }
+                                            let st_state = v.style(ui.Style { font: small_font(), color: .Some(result_state_color(i)) })
+                                            v.text("state", result_state(i), st_state)
+                                        }
+                                    }
+                                }
+                                if result_count() > 3 {
+                                    v.rect("view-all-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                    v.row("view-all-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                                        v.button_box(
+                                            "view-all",
+                                            if s.results_all { "Show less" } else { "View all" },
+                                            .Hug,
+                                            .Hug,
+                                            st_quiet_link,
+                                            Msg.ToggleResults,
+                                        )
+                                    }
+                                }
+                            }
+                            v.button_box("completed-history", "Completed issue history", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
+                        }
+                    }
+                }
+                v.spacer("body-grow", .Fill, .Fill)
+                v.col("composer", ui.Box {
+                    w: .Fixed { pt: COMPOSER_W }
+                    h: .Hug
+                    gap: 8.0
+                    style: st_composer
+                }) { mut v =>
+                    v.field(
+                        "draft",
+                        "Ask Monkey anything…",
+                        s.draft,
+                        ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            font: .Some(body_font())
+                            style: st_field
+                        },
+                        |move text| Msg.Draft(text),
+                    )
+                    v.row("composer-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_box("attach", "Attach", .Hug, .Hug, st_quiet, Msg.Tab(s.tab))
+                        v.space()
+                        let ready = s.draft.len() > 0
+                        let st_send = if ready { st_send_ready } else { st_send_idle }
+                        v.button_box("send", "Send", .Hug, .Hug, st_send, Msg.Send)
+                    }
+                    if s.sent {
+                        let st_sent = v.style(ui.Style { font: small_font(), color: .Some(success()) })
+                        v.text("sent", "Sent to Monkey", st_sent)
+                    }
+                }
+                v.row("composer-meta", ui.Box { w: .Fixed { pt: COMPOSER_W }, h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                    v.text("composer-model", "Monkey · omp", st_small_quiet)
+                }
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Tab(i) => s.tab = i
+        .Bot(i) => s.bot = i
+        .Decision(i) => s.active_decision = i
+        Msg.Answer(i) => {
+            s.answered = i
+            s.last_choice = answer_word(i)
+        }
+        Msg.Leave(i) => {
+            s.answered = i
+            s.last_choice = answer_word(i)
+        }
+        .Decline(i) => {
+            s.answered = i
+            s.last_choice = "Decline"
+        }
+        .ToggleBriefing => s.briefing_open = !s.briefing_open
+        .RefreshSummary => s.summary_refreshed = !s.summary_refreshed
+        .ToggleResults => s.results_all = !s.results_all
+        .OpenResult(i) => s.results_all = i == 3u64
+        .Draft(text) => {
+            s.draft = move text
+            s.sent = false
+        }
+        .Send => {
+            s.sent = true
+            s.draft = ""
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Monkey", 1440.0, 900.0, State {}, draw, on)
+    }
+}
