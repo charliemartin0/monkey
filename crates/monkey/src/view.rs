@@ -9973,7 +9973,6 @@ fn digest_line_group(
     title: &str,
     lines: Vec<(usize, &crate::state::DigestLine)>,
 ) -> Option<El> {
-    use crate::state::DigestLineKind;
     if lines.is_empty() {
         return None;
     }
@@ -9983,45 +9982,19 @@ fn digest_line_group(
         .w_full()
         .gap(2.0);
     for (index, line) in lines {
-        let dot_color = match line.kind {
-            DigestLineKind::Attention => theme::warning(),
-            DigestLineKind::Fact => theme::info(),
-        };
         rows = rows.child(
-            row()
+            col()
                 .key(format!("{prefix}-line-{index}"))
                 .w_full()
-                .gap(10.0)
-                .items_start()
                 .py(3.0)
+                .gap(2.0)
                 .child(
-                    row()
-                        .key(format!("{prefix}-line-gutter-{index}"))
-                        .w(12.0)
-                        .shrink()
-                        .pt(8.0)
-                        .justify_center()
-                        .child(
-                            el().key(format!("{prefix}-line-dot-shape-{index}"))
-                                .size(6.0, 6.0)
-                                .radius(3.0)
-                                .fill(dot_color),
-                        ),
-                )
-                .child(
-                    col()
-                        .key(format!("{prefix}-line-body-{index}"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(line.text.clone())
-                                .key(format!("{prefix}-line-text-{index}"))
-                                .font(theme::BODY)
-                                .color(theme::text())
-                                .w_full()
-                                .wrap(),
-                        )
+                    text(line.text.clone())
+                        .key(format!("{prefix}-line-text-{index}"))
+                        .font(theme::BODY)
+                        .color(theme::text())
+                        .w_full()
+                        .wrap(),
                 ),
         );
     }
@@ -10092,7 +10065,6 @@ fn digest_suggestion_row(
     index: usize,
     suggestion: &crate::state::DigestSuggestion,
 ) -> El {
-    use crate::state::DigestSuggestionKind;
     let key = format!("{prefix}-suggestion-{index}");
     let is_home = prefix == "home-digest";
     let inbox = s.bot_inbox.as_ref().filter(|(id, _)| id == bot)
@@ -10181,18 +10153,10 @@ fn digest_suggestion_row(
                 .grow(1.0).min_w(0.0).wrap())
             .child(text("View decision").font(theme::SMALL).color(theme::link()).shrink());
     }
-    let dot_color = match suggestion.kind {
-        DigestSuggestionKind::AnswerAsk
-        | DigestSuggestionKind::DeclineAsk
-        | DigestSuggestionKind::AckCompletion => theme::warning(),
-        DigestSuggestionKind::ReadResult
-        | DigestSuggestionKind::CheckPull
-        | DigestSuggestionKind::OpenThread => theme::info(),
-    };
     let mut row_el = row()
         .key(key.clone())
         .w_full()
-        .gap(10.0)
+        .gap(8.0)
         .items_start()
         .px(12.0)
         .py(10.0);
@@ -10225,22 +10189,7 @@ fn digest_suggestion_row(
         );
     }
     content = content.child(digest_suggestion_actions(s, bot, &key, suggestion));
-    row_el
-        .child(
-            row()
-                .key(format!("{key}-gutter"))
-                .w(12.0)
-                .shrink()
-                .pt(8.0)
-                .justify_center()
-                .child(
-                    el().key(format!("{key}-dot"))
-                        .size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(dot_color),
-                ),
-        )
-        .child(content)
+    row_el.child(content)
 }
 
 fn digest_suggestion_unavailable(key: &str) -> El {
@@ -10315,7 +10264,7 @@ fn digest_suggestion_actions(
                 options = options.child(home_card_button(
                     &format!("{key}-opt-{index}"),
                     option,
-                    index == 0,
+                    false,
                     move |s: &mut State| s.answer_ask(&ask_id, &answer),
                 ));
             }
@@ -10641,8 +10590,8 @@ fn home_section(key: &str, caption: &str, action: Option<El>, body: El) -> El {
     head = head.child(
         text(caption.to_string())
             .key(format!("home-caption-{key}"))
-            .font(theme::CAPTION)
-            .color(theme::muted())
+            .font(theme::SECTION)
+            .color(theme::text())
             .shrink(),
     );
     if let Some(action) = action {
@@ -10875,7 +10824,7 @@ fn home_decision_row(identity: &(String, String), question: &str) -> El {
                 true
             } else { false }
         })
-        .child(text(question.to_string()).font(theme::SMALL).color(theme::text())
+        .child(text(question.to_string()).font(theme::LABEL).color(theme::text())
             .grow(1.0).min_w(0.0).wrap())
         .child(text("Expand").font(theme::SMALL).color(theme::muted()).shrink())
 }
@@ -11030,14 +10979,13 @@ fn home_card_shell(key: &str) -> El {
         .box_shadow(drop)
 }
 
-fn home_card_footer(base: &str) -> El {
+/// A card's choices sit directly under its question and context, with one 8 pt step plus the
+/// body's 4 pt gap (12 pt), no rule and no separate footer surface.
+fn home_card_choices(base: &str) -> El {
     col()
-        .key(format!("{base}-footer"))
+        .key(format!("{base}-choices"))
         .w_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::line())
-        .px(16.0)
-        .pt(12.0)
-        .pb(14.0)
+        .pt(8.0)
         .gap(8.0)
 }
 
@@ -11052,9 +11000,9 @@ fn home_card_error(key: &str, error: &str) -> El {
         .child(home_ask_error(key, error))
 }
 
-/// A card's option: the first option (or Accept) is the one accent-filled primary action with
-/// a white label; the rest sit on the raised step with text ink. Both are real buttons,
-/// keyboard-reachable with an accent focus ring.
+/// A card's action button: a clear primary (Accept or Answer) earns the one accent fill with
+/// a white label; peer choices all pass `false` and sit on equal raised neutral buttons with
+/// text ink. Every button is keyboard-reachable with an accent focus ring.
 fn home_card_button(
     key: &str,
     label: &str,
@@ -11202,9 +11150,10 @@ fn home_proposal_details(
     body
 }
 
-/// One ordinary ask as a Home card: who/when header, the ask and its detail, then a footer of
-/// option buttons or, for a free-text ask, an inline field and its Answer button. Decided asks
-/// collapse to their muted title and record, with no controls left to press.
+/// One ordinary ask as a Home card: who/when header, the active question and its context, then
+/// choices directly under them — option buttons or, for a free-text ask, an inline field and its
+/// Answer button. Decided asks collapse to their muted title and record, with no controls left
+/// to press.
 fn home_ask_card(s: &State, ask: &AskView) -> El {
     let open = ask.resolution == crate::state::AskResolution::Open
         && !s.pending_ask_answers.contains(&ask.id);
@@ -11221,7 +11170,7 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
         .child(
             text(ask.question.clone())
                 .key(format!("{base}-question"))
-                .font(theme::HEADING)
+                .font(theme::QUESTION)
                 .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
                 .max_w(theme::MEASURE)
@@ -11232,7 +11181,7 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
             body = body.child(
                 text(detail.clone())
                     .key(format!("{base}-detail"))
-                    .font(theme::CODE)
+                    .font(theme::BODY)
                     .color(theme::muted())
                     .w_full()
                     .max_w(theme::MEASURE)
@@ -11277,18 +11226,18 @@ fn home_ask_card(s: &State, ask: &AskView) -> El {
         }
         body = body.child(record);
     }
-    card = card.child(body);
     if open {
-        card = card.child(home_ask_footer(s, ask, &base));
+        body = body.child(home_ask_choices(s, ask, &base));
     }
+    card = card.child(body);
     if let Some(error) = s.ask_failures.get(&ask.id) {
         card = card.child(home_card_error(&format!("home-ask-{}", ask.id), error));
     }
     card
 }
 
-fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
-    let mut footer = home_card_footer(base);
+fn home_ask_choices(s: &State, ask: &AskView, base: &str) -> El {
+    let mut choices = home_card_choices(base);
     if ask.options.is_empty() {
         let empty = rune::TextEdit::default();
         let draft = s.home_ask_drafts.get(&ask.id).unwrap_or(&empty);
@@ -11296,7 +11245,7 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
         let submit_enter = ask.id.clone();
         let submit_press = ask.id.clone();
         let decline_id = ask.id.clone();
-        footer = footer.child(
+        choices = choices.child(
             text_input(draft, theme::BODY)
                 .key(format!("{base}-answer"))
                 .label_static("Answer this ask")
@@ -11315,7 +11264,7 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
                     s.submit_home_ask_answer(&submit_enter);
                 }),
         );
-        return footer.child(
+        return choices.child(
             row()
                 .key(format!("{base}-actions"))
                 .w_full()
@@ -11346,7 +11295,7 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
         options = options.child(home_card_button(
             &format!("{base}-opt-{index}"),
             option,
-            index == 0,
+            false,
             move |s: &mut State| s.answer_ask(&id, &answer),
         ));
     }
@@ -11362,12 +11311,12 @@ fn home_ask_footer(s: &State, ask: &AskView, base: &str) -> El {
             move |s: &mut State| s.answer_ask(&decline_id, "Decline"),
         ));
     }
-    footer.child(options)
+    choices.child(options)
 }
 
 /// A proposal ask as a Home card: its name is the card's title, its charter the body, its
-/// citations the evidence, and Accept / Decline its footer options. Accept is the one accent
-/// primary; deciding collapses the card to its muted title and one-line record.
+/// citations the evidence, and Accept / Decline its choices directly beneath. Accept is the
+/// one clear accent primary; deciding collapses the card to its muted title and one-line record.
 fn home_proposal_card(
     s: &State,
     ask: &AskView,
@@ -11398,7 +11347,7 @@ fn home_proposal_card(
         .child(
             text(proposal.name.clone())
                 .key(format!("{base}-name"))
-                .font(theme::HEADING)
+                .font(theme::QUESTION)
                 .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
                 .wrap(),
@@ -11436,11 +11385,10 @@ fn home_proposal_card(
                 .wrap(),
         );
     }
-    card = card.child(body);
     if open {
         let accept_id = ask.id.clone();
         let decline_id = ask.id.clone();
-        card = card.child(home_card_footer(&base).child(
+        body = body.child(home_card_choices(&base).child(
             row()
                 .key(format!("{base}-verbs"))
                 .w_full()
@@ -11459,6 +11407,7 @@ fn home_proposal_card(
                 )),
         ));
     }
+    card = card.child(body);
     if let Some(error) = s.ask_failures.get(&ask.id) {
         card = card.child(home_card_error(&format!("home-ask-{}", ask.id), error));
     }
@@ -11492,7 +11441,7 @@ fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> 
         .child(
             text(proposal.name.clone())
                 .key(format!("{base}-name"))
-                .font(theme::HEADING)
+                .font(theme::QUESTION)
                 .color(if open { theme::text() } else { theme::muted() })
                 .w_full()
                 .wrap(),
@@ -11509,11 +11458,10 @@ fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> 
                 .wrap(),
         );
     }
-    card = card.child(body);
     if open && !proposal.ask.is_empty() {
         let accept_id = proposal.ask.clone();
         let decline_id = proposal.ask.clone();
-        card = card.child(home_card_footer(&base).child(
+        body = body.child(home_card_choices(&base).child(
             row()
                 .key(format!("{base}-verbs"))
                 .w_full()
@@ -11532,6 +11480,7 @@ fn home_proposal_only_card(s: &State, proposal: &crate::state::ProposalView) -> 
                 )),
         ));
     }
+    card = card.child(body);
     if let Some(error) = s.ask_failures.get(&proposal.ask) {
         card = card.child(home_card_error(&format!("home-ask-{}", proposal.ask), error));
     }
