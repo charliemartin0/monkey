@@ -105,26 +105,88 @@ fn parse_response(raw: [u8]) -> HttpResponse fails { DaemonError } {
     HttpResponse { status: status64.to_u16(), body }
 }
 
-pub fn unix_http_request(socket: str, request: str) -> HttpResponse needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+fn send_request(socket: str, request: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
     let fd: std.os.Fd = try {
         std.sys.Unix.connect(socket)?
     } catch {
         _ => fail .Unavailable { message: "monkeyd is not running at $socket: start it with `monkeyd serve`" },
     }
-    defer { std.sys.Net.close_quiet(move fd) }
     let tx: Vec<u8> = std.bytes.of_str(request)
     try {
         std.sys.Net.send(fd, tx.view_of())?
     } catch {
-        _ => fail .Transport { message: "could not talk to monkeyd" },
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Transport { message: "could not talk to monkeyd" }
+        }
     }
     try {
         std.sys.Net.shutdown_write(fd)?
     } catch {
-        _ => fail .Transport { message: "could not talk to monkeyd" },
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Transport { message: "could not talk to monkeyd" }
+        }
     }
+    fd
+}
+
+fn receive_response(fd: std.os.Fd) -> HttpResponse needs { std.sys.Net } fails { DaemonError } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
     loop {
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            _ => fail .Transport { message: "could not read monkeyd's answer" },
+        }
+        if n == 0u64 { break }
+    }
+    parse_response(rx.view_of())?
+}
+
+pub fn unix_http_request(socket: str, request: str) -> HttpResponse needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
+    let fd: std.os.Fd = send_request(socket, request)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    receive_response(fd)?
+}
+
+pub fn unix_http_request_with_timeout(
+    socket: str,
+    request: str,
+    timeout_ms: u64,
+) -> HttpResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
+    let fd: std.os.Fd = send_request(socket, request)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let p: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => fail .Transport { message: "could not prepare a read timeout" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.WAKE_TOKEN, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => fail .Transport { message: "could not prepare a read timeout" },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail .Transport { message: "timed out reading monkeyd's answer" }
+        }
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))?
+        } catch {
+            _ => fail .Transport { message: "could not wait for monkeyd's answer" },
+        }
+        if ready == 0u64 {
+            if std.tasks.scope_cancelled() {
+                fail .Transport { message: "cancelled reading monkeyd's answer" }
+            }
+            continue
+        }
         let n: u64 = try {
             std.sys.Net.recv(fd, mut rx)?
         } catch {
@@ -206,6 +268,21 @@ fn perform(
     unix_http_request(c.socket, request)?
 }
 
+fn perform_with_timeout(
+    c: DaemonClient,
+    method: str,
+    path: str,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> HttpResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
+    let payload: str = match body {
+        .Some(text) => text,
+        .None => "",
+    }
+    let request: str = "${method} ${path} HTTP/1.1\r\nHost: monkeyd\r\nContent-Type: application/json\r\nContent-Length: ${payload.len}\r\nConnection: close\r\n\r\n${payload}"
+    unix_http_request_with_timeout(c.socket, request, timeout_ms)?
+}
+
 fn decode_value(body: str) -> std.json.Value fails { DaemonError } {
     try {
         std.json.decode<std.json.Value>(body)?
@@ -250,14 +327,14 @@ pub fn DaemonClient.wait_bot_inbox(
     bot: str,
     since: Option<str>,
     timeout_ms: u64,
-) -> WaitReply needs { std.sys.Unix, std.sys.Net } fails { WaitError } {
+) -> WaitReply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WaitError } {
     let query: str = "timeout_ms=${timeout_ms}"
     let request: str = match since {
         .Some(cursor) => "GET /bots/${bot}/inbox/wait?${query}&since=${query_value(cursor)} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n",
         .None => "GET /bots/${bot}/inbox/wait?${query} HTTP/1.1\r\nHost: monkeyd\r\nConnection: close\r\n\r\n",
     }
     let reply: HttpResponse = try {
-        unix_http_request(c.socket, request)?
+        unix_http_request_with_timeout(c.socket, request, timeout_ms + INBOX_WAIT_SOCKET_BUFFER_MS)?
     } catch {
         DaemonError.Unavailable { message } => fail WaitError.Failed { message },
         DaemonError.Transport { message } => fail WaitError.Failed { message },
@@ -456,6 +533,27 @@ struct CompletedWire {
 }
 
 @derive(std.Json)
+struct BriefingThreadWire {
+    id: str,
+    project: Option<str> = .None,
+    status: str = "",
+    open_asks: u64 = 0u64,
+    unread: bool = false,
+    unread_count: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct BriefingBotWire {
+    id: str,
+    name: str = "",
+    kind: str = "",
+    is_root: bool = false,
+    catch_up: str = "",
+    updated_at: Option<str> = .None,
+    threads: Vec<BriefingThreadWire> = [],
+}
+
+@derive(std.Json)
 struct BriefingWire {
     briefing_version: u64,
     generated_at: str,
@@ -463,6 +561,7 @@ struct BriefingWire {
     needs: NeedsWire,
     active_dispatches: Vec<DispatchWire> = [],
     completed: Vec<CompletedWire> = [],
+    bots: Vec<BriefingBotWire> = [],
 }
 
 pub struct BriefingRoot {
@@ -482,6 +581,25 @@ pub struct CompletedRow {
     pub pull_repo: str,
 }
 
+pub struct BriefingThread {
+    pub id: str,
+    pub project: Option<str>,
+    pub status: str,
+    pub open_asks: u64,
+    pub unread: bool,
+    pub unread_count: u64,
+}
+
+pub struct BriefingBot {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub is_root: bool,
+    pub catch_up: str,
+    pub updated_at: Option<str>,
+    pub threads: Vec<BriefingThread>,
+}
+
 pub struct Briefing {
     pub version: u64,
     pub generated_at: str,
@@ -489,6 +607,7 @@ pub struct Briefing {
     pub asks: Vec<InboxAsk>,
     pub active_count: u64,
     pub completed: Vec<CompletedRow>,
+    pub bots: Vec<BriefingBot>,
 }
 
 pub fn DaemonClient.briefing(
@@ -556,6 +675,36 @@ pub fn DaemonClient.briefing(
             pull_repo,
         })
     }
+    let bots: Vec<BriefingBot> = Vec.with_capacity<BriefingBot>(wire.bots.len())
+    for bot in wire.bots {
+        if bot.id.len == 0u64 {
+            fail .Malformed { message: "The daemon returned an invalid briefing." }
+        }
+        let threads: Vec<BriefingThread> = Vec.with_capacity<BriefingThread>(bot.threads.len())
+        for thread in bot.threads {
+            if thread.id.len == 0u64 {
+                fail .Malformed { message: "The daemon returned an invalid briefing." }
+            }
+            threads.push(BriefingThread {
+                id: thread.id.clone(),
+                project: thread.project.clone(),
+                status: thread.status.clone(),
+                open_asks: thread.open_asks,
+                unread: thread.unread,
+                unread_count: thread.unread_count,
+            })
+        }
+        let name: str = if bot.name.trim().is_empty() { bot.id.clone() } else { bot.name.clone() }
+        bots.push(BriefingBot {
+            id: bot.id.clone(),
+            name,
+            kind: bot.kind.clone(),
+            is_root: bot.is_root,
+            catch_up: bot.catch_up.clone(),
+            updated_at: bot.updated_at.clone(),
+            threads,
+        })
+    }
     Briefing {
         version: wire.briefing_version,
         generated_at: wire.generated_at,
@@ -563,6 +712,7 @@ pub fn DaemonClient.briefing(
         asks,
         active_count: wire.active_dispatches.len(),
         completed,
+        bots,
     }
 }
 
@@ -726,8 +876,8 @@ pub fn DaemonClient.digest(
 pub fn DaemonClient.generate_digest(
     c: DaemonClient,
     bot: str,
-) -> DigestGenerated needs { std.sys.Unix, std.sys.Net } fails { DaemonError } {
-    let reply: HttpResponse = perform(c, "POST", "/bots/${bot}/digest", .Some("{}"))?
+) -> DigestGenerated needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DaemonError } {
+    let reply: HttpResponse = perform_with_timeout(c, "POST", "/bots/${bot}/digest", .Some("{}"), 70000u64)?
     if reply.status == 200u64 {
         let value: std.json.Value = decode_value(reply.body)?
         let status: Option<str> = value_str(value, "status")
@@ -946,7 +1096,7 @@ fn watch_snapshot(c: DaemonClient, bot: str) -> Result<BotInbox, DaemonError> ne
 pub fn inbox_watch_step(
     c: DaemonClient,
     state: InboxWatchState,
-) -> InboxWatchStep needs { std.sys.Unix, std.sys.Net } {
+) -> InboxWatchStep needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if state.finished {
         return InboxWatchStep { state: state.clone(), snapshot: .None, wait_for_ms: 0u64 }
     }

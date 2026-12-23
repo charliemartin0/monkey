@@ -1,0 +1,326 @@
+namespace monkey
+
+fn default_state_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("MONKEY_STATE") {
+        .Some(value) if !value.trim().is_empty() => value.clone(),
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if !home.trim().is_empty() => "${home.trim()}/.local/share/monkey".clone(),
+            _ => ".local/share/monkey",
+        },
+    }
+}
+
+pub fn socket_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("MONKEYD_SOCKET") {
+        .Some(value) if !value.trim().is_empty() => value.clone(),
+        _ => "${default_state_root()}/monkey.sock".clone(),
+    }
+}
+
+pub fn apply_effects(
+    move fx: Vec<Effect>,
+    requests: std.sync.Channel<DaemonRequest>,
+    watches: std.sync.Channel<WatchInput>,
+) {
+    for effect in fx {
+        match effect {
+            .Request(request) => {
+                let _ = requests.try_send(request.clone())
+            }
+            .Watch(input) => {
+                let _ = watches.try_send(input.clone())
+            }
+        }
+    }
+}
+
+fn drain_and_apply(
+    mut model: Model,
+    events: std.sync.Channel<WorkerEvent>,
+    requests: std.sync.Channel<DaemonRequest>,
+    watches: std.sync.Channel<WatchInput>,
+) {
+    let more: bool = true
+    let seen: u64 = 0u64
+    while more && seen < 128u64 {
+        match events.try_recv() {
+            .Ok(event) => {
+                let fx: Vec<Effect> = model.apply_event(move event)
+                apply_effects(move fx, requests, watches)
+                seen += 1u64
+            }
+            .Err(_) => more = false,
+        }
+    }
+}
+
+fn run_request(client: DaemonClient, move request: DaemonRequest) -> WorkerEvent needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    match move request {
+        .LoadBriefing => {
+            let result: Result<Briefing, DaemonError> = try { .Ok(client.briefing()?) } catch { e => .Err(e) }
+            WorkerEvent.Briefing { result }
+        }
+        .LoadDigest { bot } => {
+            let result: Result<DigestRead, DaemonError> = try { .Ok(client.digest(bot.clone())?) } catch { e => .Err(e) }
+            WorkerEvent.Digest { bot: bot.clone(), result }
+        }
+        .GenerateDigest { bot } => {
+            let result: Result<DigestGenerated, DaemonError> = try { .Ok(client.generate_digest(bot.clone())?) } catch { e => .Err(e) }
+            WorkerEvent.DigestGenerated { bot: bot.clone(), result }
+        }
+        .AnswerAsk { ask, option } => {
+            let ask_id: str = ask.clone()
+            let choice: str = option.clone()
+            let result: Result<(), DaemonError> = try { .Ok(client.answer_ask(ask.clone(), .Some(option.clone()), false)?) } catch { e => .Err(e) }
+            WorkerEvent.Answer { ask: ask_id, option: choice, result }
+        }
+        .DeclineAsk { ask } => {
+            let result: Result<(), DaemonError> = try { .Ok(client.decline_ask(ask.clone())?) } catch { e => .Err(e) }
+            WorkerEvent.Decline { ask: ask.clone(), result }
+        }
+        .AckCompletion { bot, dispatch, revision } => {
+            let result: Result<(), DaemonError> = try { .Ok(client.acknowledge_completion(bot.clone(), dispatch.clone(), revision)?) } catch { e => .Err(e) }
+            WorkerEvent.Ack { bot: bot.clone(), dispatch: dispatch.clone(), revision, result }
+        }
+        .SendTurn { bot, thread, text } => {
+            let result: Result<str, DaemonError> = try { .Ok(client.send_person_turn(bot.clone(), thread.clone(), text.clone())?) } catch { e => .Err(e) }
+            let sent_thread: Option<str> = match result {
+                .Ok(value) => .Some(value.clone()),
+                .Err(_) => thread.clone(),
+            }
+            WorkerEvent.Turn { bot: bot.clone(), thread: sent_thread, text: text.clone(), result }
+        }
+    }
+}
+
+pub fn command_loop(
+    client: DaemonClient,
+    requests: std.sync.Channel<DaemonRequest>,
+    events: std.sync.Channel<WorkerEvent>,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let running: bool = true
+    while running {
+        let next: Option<DaemonRequest> = try { .Some(requests.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        match next {
+            .Some(request) => {
+                let event: WorkerEvent = run_request(client, move request)
+                let _ = events.try_send(move event)
+            }
+            .None => running = false,
+        }
+    }
+}
+
+fn emit_watch(
+    events: std.sync.Channel<WorkerEvent>,
+    bot: str,
+    generation: u64,
+    status: str,
+    message: str,
+    retry_ms: u64,
+) {
+    let _ = events.try_send(WorkerEvent.Watch {
+        bot: bot.clone(),
+        generation,
+        status: status.clone(),
+        message: message.clone(),
+        retry_ms,
+    })
+}
+
+pub fn cancellable_sleep(ms: u64) needs { std.sys.Clock } {
+    let left: u64 = ms
+    while left > 0u64 {
+        if std.tasks.scope_cancelled() { return () }
+        let chunk: u64 = std.num.min<u64>(left, 50u64)
+        std.sys.Clock.sleep(std.time.millis(chunk.to_i64()))
+        left -= chunk
+    }
+}
+
+enum WatchOutcome {
+    Finished
+    Switch { input: WatchInput }
+}
+
+fn watch_loop(
+    client: DaemonClient,
+    bot: str,
+    generation: u64,
+    events: std.sync.Channel<WorkerEvent>,
+) -> WatchOutcome needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let state: InboxWatchState = InboxWatchState { bot: bot.clone() }
+    let running: bool = true
+    while running {
+        if std.tasks.scope_cancelled() { return WatchOutcome.Finished }
+        let step: InboxWatchStep = inbox_watch_step(client, state)
+        let wait_for_ms: u64 = step.wait_for_ms
+        let snapshot_error: str = ""
+        match step.snapshot {
+            .Some(result) => match result {
+                .Ok(inbox) => {
+                    let _ = events.try_send(WorkerEvent.Inbox { bot: bot.clone(), generation, result: .Ok(inbox) })
+                }
+                .Err(err) => {
+                    snapshot_error = daemon_error_text(err.clone())
+                    let _ = events.try_send(WorkerEvent.Inbox { bot: bot.clone(), generation, result: .Err(err) })
+                }
+            }
+            .None => (),
+        }
+        state = step.state
+        if state.finished {
+            let message: str = if snapshot_error.is_empty() {
+                "This daemon has no inbox wait route; inbox loaded once.".clone()
+            } else {
+                "This daemon has no inbox wait route; inbox read failed: ${snapshot_error}".clone()
+            }
+            emit_watch(events, bot.clone(), generation, "unsupported", message, 0u64)
+            return WatchOutcome.Finished
+        }
+        if wait_for_ms > 0u64 {
+            let message: str = if snapshot_error.is_empty() {
+                "Inbox watch disconnected; reconnecting.".clone()
+            } else {
+                snapshot_error.clone()
+            }
+            emit_watch(events, bot.clone(), generation, "retrying", message, wait_for_ms)
+            cancellable_sleep(wait_for_ms)
+        } else {
+            emit_watch(events, bot.clone(), generation, "live", "", 0u64)
+        }
+    }
+    WatchOutcome.Finished
+}
+
+fn watch_switch_arm(watches: std.sync.Channel<WatchInput>) -> WatchOutcome {
+    let running: bool = true
+    let outcome: WatchOutcome = WatchOutcome.Finished
+    while running {
+        if std.tasks.scope_cancelled() { running = false } else {
+            match watches.recv_timeout(50_000_000u64) {
+                .Ok(input) => {
+                    outcome = WatchOutcome.Switch { input: input.clone() }
+                    running = false
+                }
+                .Err(.Timeout) => ()
+                .Err(.Closed) => {
+                    outcome = WatchOutcome.Switch { input: WatchInput.Stop }
+                    running = false
+                }
+            }
+        }
+    }
+    outcome
+}
+
+pub fn watcher_manager(
+    client: DaemonClient,
+    watches: std.sync.Channel<WatchInput>,
+    events: std.sync.Channel<WorkerEvent>,
+) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let running: bool = true
+    let active: bool = false
+    let bot: str = ""
+    let generation: u64 = 0u64
+    while running {
+        if !active {
+            let next: Option<WatchInput> = try { .Some(watches.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+            match next {
+                .Some(.Target { bot: target, generation: target_generation }) => {
+                    bot = target.clone()
+                    generation = target_generation
+                    active = true
+                }
+                .Some(.Stop) => running = false,
+                .None => running = false,
+            }
+        } else {
+            let outcome: WatchOutcome = race {
+                watch_loop(client, bot.clone(), generation, events),
+                watch_switch_arm(watches),
+            }
+            match move outcome {
+                .Finished => active = false,
+                .Switch { input } => match input {
+                    .Target { bot: target, generation: target_generation } => {
+                        bot = target.clone()
+                        generation = target_generation
+                        active = true
+                    }
+                    .Stop => {
+                        active = false
+                        running = false
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_window(title: str, w: f32, h: f32) -> u8 needs {
+    ui.WindowHost,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Env,
+    std.tasks.Tasks,
+} {
+    let socket: str = socket_path()
+    let requests: std.sync.Channel<DaemonRequest> = std.sync.Channel.unbounded<DaemonRequest>()
+    let events: std.sync.Channel<WorkerEvent> = std.sync.Channel.unbounded<WorkerEvent>()
+    let watches: std.sync.Channel<WatchInput> = std.sync.Channel.unbounded<WatchInput>()
+    let client: DaemonClient = DaemonClient.new(socket)
+    let result: u8 = 0u8
+    scope {
+        let command_task = fork { command_loop(client, requests, events) }
+        let watch_task = fork { watcher_manager(client, watches, events) }
+        let model: Model = Model.new()
+        let boot_effects: Vec<Effect> = model.start()
+        apply_effects(move boot_effects, requests, watches)
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+        let keep_going: bool = true
+        while keep_going && !runner.should_exit() {
+            keep_going = runner.next(
+                mut model,
+                { _s, mut sh => {
+                    sh.window(ui.app.MAIN, title.clone(), w, h)
+                    sh.every("daemon-drain", std.time.millis(50), Msg.Drain)
+                } },
+                { _w, s, mut v => { draw_home(s, mut v) } },
+                { mut s, move msg, mut _cmds => {
+                    drain_and_apply(mut s, events, requests, watches)
+                    let fx: Vec<Effect> = s.handle_msg(move msg)
+                    apply_effects(move fx, requests, watches)
+                } },
+            )
+        }
+        requests.close()
+        watches.close()
+        let _ = std.tasks.Task.join(move command_task)
+        let _ = std.tasks.Task.join(move watch_task)
+        std.sync.Channel.release<DaemonRequest>(move requests)
+        std.sync.Channel.release<WorkerEvent>(move events)
+        std.sync.Channel.release<WatchInput>(move watches)
+        result = 0u8
+    }
+    result
+}

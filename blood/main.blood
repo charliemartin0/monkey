@@ -40,179 +40,49 @@ fn small_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
 fn caption_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
 fn mono_font() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MONO) }
 
-enum Msg {
-    Tab(u64)
-    Bot(u64)
-    Decision(u64)
-    Answer(u64)
-    Leave(u64)
-    Decline(u64)
-    ToggleBriefing
-    RefreshSummary
-    ToggleResults
-    OpenResult(u64)
-    Draft(str)
-    Send
+fn initial_of(name: str) -> str {
+    let trimmed: str = std.text.trim(name)
+    if trimmed.len() == 0u64 { return "?".clone() }
+    let b: u8 = trimmed.byte(0u64)
+    let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    let bytes: Vec<u8> = [up]
+    std.text.from_utf8_lossy(bytes.view_of())
 }
 
-struct State {
-    tab: u64 = 0
-    bot: u64 = 0
-    active_decision: u64 = 0
-    answered: u64 = 99
-    recipient: str = "Monkey"
-    briefing_open: bool = false
-    summary_refreshed: bool = false
-    results_all: bool = false
-    draft: str = ""
-    sent: bool = false
-    last_choice: str = ""
-}
-
-fn bot_name(i: u64) -> str {
-    match i {
-        0 => "Monkey"
-        1 => "Performance"
-        2 => "PyLines"
-        3 => "Release notes"
-        _ => "Jo"
+fn pull_ref(row: CompletedRow) -> str {
+    if row.pull_number > 0u64 && !row.pull_repo.trim().is_empty() {
+        "${row.pull_repo}#${row.pull_number}"
+    } else {
+        match row.pull_url {
+            .Some(url) => url.clone(),
+            .None => "",
+        }
     }
 }
 
-fn bot_initial(i: u64) -> str {
-    match i {
-        0 => "M"
-        1 => "P"
-        2 => "P"
-        3 => "R"
-        _ => "J"
+fn result_state_label(row: CompletedRow) -> str {
+    if row.applied { "Applied".clone() } else if !row.state.is_empty() { row.state.clone() } else { "Recorded".clone() }
+}
+
+fn result_state_color(row: CompletedRow) -> ui.Color {
+    if row.applied { success() } else {
+        match row.state {
+            "failed" => danger(),
+            "canceled" => muted_3(),
+            "settled" => muted_2(),
+            _ => muted_2(),
+        }
     }
 }
 
-fn bot_count(i: u64) -> str {
-    match i {
-        0 => "2"
-        1 => "1"
-        _ => ""
+fn thread_label(index: u64, thread: BriefingThread) -> str {
+    match thread.project {
+        .Some(project) if !project.trim().is_empty() => "Thread ${index + 1u64} · ${project}".clone(),
+        _ => "Thread ${index + 1u64}".clone(),
     }
 }
 
-fn tab_count() -> u64 { 4u64 }
-
-fn tab_label(i: u64) -> str {
-    match i {
-        0 => "Home"
-        1 => "Inbox · Monkey"
-        2 => "Inbox · PyLines"
-        _ => "Inbox · Release notes"
-    }
-}
-
-fn decision_count() -> u64 { 2u64 }
-
-fn decision_question(i: u64) -> str {
-    match i {
-        0 => "The linked check failed on the release branch. Investigate it?"
-        _ => "Create a bot for release checks?"
-    }
-}
-
-fn decision_context(i: u64) -> str {
-    match i {
-        0 => "checks / release · pnpm test"
-        _ => "proposal · Release helper · charter waiting"
-    }
-}
-
-fn decision_primary(i: u64) -> str {
-    match i {
-        0 => "Investigate"
-        _ => "Create bot"
-    }
-}
-
-fn decision_peer(i: u64) -> str {
-    match i {
-        0 => "Leave it"
-        _ => "Not now"
-    }
-}
-
-fn decision_bot(i: u64) -> str {
-    match i {
-        0 => "Monkey"
-        _ => "Monkey"
-    }
-}
-
-fn decision_time(i: u64) -> str {
-    match i {
-        0 => "14:28"
-        _ => "13:52"
-    }
-}
-
-fn answer_word(i: u64) -> str {
-    match i {
-        0 => "Investigate"
-        _ => "Leave it"
-    }
-}
-
-fn result_count() -> u64 { 4u64 }
-
-fn result_title(i: u64) -> str {
-    match i {
-        0 => "Bound the retry backoff and document the cap"
-        1 => "Summarize the weekly soak run for the release note"
-        2 => "Retire the old queue flag"
-        _ => "Keep the nightly sweep under its lease"
-    }
-}
-
-fn result_meta(i: u64) -> str {
-    match i {
-        0 => "monkey · Performance Reviews Quarterly Insights"
-        1 => "monkey · PyLines"
-        2 => "monkey · Jo"
-        _ => "monkey · Performance Reviews Quarterly Insights"
-    }
-}
-
-fn result_ref(i: u64) -> str {
-    match i {
-        0 => "charliermartin0/monkey#84"
-        3 => "charliermartin0/monkey#81"
-        _ => ""
-    }
-}
-
-fn result_phase(i: u64) -> str {
-    match i {
-        0 => "Draft"
-        3 => "Open"
-        _ => ""
-    }
-}
-
-fn result_state(i: u64) -> str {
-    match i {
-        0 => "Checks failed"
-        1 => "Applied"
-        2 => "Done"
-        _ => "Passing · 4 checks"
-    }
-}
-
-fn result_state_color(i: u64) -> ui.Color {
-    match i {
-        0 => danger()
-        3 => success()
-        _ => muted_2()
-    }
-}
-
-fn draw(s: State, mut v: ui.View<Msg>) {
+pub fn draw_home(s: Model, mut v: ui.View<Msg>) {
     let st_root = v.style(ui.Style { bg: .Some(ground()) })
     let st_panel = v.style(ui.Style { bg: .Some(panel()) })
     let st_hairline = v.style(ui.Style { bg: .Some(line()) })
@@ -230,6 +100,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         border: .Some(line())
         radius: 10.0
     })
+    let st_scroll = v.style(ui.Style { clip_children: true })
     let st_wordmark = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink()) })
     let st_title = v.style(ui.Style { font: title_font(), color: .Some(ink()) })
     let st_lead = v.style(ui.Style { font: lead_font(), color: .Some(muted()) })
@@ -336,6 +207,16 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         color: .Some(muted())
     })
 
+    let bots: Vec<BriefingBot> = s.bot_rows()
+    let asks: Vec<InboxAsk> = s.current_asks()
+    let results: Vec<CompletedRow> = s.current_results()
+    let completions: Vec<InboxCompletion> = s.current_completions()
+    let threads: Vec<BriefingThread> = s.active_threads()
+    let active_name: str = s.active_name()
+    let active_catch_up: str = s.active_catch_up()
+    let digest_present: bool = s.digest_record() is .Some(_)
+    let briefing_present: bool = s.briefing is .Some(_)
+
     v.row("app", ui.Box { style: st_root, w: .Fill, h: .Fill }) { mut v =>
         v.col("rail", ui.Box {
             w: .Fixed { pt: RAIL_W }
@@ -358,8 +239,20 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("wordmark", "monkey", st_wordmark)
             }
             v.spacer("brand-gap", .Fill, .Fixed { pt: 14.0 })
-            for i in 0..5u64 {
-                let selected = i == s.bot
+            for i in 0..bots.len() {
+                let bot: BriefingBot = match bots.get_cloned(i) {
+                    .Some(value) => value,
+                    .None => BriefingBot {
+                        id: ""
+                        name: ""
+                        kind: ""
+                        is_root: false
+                        catch_up: ""
+                        updated_at: .None
+                        threads: []
+                    },
+                }
+                let selected = bot.id == s.selected_bot
                 let st_item = if selected { st_bot_sel } else { st_bot_idle }
                 v.row_ix(i, ui.Box {
                     style: st_item
@@ -367,7 +260,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     gap: 8.0
                     align: .Center
                 }) { mut v =>
-                    v.on_click(Msg.Bot(i))
+                    v.on_click(Msg.BotInbox(bot.id.clone()))
                     v.col("avatar", ui.Box {
                         w: .Fixed { pt: 22.0 }
                         h: .Fixed { pt: 22.0 }
@@ -376,22 +269,30 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         justify: .Center
                     }) { mut v =>
                         let st_avatar_text = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(if selected { ink() } else { muted() }) })
-                        v.text("initial", bot_initial(i), st_avatar_text)
+                        v.text("initial", initial_of(bot.name.clone()), st_avatar_text)
                     }
-                    v.text("name", bot_name(i), if selected { st_label } else { st_label_muted })
-                    let count = bot_count(i)
-                    if !count.is_empty() {
+                    v.text("name", bot.name.clone(), if selected { st_label } else { st_label_muted })
+                    let badge: str = s.bot_badge(bot.id.clone())
+                    if !badge.is_empty() {
                         v.space()
                         let st_count = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if selected { ink() } else { muted() }) })
-                        v.text("count", count, st_count)
+                        v.text("count", badge, st_count)
                     }
+                }
+            }
+            if bots.len() == 0u64 {
+                if s.briefing_loading || (s.briefing is .None && s.briefing_error.is_empty()) {
+                    v.text_box("rail-loading", "Connecting…", .Fill, .Hug, st_small_quiet)
+                } else if !s.briefing_error.is_empty() {
+                    v.text_box("rail-offline", "monkeyd offline", .Fill, .Hug, st_small_danger)
+                } else {
+                    v.text_box("rail-empty", "No bots yet", .Fill, .Hug, st_small_quiet)
                 }
             }
             v.spacer("rail-grow", .Fill, .Fill)
             v.rect("rail-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
             v.spacer("rail-line-gap", .Fill, .Fixed { pt: 8.0 })
             v.row("add-project", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-                v.on_click(Msg.Tab(0))
                 v.text("add", "Add a project", st_small)
             }
         }
@@ -405,9 +306,29 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     align: .Center
                     pad: ui.Insets.xy(12.0, 0.0)
                 }) { mut v =>
-                    for i in 0..tab_count() {
-                        let st_tab = if i == s.tab { st_tab_sel } else { st_tab_idle }
-                        v.button_box("tab-${i}", tab_label(i), .Hug, .Hug, st_tab, Msg.Tab(i))
+                    v.button_box("tab-home", "Home", .Hug, .Hug, if s.on_home { st_tab_sel } else { st_tab_idle }, Msg.Home)
+                    for i in 0..bots.len() {
+                        let bot: BriefingBot = match bots.get_cloned(i) {
+                            .Some(value) => value,
+                            .None => BriefingBot {
+                                id: ""
+                                name: ""
+                                kind: ""
+                                is_root: false
+                                catch_up: ""
+                                updated_at: .None
+                                threads: []
+                            },
+                        }
+                        let selected = !s.on_home && s.selected_bot == bot.id
+                        v.button_box(
+                            "tab-bot-${i}",
+                            "Inbox · ${bot.name}",
+                            .Hug,
+                            .Hug,
+                            if selected { st_tab_sel } else { st_tab_idle },
+                            Msg.BotInbox(bot.id.clone()),
+                        )
                     }
                 }
                 v.rect("tabs-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
@@ -420,201 +341,466 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 justify: .Start
                 pad: ui.Insets.xy(28.0, 12.0)
             }) { mut v =>
-                v.col("content", ui.Box { w: .Fixed { pt: CONTENT_W }, h: .Hug, gap: 0.0 }) { mut v =>
-                    v.row("lead-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
-                        v.col("lead-avatar", ui.Box {
-                            w: .Fixed { pt: 36.0 }
-                            h: .Fixed { pt: 36.0 }
-                            style: st_mark
-                            align: .Center
-                            justify: .Center
-                        }) { mut v =>
-                            let st_lead_initial = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink()) })
-                            v.text("initial", "M", st_lead_initial)
-                        }
-                        v.col("lead-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            v.text("title", "Monkey", st_title)
-                            v.text_box(
-                                "briefing-catch-up",
-                                "Two asks are waiting, a dispatch is running, and one run failed to start.",
-                                .Fill,
-                                .Hug,
-                                st_lead,
-                            )
-                            v.text_box(
-                                "briefing-fact",
-                                "The queue-worker review settled with a recorded result.",
-                                .Fill,
-                                .Hug,
-                                st_fact,
-                            )
-                            v.row("summary-band", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                let status = if s.summary_refreshed { "Summary up to date · refreshed just now" } else { "Summary up to date" }
-                                v.text("summary-status", status, st_small_quiet)
-                                v.button_box(
-                                    "briefing-toggle",
-                                    if s.briefing_open { "Hide briefing" } else { "Full briefing" },
-                                    .Hug,
-                                    .Hug,
-                                    st_quiet_link,
-                                    Msg.ToggleBriefing,
-                                )
-                                v.button_box("summary-refresh", "Refresh summary", .Hug, .Hug, st_quiet, Msg.RefreshSummary)
-                            }
-                            if s.briefing_open {
-                                v.col("briefing-detail", ui.Box {
-                                    w: .Fill
-                                    h: .Hug
-                                    gap: 6.0
-                                    pad: ui.Insets.all(12.0)
-                                    style: st_card
+                v.scroll("body-scroll", ui.Box { style: st_scroll, w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                    v.col("body-center", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.col("content", ui.Box { w: .Fixed { pt: CONTENT_W }, h: .Hug, gap: 0.0 }) { mut v =>
+                            v.row("lead-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
+                                v.col("lead-avatar", ui.Box {
+                                    w: .Fixed { pt: 36.0 }
+                                    h: .Fixed { pt: 36.0 }
+                                    style: st_mark
+                                    align: .Center
+                                    justify: .Center
                                 }) { mut v =>
-                                    v.text("briefing-detail-title", "Full briefing", st_label)
-                                    v.text_box(
-                                        "briefing-detail-body",
-                                        "Recorded snapshot: two open asks on the root inbox, one running dispatch, and one run that failed to start. GitHub pulls are read through the daemon's pull routes; no external tracker or communications are connected.",
-                                        .Fill,
-                                        .Hug,
-                                        st_small,
-                                    )
+                                    let st_lead_initial = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ink()) })
+                                    v.text("initial", initial_of(active_name.clone()), st_lead_initial)
                                 }
-                            }
-                        }
-                    }
-                    v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-                        v.col("decisions", ui.Box { w: .Fixed { pt: DECISIONS_W }, h: .Hug, gap: 10.0 }) { mut v =>
-                            v.row("decisions-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                v.text("needs-you", "Needs you · 2", st_caption)
-                                v.space()
-                                v.text("needs-you-mode", "Decision inbox", st_small_quiet)
-                            }
-                            for i in 0..decision_count() {
-                                let open = i == s.active_decision
-                                if open {
-                                    v.col("decision-card-${i}", ui.Box {
-                                        w: .Fill
-                                        h: .Hug
-                                        gap: 12.0
-                                        pad: ui.Insets.all(16.0)
-                                        style: st_card
-                                    }) { mut v =>
-                                        v.row("decision-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                            v.col("decision-avatar", ui.Box {
-                                                w: .Fixed { pt: 22.0 }
-                                                h: .Fixed { pt: 22.0 }
-                                                style: st_mark
-                                                align: .Center
-                                                justify: .Center
-                                            }) { mut v =>
-                                                let st_av = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(muted()) })
-                                                v.text("initial", "M", st_av)
-                                            }
-                                            v.text("bot", decision_bot(i), st_small)
-                                            v.space()
-                                            v.text("at", decision_time(i), st_small_quiet)
-                                        }
-                                        v.text_box("question", decision_question(i), .Fill, .Hug, st_question)
-                                        v.text_box("context", decision_context(i), .Fill, .Hug, st_body_muted)
-                                        v.row("choices", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                            v.button_box("answer", decision_primary(i), .Hug, .Hug, st_primary, Msg.Answer(i))
-                                            v.button_box("peer", decision_peer(i), .Hug, .Hug, st_neutral, Msg.Leave(i))
-                                            v.button_box("decline", "Decline", .Hug, .Hug, st_quiet, Msg.Decline(i))
-                                        }
-                                        if s.answered == i {
-                                            let st_recorded = v.style(ui.Style { font: small_font(), color: .Some(success()) })
-                                            v.text("answer-recorded", "Decision recorded — ${s.last_choice}", st_recorded)
-                                        }
+                                v.col("lead-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("title", active_name.clone(), st_title)
+                                    let catch_up_text: str = if !active_catch_up.trim().is_empty() {
+                                        active_catch_up.clone()
+                                    } else if s.briefing_loading && !briefing_present {
+                                        "Loading your bots and inbox…".clone()
+                                    } else if !s.briefing_error.is_empty() && !briefing_present {
+                                        "The briefing could not be loaded.".clone()
+                                    } else {
+                                        "No catch-up summary from the daemon.".clone()
                                     }
-                                } else {
-                                    v.row("decision-row-${i}", ui.Box {
-                                        w: .Fill
-                                        h: .Fixed { pt: 40.0 }
-                                        gap: 8.0
-                                        align: .Center
-                                        pad: ui.Insets.xy(16.0, 0.0)
-                                        style: st_row
-                                    }) { mut v =>
-                                        v.on_click(Msg.Decision(i))
-                                        v.text_box("question", decision_question(i), .Fill, .Hug, st_body)
-                                        v.text("expand", "Expand", st_small)
-                                    }
-                                }
-                            }
-                            if s.answered < decision_count() {
-                                let st_resolved = v.style(ui.Style { font: small_font(), color: .Some(success()) })
-                                v.text("resolved", "Latest decision: ${answer_word(s.answered)}", st_resolved)
-                            }
-                            v.button_box("history", "History", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
-                        }
-                        v.col("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Hug, gap: 10.0 }) { mut v =>
-                            v.row("results-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                v.text("work-results", "Work & results", st_caption)
-                                v.space()
-                                v.button_box("results-refresh", "Refresh", .Hug, .Hug, st_quiet, Msg.RefreshSummary)
-                            }
-                            v.col("results-card", ui.Box {
-                                w: .Fill
-                                h: .Hug
-                                gap: 0.0
-                                style: st_card
-                            }) { mut v =>
-                                let shown = if s.results_all { result_count() } else { 3u64 }
-                                for i in 0..shown {
-                                    if i > 0 {
-                                        v.rect("result-rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
-                                    }
-                                    v.col("result-${i}", ui.Box {
-                                        w: .Fill
-                                        h: .Hug
-                                        gap: 4.0
-                                        pad: ui.Insets.xy(16.0, 12.0)
-                                    }) { mut v =>
-                                        v.on_click(Msg.OpenResult(i))
-                                        v.text_box("title", result_title(i), .Fill, .Hug, st_heading)
-                                        v.text_box("meta", result_meta(i), .Fill, .Hug, st_small)
-                                        v.row("status-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                            let ref = result_ref(i)
-                                            if !ref.is_empty() {
-                                                v.text("ref", ref, st_small_quiet)
-                                            }
-                                            let phase = result_phase(i)
-                                            if !phase.is_empty() {
-                                                v.text("phase", phase, st_small_quiet)
-                                            }
-                                            let st_state = v.style(ui.Style { font: small_font(), color: .Some(result_state_color(i)) })
-                                            v.text("state", result_state(i), st_state)
-                                        }
-                                    }
-                                }
-                                if result_count() > 3 {
-                                    v.rect("view-all-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
-                                    v.row("view-all-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                                    v.text_box("briefing-catch-up", catch_up_text, .Fill, .Hug, st_lead)
+                                    v.text_box("briefing-fact", s.summary_fact(), .Fill, .Hug, st_fact)
+                                    v.row("summary-band", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text("summary-status", s.summary_status(), st_small_quiet)
                                         v.button_box(
-                                            "view-all",
-                                            if s.results_all { "Show less" } else { "View all" },
+                                            "briefing-toggle",
+                                            if s.briefing_open { "Hide briefing" } else { "Full briefing" },
                                             .Hug,
                                             .Hug,
                                             st_quiet_link,
-                                            Msg.ToggleResults,
+                                            Msg.ToggleBriefing,
                                         )
+                                        let generate_label: str = if s.digest_generating {
+                                            "Generating…".clone()
+                                        } else if digest_present {
+                                            "Refresh summary".clone()
+                                        } else {
+                                            "Generate summary".clone()
+                                        }
+                                        v.button_box("summary-generate", generate_label, .Hug, .Hug, st_quiet, Msg.GenerateDigest)
+                                        if !s.digest_error.is_empty() {
+                                            v.button_box("summary-reload", "Reload summary", .Hug, .Hug, st_quiet, Msg.ReloadDigest)
+                                        }
+                                    }
+                                    if !s.digest_notice.is_empty() {
+                                        let st_notice = if s.digest_notice_error { st_small_danger } else { st_small_ok }
+                                        v.text_box("digest-notice", s.digest_notice.clone(), .Fill, .Hug, st_notice)
+                                    }
+                                    if !s.briefing_error.is_empty() {
+                                        v.row("briefing-error-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text_box("briefing-error", "Briefing error: ${s.briefing_error}", .Fill, .Hug, st_small_danger)
+                                            v.button_box("briefing-retry", "Retry", .Hug, .Hug, st_quiet_link, Msg.RefreshAll)
+                                        }
+                                    }
+                                    if s.briefing_open {
+                                        v.col("briefing-detail", ui.Box {
+                                            w: .Fill
+                                            h: .Hug
+                                            gap: 6.0
+                                            pad: ui.Insets.all(12.0)
+                                            style: st_card
+                                        }) { mut v =>
+                                            v.text("briefing-detail-title", "Full briefing", st_label)
+                                            match s.briefing {
+                                                .Some(briefing) => {
+                                                    v.text_box(
+                                                        "briefing-detail-meta",
+                                                        "Generated ${briefing.generated_at} · ${briefing.active_count} active dispatch(es) · ${briefing.asks.len()} open ask(s) · ${briefing.completed.len()} completed",
+                                                        .Fill,
+                                                        .Hug,
+                                                        st_small,
+                                                    )
+                                                }
+                                                .None => {
+                                                    let detail_state: str = if s.briefing_loading { "Loading briefing…" } else if !s.briefing_error.is_empty() { "Briefing unavailable: ${s.briefing_error}" } else { "No recorded briefing." };
+                                                    v.text_box("briefing-detail-meta", detail_state, .Fill, .Hug, st_small)
+                                                }
+                                            }
+                                            match s.digest_record() {
+                                                .Some(record) => {
+                                                    v.text("digest-heading", "Recorded digest · ${record.generated_at}", st_caption)
+                                                    if record.lines.len() == 0u64 {
+                                                        v.text_box("digest-no-lines", "The digest has no lines.", .Fill, .Hug, st_small)
+                                                    }
+                                                    for i in 0..record.lines.len() {
+                                                        let line = match record.lines.get_cloned(i) {
+                                                            .Some(value) => value,
+                                                            .None => DigestLine { kind: "", text: "", refs: [] },
+                                                        }
+                                                        let st_line = if line.kind == "attention" { st_body } else { st_body_muted }
+                                                        v.text_box("digest-line-${i}", line.text.clone(), .Fill, .Hug, st_line)
+                                                        v.text_box("digest-refs-${i}", "Refs: ${std.text.join(line.refs.clone(), ", ")}", .Fill, .Hug, st_small_quiet)
+                                                    }
+                                                    for i in 0..record.suggestions.len() {
+                                                        let suggestion = match record.suggestions.get_cloned(i) {
+                                                            .Some(value) => value,
+                                                            .None => DigestSuggestion { kind: "", title: "", detail: .None, refs: [] },
+                                                        }
+                                                        v.text_box("digest-suggestion-${i}", "Suggestion · ${suggestion.title}", .Fill, .Hug, st_small)
+                                                        match suggestion.detail {
+                                                            .Some(detail) if !detail.trim().is_empty() => {
+                                                                v.text_box("digest-suggestion-detail-${i}", detail.clone(), .Fill, .Hug, st_small_quiet)
+                                                            }
+                                                            _ => ()
+                                                        }
+                                                    }
+                                                }
+                                                .None => {
+                                                    let none_text: str = if s.digest_loading {
+                                                        "Reading digest…".clone()
+                                                    } else if !s.digest_error.is_empty() {
+                                                        "Digest unavailable: ${s.digest_error}".clone()
+                                                    } else {
+                                                        let note: str = s.digest_generated_note()
+                                                        if !note.is_empty() { "No recorded digest · ${note}".clone() } else { "No recorded digest.".clone() }
+                                                    }
+                                                    v.text_box("digest-none", none_text, .Fill, .Hug, st_small)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            v.button_box("completed-history", "Completed issue history", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
+                            v.row("columns", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                                v.col("decisions", ui.Box { w: .Fixed { pt: DECISIONS_W }, h: .Hug, gap: 10.0 }) { mut v =>
+                                    v.row("decisions-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("needs-you", "Needs you · ${asks.len()}", st_caption)
+                                        v.space()
+                                        v.text("needs-you-mode", "Decision inbox · ${s.watch_label()}", st_small_quiet)
+                                    }
+                                    if !s.watch_message.is_empty() && s.watch_status != "live" && s.inbox_error.is_empty() {
+                                        let st_watch = if s.watch_status == "retrying" || s.watch_status == "offline" { st_small_danger } else { st_small_quiet }
+                                        v.text_box("watch-message", s.watch_message.clone(), .Fill, .Hug, st_watch)
+                                    }
+                                    if !s.inbox_error.is_empty() {
+                                        v.row("inbox-error-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text_box("inbox-error", "Inbox error: ${s.inbox_error}", .Fill, .Hug, st_small_danger)
+                                            v.button_box("inbox-retry", "Retry", .Hug, .Hug, st_quiet_link, Msg.RefreshAll)
+                                        }
+                                    }
+                                    if !s.action_error.is_empty() {
+                                        v.text_box("action-error", "Action failed: ${s.action_error}", .Fill, .Hug, st_small_danger)
+                                    }
+                                    if !s.notice.is_empty() {
+                                        v.text_box("action-notice", s.notice.clone(), .Fill, .Hug, st_small_success)
+                                    }
+                                    if asks.len() == 0u64 {
+                                        let empty_asks: str = if s.inbox_loading || (s.briefing_loading && !briefing_present) {
+                                            "Reading decisions…".clone()
+                                        } else if !s.inbox_error.is_empty() || !s.briefing_error.is_empty() {
+                                            "Decisions unavailable until the daemon answers.".clone()
+                                        } else {
+                                            "No open decisions.".clone()
+                                        }
+                                        v.text_box("decisions-empty", empty_asks, .Fill, .Hug, st_small_quiet)
+                                    }
+                                    let active_id: str = match s.expanded_ask {
+                                        .Some(id) => id.clone(),
+                                        .None => "".clone(),
+                                    }
+                                    let active_exists: bool = false
+                                    for ask in asks {
+                                        if ask.id == active_id { active_exists = true }
+                                    }
+                                    let active_ask: str = if active_exists {
+                                        active_id.clone()
+                                    } else {
+                                        match asks.get_cloned(0u64) {
+                                            .Some(first) => first.id.clone(),
+                                            .None => "",
+                                        }
+                                    }
+                                    for i in 0..asks.len() {
+                                        let ask: InboxAsk = match asks.get_cloned(i) {
+                                            .Some(value) => value,
+                                            .None => InboxAsk {
+                                                id: ""
+                                                thread: ""
+                                                project: .None
+                                                audience: ""
+                                                actionable: false
+                                                title: ""
+                                                detail: .None
+                                                options: []
+                                                resolution: ""
+                                                answer: .None
+                                            },
+                                        }
+                                        let open = ask.id == active_ask && !active_ask.is_empty()
+                                        let question: str = if ask.title.trim().is_empty() { "Untitled ask".clone() } else { ask.title.clone() }
+                                        if open {
+                                            v.col("decision-card-${i}", ui.Box {
+                                                w: .Fill
+                                                h: .Hug
+                                                gap: 12.0
+                                                pad: ui.Insets.all(16.0)
+                                                style: st_card
+                                            }) { mut v =>
+                                                v.row("decision-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                    v.col("decision-avatar", ui.Box {
+                                                        w: .Fixed { pt: 22.0 }
+                                                        h: .Fixed { pt: 22.0 }
+                                                        style: st_mark
+                                                        align: .Center
+                                                        justify: .Center
+                                                    }) { mut v =>
+                                                        let st_av = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(muted()) })
+                                                        v.text("initial", initial_of(active_name.clone()), st_av)
+                                                    }
+                                                    v.text("bot", active_name.clone(), st_small)
+                                                    v.space()
+                                                    let meta: str = match ask.project {
+                                                        .Some(project) if !project.trim().is_empty() => "Project · ${project}".clone(),
+                                                        _ => if ask.actionable { "Person-addressed".clone() } else { "Parent-addressed · read-only".clone() },
+                                                    }
+                                                    v.text("at", meta, st_small_quiet)
+                                                }
+                                                v.text_box("question", question, .Fill, .Hug, st_question)
+                                                match ask.detail {
+                                                    .Some(detail) if !detail.trim().is_empty() => {
+                                                        v.text_box("context", detail.clone(), .Fill, .Hug, st_body_muted)
+                                                    }
+                                                    _ => ()
+                                                }
+                                                if ask.actionable {
+                                                    v.row("choices", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                        for j in 0..ask.options.len() {
+                                                            let option: str = match ask.options.get_cloned(j) {
+                                                                .Some(value) => value,
+                                                                .None => "",
+                                                            }
+                                                            let st_option = if j == 0u64 { st_primary } else { st_neutral }
+                                                            v.button_box(
+                                                                "answer-${i}-${j}",
+                                                                option.clone(),
+                                                                .Hug,
+                                                                .Hug,
+                                                                st_option,
+                                                                Msg.Answer { ask: ask.id.clone(), option: option.clone() },
+                                                            )
+                                                        }
+                                                        v.button_box("decline-${i}", "Decline", .Hug, .Hug, st_quiet, Msg.Decline { ask: ask.id.clone() })
+                                                    }
+                                                } else {
+                                                    v.text_box("read-only", "Waiting on the parent bot; this inbox is read-only here.", .Fill, .Hug, st_small_quiet)
+                                                }
+                                                let pending_key: str = "ask:${ask.id}"
+                                                if s.pending_action_key == pending_key {
+                                                    v.text("pending", "Sending decision…", st_small_ok)
+                                                }
+                                            }
+                                        } else {
+                                            v.row("decision-row-${i}", ui.Box {
+                                                w: .Fill
+                                                h: .Fixed { pt: 40.0 }
+                                                gap: 8.0
+                                                align: .Center
+                                                pad: ui.Insets.xy(16.0, 0.0)
+                                                style: st_row
+                                            }) { mut v =>
+                                                v.on_click(Msg.ExpandAsk(ask.id.clone()))
+                                                v.text_box("question", question, .Fill, .Hug, st_body)
+                                                v.text("expand", if ask.actionable { "Expand" } else { "Read-only" }, st_small)
+                                            }
+                                        }
+                                    }
+                                    v.button_box("history", "History", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
+                                }
+                                v.col("results", ui.Box { w: .Fixed { pt: RESULTS_W }, h: .Hug, gap: 10.0 }) { mut v =>
+                                    v.row("results-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("work-results", "Work & results", st_caption)
+                                        v.space()
+                                        v.button_box("results-refresh", "Refresh", .Hug, .Hug, st_quiet, Msg.RefreshAll)
+                                    }
+                                    v.col("results-card", ui.Box {
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 0.0
+                                        style: st_card
+                                    }) { mut v =>
+                                        let shown: u64 = if s.results_all { results.len() } else { std.num.min<u64>(results.len(), 3u64) }
+                                        if results.len() == 0u64 {
+                                            let empty_results: str = if s.briefing_loading && !briefing_present {
+                                                "Loading results…".clone()
+                                            } else if !s.briefing_error.is_empty() && !briefing_present {
+                                                "Results unavailable.".clone()
+                                            } else {
+                                                "No completed results yet.".clone()
+                                            }
+                                            v.col("results-empty-wrap", ui.Box {
+                                                w: .Fill
+                                                h: .Hug
+                                                gap: 4.0
+                                                pad: ui.Insets.xy(16.0, 12.0)
+                                            }) { mut v =>
+                                                v.text_box("results-empty", empty_results, .Fill, .Hug, st_small)
+                                                v.text_box("results-empty-note", "Recorded briefing entries; pulls and checks are not fetched live.", .Fill, .Hug, st_small_quiet)
+                                            }
+                                        } else {
+                                            for i in 0..shown {
+                                                let row: CompletedRow = match results.get_cloned(i) {
+                                                    .Some(value) => value,
+                                                    .None => CompletedRow {
+                                                        id: ""
+                                                        bot: ""
+                                                        state: ""
+                                                        summary: ""
+                                                        applied: false
+                                                        pull_url: .None
+                                                        pull_number: 0u64
+                                                        pull_repo: ""
+                                                    },
+                                                }
+                                                if i > 0u64 {
+                                                    v.rect("result-rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                                }
+                                                v.col("result-${i}", ui.Box {
+                                                    w: .Fill
+                                                    h: .Hug
+                                                    gap: 4.0
+                                                    pad: ui.Insets.xy(16.0, 12.0)
+                                                }) { mut v =>
+                                                    v.on_click(Msg.OpenResult(row.id.clone()))
+                                                    let title: str = if row.summary.trim().is_empty() { row.id.clone() } else { row.summary.clone() }
+                                                    v.text_box("title", title, .Fill, .Hug, st_heading)
+                                                    let meta: str = s.bot_name(row.bot.clone())
+                                                    v.text_box("meta", meta, .Fill, .Hug, st_small)
+                                                    v.row("status-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                        let reference: str = pull_ref(row.clone())
+                                                        if !reference.is_empty() {
+                                                            v.text_box("ref", reference, .Fill, .Hug, st_small_quiet)
+                                                        }
+                                                        let st_state = v.style(ui.Style { font: small_font(), color: .Some(result_state_color(row.clone())) })
+                                                        v.text("state", result_state_label(row.clone()), st_state)
+                                                    }
+                                                    if s.expanded_result == row.id {
+                                                        v.text_box("result-dispatch", "Dispatch · ${row.id}", .Fill, .Hug, st_small_quiet)
+                                                        match row.pull_url {
+                                                            .Some(url) if !url.trim().is_empty() => {
+                                                                v.text_box("result-pull-url", "Pull · ${url}", .Fill, .Hug, st_small_quiet)
+                                                            }
+                                                            _ => ()
+                                                        }
+                                                        let applied_text: str = if row.applied { "Marked applied to the project tree." } else { "Not marked applied to the project tree." };
+                                                        v.text_box("result-applied", applied_text, .Fill, .Hug, st_small_quiet)
+                                                    }
+                                                }
+                                            }
+                                            v.rect("results-note-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                            v.row("results-note-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                                                v.text_box("results-note", "Recorded briefing entries; pulls and checks are not fetched live.", .Fill, .Hug, st_small_quiet)
+                                            }
+                                        }
+                                        if results.len() > 3u64 {
+                                            v.rect("view-all-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                            v.row("view-all-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                                                v.button_box(
+                                                    "view-all",
+                                                    if s.results_all { "Show less" } else { "View all" },
+                                                    .Hug,
+                                                    .Hug,
+                                                    st_quiet_link,
+                                                    Msg.ToggleResults,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if completions.len() > 0u64 {
+                                        v.row("ack-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("ack-title", "Completions · ${completions.len()}", st_caption)
+                                        }
+                                        v.col("ack-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st_card }) { mut v =>
+                                            for i in 0..completions.len() {
+                                                let completion: InboxCompletion = match completions.get_cloned(i) {
+                                                    .Some(value) => value,
+                                                    .None => InboxCompletion { revision: 0u64, dispatch: "", summary: "", pull_url: .None },
+                                                }
+                                                if i > 0u64 {
+                                                    v.rect("ack-rule-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st_hairline })
+                                                }
+                                                v.col("ack-${i}", ui.Box {
+                                                    w: .Fill
+                                                    h: .Hug
+                                                    gap: 4.0
+                                                    pad: ui.Insets.xy(16.0, 12.0)
+                                                }) { mut v =>
+                                                    let title: str = if completion.summary.trim().is_empty() { completion.dispatch.clone() } else { completion.summary.clone() }
+                                                    v.text_box("title", title, .Fill, .Hug, st_heading)
+                                                    v.row("ack-meta-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                        match completion.pull_url {
+                                                            .Some(url) if !url.trim().is_empty() => {
+                                                                v.text_box("pull", url.clone(), .Fill, .Hug, st_small_quiet)
+                                                            }
+                                                            _ => v.space(),
+                                                        }
+                                                        let pending_key: str = "ack:${s.selected_bot}:${completion.dispatch}:${completion.revision}"
+                                                        let label: str = if s.pending_action_key == pending_key { "Acknowledging…".clone() } else { "Acknowledge".clone() }
+                                                        v.button_box(
+                                                            "ack-button-${i}",
+                                                            label,
+                                                            .Hug,
+                                                            .Hug,
+                                                            st_neutral,
+                                                            Msg.AckCompletion { bot: s.selected_bot.clone(), dispatch: completion.dispatch.clone(), revision: completion.revision },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    v.button_box("completed-history", "Completed issue history", .Hug, .Hug, st_quiet_link, Msg.ToggleResults)
+                                }
+                            }
                         }
                     }
-                }
-                v.spacer("body-grow", .Fill, .Fill)
+                })
                 v.col("composer", ui.Box {
                     w: .Fixed { pt: COMPOSER_W }
                     h: .Hug
                     gap: 8.0
                     style: st_composer
                 }) { mut v =>
+                    if threads.len() > 0u64 {
+                        let shown_threads: u64 = std.num.min<u64>(threads.len(), 6u64)
+                        v.row("composer-threads", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                            v.text("composer-to", "To ${active_name.clone()}", st_small)
+                            v.space()
+                            for i in 0..shown_threads {
+                                let thread: BriefingThread = match threads.get_cloned(i) {
+                                    .Some(value) => value,
+                                    .None => BriefingThread { id: "", project: .None, status: "", open_asks: 0u64, unread: false, unread_count: 0u64 },
+                                }
+                                let selected_thread: bool = match s.selected_thread {
+                                    .Some(id) => id == thread.id,
+                                    .None => false,
+                                }
+                                v.button_box(
+                                    "thread-${i}",
+                                    thread_label(i, thread.clone()),
+                                    .Hug,
+                                    .Hug,
+                                    if selected_thread { st_tab_sel } else { st_tab_idle },
+                                    Msg.Thread(thread.id.clone()),
+                                )
+                            }
+                            if threads.len() > shown_threads {
+                                v.text("thread-more", "+${threads.len() - shown_threads}", st_small_quiet)
+                            }
+                        }
+                    }
+                    let placeholder: str = if active_name.is_empty() { "Ask anything…".clone() } else { "Ask ${active_name.clone()} anything…".clone() }
                     v.field(
                         "draft",
-                        "Ask Monkey anything…",
-                        s.draft,
+                        placeholder,
+                        s.draft.clone(),
                         ui.FieldSpec {
                             w: .Fill
                             h: .Fixed { pt: 32.0 }
@@ -624,60 +810,37 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         |move text| Msg.Draft(text),
                     )
                     v.row("composer-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.button_box("attach", "Attach", .Hug, .Hug, st_quiet, Msg.Tab(s.tab))
+                        v.button_box("attach", "Attach", .Hug, .Hug, st_quiet, Msg.Attach)
                         v.space()
-                        let ready = s.draft.len() > 0
+                        let ready: bool = s.draft.trim().len() > 0u64 && !s.sending && !s.selected_bot.is_empty()
                         let st_send = if ready { st_send_ready } else { st_send_idle }
-                        v.button_box("send", "Send", .Hug, .Hug, st_send, Msg.Send)
+                        let send_label: str = if s.sending { "Sending…".clone() } else { "Send".clone() }
+                        v.button_box("send", send_label, .Hug, .Hug, st_send, Msg.Send)
                     }
-                    if s.sent {
-                        let st_sent = v.style(ui.Style { font: small_font(), color: .Some(success()) })
-                        v.text("sent", "Sent to Monkey", st_sent)
+                    if !s.composer_hint.is_empty() {
+                        v.text_box("composer-hint", s.composer_hint.clone(), .Fill, .Hug, st_small)
+                    }
+                    if !s.send_error.is_empty() {
+                        v.text_box("send-error", "Send failed: ${s.send_error}", .Fill, .Hug, st_small_danger)
+                    }
+                    if !s.sent_notice.is_empty() {
+                        v.text_box("sent", s.sent_notice.clone(), .Fill, .Hug, st_small_success)
                     }
                 }
+                let thread_meta: str = match s.selected_thread {
+                    .Some(id) if !id.trim().is_empty() => id.clone(),
+                    _ => "New thread".clone(),
+                }
                 v.row("composer-meta", ui.Box { w: .Fixed { pt: COMPOSER_W }, h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
-                    v.text("composer-model", "Monkey · omp", st_small_quiet)
+                    v.text("composer-model", "${active_name.clone()} · ${thread_meta}", st_small_quiet)
                 }
             }
         }
     }
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match move msg {
-        .Tab(i) => s.tab = i
-        .Bot(i) => s.bot = i
-        .Decision(i) => s.active_decision = i
-        Msg.Answer(i) => {
-            s.answered = i
-            s.last_choice = answer_word(i)
-        }
-        Msg.Leave(i) => {
-            s.answered = i
-            s.last_choice = answer_word(i)
-        }
-        .Decline(i) => {
-            s.answered = i
-            s.last_choice = "Decline"
-        }
-        .ToggleBriefing => s.briefing_open = !s.briefing_open
-        .RefreshSummary => s.summary_refreshed = !s.summary_refreshed
-        .ToggleResults => s.results_all = !s.results_all
-        .OpenResult(i) => s.results_all = i == 3u64
-        .Draft(text) => {
-            s.draft = move text
-            s.sent = false
-        }
-        .Send => {
-            s.sent = true
-            s.draft = ""
-        }
-    }
-    move cmds
-}
-
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        ui.run("Monkey", 1440.0, 900.0, State {}, draw, on)
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        run_window("Monkey", 1440.0, 900.0)
     }
 }
