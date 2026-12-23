@@ -1,6 +1,7 @@
 //! Home's Inbox cards, headless at 1x: each ask kind is a structured card — who/when header,
-//! title and body, options footer — with one accent primary action, keyboard reachable
-//! controls, a quiet settled card on decision, and a collapse that folds rather than jumps.
+//! active question, context and choices directly beneath — with peer choices on equal neutral
+//! buttons, one accent primary only where a clear primary exists, keyboard reachable controls, a
+//! quiet settled card on decision, and a collapse that folds rather than jumps.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -254,6 +255,75 @@ fn pump(runtime: &mut Runtime<State>, ready: impl Fn(&State) -> bool) {
     panic!("the window never reached the expected state");
 }
 
+fn long_label_fixture(state: &mut State) {
+    demo::home_inbox_cards_fixture(state);
+    let ask = state
+        .snapshot
+        .asks
+        .iter_mut()
+        .find(|ask| ask.id == "mission-check")
+        .expect("the fixture ask");
+    ask.question = "The linked release check failed twice on the release branch. Investigate the pipeline and open a follow-up?".into();
+    ask.detail = Some("checks / release · pnpm test --workspace --runInBand".into());
+    ask.options = vec![
+        "Investigate the failed release checks and summarize the root cause".into(),
+        "Leave the pipeline alone until the next scheduled run".into(),
+    ];
+}
+
+#[test]
+fn long_multiline_choices_wrap_inside_a_narrow_card_and_keep_keyboard_order() {
+    let mut runtime = scene((420.0, 1400.0), long_label_fixture);
+    select(&mut runtime, "monkey", "mission-check");
+    let card = element(&runtime, "ask-mission-check").rect;
+    let question = element(&runtime, "ask-mission-check-question");
+    assert!(question.wrap, "a long question wraps");
+    let first = element(&runtime, "ask-mission-check-opt-0");
+    let second = element(&runtime, "ask-mission-check-opt-1");
+    for (button, key) in [
+        (first.clone(), "ask-mission-check-opt-0"),
+        (second.clone(), "ask-mission-check-opt-1"),
+        (element(&runtime, "ask-mission-check-decline"), "ask-mission-check-decline"),
+    ] {
+        assert!(
+            button.rect[0] >= card[0] - 0.5
+                && button.rect[0] + button.rect[2] <= card[0] + card[2] + 0.5,
+            "{key} stays inside the narrow card: {:?} vs {card:?}",
+            button.rect
+        );
+        assert!(button.focusable, "{key} stays keyboard reachable");
+    }
+    assert!(
+        second.rect[1] > first.rect[1] + 1.0,
+        "long peer choices wrap onto separate rows: {:?} {:?}",
+        first.rect,
+        second.rect
+    );
+    let label = element(&runtime, "ask-mission-check-opt-0-label");
+    assert!(
+        label.text_size.is_some_and(|size| size[1] > 18.0),
+        "the long option label wraps instead of clipping: {:?}",
+        label.text_size
+    );
+    assert_eq!(first.fill, second.fill, "wrapped peer choices stay equally neutral");
+    assert!(tab_to(&mut runtime, "ask-mission-check-opt-0"));
+    assert!(tab_to(&mut runtime, "ask-mission-check-opt-1"));
+    assert!(tab_to(&mut runtime, "ask-mission-check-decline"));
+    press(&mut runtime, Key::Text(" ".into()));
+    settle(&mut runtime);
+    assert!(matches!(
+        runtime
+            .state
+            .snapshot
+            .asks
+            .iter()
+            .find(|ask| ask.id == "mission-check")
+            .unwrap()
+            .resolution,
+        AskResolution::Declined { .. }
+    ));
+}
+
 fn proposal_with_five_citations(state: &mut State) {
     demo::home_inbox_cards_fixture(state);
     let ask = state
@@ -334,7 +404,8 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
     assert_eq!(name.text.as_deref(), Some("Release helper"));
     assert_eq!(name.text_color, Some(theme::text()));
     let style = name.text_style.clone().expect("type");
-    assert_eq!((style.size, style.weight), (theme::HEADING.size, theme::HEADING.weight));
+    assert_eq!((style.size, style.weight), (theme::QUESTION.size, theme::QUESTION.weight));
+    assert_eq!((style.size, style.weight), (15.0, 600.0), "the active question is 15 pt semibold");
     assert!(shown(&runtime).contains("Writes the release note from what landed"));
     assert!(shown(&runtime).contains("Wrote Friday's release note by hand from the merge log."));
     assert!(drawn(&runtime, "proposal-prop-1-evidence-0"));
@@ -342,9 +413,15 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
 
     let head = element(&runtime, "proposal-prop-1-head").rect;
     let body = element(&runtime, "proposal-prop-1-body").rect;
-    let footer = element(&runtime, "proposal-prop-1-footer").rect;
+    let choices = element(&runtime, "proposal-prop-1-choices");
     assert!(head[1] + head[3] <= body[1] + 0.5, "header above body: {head:?} {body:?}");
-    assert!(body[1] + body[3] <= footer[1] + 0.5, "body above footer: {body:?} {footer:?}");
+    assert!(choices.rect[1] + choices.rect[3] <= body[1] + body[3] + 0.5,
+        "choices live inside the card body, not in a separate footer");
+    assert_eq!(choices.border_color, None, "the choices have no ruled footer edge");
+    let verbs = element(&runtime, "proposal-prop-1-verbs").rect;
+    let last = element(&runtime, "proposal-prop-1-evidence-1").rect;
+    let gap = verbs[1] - (last[1] + last[3]);
+    assert!((8.0..=12.0).contains(&gap), "choices sit 8–12 pt under the context: {gap}");
 
     let accept = element(&runtime, "proposal-prop-1-accept");
     assert_eq!(accept.role, "button");
@@ -379,7 +456,7 @@ fn a_proposal_card_carries_attribution_title_charter_evidence_and_accept_decline
 }
 
 #[test]
-fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline() {
+fn an_option_card_uses_equal_neutral_peer_choices_and_a_quiet_decline() {
     let mut runtime = cards_scene();
     select(&mut runtime, "monkey", "mission-check");
     let card = element(&runtime, "ask-mission-check");
@@ -394,46 +471,57 @@ fn an_option_card_shows_clickable_buttons_with_one_primary_and_a_quiet_decline()
         Some("14:28")
     );
     assert!(drawn(&runtime, "ask-mission-check-sigil"));
-    assert_eq!(
-        element(&runtime, "ask-mission-check-question").text_color,
-        Some(theme::text())
-    );
-    assert_eq!(
-        element(&runtime, "ask-mission-check-detail").text.as_deref(),
-        Some("checks / release · pnpm test")
-    );
+    let question = element(&runtime, "ask-mission-check-question");
+    assert_eq!(question.text_color, Some(theme::text()));
+    let question_style = question.text_style.clone().expect("type");
+    assert_eq!((question_style.size, question_style.weight), (15.0, 600.0));
+    let detail = element(&runtime, "ask-mission-check-detail");
+    assert_eq!(detail.text.as_deref(), Some("checks / release · pnpm test"));
+    let detail_style = detail.text_style.clone().expect("context type");
+    assert_eq!((detail_style.size, detail_style.weight), (14.0, 400.0),
+        "the ask's context reads at body size");
+    assert_eq!(detail.text_color, Some(theme::muted()));
 
+    let choices = element(&runtime, "ask-mission-check-choices");
+    assert_eq!(choices.border_color, None, "choices are not a ruled footer");
     let options = element(&runtime, "ask-mission-check-options");
     assert!(drawn(&runtime, "ask-mission-check-options"));
     assert_eq!(options.role, "group");
+    let gap = options.rect[1] - (detail.rect[1] + detail.rect[3]);
+    assert!((8.0..=12.0).contains(&gap), "choices sit 8–12 pt under the question context: {gap}");
     let first = element(&runtime, "ask-mission-check-opt-0");
     assert_eq!(first.role, "button");
     assert!(first.focusable);
     assert_eq!(first.label.as_deref(), Some("Investigate"));
-    assert_eq!(first.fill, theme::accent(), "the first option is the primary action");
+    assert_eq!(first.fill, theme::raised(), "peer choices are neutral, not accent-by-position");
+    assert_eq!(first.border_color, None);
     assert_eq!(
         element(&runtime, "ask-mission-check-opt-0-label").text_color,
-        Some(theme::on_accent())
+        Some(theme::text())
     );
     let second = element(&runtime, "ask-mission-check-opt-1");
     assert_eq!(second.label.as_deref(), Some("Leave it"));
-    assert_eq!(second.fill, theme::raised(), "other options are secondary buttons");
+    assert_eq!(second.fill, first.fill, "peer choices share one neutral treatment");
+    assert_eq!(second.rect[1], first.rect[1], "peer choices share one row");
+    assert_eq!(second.rect[3], first.rect[3], "peer choices share one height");
+    assert_eq!(second.inset, first.inset, "peer choices share one padding");
     assert_eq!(
         element(&runtime, "ask-mission-check-opt-1-label").text_color,
         Some(theme::text())
     );
     let decline = element(&runtime, "ask-mission-check-decline");
     assert_eq!(decline.role, "button");
-    assert_eq!(decline.fill.a, 0.0, "Decline is quiet");
+    assert_eq!(decline.fill.a, 0.0, "Decline stays a distinct quiet path");
+    assert_eq!(decline.rect[1], first.rect[1], "Decline sits beside the choices, not in a footer");
     assert_eq!(
         element(&runtime, "ask-mission-check-decline-label").text_color,
         Some(theme::muted())
     );
-    let primaries: Vec<_> = descendants(&runtime, "ask-mission-check")
+    let primaries: Vec<_> = descendants(&runtime, "home-decisions")
         .into_iter()
         .filter(|element| element.role == "button" && element.fill == theme::accent())
         .collect();
-    assert_eq!(primaries.len(), 1, "one distinct primary action");
+    assert!(primaries.is_empty(), "peer choices claim no accent fill: {primaries:?}");
 
     click(&mut runtime, "ask-mission-check-opt-0");
     settle(&mut runtime);
@@ -471,14 +559,25 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
         Some("14:24")
     );
     assert!(drawn(&runtime, "ask-mission-free-sigil"));
+    let question = element(&runtime, "ask-mission-free-question");
+    assert_eq!(question.text.as_deref(), Some("Which retry cap should the redrive hold?"));
     assert_eq!(
-        element(&runtime, "ask-mission-free-question").text.as_deref(),
-        Some("Which retry cap should the redrive hold?")
+        question.text_style.as_ref().map(|style| (style.size, style.weight)),
+        Some((15.0, 600.0)),
+        "the active question is 15 pt semibold"
     );
+    let detail = element(&runtime, "ask-mission-free-detail");
+    assert_eq!(detail.text.as_deref(), Some("soak run · 12,000 connections"));
+    assert_eq!(detail.text_style.as_ref().map(|style| style.size), Some(14.0),
+        "context reads at 14 pt");
+    assert_eq!(element(&runtime, "ask-mission-free-choices").border_color, None,
+        "the answer field and verbs have no ruled footer");
     let field = element(&runtime, "ask-mission-free-answer");
     assert_eq!(field.role, "textbox");
     assert!(field.focusable, "the inline answer field is keyboard reachable");
     assert_eq!(field.label.as_deref(), Some("Answer this ask"));
+    let gap = field.rect[1] - (detail.rect[1] + detail.rect[3]);
+    assert!((8.0..=12.0).contains(&gap), "the answer field sits 8–12 pt under the context: {gap}");
     let submit = element(&runtime, "ask-mission-free-submit");
     assert_eq!(submit.role, "button");
     assert_eq!(submit.fill, theme::accent(), "Answer is the one primary action");
@@ -486,7 +585,14 @@ fn a_free_text_card_holds_an_inline_field_and_submits_through_the_answer_route()
         element(&runtime, "ask-mission-free-submit-label").text_color,
         Some(theme::on_accent())
     );
-    assert_eq!(element(&runtime, "ask-mission-free-decline").fill.a, 0.0);
+    let decline = element(&runtime, "ask-mission-free-decline");
+    assert_eq!(decline.fill.a, 0.0, "Decline stays a distinct quiet path");
+    assert_eq!(decline.rect[1], submit.rect[1], "Answer and Decline share one row");
+    let primaries: Vec<_> = descendants(&runtime, "ask-mission-free")
+        .into_iter()
+        .filter(|element| element.role == "button" && element.fill == theme::accent())
+        .collect();
+    assert_eq!(primaries.len(), 1, "one clear primary action");
 
     // A blank submit sends nothing and leaves the ask open.
     click(&mut runtime, "ask-mission-free-submit");
@@ -570,7 +676,7 @@ fn a_decided_card_is_muted_compact_and_not_clickable() {
     assert_eq!(record.text_color, Some(theme::muted()));
     assert_ne!(record.text_color, Some(theme::danger()));
     assert!(!drawn(&runtime, "ask-mission-decided-opt-0"));
-    assert!(!drawn(&runtime, "ask-mission-decided-footer"));
+    assert!(!drawn(&runtime, "ask-mission-decided-choices"));
     assert!(
         descendants(&runtime, "ask-mission-decided")
             .iter()
@@ -606,7 +712,7 @@ fn a_decided_card_is_muted_compact_and_not_clickable() {
 fn every_card_action_is_keyboard_reachable_with_visible_focus_and_enter_or_space() {
     let mut runtime = cards_scene();
     select(&mut runtime, "monkey", "mission-check");
-    assert!(tab_to(&mut runtime, "ask-mission-check-opt-0"), "Tab reaches the primary option");
+    assert!(tab_to(&mut runtime, "ask-mission-check-opt-0"), "Tab reaches the first option");
     let focused = element(&runtime, "ask-mission-check-opt-0");
     assert!(focused.focused && focused.focus_visible, "visible focus mark");
     press(&mut runtime, Key::Enter);

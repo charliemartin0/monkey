@@ -122,6 +122,13 @@ fn home_is_a_person_inbox_and_recently_completed_landing_list() {
 
     assert_eq!(element(&runtime, "home-title").text.as_deref(), Some("Monkey"));
     assert_eq!(element(&runtime, "home-title").text_color, Some(theme::text()));
+    let caption = element(&runtime, "home-caption-inbox");
+    assert_eq!(
+        caption.text_style.as_ref().map(|style| (style.size, style.weight)),
+        Some((18.0, 600.0)),
+        "section names carry the 18 pt hierarchy"
+    );
+    assert_eq!(caption.text_color, Some(theme::text()));
     assert_eq!(
         element(&runtime, "home-welcome").text.as_deref(),
         Some("Two asks are waiting, a dispatch is running, and one run failed to start.")

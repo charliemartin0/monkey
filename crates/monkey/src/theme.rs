@@ -321,6 +321,10 @@ pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).family(SANS).lh(22.0);
 pub const TITLE: TextStyle = TextStyle::new(22.0, 560.0).family(SANS).lh(30.0);
 /// A heading inside prose and a card/section title: 15/560 on 22.
 pub const HEADING: TextStyle = TextStyle::new(15.0, 560.0).family(SANS).lh(22.0);
+/// An active question on a Home decision card: 15/600 on 22 — the one line that asks.
+pub const QUESTION: TextStyle = TextStyle::new(15.0, 600.0).family(SANS).lh(22.0);
+/// A Home section heading: 18/600 on 24 — the band above the decisions or results it names.
+pub const SECTION: TextStyle = TextStyle::new(18.0, 600.0).family(SANS).lh(24.0);
 /// A control, a composer's placeholder, a row title: 13/500 on 18.
 pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).family(SANS).lh(18.0);
 /// Meta: an author's name, a section word, a hint: 12/400 on 17.
@@ -598,6 +602,10 @@ mod tests {
         assert_eq!(TITLE.weight, 560.0);
         assert_eq!(HEADING.size, 15.0);
         assert_eq!(HEADING.weight, 560.0);
+        assert_eq!(QUESTION.size, 15.0);
+        assert_eq!(QUESTION.weight, 600.0);
+        assert_eq!(SECTION.size, 18.0);
+        assert_eq!(SECTION.weight, 600.0);
         assert_eq!(LABEL.size, 13.0);
         assert_eq!(BODY.line_height, 22.0, "body prose is led, not defaulted");
         assert_eq!(TITLE.line_height, 30.0);
