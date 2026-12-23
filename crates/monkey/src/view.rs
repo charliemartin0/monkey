@@ -6636,30 +6636,39 @@ fn entry_block(
 fn root_answer_card(s: &State, entry: &str, answer: &crate::root_answer::RootAnswer) -> El {
     use crate::root_answer::Target;
     let key = format!("root-answer-{entry}");
-    let mut body = col().key(format!("{key}-body")).w_full().gap(12.0).px(16.0).py(16.0)
-        .child(text(format!("Snapshot · {}", answer.observed_at))
-            .key(format!("{key}-observed")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
-    if answer.status == "partial" {
-        body = body.child(text("Partial coverage").key(format!("{key}-partial"))
-            .font(theme::SMALL).color(theme::warning()).w_full().wrap());
-    }
-    for (index, line) in answer.coverage.iter().enumerate() {
-        body = body.child(text(line.clone()).key(format!("{key}-coverage-{index}"))
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
-    }
+    let mut body = col().key(format!("{key}-body")).w_full().gap(12.0).px(16.0).py(16.0);
     for (section_index, section) in answer.sections.iter().enumerate() {
         let mut group = col().key(format!("{key}-section-{section_index}")).w_full().gap(6.0)
             .child(text(section.title.clone()).font(theme::LABEL_STRONG).color(theme::text()).w_full().wrap());
         for (item_index, item) in section.items.iter().enumerate() {
-            let sources = item.refs.iter().filter_map(|reference| answer.sources.iter()
+            let mut item_col = col().key(format!("{key}-item-{section_index}-{item_index}")).w_full().gap(3.0)
+                .child(text(item.text.clone()).font(theme::BODY).color(theme::text()).w_full().wrap());
+            let labels = item.refs.iter().filter_map(|reference| answer.sources.iter()
                 .find(|source| &source.reference == reference))
-                .map(|source| format!("{} · {}", source.label, source.observed_at))
-                .collect::<Vec<_>>().join("  ·  ");
-            group = group.child(col().key(format!("{key}-item-{section_index}-{item_index}")).w_full().gap(3.0)
-                .child(text(item.text.clone()).font(theme::BODY).color(theme::text()).w_full().wrap())
-                .child(text(format!("Sources: {sources}")).font(theme::SMALL).color(theme::muted()).w_full().wrap()));
+                .map(|source| source.label.clone()).collect::<Vec<_>>();
+            if !labels.is_empty() {
+                item_col = item_col.child(text(format!("Sources: {}", labels.join(" · ")))
+                    .key(format!("{key}-item-labels-{section_index}-{item_index}"))
+                    .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            }
+            group = group.child(item_col);
         }
         body = body.child(group);
+        if section_index == 0 {
+            if answer.status == "partial" {
+                body = body.child(text("Partial coverage").key(format!("{key}-partial"))
+                    .font(theme::SMALL).color(theme::warning()).w_full().wrap());
+            }
+            for (index, line) in answer.coverage.iter().enumerate() {
+                body = body.child(text(line.clone()).key(format!("{key}-coverage-{index}"))
+                    .font(theme::SMALL).color(theme::text()).w_full().wrap());
+            }
+            let observed_at = answer.observed_at.trim();
+            if !observed_at.is_empty() {
+                body = body.child(text(format!("Snapshot · {}", crate::attention::short_time(observed_at)))
+                    .key(format!("{key}-observed")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            }
+        }
     }
     for (index, action) in answer.actions.iter().enumerate() {
         let target = action.target.clone();
@@ -6687,7 +6696,65 @@ fn root_answer_card(s: &State, entry: &str, answer: &crate::root_answer::RootAns
                 .key(format!("{key}-unavailable-{index}")).font(theme::SMALL).color(theme::muted()).w_full().wrap());
         }
     }
+    body = body.child(root_answer_sources_details(s, &key, answer));
     home_card_shell(&key).child(body)
+}
+
+fn root_answer_sources_details(
+    s: &State,
+    key: &str,
+    answer: &crate::root_answer::RootAnswer,
+) -> El {
+    let details_key = format!("{key}-details");
+    let open = s.sources_details_open.contains(&details_key);
+    let toggle_key = details_key.clone();
+    let mut wrap = col().key(format!("{key}-details-wrap")).w_full().items_start().gap(4.0)
+        .child(home_card_quiet_button(
+            &format!("{key}-details-toggle"),
+            if open { "Hide sources & details" } else { "Sources & details" },
+            move |s: &mut State| {
+                if !s.sources_details_open.remove(&toggle_key) {
+                    s.sources_details_open.insert(toggle_key.clone());
+                }
+            },
+        ).expanded(open));
+    if open {
+        let mut details = col().key(details_key).w_full().gap(4.0);
+        let observed_at = answer.observed_at.trim();
+        if !observed_at.is_empty() {
+            details = details.child(text(format!("Snapshot: {observed_at}"))
+                .key(format!("{key}-exact-time"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        for (index, source) in answer.sources.iter().enumerate() {
+            details = details.child(text(format!(
+                "Source {}: {} · {} · {}",
+                index + 1,
+                source.label,
+                source.reference,
+                source.observed_at
+            ))
+            .key(format!("{key}-source-{index}"))
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        }
+        for (section_index, section) in answer.sections.iter().enumerate() {
+            for (item_index, item) in section.items.iter().enumerate() {
+                if item.refs.is_empty() {
+                    continue;
+                }
+                details = details.child(text(format!(
+                    "{} · item {} sources: {}",
+                    section.title,
+                    item_index + 1,
+                    item.refs.join(" · ")
+                ))
+                .key(format!("{key}-item-sources-{section_index}-{item_index}"))
+                .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+            }
+        }
+        wrap = wrap.child(details);
+    }
+    wrap
 }
 
 /// The dispatch a tool part filed: `monkey.dispatch` answers with `{"id":"…","state":"…"}`,
@@ -9454,38 +9521,33 @@ fn home_digest_section(s: &State) -> Option<El> {
         } else {
             summary = summary.child(el().key("home-digest-brief-empty").h(18.0));
         }
-        let status = if !view.generated.available {
-            format!("Summary unavailable — {}", view.generated.note.as_deref().unwrap_or("generation is unavailable"))
-        } else if view.stale == Some(crate::state::DigestStaleness::Changed) {
-            "Summary out of date".to_string()
-        } else if view.digest.is_some() {
-            "Summary up to date".to_string()
-        } else {
-            "No summary yet".to_string()
-        };
-        summary = summary.child(text(status).key("home-digest-freshness")
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        let mut controls = digest_summary_controls(&bot, "home-digest", slot, view);
+        if view.digest.is_some() {
+            let label = if s.home_briefing_open { "Hide briefing" } else { "Full briefing" };
+            controls = controls.child(home_card_quiet_button("home-digest-toggle", label, |s: &mut State| {
+                s.home_briefing_open = !s.home_briefing_open;
+            }).expanded(s.home_briefing_open));
+        }
+        summary = summary.child(controls);
+        if let Some(record) = &view.digest {
+            summary = digest_partial_notice(summary, "home-digest", record);
+        }
     } else if let Some(Err(error)) = &slot.view {
         summary = summary.child(text(error.message()).key("home-digest-error")
             .font(theme::SMALL).color(theme::danger()).w_full().wrap());
     } else {
-        summary = summary.child(text("Loading summary…").key("home-digest-loading")
+        summary = summary.child(text("Loading stored summary…").key("home-digest-loading")
             .font(theme::SMALL).color(theme::muted()));
     }
     if let Some(error) = &slot.generate_error {
-        summary = summary.child(text(error.clone()).key("home-summary-generate-error")
+        summary = summary.child(text(error.clone()).key("home-digest-generate-error")
             .font(theme::SMALL).color(theme::danger()).w_full().wrap());
     }
-    let label = if s.home_briefing_open { "Hide briefing" } else { "Full briefing" };
-    let mut controls = row().key("home-digest-controls").w_full().gap(12.0).flex_wrap()
-        .child(home_card_quiet_button("home-digest-toggle", label, |s: &mut State| {
-            s.home_briefing_open = !s.home_briefing_open;
-        }));
-    if let Some(action) = digest_generate_action(&bot, "home-digest", slot) {
-        controls = controls.child(action);
+    if let Some(notice) = slot.generate_notice {
+        summary = summary.child(text(notice.label()).key("home-digest-notice")
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
     }
-    summary = summary.child(controls);
-    if s.home_briefing_open {
+    if s.home_briefing_open && slot.view().is_some_and(|view| view.digest.is_some()) {
         summary = summary.child(digest_card(s, &bot, "home-digest", slot));
     }
     Some(summary)
@@ -9507,44 +9569,66 @@ fn bot_inbox_digest_section(s: &State, bot: &str) -> Option<El> {
             section = section.child(text(fact.text.clone()).key("bot-inbox-digest-brief")
                 .font(theme::SMALL).color(theme::text()).w_full().wrap());
         }
-        let status = if !view.generated.available {
-            format!("Summary unavailable — {}", view.generated.note.as_deref().unwrap_or("generation is unavailable"))
-        } else if view.stale == Some(crate::state::DigestStaleness::Changed) {
-            "Summary out of date".to_string()
-        } else if view.digest.is_some() {
-            "Summary up to date".to_string()
-        } else {
-            "No summary yet".to_string()
-        };
-        section = section.child(text(status).key("bot-inbox-digest-freshness")
-            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
+        let mut controls = digest_summary_controls(bot, "bot-inbox-digest", slot, view);
+        if view.digest.is_some() {
+            let id = bot.to_string();
+            let label = if open { "Hide briefing" } else { "Full briefing" };
+            controls = controls.child(home_card_quiet_button("bot-inbox-digest-toggle", label, move |s: &mut State| {
+                if !s.bot_briefings_open.remove(&id) {
+                    s.bot_briefings_open.insert(id.clone());
+                }
+            }).expanded(open));
+        }
+        section = section.child(controls);
+        if let Some(record) = &view.digest {
+            section = digest_partial_notice(section, "bot-inbox-digest", record);
+        }
     } else if let Some(Err(error)) = &slot.view {
         section = section.child(text(error.message()).key("bot-inbox-summary-error")
             .font(theme::SMALL).color(theme::danger()).w_full().wrap());
     } else {
-        section = section.child(text("Loading summary…").key("bot-inbox-summary-loading")
+        section = section.child(text("Loading stored summary…").key("bot-inbox-summary-loading")
             .font(theme::SMALL).color(theme::muted()));
     }
     if let Some(error) = &slot.generate_error {
-        section = section.child(text(error.clone()).key("bot-inbox-summary-generate-error")
+        section = section.child(text(error.clone()).key("bot-inbox-digest-generate-error")
             .font(theme::SMALL).color(theme::danger()).w_full().wrap());
     }
-    let id = bot.to_string();
-    let label = if open { "Hide briefing" } else { "Full briefing" };
-    let mut controls = row().key("bot-inbox-digest-controls").w_full().gap(12.0).flex_wrap()
-        .child(home_card_quiet_button("bot-inbox-digest-toggle", label, move |s: &mut State| {
-            if !s.bot_briefings_open.remove(&id) {
-                s.bot_briefings_open.insert(id.clone());
-            }
-        }));
-    if let Some(action) = digest_generate_action(bot, "bot-inbox-digest", slot) {
-        controls = controls.child(action);
+    if let Some(notice) = slot.generate_notice {
+        section = section.child(text(notice.label()).key("bot-inbox-digest-notice")
+            .font(theme::SMALL).color(theme::muted()).w_full().wrap());
     }
-    section = section.child(controls);
-    if open {
+    if open && slot.view().is_some_and(|view| view.digest.is_some()) {
         section = section.child(digest_card(s, bot, "bot-inbox-digest", slot));
     }
     Some(section)
+}
+
+fn digest_summary_controls(
+    bot: &str,
+    prefix: &str,
+    slot: &crate::state::BotDigestSlot,
+    view: &crate::state::BotDigestView,
+) -> El {
+    let stale = view.digest.is_some() && view.stale == Some(crate::state::DigestStaleness::Changed);
+    let unavailable = !view.generated.available;
+    let status = if unavailable {
+        format!("Summary unavailable — {}", view.generated.note.as_deref().unwrap_or("generation is unavailable"))
+    } else if stale {
+        "Summary out of date".to_string()
+    } else if view.digest.is_some() {
+        "Summary up to date".to_string()
+    } else {
+        "No summary yet".to_string()
+    };
+    let tone = if stale || unavailable { theme::warning() } else { theme::muted() };
+    let mut controls = row().key(format!("{prefix}-controls")).w_full().gap(8.0).flex_wrap().items_center()
+        .child(text(status).key(format!("{prefix}-freshness"))
+            .font(theme::SMALL).color(tone).grow(1.0).min_w(0.0).wrap());
+    if let Some(action) = digest_generate_action(bot, prefix, slot) {
+        controls = controls.child(action);
+    }
+    controls
 }
 
 fn digest_generate_action(
@@ -9554,7 +9638,7 @@ fn digest_generate_action(
 ) -> Option<El> {
     if slot.generating {
         return Some(
-            text("Generating…")
+            text("Generating summary…")
                 .key(format!("{prefix}-generating-label"))
                 .font(theme::SMALL)
                 .color(theme::muted())
@@ -9565,9 +9649,9 @@ fn digest_generate_action(
         return None;
     }
     let label = if slot.view().is_some_and(|view| view.digest.is_some()) {
-        "Refresh digest"
+        "Refresh summary"
     } else {
-        "Generate digest"
+        "Generate summary"
     };
     let bot = bot.to_string();
     Some(home_card_quiet_button(
@@ -9590,40 +9674,10 @@ fn digest_card(
         .px(16.0)
         .py(14.0)
         .gap(12.0);
-    if slot.generating {
-        body = body.child(
-            text("Generating digest…")
-                .key(format!("{prefix}-generating"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
-    }
-    if let Some(error) = &slot.generate_error {
-        body = body.child(
-            text(error.clone())
-                .key(format!("{prefix}-generate-error"))
-                .font(theme::SMALL)
-                .color(theme::danger())
-                .w_full()
-                .wrap(),
-        );
-    }
-    if let Some(notice) = slot.generate_notice {
-        body = body.child(
-            text(notice.label())
-                .key(format!("{prefix}-notice"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
-    }
     match &slot.view {
         None => {
             body = body.child(
-                text("Loading digest…")
+                text("Loading stored summary…")
                     .key(format!("{prefix}-loading"))
                     .font(theme::SMALL)
                     .color(theme::muted())
@@ -9644,7 +9698,7 @@ fn digest_card(
         Some(Ok(view)) => {
             if slot.loading {
                 body = body.child(
-                    text("Refreshing digest…")
+                    text("Reading stored summary…")
                         .key(format!("{prefix}-refreshing"))
                         .font(theme::SMALL)
                         .color(theme::muted())
@@ -9666,13 +9720,12 @@ fn digest_view_body(
     mut body: El,
 ) -> El {
     use crate::state::DigestLineKind;
-    let stale = view.stale;
     let title = match view.digest.as_ref() {
         Some(record) if record.scope == "root" => "What needs you".to_string(),
         Some(_) => "At a glance".to_string(),
         None => "No digest yet".to_string(),
     };
-    let mut head = row()
+    let head = row()
         .key(format!("{prefix}-head"))
         .w_full()
         .center_y()
@@ -9686,132 +9739,7 @@ fn digest_view_body(
                 .min_w(0.0)
                 .wrap(),
         );
-    if let Some(stale) = stale {
-        let color = if stale == crate::state::DigestStaleness::Changed {
-            theme::warning()
-        } else {
-            theme::muted()
-        };
-        head = head.child(
-            row()
-                .key(format!("{prefix}-stale-badge"))
-                .shrink()
-                .px(8.0)
-                .py(2.0)
-                .center_y()
-                .radius(theme::RADIUS_PILL)
-                .fill(theme::panel())
-                .border(1.0, theme::line())
-                .child(
-                    text(stale.label())
-                        .key(format!("{prefix}-stale"))
-                        .font(theme::SMALL)
-                        .color(color)
-                        .shrink(),
-                ),
-        );
-    }
     body = body.child(head);
-    if let Some(record) = &view.digest {
-        let mut meta = Vec::new();
-        let mut meta_full = Vec::new();
-        if !record.generated_at.trim().is_empty() {
-            meta.push(format!(
-                "Generated {}",
-                crate::attention::short_time(&record.generated_at)
-            ));
-            meta_full.push(format!(
-                "Generated {}",
-                crate::attention::full_time(&record.generated_at)
-                    .unwrap_or_else(|| record.generated_at.clone())
-            ));
-        }
-        if !record.input_at.trim().is_empty() {
-            meta.push(format!(
-                "Snapshot {}",
-                crate::attention::short_time(&record.input_at)
-            ));
-            meta_full.push(format!(
-                "Snapshot {}",
-                crate::attention::full_time(&record.input_at)
-                    .unwrap_or_else(|| record.input_at.clone())
-            ));
-        }
-        if !meta.is_empty() {
-            let full = meta_full.join(" · ");
-            body = body.child(
-                text(meta.join(" · "))
-                    .key(format!("{prefix}-meta"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap()
-                    .label(full.clone())
-                    .help(full),
-            );
-        }
-        body = body.child(digest_stat_strip(prefix, record, stale));
-        let model = record
-            .coverage
-            .model
-            .as_ref()
-            .filter(|model| !model.model.trim().is_empty());
-        let pulls = record.coverage.github_pulls.as_ref();
-        if model.is_some() || pulls.is_some() {
-            let mut coverage = row()
-                .key(format!("{prefix}-coverage"))
-                .w_full()
-                .gap(12.0)
-                .flex_wrap()
-                .items_center();
-            if let Some(model) = model {
-                coverage = coverage.child(
-                    text(format!("Model {} · {} ms", model.model, model.generated_ms))
-                        .key(format!("{prefix}-model"))
-                        .font(theme::SMALL)
-                        .color(theme::muted())
-                        .shrink(),
-                );
-            }
-            if let Some(pulls) = pulls {
-                coverage = coverage.child(
-                    text(format!(
-                        "Pull status: {} · {} cached · {} unknown",
-                        pulls.read, pulls.cached_rows, pulls.unknown_refs
-                    ))
-                    .key(format!("{prefix}-pulls"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .shrink(),
-                );
-            }
-            body = body.child(coverage);
-        }
-    } else {
-        body = body.child(
-            text("Generate a short summary from the raw records below.")
-                .key(format!("{prefix}-empty-hint"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
-    }
-    if !view.generated.available {
-        let note = view
-            .generated
-            .note
-            .clone()
-            .unwrap_or_else(|| "Digest generation is unavailable on this install.".into());
-        body = body.child(
-            text(note)
-                .key(format!("{prefix}-unavailable"))
-                .font(theme::SMALL)
-                .color(theme::muted())
-                .w_full()
-                .wrap(),
-        );
-    }
     let Some(record) = &view.digest else {
         return body;
     };
@@ -9893,6 +9821,117 @@ fn digest_view_body(
                 .wrap(),
         );
     }
+    body = digest_limitations(body, prefix, record);
+    body = body.child(digest_sources_details(s, prefix, record));
+    body
+}
+
+fn digest_detail_line(prefix: &str, suffix: &str, value: String) -> El {
+    text(value)
+        .key(format!("{prefix}-{suffix}"))
+        .font(theme::SMALL)
+        .color(theme::muted())
+        .w_full()
+        .wrap()
+}
+
+fn digest_sources_details(
+    s: &State,
+    prefix: &str,
+    record: &crate::state::DigestRecord,
+) -> El {
+    let details_key = format!("{prefix}-details");
+    let open = s.sources_details_open.contains(&details_key);
+    let toggle_key = details_key.clone();
+    let mut wrap = col().key(format!("{prefix}-details-wrap")).w_full().items_start().gap(4.0)
+        .child(home_card_quiet_button(
+            &format!("{prefix}-details-toggle"),
+            if open { "Hide sources & details" } else { "Sources & details" },
+            move |s: &mut State| {
+                if !s.sources_details_open.remove(&toggle_key) {
+                    s.sources_details_open.insert(toggle_key.clone());
+                }
+            },
+        ).expanded(open));
+    if !open {
+        return wrap;
+    }
+    let mut details = col().key(details_key).w_full().gap(4.0);
+    if !record.generated_at.trim().is_empty() {
+        details = details.child(digest_detail_line(
+            prefix,
+            "detail-generated",
+            format!("Generated: {}", record.generated_at.trim()),
+        ));
+    }
+    if !record.input_at.trim().is_empty() {
+        details = details.child(digest_detail_line(
+            prefix,
+            "detail-snapshot",
+            format!("Snapshot: {}", record.input_at.trim()),
+        ));
+    }
+    if !record.input_fingerprint.trim().is_empty() {
+        details = details.child(digest_detail_line(
+            prefix,
+            "detail-fingerprint",
+            format!("Input fingerprint: {}", record.input_fingerprint.trim()),
+        ));
+    }
+    let state_status = record.coverage.state_status.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let state_read_at = record.coverage.state_read_at.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if let Some(value) = match (state_status, state_read_at) {
+        (Some(status), Some(read_at)) => Some(format!("State status: {status} · read at {read_at}")),
+        (Some(status), None) => Some(format!("State status: {status}")),
+        (None, Some(read_at)) => Some(format!("State read at: {read_at}")),
+        (None, None) => None,
+    } {
+        details = details.child(digest_detail_line(prefix, "detail-state", value));
+    }
+    if let Some(model) = &record.coverage.model {
+        let name = model.model.trim();
+        let value = if name.is_empty() {
+            format!("Duration: {} ms", model.generated_ms)
+        } else {
+            format!("Model {name} · {} ms", model.generated_ms)
+        };
+        details = details.child(digest_detail_line(prefix, "model", value));
+    }
+    if let Some(pulls) = &record.coverage.github_pulls {
+        details = details.child(digest_detail_line(
+            prefix,
+            "pulls",
+            format!(
+                "Pull status: {} · {} cached · {} unknown",
+                pulls.read, pulls.cached_rows, pulls.unknown_refs
+            ),
+        ));
+    }
+    for (index, line) in record.lines.iter().enumerate() {
+        if line.refs.is_empty() {
+            continue;
+        }
+        details = details.child(digest_detail_line(
+            prefix,
+            &format!("source-line-{index}"),
+            format!("Line {} sources: {}", index + 1, line.refs.join(" · ")),
+        ));
+    }
+    for (index, suggestion) in record.suggestions.iter().enumerate() {
+        if suggestion.refs.is_empty() {
+            continue;
+        }
+        details = details.child(digest_detail_line(
+            prefix,
+            &format!("source-suggestion-{index}"),
+            format!("{} sources: {}", suggestion.title, suggestion.refs.join(" · ")),
+        ));
+    }
+    wrap = wrap.child(details);
+    wrap
+}
+
+fn digest_partial_notice(mut body: El, prefix: &str, record: &crate::state::DigestRecord) -> El {
     if record.coverage.dropped.any() {
         let dropped = &record.coverage.dropped;
         let mut line = format!(
@@ -9911,118 +9950,21 @@ fn digest_view_body(
                 .wrap(),
         );
     }
+    body
+}
+
+fn digest_limitations(mut body: El, prefix: &str, record: &crate::state::DigestRecord) -> El {
     for (index, limitation) in record.coverage.limitations.iter().enumerate() {
         body = body.child(
             text(limitation.clone())
                 .key(format!("{prefix}-limitation-{index}"))
                 .font(theme::SMALL)
-                .color(theme::muted())
+                .color(theme::text())
                 .w_full()
                 .wrap(),
         );
     }
     body
-}
-
-fn digest_stat_strip(
-    prefix: &str,
-    record: &crate::state::DigestRecord,
-    stale: Option<crate::state::DigestStaleness>,
-) -> El {
-    use crate::state::{DigestLineKind, DigestStaleness};
-    let attention = record
-        .lines
-        .iter()
-        .filter(|line| line.kind == DigestLineKind::Attention)
-        .count();
-    let facts = record
-        .lines
-        .iter()
-        .filter(|line| line.kind == DigestLineKind::Fact)
-        .count();
-    let steps = record.suggestions.len();
-    let (input, input_color) = match stale {
-        Some(DigestStaleness::Changed) => ("Changed", theme::warning()),
-        Some(DigestStaleness::Unchanged) => ("Unchanged", theme::muted()),
-        None => ("Unknown", theme::muted()),
-    };
-    let generated = if record.generated_at.trim().is_empty() {
-        "Time not recorded".to_string()
-    } else {
-        format!(
-            "Generated {}",
-            crate::attention::short_time(&record.generated_at)
-        )
-    };
-    let cells = [
-        (
-            "attention",
-            "Attention",
-            attention.to_string(),
-            "Digest lines",
-            if attention > 0 { theme::warning() } else { theme::text() },
-        ),
-        (
-            "facts",
-            "Facts",
-            facts.to_string(),
-            "Digest lines",
-            theme::text(),
-        ),
-        (
-            "steps",
-            "Next steps",
-            steps.to_string(),
-            "Suggested actions",
-            theme::text(),
-        ),
-        ("input", "Input", input.to_string(), generated.as_str(), input_color),
-    ];
-    let mut strip = row()
-        .key(format!("{prefix}-stats"))
-        .w_full()
-        .fill(theme::panel())
-        .border(1.0, theme::line())
-        .radius(theme::RADIUS_CONTROL);
-    for (index, (key, label, value, note, color)) in cells.into_iter().enumerate() {
-        let mut cell = col()
-            .key(format!("{prefix}-stat-{key}"))
-            .grow(1.0)
-            .min_w(0.0)
-            .px(14.0)
-            .py(10.0)
-            .gap(2.0);
-        if index > 0 {
-            cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], theme::line());
-        }
-        strip = strip.child(
-            cell.child(
-                text(label)
-                    .key(format!("{prefix}-stat-{key}-label"))
-                    .font(theme::SMALL)
-                    .color(theme::muted())
-                    .w_full()
-                    .wrap(),
-            )
-            .child(
-                text(value)
-                    .key(format!("{prefix}-stat-{key}-value"))
-                    .font(theme::TITLE)
-                    .color(color)
-                    .w_full()
-                    .wrap(),
-            )
-            .child(
-                text(note)
-                    .key(format!("{prefix}-stat-{key}-note"))
-                    .font(theme::SMALL)
-                    .color(theme::muted_2())
-                    .w_full()
-                    .wrap(),
-            ),
-        );
-    }
-    strip
 }
 
 fn digest_line_group(
@@ -10080,14 +10022,6 @@ fn digest_line_group(
                                 .w_full()
                                 .wrap(),
                         )
-                        .child(
-                            text(format!("Sources: {}", line.refs.join(" · ")))
-                                .key(format!("{prefix}-line-refs-{index}"))
-                                .font(theme::SMALL)
-                                .color(theme::muted())
-                                .w_full()
-                                .wrap(),
-                        ),
                 ),
         );
     }
@@ -10123,7 +10057,7 @@ fn digest_line_group(
 
 fn digest_raw_inbox_notice(s: &State, bot: &str, prefix: &str) -> El {
     if s.digest_inbox_loading(bot) {
-        return text("Checking raw items for suggested actions…")
+        return text("Checking live records for suggested actions…")
             .key(format!("{prefix}-raw-loading"))
             .font(theme::SMALL)
             .color(theme::muted())
@@ -10137,7 +10071,7 @@ fn digest_raw_inbox_notice(s: &State, bot: &str, prefix: &str) -> El {
         .w_full()
         .gap(6.0)
         .child(
-            text(format!("Raw items could not be loaded: {error}"))
+            text(format!("Live records could not be loaded: {error}"))
                 .key(format!("{prefix}-raw-error"))
                 .font(theme::SMALL)
                 .color(theme::warning())
@@ -10146,7 +10080,7 @@ fn digest_raw_inbox_notice(s: &State, bot: &str, prefix: &str) -> El {
         )
         .child(home_card_quiet_button(
             &format!("{prefix}-raw-retry"),
-            "Refresh raw items",
+            "Refresh live records",
             move |s: &mut State| s.retry_digest_inbox(&retry_bot),
         ))
 }
@@ -10290,14 +10224,6 @@ fn digest_suggestion_row(
                 .wrap(),
         );
     }
-    content = content.child(
-        text(format!("Sources: {}", suggestion.refs.join(" · ")))
-            .key(format!("{key}-refs"))
-            .font(theme::SMALL)
-            .color(theme::muted())
-            .w_full()
-            .wrap(),
-    );
     content = content.child(digest_suggestion_actions(s, bot, &key, suggestion));
     row_el
         .child(
@@ -10336,7 +10262,7 @@ fn digest_suggestion_missing(s: &State, bot: &str, key: &str) -> El {
             .wrap();
     }
     if let Some(error) = s.digest_inbox_error(bot) {
-        return text(format!("Raw items unavailable: {error}"))
+        return text(format!("Live records unavailable: {error}"))
             .key(format!("{key}-unavailable"))
             .font(theme::SMALL)
             .color(theme::muted())
