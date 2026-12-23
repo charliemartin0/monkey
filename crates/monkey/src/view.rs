@@ -44,6 +44,12 @@ const TRANSCRIPT_OVERSCAN_EDGE: f32 = 0.5;
 /// How far above the transcript's bottom the jump-to-latest control sits: clear of the
 /// viewport's 20-point edge fade under it and the composer below it.
 const JUMP_BOTTOM: f32 = 28.0;
+/// The live chip's height and the gap between it and the composer it floats above.
+const LIVE_CHIP_H: f32 = 28.0;
+const LIVE_CHIP_GAP: f32 = 10.0;
+/// Clearance under the transcript while the live chip floats above the composer: the chip's
+/// height and gap plus 10pt of breathing room, so the newest entry rests clear of it.
+const TRANSCRIPT_CHIP_CLEARANCE: f32 = LIVE_CHIP_H + LIVE_CHIP_GAP + 10.0;
 /// The Copy control's fixed width: wide enough for "Copied", so the label swap moves neither
 /// the attribution's name nor the row's height.
 const COPY_WIDTH: f32 = 50.0;
@@ -341,7 +347,7 @@ fn live_chip_layer(s: &State) -> Option<El> {
     stack = stack.child(
         row()
             .key("live-chip")
-            .h(28.0)
+            .h(LIVE_CHIP_H)
             .shrink()
             .px(10.0)
             .gap(7.0)
@@ -378,7 +384,7 @@ fn live_chip_layer(s: &State) -> Option<El> {
             )
             .child(live_chip_chevron(open)),
     );
-    Some(stack.anchored("composer-column", Side::Top, Align::Start, 10.0))
+    Some(stack.anchored("composer-column", Side::Top, Align::Start, LIVE_CHIP_GAP))
 }
 
 /// The chip's small 3×3 grid mark: its active cell cycles through the nine cells when work is
@@ -6341,6 +6347,14 @@ fn transcript(s: &State) -> El {
         .asks_here()
         .iter()
         .any(|ask| ask.resolution == crate::state::AskResolution::Open);
+    let live_chip = s.live_chip().is_some();
+    let bottom_pad = if live_chip {
+        TRANSCRIPT_CHIP_CLEARANCE
+    } else if open_ask {
+        28.0
+    } else {
+        16.0
+    };
     let conversation = s.conversation_key();
     let scroll_key = format!("conversation-scroll-{conversation}");
     let scroll = s.conversation_scrolls.get(&conversation).cloned();
@@ -6364,7 +6378,7 @@ fn transcript(s: &State) -> El {
         })
         .child(row().key("transcript-center").w_full().px(theme::MARGIN).justify_center()
             .child(col().key("transcript-column").w_full().max_w(theme::MEASURE).shrink()
-                .pb(if open_ask { 28.0 } else { 16.0 })
+                .pb(bottom_pad)
                 .child(entries)));
     if let Some(scroll) = scroll {
         viewport = viewport.on_scroll_offset(move |position: rune::ScrollPos| {
